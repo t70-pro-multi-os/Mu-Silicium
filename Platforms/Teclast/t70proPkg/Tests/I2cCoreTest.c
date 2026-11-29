@@ -21,7 +21,7 @@ typedef struct {
   MI_U64 StopAt;
 } MOCK;
 static MI_U32 Read(void *P,unsigned Region,unsigned Off,unsigned Width) {
-  MOCK *M=P; CHECK(Width==(Region?4:(Off?4:1)));
+  MOCK *M=P; CHECK(Width==(Region?4:(Off?2:1)));
   if (Region) {
     if (Off==0x0c && !M->WarmStuck) M->Dma[Off/4]&=~1U;
     return M->Dma[Off/4];
@@ -51,7 +51,7 @@ static MI_U32 Read(void *P,unsigned Region,unsigned Off,unsigned Width) {
   return M->Reg[Off/2];
 }
 static void Write(void *P,unsigned Region,unsigned Off,unsigned Width,MI_U32 V) {
-  MOCK *M=P; M->Writes++; CHECK(Width==(Region?4:(Off?4:1)));
+  MOCK *M=P; M->Writes++; CHECK(Width==(Region?4:(Off?2:1)));
   if (Region) {
     M->Dma[Off/4]=V;
     if (Off==0x0c && (V==5 || V==6) && !M->Stuck) M->Dma[0x08/4]=0;

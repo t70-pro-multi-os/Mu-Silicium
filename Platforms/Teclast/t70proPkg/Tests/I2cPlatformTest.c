@@ -113,14 +113,24 @@ static EFI_STATUS EFIAPI Descriptor(EFI_PHYSICAL_ADDRESS A,EFI_GCD_MEMORY_SPACE_
   D->GcdMemoryType=BadMap?EfiGcdMemoryTypeSystemMemory:EfiGcdMemoryTypeMemoryMappedIo;
   D->Attributes=EFI_MEMORY_UC;return EFI_SUCCESS;
 }
+/* I2C controller START registers are 16-bit; APDMA and other blocks are 32-bit. */
+static int IsI2cStart(UINTN A) {return A==0x11e00024||A==0x1101a024||A==0x11e01024;}
 UINT32 EFIAPI MmioRead32(UINTN A) {
+  CHECK(!IsI2cStart(A));
   for(unsigned I=0;I<ARRAY_SIZE(Addresses);I++)if(Addresses[I]==A){
     if(I>=5)ControllerMmioReads++;
     return Values[I];
   }
   fprintf(stderr,"unexpected MMIO %lx\n",(unsigned long)A);abort();
 }
-UINT16 EFIAPI MmioRead16(UINTN A) {CHECK(0);return 0;}
+UINT16 EFIAPI MmioRead16(UINTN A) {
+  CHECK(IsI2cStart(A));
+  for(unsigned I=0;I<ARRAY_SIZE(Addresses);I++)if(Addresses[I]==A){
+    ControllerMmioReads++;
+    return (UINT16)Values[I];
+  }
+  fprintf(stderr,"unexpected MMIO %lx\n",(unsigned long)A);abort();
+}
 static EFI_STATUS EFIAPI Id(CONST CHAR8 *Name,UINT32 *Result) {
   const CHAR8 *Names[]={"TOP_I2C_SEL","TOP_AXI_SEL","IFRAO_I2C_PSEUDO","IFRAO_APDMA_PSEUDO","IFRAO_AP_DMA","TOP_I2C_PSEUDO","IMPW_AP_CLOCK_I2C0","IMPC_AP_CLOCK_I2C6","TOP_APDMA","mock-parent","IMPW_AP_CLOCK_I2C1"};
   for(unsigned I=0;I<ARRAY_SIZE(Names);I++)if(!strcmp(Name,Names[I])){*Result=I;return EFI_SUCCESS;}
@@ -246,12 +256,20 @@ int main(int argc,char **argv) {
     ResetLive();Values[DmaReg[I]]=1;CHECK(LiveReady(I,&Clock,&Hz)==EFI_NOT_READY);
   }
   CHECK(LiveReady(I2cBusCount,&Clock,&Hz)==EFI_INVALID_PARAMETER);
-  // Reject missing upstream selectors, parents, and pseudo gates before any
-  // controller/APDMA register is read or endpoint gate is changed.
+  // Reject missing upstream selectors and parents before any controller/APDMA
+  // register is read or endpoint gate is changed.
   for(UINTN I=0;I<5;I++) {
+    if(I==2||I==3)continue;
     ResetLive();Values[2]=0;
     if(I==4)ClockParentOn=FALSE;else ClockStates[I]=FALSE;
     CHECK(PrepareBus(&Clock,&Gpio,0)==EFI_NOT_READY && ClockSetCalls==0 && ControllerMmioReads==0);
+  }
+  // A closed pseudo gate (IFRAO_I2C/APDMA) is opened first, as the stock clock
+  // framework does (EnableUpstreamGates), before any controller register read.
+  for(UINTN I=2;I<4;I++) {
+    ResetLive();Values[2]=0;ClockStates[I]=FALSE;
+    (VOID)PrepareBus(&Clock,&Gpio,0);
+    CHECK(ClockSetCalls>=1 && ClockCallOrder[0]==((I<<1)|1U) && ClockStates[I]);
   }
   for(UINTN I=0;I<I2cBusCount;I++) {
     ResetLive();Values[ModeReg[I]]=0;ClockStates[4]=FALSE;ClockStates[ClockId[I]]=FALSE;

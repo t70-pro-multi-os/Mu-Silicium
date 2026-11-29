@@ -85,6 +85,7 @@ def main():
     ap.add_argument("--usb-exit",choices=["ready","id-changed"],
                     help="exit Boot Services after USB boot and verify the OS handoff record")
     ap.add_argument("--sd",action="store_true")
+    ap.add_argument("--lk-boot-mode",type=int,choices=[0,8],help="add LK's /chosen atag,boot; 8 is power-off charging, which must hold BDS in the charger screen")
     ap.add_argument("--ufs",action="store_true",help="execute the production LU2 path against QEMU UFS; inherited-power fixture")
     ap.add_argument("--ufs-boot-lus",action="store_true",help="add two synthetic read-only 4 MiB boot LUs at 0/1 alongside the main LU2")
     ap.add_argument("--ufs-no-lu",action="store_true",help="expose an empty UFS host and verify it publishes no disk")
@@ -125,6 +126,10 @@ def main():
     hdr[1]+=16;hdr[2]+=16;hdr[3]+=16
     tree=struct.pack(">10I",*hdr)+tree[40:]
     dtb=out/"explicit-runtime-fixture.dtb";dtb.write_bytes(tree)
+    if args.lk_boot_mode is not None:
+        # Stock G100 LK: { size 16, tag 0x41000802, mode, 2 }, little-endian words.
+        tag=struct.pack("<4I",16,0x41000802,args.lk_boot_mode,2)
+        subprocess.run(["fdtput","-t","bx",str(dtb),"/chosen","atag,boot",*[f"{x:02x}" for x in tag]],check=True)
     tags=out/"lk-ccci-tags.bin"
     tags.write_bytes(v["runtime_ccci_tags"](0x4e000000,0x100000))
     sec={n:int(a,16) for a,n in re.findall(r"^([0-9a-fA-F]{8,16})\s+00000000\s+0\s+(\S+)\s*$",(b/"AARCH64/SiliciumPkg/Sec/Sec/DEBUG/Sec.dll.map").read_text(),re.M)}
@@ -214,10 +219,31 @@ def main():
             report["milestones"].append(dict(name=name,pc=address,registers=state))
             remote.breakpoint(address,False)
             print(json.dumps(report["milestones"][-1]),flush=True)
-        for _ in range(args.seconds//3):
-            remote.resume_for(3)
+        step=1 if args.lk_boot_mode==8 else 3
+        for index in range(args.seconds//step):
+            remote.resume_for(step)
             report["snapshots"].append(remote.regs())
+            if args.lk_boot_mode==8:
+                # Keep every charger frame: the screen goes dark after three cycles.
+                frame=out/f"charger-{index:02d}.raw"
+                monitor.hmp(f'pmemsave 0x49000000 0xc08000 "{frame}"')
+                report["snapshots"][-1]["framebuffer_nonzero"]=sum(c!=0 for c in frame.read_bytes())
             print(json.dumps(dict(snapshot=report["snapshots"][-1])),flush=True)
+        if args.lk_boot_mode==8:
+            # Charger mode never leaves BeforeConsole: the BDS record stays at
+            # stage 1 and the battery is on the framebuffer.
+            monitor.hmp(f'pmemsave 0x49000000 0xc08000 "{out}/framebuffer.raw"')
+            fb=(out/"framebuffer.raw").read_bytes()
+            record=remote.memory(0x43f7f000,0x850)
+            report["handoff_record"]=record.hex()
+            stage=struct.unpack_from("<I",record,0x810)[0]
+            report["charger_mode"]=dict(bds_stage=stage,framebuffer_nonzero=sum(c!=0 for c in fb),
+                                        framebuffer_sha256=hashlib.sha256(fb).hexdigest())
+            report["cpu_state"]=monitor.hmp("info registers")
+            assert stage==1,("BDS left charger mode",stage)
+            report["status"]="passed"
+            (out/"probe.json").write_text(json.dumps(report,indent=2)+"\n")
+            return
         from firmware_probe import exercise
         exercise(remote,monitor,b,out,"ufs" if args.ufs else "sd" if args.sd else args.usb,report)
         report["cpu_state"]=monitor.hmp("info registers")

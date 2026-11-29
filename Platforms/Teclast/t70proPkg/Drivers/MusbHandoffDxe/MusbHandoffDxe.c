@@ -172,6 +172,10 @@ typedef struct {
   BOOLEAN ImageMustRemainResident;
   BOOLEAN AllowAckWrites;
   BOOLEAN AllowFifoWrites;
+  // The QMU quiesce writes only the QMU block and USB_L1INTM.
+  BOOLEAN AllowQmuWrites;
+  BOOLEAN QmuQuiesced;
+  BOOLEAN QmuExitReset;
   BOOLEAN PreparationFailed;
   BOOLEAN ColdInProgress;
   BOOLEAN ColdProbePending;
@@ -1387,7 +1391,9 @@ STATIC int ColdSetPhyMode (VOID *Context,UINT32 Mode) {
   if(Mode==MTK_MUSB_PLATFORM_PHY_USB_MODE_INVALID)
     Ps=MtkUsbPhyCoreSetMusbSession(&mHandoff.PhyCore,&mHandoff.ColdPhySession,MtkUsbPhyMusbInvalid);
   else if(Mode==MTK_MUSB_PLATFORM_PHY_USB_MODE_HOST) {
-    Ps=MtkUsbPhyCoreSetMusbSession(&mHandoff.PhyCore,&mHandoff.ColdPhySession,MtkUsbPhyMusbAcquire);
+    /* After the stock INVALID hold the session is already owned. */
+    Ps=mHandoff.ColdPhySession.Owned==1U?MtkUsbPhySuccess:
+       MtkUsbPhyCoreSetMusbSession(&mHandoff.PhyCore,&mHandoff.ColdPhySession,MtkUsbPhyMusbAcquire);
     if(Ps==MtkUsbPhySuccess)
       Ps=MtkUsbPhyCoreSetUsbMode(&mHandoff.PhyCore,MtkUsbPhyModeHost,&mHandoff.ColdPhyTuning);
     if(Ps==MtkUsbPhySuccess)
@@ -2064,6 +2070,7 @@ STATIC EFI_STATUS SettlePassiveDevice (UINT8 Devctl, UINT8 Power) {
   return Status == MtkMusbPlatformSuccess ? EFI_SUCCESS : EFI_NOT_READY;
 }
 
+STATIC EFI_STATUS QuiesceInheritedQmu (VOID);
 // Both power paths own the same controller and PHY. Only the power evidence
 // that authorizes the start differs.
 STATIC EFI_STATUS BindColdHost (CONST VOID *F,UINTN Bytes,UINT16 *Step) {
@@ -2071,6 +2078,7 @@ STATIC EFI_STATUS BindColdHost (CONST VOID *F,UINTN Bytes,UINT16 *Step) {
   if(EFI_ERROR(S))return S;
   S=PrepareColdClocks(F);
   if(EFI_ERROR(S))return S;
+  if(!mHandoff.QmuQuiesced) { S=QuiesceInheritedQmu(); if(EFI_ERROR(S))return S; }
   ++*Step;
   S=SettlePassiveDevice(MmioRead8((UINTN)MTK_MUSB_PLATFORM_CONTROLLER_BASE+0x60U),
                         MmioRead8((UINTN)MTK_MUSB_PLATFORM_CONTROLLER_BASE+1U));
@@ -2119,7 +2127,8 @@ STATIC EFI_STATUS PublishReadyHost (
   mHandoff.Ready.FifoProfile=MTK_MUSB_PLATFORM_FIFO_PROFILE_T70_V1;
   mHandoff.Ready.InterruptMask=MTK_MUSB_PLATFORM_EVENTS;
   mHandoff.Ready.HostSnapshotValid=0;
-  mHandoff.RouteCcPin=((E->Husb311CcStatus&3U)==2U)?1U:2U;
+  // Host-first evidence carries no CC sample; keep the pin from the live one.
+  if(E->Husb311CcStatusReadValid) mHandoff.RouteCcPin=((E->Husb311CcStatus&3U)==2U)?1U:2U;
   mHandoff.HostChildrenDisconnected=FALSE;
   // A fresh handle has no DevicePath. MusbHostDxe adds USB2HC and its vendor
   // DevicePath to this same USB controller handle.
@@ -2527,8 +2536,6 @@ STATIC UINT16 mDiagExits[TYPEC_DIAG_EXITS];
 STATIC UINT8 mDiagFirst[4];
 STATIC UINT32 mDiagRing[TYPEC_DIAG_RING];
 STATIC UINT32 mDiagRingCount;
-STATIC UINT64 mDiagStartNs;
-STATIC UINT64 mDiagShownNs;
 
 STATIC UINT8 DiagStatus (EFI_STATUS Status) {
   return (UINT8)((Status & 0x7fU) | (EFI_ERROR(Status) ? 0x80U : 0U));
@@ -2536,46 +2543,6 @@ STATIC UINT8 DiagStatus (EFI_STATUS Status) {
 
 STATIC UINT8 DiagPin (CONST COLD_USB_PIN *Pin) {
   return (UINT8)(((Pin->Mode & 0x0fU) << 4) | ((Pin->Direction & 1U) << 1) | (Pin->Output & 1U));
-}
-
-// Without a shell, show the record at the bottom of the console while the
-// receptacle is not sourcing. Rows are placed above the last line to avoid
-// scrolling, and the cursor is restored for the menu that owns the screen.
-STATIC VOID TypecDiagShow (VOID) {
-  STATIC CONST CHAR16 Hex[] = L"0123456789abcdef";
-  EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *Out;
-  CHAR16 Line[96];
-  UINTN Columns, Rows, PerLine, Lines;
-  INT32 SavedColumn, SavedRow;
-
-  if (gST == NULL || (Out = gST->ConOut) == NULL || Out->OutputString == NULL ||
-      Out->SetCursorPosition == NULL || Out->QueryMode == NULL || Out->Mode == NULL ||
-      Out->Mode->Mode < 0 ||
-      EFI_ERROR(Out->QueryMode(Out, (UINTN)Out->Mode->Mode, &Columns, &Rows))) return;
-  PerLine = Columns >= 80U ? 32U : (Columns >= 44U ? 16U : 0U);
-  if (PerLine == 0U) return;
-  Lines = 0xc0U / PerLine;
-  if (Rows < Lines + 2U) return;
-  SavedColumn = Out->Mode->CursorColumn;
-  SavedRow = Out->Mode->CursorRow;
-  for (UINTN L = 0U; L < Lines; ++L) {
-    UINTN Offset = L * PerLine, P = 0U;
-    Line[P++] = Hex[(Offset >> 8) & 15U];
-    Line[P++] = Hex[(Offset >> 4) & 15U];
-    Line[P++] = Hex[Offset & 15U];
-    Line[P++] = L' ';
-    for (UINTN I = 0U; I < PerLine; ++I) {
-      UINT8 V = MmioRead8(TYPEC_DIAG_BASE + Offset + I);
-      if (I != 0U && (I & 3U) == 0U) Line[P++] = L' ';
-      Line[P++] = Hex[V >> 4];
-      Line[P++] = Hex[V & 15U];
-    }
-    Line[P] = 0;
-    if (EFI_ERROR(Out->SetCursorPosition(Out, 0U, Rows - Lines - 1U + L))) break;
-    (VOID)Out->OutputString(Out, Line);
-  }
-  if (SavedColumn >= 0 && SavedRow >= 0)
-    (VOID)Out->SetCursorPosition(Out, (UINTN)SavedColumn, (UINTN)SavedRow);
 }
 
 STATIC VOID TypecDiagWrite (UINT8 Exit, UINT8 Role, UINT8 Cc, UINT8 Power, BOOLEAN Valid) {
@@ -2663,16 +2630,7 @@ STATIC VOID TypecDiagWrite (UINT8 Exit, UINT8 Role, UINT8 Cc, UINT8 Power, BOOLE
     MmioWrite8(B + 0xb6U, Dir);
     MmioWrite8(B + 0xb7U, Out);
   }
-  // Timer callbacks can be delayed, so use elapsed time: show after 10 s
-  // without a sourced receptacle and refresh every 3 s.
-  if (!mHandoff.TypecVbus && !mHandoff.BootServicesLeaving && !mHandoff.ExitingBootServices) {
-    UINT64 Now = GetTimeInNanoSecond(GetPerformanceCounter());
-    if (mDiagStartNs == 0U) mDiagStartNs = Now;
-    if (Now - mDiagStartNs >= 10000000000ULL && Now - mDiagShownNs >= 3000000000ULL) {
-      mDiagShownNs = Now;
-      TypecDiagShow();
-    }
-  }
+  // The record above stays in memory only; nothing is drawn on the console.
 }
 
 STATIC EFI_STATUS SetTypecPower (VOID) {
@@ -2948,6 +2906,71 @@ STATIC int RawWrite32 (VOID *C,UINT32 O,UINT32 V) {
   if(C!=&mHandoff||mHandoff.HostBusConnected||mHandoff.ExitingBootServices) return 0;
   MmioWrite32((UINTN)MTK_MUSB_PLATFORM_CONTROLLER_BASE+O,V); return 1;
 }
+// QMU recovery accessors. They write only while a recovery call runs; the
+// platform core then limits itself to the QMU block, USB_L1INTM and, if a
+// queue ignores STOP, the stock controller reset and host takeover.
+STATIC BOOLEAN QmuWriteAllowed (VOID *C,UINT32 O,UINT32 W) {
+  return C==&mHandoff&&mHandoff.Signature==DRIVER_SIGNATURE&&mHandoff.AllowQmuWrites&&
+    !(O&(W-1U))&&O<=MTK_MUSB_PLATFORM_CONTROLLER_BYTES-W;
+}
+STATIC int QmuWrite8 (VOID *C,UINT32 O,UINT8 V) {
+  if(!QmuWriteAllowed(C,O,1U)) return 0;
+  MmioWrite8((UINTN)MTK_MUSB_PLATFORM_CONTROLLER_BASE+O,V); return 1;
+}
+STATIC int QmuWrite16 (VOID *C,UINT32 O,UINT16 V) {
+  if(!QmuWriteAllowed(C,O,2U)) return 0;
+  MmioWrite16((UINTN)MTK_MUSB_PLATFORM_CONTROLLER_BASE+O,V); return 1;
+}
+STATIC int QmuWrite32 (VOID *C,UINT32 O,UINT32 V) {
+  if(!QmuWriteAllowed(C,O,4U)) return 0;
+  MmioWrite32((UINTN)MTK_MUSB_PLATFORM_CONTROLLER_BASE+O,V); return 1;
+}
+// QMU outcome bytes in the USB diagnostic page (0x43F7F400, the Type-C rows
+// shown by "dmem 43F7F400 C0"): +0xb8 first takeover, +0xb9 ExitBootServices,
+// +0xba stock controller resets used.
+#define QMU_DIAG_TAKEOVER  0xb8U
+#define QMU_DIAG_EXIT      0xb9U
+#define QMU_DIAG_RESETS    0xbaU
+#define QMU_OUTCOME_STOPPED 0x01U  // queues stopped (or idle)
+#define QMU_OUTCOME_RESET   0x02U  // a queue ignored STOP; stock reset freed it
+#define QMU_OUTCOME_GATED   0x03U  // controller clock off: nothing can run
+#define QMU_OUTCOME_FAILED  0xe0U  // | platform status; still active after reset
+STATIC VOID QmuDiag (UINT32 Slot, UINT8 Outcome, BOOLEAN Reset) {
+  MmioWrite8(0x43F7F400U + Slot, Outcome);
+  if (Reset) MmioWrite8(0x43F7F400U + QMU_DIAG_RESETS,
+                        (UINT8)(MmioRead8(0x43F7F400U + QMU_DIAG_RESETS) + 1U));
+}
+STATIC MTK_MUSB_PLATFORM_IO QmuRecoveryIo (VOID) {
+  MTK_MUSB_PLATFORM_IO Io = mHandoff.Io;
+  Io.Write8 = QmuWrite8; Io.Write16 = QmuWrite16; Io.Write32 = QmuWrite32;
+  return Io;
+}
+STATIC UINT8 QmuOutcome (MTK_MUSB_PLATFORM_STATUS Status, UINT32 Reset) {
+  if (Status == MtkMusbPlatformSuccess) return Reset ? QMU_OUTCOME_RESET : QMU_OUTCOME_STOPPED;
+  return (UINT8)(QMU_OUTCOME_FAILED | ((UINT8)Status & 0x1fU));
+}
+// The stock LK fastboot gadget arms the EP1 QMU queues on GPDs and buffers in
+// LK memory and leaves USB_L1INTM=0x2f. An armed queue can write memory that
+// this firmware or the OS reuses, and its status holds the USB IRQ line, so
+// stop it as stock mtk_qmu_disable does before any other controller change.
+// The caller has verified the controller clock.
+// A queue that ignores STOP is freed with the stock controller reset; the
+// takeover that follows (settle, cold start) brings the host up from there.
+STATIC EFI_STATUS QuiesceInheritedQmu (VOID) {
+  MTK_MUSB_PLATFORM_IO Io = QmuRecoveryIo();
+  MTK_MUSB_PLATFORM_STATUS Status;
+  UINT32 Reset = 0U;
+  mHandoff.AllowQmuWrites = TRUE;
+  Status = MtkMusbPlatformRecoverQmu(&Io, &Reset);
+  mHandoff.AllowQmuWrites = FALSE;
+  QmuDiag(QMU_DIAG_TAKEOVER, QmuOutcome(Status, Reset), Reset != 0U);
+  if (Status == MtkMusbPlatformSuccess) {
+    mHandoff.QmuQuiesced = TRUE;
+    return EFI_SUCCESS;
+  }
+  return Status == MtkMusbPlatformTimeout ? EFI_TIMEOUT :
+         Status == MtkMusbPlatformBusy ? EFI_NOT_READY : EFI_DEVICE_ERROR;
+}
 STATIC EFI_STATUS TakeOverController (CONST VOID *F, BOOLEAN StopSession) {
   MTK_MUSB_PLATFORM_EVIDENCE Evidence = {0};
   MTK_MUSB_PLATFORM_IO Io = mHandoff.Io;
@@ -3111,6 +3134,10 @@ STATIC EFI_STATUS SettleInheritedDevice (CONST VOID *F) {
     if (EFI_ERROR(Status)) return Status;
     Status = ValidateGcd(MTK_MUSB_PLATFORM_CONTROLLER_BASE, MTK_MUSB_PLATFORM_CONTROLLER_BYTES);
     if (EFI_ERROR(Status)) return Status;
+    if (!mHandoff.QmuQuiesced) {
+      Status = QuiesceInheritedQmu();
+      if (EFI_ERROR(Status)) return Status;
+    }
     Devctl = MmioRead8((UINTN)MTK_MUSB_PLATFORM_CONTROLLER_BASE + 0x60U);
     Power = MmioRead8((UINTN)MTK_MUSB_PLATFORM_CONTROLLER_BASE + 1U);
     mHandoff.DiagnosticDevctl = Devctl;
@@ -3326,7 +3353,18 @@ STATIC VOID EFIAPI BeforeExitNotify (EFI_EVENT Event, VOID *Context) {
   // The OS loader has been using this host up to now. A sideband sample that
   // misses a profile value is no detach event, so the controller, PHY, hub and
   // VBUS of a connected host always stay up for the operating system.
-  if (mHandoff.ReadyInstalled && mHandoff.HostBusConnected) return;
+  if (mHandoff.ReadyInstalled && mHandoff.HostBusConnected) {
+    // An idle firmware Type-C probe with nothing attached still presents
+    // source-only Rp, so a charger plugged in under the OS would never be
+    // seen. Return the receptacle to the stock dual-role toggle; a sink this
+    // firmware powers (TypecVbus/OtgBound) keeps its VBUS.
+    if (mHandoff.ColdTypecBound && !mHandoff.TypecVbus && !mHandoff.OtgBound &&
+        !mHandoff.RetainedTypecSource) {
+      Status = FinishTypecCleanupBeforeExit();
+      if (EFI_ERROR(Status)) UsbWait(UsbDiagRouteCleanupFailed, Status);
+    }
+    return;
+  }
 
   // Nothing was attached to the USB bus driver. Stop an unpublished or
   // partially started host and return firmware-owned source power.
@@ -3433,12 +3471,46 @@ STATIC VOID PublishRecord (CONST MTK_MUSB_PLATFORM_READY_RESULT *R) {
   MemoryFence(); MmioWrite32 (HANDOFF_RECORD, 1); MemoryFence();
   WriteBackDataCacheRange((VOID *)(UINTN)HANDOFF_RECORD,sizeof(UINT32));
 }
+// An LK QMU queue left armed would keep writing memory the OS now owns.
+// Quiesce again before the OS takes over; a running host proves the clock,
+// and a gated controller cannot move data.
+// A queue that ignores STOP is freed with the stock controller reset; the host
+// is then taken over again and the OS record asks for a new enumeration. Only a
+// queue that survives the reset withholds the record: it may still DMA.
+STATIC BOOLEAN ExitQuiesceQmu (VOID) {
+  MTK_MUSB_PLATFORM_EVIDENCE Evidence = {0};
+  MTK_MUSB_PLATFORM_IO Io;
+  MTK_MUSB_PLATFORM_STATUS Recovered;
+  EFI_STATUS Status;
+  UINT32 Reset = 0U;
+  if (!mHandoff.HostBusConnected && !mHandoff.RetainedHostOwned) {
+    if (mHandoff.ValidatedBoardTree == NULL) return mHandoff.QmuQuiesced;
+    Status = ReadClockEvidence(mHandoff.ValidatedBoardTree, &Evidence);
+    if (Status == EFI_NOT_STARTED) {
+      QmuDiag(QMU_DIAG_EXIT, QMU_OUTCOME_GATED, FALSE);
+      return TRUE;
+    }
+    if (EFI_ERROR(Status)) return mHandoff.QmuQuiesced;
+  }
+  Io = QmuRecoveryIo();
+  mHandoff.AllowQmuWrites = TRUE;
+  Recovered = MtkMusbPlatformRecoverQmu(&Io, &Reset);
+  // The reset dropped the host FIFO layout and endpoint state: take it over.
+  if (Recovered == MtkMusbPlatformSuccess && Reset != 0U)
+    (VOID)MtkMusbPlatformTakeOverHost(&Io);
+  mHandoff.AllowQmuWrites = FALSE;
+  QmuDiag(QMU_DIAG_EXIT, QmuOutcome(Recovered, Reset), Reset != 0U);
+  mHandoff.QmuExitReset = Recovered == MtkMusbPlatformSuccess && Reset != 0U;
+  return Recovered == MtkMusbPlatformSuccess;
+}
 STATIC VOID EFIAPI EbsPublishNotify (EFI_EVENT E,VOID *C) {
   MTK_MUSB_PLATFORM_READY_RESULT R;
   UINT8 Devctl;
   (VOID)E;(VOID)C;
   if(mHandoff.EbsFinalized) return;
   mHandoff.EbsFinalized=TRUE; InvalidateRecord();
+  // Never hand the OS a controller whose QMU may still be armed.
+  if(!ExitQuiesceQmu()) return;
   if(!mHandoff.ReadyInstalled||!mHandoff.HostBusConnected) return;
 
   // Retire completion flags of the stopped host when that is possible. The
@@ -3466,6 +3538,12 @@ STATIC VOID EFIAPI EbsPublishNotify (EFI_EVENT E,VOID *C) {
     if((Devctl&0x60U)==0x20U) R.HostPortStatus|=0x200U;
   }
   R.HostPortChangeStatus&=0x1fU;
+  // After a stock controller reset the attached device needs a new port reset
+  // and enumeration: report the port as connected, not enabled, and changed.
+  if(mHandoff.QmuExitReset&&(R.HostPortStatus&1U)) {
+    R.HostPortStatus&=(UINT16)~2U;
+    R.HostPortChangeStatus|=1U;
+  }
   PublishRecord(&R);
 }
 
@@ -3533,6 +3611,9 @@ EFI_STATUS EFIAPI MusbHandoffDxeEntryPoint(EFI_HANDLE ImageHandle,EFI_SYSTEM_TAB
   if(mHandoff.Signature==DRIVER_SIGNATURE)
     return mHandoff.ImageMustRemainResident?EFI_SUCCESS:EFI_ALREADY_STARTED;
   ZeroMem(&mHandoff,sizeof(mHandoff)); mHandoff.Signature=DRIVER_SIGNATURE; SetupIo();
+  // This boot's QMU outcomes start unknown (0).
+  MmioWrite8(0x43F7F400U+QMU_DIAG_TAKEOVER,0U); MmioWrite8(0x43F7F400U+QMU_DIAG_EXIT,0U);
+  MmioWrite8(0x43F7F400U+QMU_DIAG_RESETS,0U);
   mHandoff.DiagnosticIdle.Offset=T70_USB_HOST_NO_IDLE_OFFSET;
   mHandoff.LastId=0xffU;
   mHandoff.TypecStatus=EFI_NOT_READY;

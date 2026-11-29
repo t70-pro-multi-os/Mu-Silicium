@@ -10,6 +10,7 @@
 #include <Library/CacheMaintenanceLib.h>
 #include <Library/IoLib.h>
 #include "../PlatformSecLib/RamBootWatchdog.h"
+#include "ChargerMode.h"
 #include <Library/DxeServicesLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -411,6 +412,9 @@ DeviceBootManagerBeforeConsole (
 {
   if (DevicePath != NULL) *DevicePath = NULL;
   if (PlatformConsoles != NULL) *PlatformConsoles = NULL;
+  // Switched on by the charger: charge like the stock tablet, before any
+  // boot device is connected. It leaves by restarting or switching off.
+  T70ChargerMode ();
   RecordBdsProgress (2);
   ConnectBoardDevices ();
   RecordBdsProgress (3);
@@ -428,13 +432,28 @@ BootPathIsUsb (IN EFI_DEVICE_PATH_PROTOCOL *Path)
   return FALSE;
 }
 
+STATIC BOOLEAN mUsbFirst;
+
 STATIC INTN EFIAPI
 CompareBootPriority (IN CONST VOID *Left, IN CONST VOID *Right)
 {
   CONST EFI_BOOT_MANAGER_LOAD_OPTION *L = Left, *R = Right;
   BOOLEAN LeftUsb = BootPathIsUsb (L->FilePath), RightUsb = BootPathIsUsb (R->FilePath);
-  if (LeftUsb != RightUsb) return LeftUsb ? 1 : -1;
+  if (LeftUsb != RightUsb) return (LeftUsb != mUsbFirst) ? 1 : -1;
   return (L->OptionNumber > R->OptionNumber) - (L->OptionNumber < R->OptionNumber);
+}
+
+STATIC BOOLEAN
+HaveUsbBootOption (VOID)
+{
+  EFI_BOOT_MANAGER_LOAD_OPTION *Options;
+  UINTN Count, Index;
+  BOOLEAN Found = FALSE;
+  Options = EfiBootManagerGetLoadOptions (&Count, LoadOptionTypeBoot);
+  for (Index = 0; Index < Count && !Found; Index++)
+    Found = BootPathIsUsb (Options[Index].FilePath);
+  if (Options != NULL) EfiBootManagerFreeLoadOptions (Options, Count);
+  return Found;
 }
 
 EFI_DEVICE_PATH_PROTOCOL ** EFIAPI
@@ -449,13 +468,16 @@ DeviceBootManagerAfterConsole (VOID)
   // connected. Enumerate the actual filesystems now, including removable EFI.
   EfiBootManagerRefreshAllBootOption ();
   // Variables live only in RAM, so Windows Setup's BootOrder is gone after a
-  // reset and the generic order puts removable USB first. Try internal disks
-  // first: one without a loader fails and falls through to USB, and an
-  // installed Windows wins over a still-connected installer. Volume Up still
-  // opens the one-time boot menu.
+  // reset and the generic order puts removable USB first. A normal boot tries
+  // internal disks first: one without a loader fails and falls through to
+  // USB, and an installed Windows wins over a still-connected installer.
+  // A RAM trial (fastboot boot) is an installer session: USB goes first and
+  // boots directly; the setup browser opens only when no USB option exists.
+  // Volume Up still opens the one-time boot menu.
+  mUsbFirst = ValidRamTrial ();
   EfiBootManagerSortLoadOptionVariable (LoadOptionTypeBoot, CompareBootPriority);
   RecordBdsProgress (5);
-  LaunchRamTrialSetup ();
+  if (!mUsbFirst || !HaveUsbBootOption ()) LaunchRamTrialSetup ();
   return NULL;
 }
 

@@ -140,6 +140,8 @@
       *_*_*_CC_FLAGS = -DT70_GPU_POWER_ON=1
 !endif
   }
+  # Audio MTCMOS, clocks, APLL2 and I2S3 pins at ReadyToBoot (stock sequence).
+  t70proPkg/Drivers/AudioPowerDxe/AudioPowerDxe.inf
   t70proPkg/Drivers/I2cPlatformDxe/I2cPlatformDxe.inf
   t70proPkg/Drivers/GpioPlatformDxe/GpioPlatformDxe.inf
   t70proPkg/Drivers/DsiPlatformDxe/DsiPlatformDxe.inf

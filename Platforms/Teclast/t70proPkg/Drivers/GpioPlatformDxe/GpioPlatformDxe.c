@@ -157,12 +157,34 @@ static BOOLEAN Mapped(UINT64 Base) {
       (D.Attributes&(EFI_MEMORY_WB|EFI_MEMORY_WT|EFI_MEMORY_WC|EFI_MEMORY_RO|EFI_MEMORY_RP)))return FALSE;
   return TRUE;
 }
+// EINT lines the AP owns: GPIO EINT0..125 and the EINT137 PMIC route. Lines
+// past the AP range belong to other owners and are never touched or required.
+static UINT32 EintApLines(UINTN Bank) { return Bank<3?MAX_UINT32:Bank==3?0x3FFFFFFFU:(1U<<9); }
+static UINT32 EintApDomain(UINTN Bank) { return Bank<3?MAX_UINT32:Bank==3?0x3FFFFFFFU:0; }
+static BOOLEAN EintInitialized;
+// Stock mtk_eint_hw_init masks every AP line and gives it the AP domain. The
+// hardware does not keep that across a restart and LK does not do it, so do
+// it once here, as the stock kernel does at probe (Windows MtkGpio does the
+// same at start). UEFI uses no EINT interrupt, so masking changes nothing here.
+static VOID EintInit(VOID) {
+  for(UINTN I=0;I<5;I++) {
+    UINT32 Domain=EintApDomain(I),Value;
+    MmioWrite32(0x1000B0C0+I*4,EintApLines(I));
+    if(Domain) {
+      Value=MmioRead32(0x1000B400+I*4);
+      if((Value&Domain)!=Domain)MmioWrite32(0x1000B400+I*4,Value|Domain);
+    }
+  }
+  MemoryFence();
+  EintInitialized=TRUE;
+}
 static BOOLEAN LiveReady(VOID) {
   const UINT64 Bases[]={0x10005000,0x1000B000,0x11C30000,0x11D10000,0x11D40000,0x11E20000,0x11E60000,0x11EA0000};
   for(UINTN I=0;I<ARRAY_SIZE(Bases);I++)if(!Mapped(Bases[I]))return FALSE;
+  if(!EintInitialized)EintInit();
   for(UINTN I=0;I<5;I++) {
-    UINT32 Required=I<3?MAX_UINT32:I==3?0x3FFFFFFFU:0;
-    if(MmioRead32(0x1000B080+I*4)!=MAX_UINT32 ||
+    UINT32 Lines=EintApLines(I),Required=EintApDomain(I);
+    if((MmioRead32(0x1000B080+I*4)&Lines)!=Lines ||
         (MmioRead32(0x1000B400+I*4)&Required)!=Required)return FALSE;
   }
   return TRUE;

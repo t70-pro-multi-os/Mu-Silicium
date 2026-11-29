@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <Library/MtkI2cCore.h>
-/* Shipped mt6983_compat selects 32-bit controller MMIO; FIFO is byte-wide. */
-#define R(c,o) ((c)->Io.Read((c)->Io.Context,0,(o),4))
-#define W(c,o,v) ((c)->Io.Write((c)->Io.Context,0,(o),4,(v)))
+/* The shipped i2c-mt65xx.c (mt6983_compat) accesses controller registers with
+ * readw/writew and the FIFO with readb/writeb; APDMA uses readl/writel. Every
+ * controller value written here fits in 16 bits. */
+#define R(c,o) ((c)->Io.Read((c)->Io.Context,0,(o),2))
+#define W(c,o,v) ((c)->Io.Write((c)->Io.Context,0,(o),2,(v)))
 #define DR(c,o) ((c)->Io.Read((c)->Io.Context,1,(o),4))
 #define DW(c,o,v) ((c)->Io.Write((c)->Io.Context,1,(o),4,(v)))
 #define IRQ_ALL 0x21fU

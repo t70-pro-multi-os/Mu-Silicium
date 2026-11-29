@@ -12,8 +12,13 @@
 #define MTK_UFS_COMMAND_OFFSET  0x0800U
 #define MTK_UFS_RESPONSE_OFFSET 0x0820U
 #define MTK_UFS_PRD_OFFSET      0x0860U
-#define MTK_UFS_ERROR_INTERRUPTS 0x00031886U
-#define MTK_UFS_INTERRUPTS       (MTK_UFS_ERROR_INTERRUPTS | 1U)
+/* Linux ufshcd UFSHCD_ERROR_MASK: UIC error plus INT_FATAL_ERRORS (device
+ * fatal, controller fatal, system bus fatal, crypto engine fatal, link lost).
+ * UDEPRI and UTP error are not enabled, as in Linux. */
+#define MTK_UFS_UIC_ERROR_INTERRUPT 0x00000004U
+#define MTK_UFS_FATAL_INTERRUPTS    0x00070880U
+#define MTK_UFS_ERROR_INTERRUPTS    (MTK_UFS_FATAL_INTERRUPTS | MTK_UFS_UIC_ERROR_INTERRUPT)
+#define MTK_UFS_INTERRUPTS          (MTK_UFS_ERROR_INTERRUPTS | 1U)
 #define MTK_UFS_USER_LUN         2U
 #define MTK_UFS_DEVICE_WLUN      0xD0U
 #define MTK_UFS_USER_BYTES       127959826432ULL
@@ -21,7 +26,10 @@
 
 typedef enum {
   MtkUfsIoSuccess = 0, MtkUfsIoPending, MtkUfsIoBusy, MtkUfsIoInvalid,
-  MtkUfsIoNotReady, MtkUfsIoError, MtkUfsIoUnsafeDma
+  MtkUfsIoNotReady, MtkUfsIoError, MtkUfsIoUnsafeDma,
+  /* The slot completed but the command failed (OCS or response UPIU), as
+   * Linux reports DID_ERROR/DID_REQUEUE: the controller stays usable. */
+  MtkUfsIoCommandError
 } MTK_UFS_IO_STATUS;
 typedef struct {
   void *Context;
@@ -40,13 +48,36 @@ typedef struct {
   uint8_t QueryOpcode;
   uint8_t UicPending, Hibernate8CommandDone;
   uint8_t StopInProgress, StopPhase;
+  /* The first fault, for the caller's record: MTK_UFS_FAULT_* reason, the
+   * interrupt status and doorbell as read, the UTRD overall command status
+   * and the first 16 bytes of the response UPIU. Cleared by Attach. */
+  uint8_t FaultReason, FaultOcs;
+  uint32_t FaultIs, FaultDoor;
+  uint8_t FaultResponse[16];
+  /* UIC error code registers (PA, DL, NL, TL, DME) as last read; reading
+   * clears them, so this is the only copy. UicErrors counts UIC_ERROR events. */
+  uint32_t Uec[5];
+  uint32_t UicErrors;
 } MTK_UFS_TRANSPORT;
+#define MTK_UFS_FAULT_HOST       1U  /* Poll: host registers no longer ours */
+#define MTK_UFS_FAULT_INTERRUPT  2U  /* Poll: error interrupt or foreign doorbell */
+#define MTK_UFS_FAULT_OCS        3U  /* Poll: UTRD overall command status */
+#define MTK_UFS_FAULT_QUERY      4U  /* Poll: query response mismatch */
+#define MTK_UFS_FAULT_NOP        5U  /* Poll: NOP IN mismatch */
+#define MTK_UFS_FAULT_RESPONSE   6U  /* Poll: SCSI response UPIU rejected */
+#define MTK_UFS_FAULT_SUBMIT     7U  /* Submit: list running, doorbell or HCE/HCS */
+#define MTK_UFS_FAULT_SUBMIT_IS  8U  /* Submit: error interrupt pending */
 typedef struct {
   uint32_t Transferred;
   uint8_t ScsiStatus;
   uint8_t SenseLength;
   uint8_t Sense[30];
   uint8_t QueryFlagValid, QueryFlagValue;
+  /* MtkUfsIoCommandError: the masked OCS, the MTK_UFS_FAULT_* reason and
+   * whether Linux would requeue (OCS aborted/invalid). */
+  uint8_t Ocs, Reason, Requeue;
+  /* Response UPIU device information bit 0: an exception event is pending. */
+  uint8_t ExceptionEvent;
 } MTK_UFS_IO_RESULT;
 /* Performs read-only validation first; failure before ownership makes no writes.
  * Requires firmware to leave the link enabled but both lists stopped, interrupt
@@ -62,11 +93,16 @@ int MtkUfsTransportReadCdb(const uint8_t *Cdb, size_t CdbLength, uint32_t Bytes)
 MTK_UFS_IO_STATUS MtkUfsTransportScsi(MTK_UFS_TRANSPORT *T,
   const uint8_t *Cdb, size_t CdbLength, uint32_t Bytes);
 /* Explicit write/flush entry; the read-only UEFI adapter never calls this.
- * WRITE(6/10/12/16) or non-IMMED SYNCHRONIZE CACHE(10/16), only LU2.
+ * WRITE(6/10/12/16), non-IMMED SYNCHRONIZE CACHE(10/16) or UNMAP, only LU2.
  * Copies data into private common DMA before ringing the doorbell. */
 MTK_UFS_IO_STATUS MtkUfsTransportWriteScsi(MTK_UFS_TRANSPORT *T,
   const uint8_t *Cdb, size_t CdbLength, uint32_t Bytes, const void *Data);
 MTK_UFS_IO_STATUS MtkUfsTransportPoll(MTK_UFS_TRANSPORT *T, MTK_UFS_IO_RESULT *Result);
+/* Linux ufshcd_check_errors: 1 when Is carries an error that needs a host
+ * reset (a fatal interrupt, or behind UIC_ERROR a DL PA_INIT error or an
+ * unreadable error register). Reads, and so clears, the UIC error code
+ * registers into T->Uec when UIC_ERROR is set. Does not write IS. */
+int MtkUfsTransportErrorsFatal(MTK_UFS_TRANSPORT *T, uint32_t Is);
 /* Narrow device-management commands; never exposed through the LU2 CDB list.
  * READ/CLEAR bAutoBkopsEn only, no arbitrary flag/attribute/descriptor writes.
  * Poll returns QueryFlagValid/Value after a complete, matching query response. */

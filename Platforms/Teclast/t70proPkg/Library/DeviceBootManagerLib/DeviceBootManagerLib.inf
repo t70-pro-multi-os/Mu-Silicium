@@ -9,11 +9,16 @@
 
 [Sources]
   DeviceBootManager.c
+  ChargerCore.c
+  ChargerCore.h
+  ChargerMode.c
+  ChargerMode.h
 
 [Packages]
   MdePkg/MdePkg.dec
   MdeModulePkg/MdeModulePkg.dec
   MsCorePkg/MsCorePkg.dec
+  MediaTekPkg/MediaTekPkg.dec
 
 [LibraryClasses]
   BootLogoLib
@@ -25,12 +30,16 @@
   DebugLib
   MemoryAllocationLib
   BaseLib
+  BaseMemoryLib
   IoLib
   CacheMaintenanceLib
   TimerLib
+  FdtLib
+  UefiRuntimeServicesTableLib
 
 [Guids]
   gEfiEventExitBootServicesGuid
+  gFdtTableGuid
 
 [Protocols]
   gEfiLoadedImageProtocolGuid
@@ -42,3 +51,7 @@
   gEfiAbsolutePointerProtocolGuid
   gEfiUsbIoProtocolGuid
   gEfiSimpleFileSystemProtocolGuid
+  gMediaTekPmicProtocolGuid
+  gMediaTekPmicBatteryAdcProtocolGuid
+  gMediaTekGpioProtocolGuid
+  gStockPowerReadOnlyProtocolGuid

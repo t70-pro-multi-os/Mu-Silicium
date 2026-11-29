@@ -67,6 +67,12 @@
 #define MUSB_TRANSFER_INTERRUPT 3U
 // Host-side mode for one software-scheduled interrupt IN poll.
 #define MUSB_TRANSFER_INTERRUPT_POLL 4U
+// Host-side bulk IN that stops, with no packet lost, once the endpoint's
+// hardware NAK limit expires: Interval is the RXINTERVAL NAK-limit exponent
+// (2..16, 2^(Interval-1) (micro)frames). Returns MusbTimeout with the packets
+// received so far and the data toggle to continue with. A software deadline
+// that expires first still flushes the endpoint like a plain bulk transfer.
+#define MUSB_TRANSFER_BULK_NAK_YIELD 5U
 
 typedef enum {
   MusbOk = 0,

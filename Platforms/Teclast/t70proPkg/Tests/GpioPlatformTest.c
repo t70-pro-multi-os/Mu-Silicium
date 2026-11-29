@@ -20,6 +20,7 @@ static unsigned BadHandoff,MapFailure,MapMode,Reads,CacheCleans,EventCalls,Event
 static EFI_STATUS TableStatus,EventStatus;
 static unsigned TableLookups;
 static UINT32 Masks[5],Domains[5],Handoff[4],TouchHandoff[4],HallHandoff[4],ChargerIrqHandoff;
+static BOOLEAN StuckMask,StuckDomain;static UINTN EintWrites;
 static UINT32 Mode9,Mode152,Dir9,Dir152,Out152,In152,In9,Ies9,Ies152,Mode0,Ies0;
 static UINT8 PanelModes[188];
 static BOOLEAN PanelDirections[188],PanelOutputs[188],GpioLeasePins[188];
@@ -103,8 +104,17 @@ UINT32 EFIAPI MmioRead32(UINTN A) {
   CHECK(0);return 0;
 }
 UINT32 EFIAPI MmioWrite32(UINTN A,UINT32 V) {
-  // Production readiness must never write a GPIO or EINT register.
+  // The only GPIO/EINT writes are the stock EINT init: MASK_SET of AP lines
+  // and AP-domain bits. StuckMask/StuckDomain model hardware ignoring them.
   CHECK(!(A&3));
+  if(A>=0x1000B0C0 && A<0x1000B0D4) {
+    UINTN B=(A-0x1000B0C0)/4;CHECK(V==(B<3?MAX_UINT32:B==3?0x3FFFFFFFU:(1U<<9)));
+    EintWrites++;if(!StuckMask)Masks[B]|=V;return V;
+  }
+  if(A>=0x1000B400 && A<0x1000B410) {
+    UINTN B=(A-0x1000B400)/4;UINT32 D=B<3?MAX_UINT32:0x3FFFFFFFU;CHECK((V&D)==D && (V&~D)==(Domains[B]&~D));
+    EintWrites++;if(!StuckDomain)Domains[B]=V;return V;
+  }
   if(A>=0x43F7F0F0 && A<=0x43F7F0FC)HallHandoff[(A-0x43F7F0F0)/4]=V;
   else if(A>=0x43F7F0A0 && A<=0x43F7F0AC)TouchHandoff[(A-0x43F7F0A0)/4]=V;
   else if(A==CHARGER_IRQ_HANDOFF)ChargerIrqHandoff=V;
@@ -376,6 +386,7 @@ static EFI_STATUS EFIAPI Connect(EFI_HANDLE H,EFI_HANDLE *Drivers,EFI_DEVICE_PAT
 }
 static VOID Reset(VOID) {
   for(unsigned I=0;I<5;I++)Masks[I]=Domains[I]=MAX_UINT32;
+  EintInitialized=StuckMask=StuckDomain=FALSE;EintWrites=0;
   for(unsigned I=0;I<4;I++)Handoff[I]=MAX_UINT32;
   BadHandoff=MapFailure=MapMode=Reads=CacheCleans=EventCloseCalls=PanelGpioReads=0;TableLookups=0;TableStatus=EFI_SUCCESS;
   Exiting=FALSE;TouchHandle=ProbeOwned=NULL;TouchFdt=NULL;TouchBytes=0;TouchState=ProbeAttempts=0;
@@ -686,13 +697,21 @@ int main(int argc,char **argv) {
   Services.CloseProtocol=Close;Services.InstallMultipleProtocolInterfaces=PublishTouch;Services.ConnectController=Connect;
   Services.RaiseTPL=RaiseTpl;Services.RestoreTPL=RestoreTpl;Services.CloseEvent=CloseEvent;
   Reset();CHECK(ValidateTree(Tree,Bytes)==EFI_SUCCESS);CHECK(LiveReady());Export(TRUE);
-  CHECK(Reads==25 && ChargerIrqHandoff==1 && HallHandoff[0]==1 && !HallHandoff[1] && !HallHandoff[2] && HallHandoff[3]==1);
+  CHECK(Reads==29 && EintWrites==5 && ChargerIrqHandoff==1 && HallHandoff[0]==1 && !HallHandoff[1] && !HallHandoff[2] && HallHandoff[3]==1);
+  // After a restart LK leaves lines unmasked and the AP domain unassigned:
+  // the stock init fixes the AP lines; the other owners' lines are ignored.
   for(unsigned Pin=0;Pin<160;Pin++) {
-    Reset();Masks[Pin/32]&=~(1U<<(Pin%32));Export(FALSE);
+    BOOLEAN Ap=Pin<126 || Pin==137;
+    Reset();Masks[Pin/32]&=~(1U<<(Pin%32));Export(TRUE);
+    CHECK(((Masks[Pin/32]>>(Pin%32))&1)==(Ap?1U:0U));
+    if(Ap) { Reset();StuckMask=TRUE;Masks[Pin/32]&=~(1U<<(Pin%32));Export(FALSE); }
   }
   for(unsigned Pin=0;Pin<126;Pin++) {
-    Reset();Domains[Pin/32]&=~(1U<<(Pin%32));Export(FALSE);
+    Reset();Domains[Pin/32]&=~(1U<<(Pin%32));Export(TRUE);CHECK((Domains[Pin/32]>>(Pin%32))&1);
+    Reset();StuckDomain=TRUE;Domains[Pin/32]&=~(1U<<(Pin%32));Export(FALSE);
   }
+  Reset();for(unsigned I=0;I<5;I++)Masks[I]=Domains[I]=0;Export(TRUE);
+  CHECK(Masks[0]==MAX_UINT32 && Masks[3]==0x3FFFFFFFU && Masks[4]==(1U<<9) && Domains[3]==0x3FFFFFFFU && !Domains[4]);
   Reset();Domains[3]=0x3FFFFFFF;Domains[4]=0;Export(TRUE);
   for(unsigned I=1;I<=4;I++) { Reset();BadHandoff=I;Export(FALSE);CHECK(!Reads); }
   for(unsigned I=1;I<=7;I++) { Reset();MapMode=I;Export(FALSE);CHECK(!Reads); }
@@ -794,7 +813,7 @@ int main(int argc,char **argv) {
   Reset();MapFailure=0x11E20000;ObserveTouch(NULL,NULL);
   CHECK(!TouchHandle && !Opens && !Requests && !GpioAcquireCalls);
   CHECK(TableLookups==0);
-  Reset();Masks[0]=0;
+  Reset();StuckMask=TRUE;Masks[0]=0;
   for(unsigned I=0;I<100;I++)ObserveTouch(NULL,NULL);
   CHECK(!TableLookups && !TouchHandle && !Opens && !Requests && !GpioAcquireCalls);
   Reset();GpioBusyFailCall=3;ObserveTouch(NULL,NULL);

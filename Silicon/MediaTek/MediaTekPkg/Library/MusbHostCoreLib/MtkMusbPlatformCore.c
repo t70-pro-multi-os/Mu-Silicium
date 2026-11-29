@@ -19,11 +19,40 @@
 #define REG_RXFIFOADD    0x066U
 #define REG_HSDMA_INTR   0x200U
 #define REG_HSDMA_CTRL0  0x204U
-#define REG_QMU_GCSR     0x300U
+#define REG_L1INTM       0x0A4U
 
-/* Stock HSDMA stop clears channel control at +0x204 + 16*n. Stock
- * mtk_is_qmu_enabled reads USB+0x300; low/high endpoint lanes are the
- * Tx/Rx queue enable masks corroborated by the same-chip QMU header. */
+/* Stock HSDMA stop clears channel control at +0x204 + 16*n.
+ * QMU registers: the stock kernel's mtk_qmu.c addresses them from
+ * qmu_base = USB+0x800 (MUSB_QMUBASE); queue n at +0x10*(n-1), TX queues at
+ * +0x200, USBGCSR at +0x300, QIRQ at +0x400. The stock LK fastboot driver uses
+ * the same absolute offsets: QCR0 +0x800, QCR2 +0x808, RQCSR1 +0x810, RQSAR1
+ * +0x814, TQSAR1 +0xa04, USBGCSR +0xb00 (orr 0x10000|1 for Rx1/Tx1),
+ * QISAR +0xc00, QIMCR/QIMSR +0xc08/+0xc0c and the error status/mask
+ * registers +0xc60..+0xccc. USBGCSR low/high lanes are the Tx/Rx queue
+ * enables (USB_QMU_Tx_EN(n), USB_QMU_Rx_EN(n)). */
+#define REG_QMU_QCR0     0x800U
+#define REG_QMU_QCR2     0x808U
+#define REG_QMU_QCR3     0x80CU
+#define REG_QMU_RQCSR(n) (0x810U + 0x10U * ((n) - 1U))
+#define REG_QMU_RQSAR(n) (0x814U + 0x10U * ((n) - 1U))
+#define REG_QMU_TQCSR(n) (0xA00U + 0x10U * ((n) - 1U))
+#define REG_QMU_TQSAR(n) (0xA04U + 0x10U * ((n) - 1U))
+#define REG_QMU_GCSR     0xB00U
+#define REG_QMU_QISAR    0xC00U
+#define REG_QMU_QIMSR    0xC0CU
+#define QMU_QUEUES       8U
+#define QMU_QUE_STOP     0x0004U
+#define QMU_QUE_ACTIVE   0x8000U
+/* mtk_qmu_stop waits up to 1 ms; the platform I/O has no clock, so bound the
+ * poll by reads, each of which costs a device round trip. */
+#define QMU_STOP_POLLS   10000U
+#define QMU_CS_ENABLES   0x00FF00FFU /* QCR0 RQCS_EN(1..8), TQCS_EN(1..8) */
+#define QMU_ZLP_ENABLES  0xFF000000U /* QCR2 TX_ZLP(1..8), QCR3 RX_ZLP(1..8) */
+/* QIMSR: TX/RX_DONE(1..8), TQ/RQ_EMPTY, RXQ/RXEP/TXQ/TXEP_ERR. */
+#define QMU_IRQ_MASK_ALL 0x1E03FFFFU
+/* Level-1 groups a host owner services: TX, RX, USB common and DMA. QMU
+ * (bit 5) and the PSR/DPDM/VBUSVALID/IDDIG/DRVVBUS groups above have none. */
+#define L1_HOST_GROUPS   0x0000000FU
 
 #define DEVCTL_SESSION       0x01U
 #define DEVCTL_HOSTMODE      0x04U
@@ -130,6 +159,16 @@ static MTK_MUSB_PLATFORM_STATUS
 Write16(const MTK_MUSB_PLATFORM_IO *Io, uint32_t Offset, uint16_t Value)
 {
   if (!RangeOk(Io, Offset, 2U) || !Io->Write16(Io->Context, Offset, Value)) {
+    return MtkMusbPlatformIoError;
+  }
+  return MtkMusbPlatformSuccess;
+}
+
+static MTK_MUSB_PLATFORM_STATUS
+Write32(const MTK_MUSB_PLATFORM_IO *Io, uint32_t Offset, uint32_t Value)
+{
+  if ((Io->Write32 == NULL) || !RangeOk(Io, Offset, 4U) ||
+      !Io->Write32(Io->Context, Offset, Value)) {
     return MtkMusbPlatformIoError;
   }
   return MtkMusbPlatformSuccess;
@@ -688,6 +727,131 @@ MtkMusbPlatformRestoreRetainedHostFifo(const MTK_MUSB_PLATFORM_IO *Io)
   return Status;
 }
 
+static MTK_MUSB_PLATFORM_STATUS
+ClearBits32(const MTK_MUSB_PLATFORM_IO *Io, uint32_t Offset, uint32_t Bits)
+{
+  MTK_MUSB_PLATFORM_STATUS Status;
+  uint32_t Value;
+
+  Status = Read32(Io, Offset, &Value);
+  if ((Status != MtkMusbPlatformSuccess) || ((Value & Bits) == 0U)) return Status;
+  return Write32(Io, Offset, Value & ~Bits);
+}
+
+/* Write back what is pending: the QMU status registers are write-one-to-clear
+ * (stock LK writes the observed QISAR and the per-queue error words back). */
+static MTK_MUSB_PLATFORM_STATUS
+AcknowledgeQmu32(const MTK_MUSB_PLATFORM_IO *Io, uint32_t Offset)
+{
+  MTK_MUSB_PLATFORM_STATUS Status;
+  uint32_t Value;
+
+  Status = Read32(Io, Offset, &Value);
+  if ((Status != MtkMusbPlatformSuccess) || (Value == 0U)) return Status;
+  return Write32(Io, Offset, Value);
+}
+
+/* The stock LK fastboot gadget runs EP1 through the QMU, with its GPDs and
+ * buffers in LK memory, and leaves USB_L1INTM=0x2f (QMU group enabled). An
+ * armed queue can move EP1 data to memory that later owners reuse, and its
+ * interrupt status keeps the level line asserted. Follow mtk_qmu_stop and
+ * mtk_qmu_disable for every queue, then mask and acknowledge the QMU. */
+static MTK_MUSB_PLATFORM_STATUS
+QuiesceQmuLocked(const MTK_MUSB_PLATFORM_IO *Io)
+{
+  static const struct { uint32_t Status, MaskSet, Mask; } Errors[] = {
+    {0xC60U, 0xC6CU, 0x000000FFU},  /* TEPEMPR: TX_EMPTY(1..8) */
+    {0xC70U, 0xC7CU, 0x000000FFU},  /* REPEMPR: RX_EMPTY(1..8) */
+    {0xC90U, 0xC9CU, 0xFF00FFFFU},  /* RQEIR: RX GPDCS/LEN/ZLP errors */
+    {0xCA0U, 0xCACU, 0x000000FFU},  /* REPEIR: RX_EP_ERR(1..8) */
+    {0xCB0U, 0xCBCU, 0x00FFFFFFU},  /* TQEIR: TX BDCS/GPDCS/LEN errors */
+    {0xCC0U, 0xCCCU, 0x000000FFU}   /* TEPEIR: TX_EP_ERR(1..8) */
+  };
+  MTK_MUSB_PLATFORM_STATUS Status;
+  uint32_t Queue, Rx, Poll, Index;
+  uint16_t Csr;
+
+  if (Io->Write32 == NULL) return MtkMusbPlatformUnsupported;
+  for (Queue = 1U; Queue <= QMU_QUEUES; ++Queue) {
+    for (Rx = 0U; Rx < 2U; ++Rx) {
+      uint32_t Control = Rx ? REG_QMU_RQCSR(Queue) : REG_QMU_TQCSR(Queue);
+      Status = Read16(Io, Control, &Csr);
+      if (Status != MtkMusbPlatformSuccess) return Status;
+      if ((Csr & QMU_QUE_ACTIVE) != 0U) {
+        Status = Write32(Io, Control, QMU_QUE_STOP);
+        for (Poll = 0U; (Status == MtkMusbPlatformSuccess) && (Poll < QMU_STOP_POLLS) &&
+             ((Csr & QMU_QUE_ACTIVE) != 0U); ++Poll) {
+          Status = Read16(Io, Control, &Csr);
+        }
+        if (Status != MtkMusbPlatformSuccess) return Status;
+        if ((Csr & QMU_QUE_ACTIVE) != 0U) return MtkMusbPlatformTimeout;
+      }
+      /* mtk_qmu_disable: clear the queue start address. */
+      Status = Write32(Io, Rx ? REG_QMU_RQSAR(Queue) : REG_QMU_TQSAR(Queue), 0U);
+      if (Status != MtkMusbPlatformSuccess) return Status;
+    }
+  }
+  Status = ClearBits32(Io, REG_QMU_GCSR, QMU_QUEUE_ENABLES);
+  if (Status == MtkMusbPlatformSuccess) Status = ClearBits32(Io, REG_QMU_QCR0, QMU_CS_ENABLES);
+  if (Status == MtkMusbPlatformSuccess) Status = ClearBits32(Io, REG_QMU_QCR2, QMU_ZLP_ENABLES);
+  if (Status == MtkMusbPlatformSuccess) Status = ClearBits32(Io, REG_QMU_QCR3, QMU_ZLP_ENABLES);
+  if (Status == MtkMusbPlatformSuccess) Status = Write32(Io, REG_QMU_QIMSR, QMU_IRQ_MASK_ALL);
+  for (Index = 0U; (Status == MtkMusbPlatformSuccess) &&
+       (Index < sizeof(Errors) / sizeof(Errors[0])); ++Index) {
+    Status = Write32(Io, Errors[Index].MaskSet, Errors[Index].Mask);
+    if (Status == MtkMusbPlatformSuccess) Status = AcknowledgeQmu32(Io, Errors[Index].Status);
+  }
+  if (Status == MtkMusbPlatformSuccess) Status = AcknowledgeQmu32(Io, REG_QMU_QISAR);
+  if (Status == MtkMusbPlatformSuccess)
+    Status = ClearBits32(Io, REG_L1INTM, ~L1_HOST_GROUPS);
+  return Status;
+}
+
+static MTK_MUSB_PLATFORM_STATUS
+ResetControllerLocked(const MTK_MUSB_PLATFORM_IO *Io,
+                      MTK_MUSB_PLATFORM_COLD_HOST_STATE *State, int VerifyIdle);
+
+/* A queue that ignores STOP: repeat stock musb_platform_reset (DMA channel
+ * controls cleared, channel-0 config, SWRST |= DISUSBRESET|SWRST), which the
+ * stock virtual hub also uses before a port reset, then stop the QMU again. */
+static MTK_MUSB_PLATFORM_STATUS
+RecoverQmuLocked(const MTK_MUSB_PLATFORM_IO *Io, uint32_t *Reset)
+{
+  MTK_MUSB_PLATFORM_STATUS Status = QuiesceQmuLocked(Io);
+
+  if (Status != MtkMusbPlatformTimeout) return Status;
+  if (Reset != NULL) *Reset = 1U;
+  Status = ResetControllerLocked(Io, NULL, 0);
+  if (Status == MtkMusbPlatformSuccess) Status = QuiesceQmuLocked(Io);
+  return Status;
+}
+
+MTK_MUSB_PLATFORM_STATUS
+MtkMusbPlatformRecoverQmu(const MTK_MUSB_PLATFORM_IO *Io, uint32_t *Reset)
+{
+  MTK_MUSB_PLATFORM_STATUS Status;
+
+  if (Reset == NULL) return MtkMusbPlatformInvalid;
+  *Reset = 0U;
+  Status = Enter(Io, 1);
+  if (Status != MtkMusbPlatformSuccess) return Status;
+  Status = RecoverQmuLocked(Io, Reset);
+  Leave(Io);
+  return Status;
+}
+
+MTK_MUSB_PLATFORM_STATUS
+MtkMusbPlatformQuiesceQmu(const MTK_MUSB_PLATFORM_IO *Io)
+{
+  MTK_MUSB_PLATFORM_STATUS Status;
+
+  Status = Enter(Io, 1);
+  if (Status != MtkMusbPlatformSuccess) return Status;
+  Status = QuiesceQmuLocked(Io);
+  Leave(Io);
+  return Status;
+}
+
 /* The previous owner has left. Stop whatever it still had queued, as stock
  * musb_h_disable/musb_h_flush do, and install the host FIFO layout. Session,
  * VBUS, PHY and role are kept, so a powered bus stays powered. */
@@ -755,6 +919,10 @@ MtkMusbPlatformTakeOverHost(const MTK_MUSB_PLATFORM_IO *Io)
     if ((Status == MtkMusbPlatformSuccess) && ((Value16 & HSDMA_ENABLE) != 0U))
       Status = Write16(Io, REG_HSDMA_CTRL0 + Index * 0x10U, 0U);
   }
+  /* Stock mtk_disable_q stops the queue before it drops DMAENAB and flushes.
+   * A queue that will not stop is recovered with the stock controller reset;
+   * the host FIFO layout below is then installed on the reset controller. */
+  if (Status == MtkMusbPlatformSuccess) Status = RecoverQmuLocked(Io, NULL);
   for (Index = 0U; (Status == MtkMusbPlatformSuccess) && (Index <= 8U); ++Index)
     Status = TakeOverEndpointLocked(Io, Index);
   if (Status == MtkMusbPlatformSuccess) Status = Read16(Io, REG_INTRRX, &Value16);
@@ -1614,13 +1782,14 @@ ColdSetSession(
 
   Status = Enter(Io, 1);
   if (Status != MtkMusbPlatformSuccess) return Status;
-  Status = CheckQuiescentLocked(Io, 1U, 0U, NULL, 0U);
+  /* Clearing ends whatever session was inherited; setting follows our clear. */
+  Status = CheckQuiescentLocked(Io, Enable ? 1U : 0U, 0U, NULL, 0U);
   if (Status != MtkMusbPlatformSuccess) goto Done;
   Status = Read8(Io, REG_DEVCTL, &Devctl);
   if (Status != MtkMusbPlatformSuccess) goto Done;
   Status = Read8(Io, REG_POWER, &Power);
   if (Status != MtkMusbPlatformSuccess) goto Done;
-  if (((Devctl & DEVCTL_SESSION) != State->OriginalSession) ||
+  if ((Enable && (Devctl & DEVCTL_SESSION) != 0U) ||
       ((Power & (Enable ? (POWER_RESUME | POWER_RESET) : POWER_TRANSIENT_MASK)) != 0U) ||
       ((Power & (Enable ? POWER_HOST_SET : POWER_OWNED_MASK)) != State->OriginalPower)) {
     Status = MtkMusbPlatformConflict;
@@ -1780,7 +1949,8 @@ ColdResetDiagnostic(MTK_MUSB_PLATFORM_COLD_HOST_STATE *State,
 static MTK_MUSB_PLATFORM_STATUS
 ResetControllerLocked(
   const MTK_MUSB_PLATFORM_IO *Io,
-  MTK_MUSB_PLATFORM_COLD_HOST_STATE *State
+  MTK_MUSB_PLATFORM_COLD_HOST_STATE *State,
+  int VerifyIdle
   )
 {
   MTK_MUSB_PLATFORM_STATUS Status;
@@ -1845,6 +2015,7 @@ ResetControllerLocked(
     Status = Write8(Io, REG_SWRST, Reset8);
     if (Status != MtkMusbPlatformSuccess) goto Done;
   }
+  if (!VerifyIdle) goto Done;
   ColdResetDiagnostic(State, MtkMusbPlatformResetFinalIdle, 0U, 0U);
   Status = CheckQuiescentLocked(Io, 0U, 1U, &Diagnostic, 0U);
   if (Status == MtkMusbPlatformQuiescenceFailed)
@@ -1870,7 +2041,7 @@ MtkMusbPlatformResetRetainedHost(const MTK_MUSB_PLATFORM_IO *Io)
   if (Status == MtkMusbPlatformSuccess)
     Status = CheckRetainedHostLocked(Io);
   if (Status == MtkMusbPlatformSuccess)
-    Status = ResetControllerLocked(Io, NULL);
+    Status = ResetControllerLocked(Io, NULL, 1);
 Done:
   Leave(Io);
   return Status;
@@ -1931,7 +2102,7 @@ ColdResetController(
       goto Done;
     }
   }
-  Status = ResetControllerLocked(Io, State);
+  Status = ResetControllerLocked(Io, State, 1);
 Done:
   Leave(Io);
   return Status;
@@ -1974,11 +2145,14 @@ ColdBeginHost(
   State->StartStep = MtkMusbPlatformColdStartRegisters;
   Status = ColdReadRegisters(Io, &Devctl, &Power);
   if (Status != MtkMusbPlatformSuccess) return ColdStartFailure(State, Status);
-  if (((Devctl & DEVCTL_SESSION) != 0U) ||
-      ((Power & (POWER_TRANSIENT_MASK | POWER_SOFTCONN)) != 0U)) {
+  /* A session left by LK or started by the hardware from VBUS is ended by
+   * the host role switch below, as stock do_host_work ends it. */
+  if ((Power & (POWER_TRANSIENT_MASK | POWER_SOFTCONN)) != 0U) {
     return ColdStartFailure(State, MtkMusbPlatformNotReady);
   }
-  State->OriginalSession = (uint8_t)(Devctl & DEVCTL_SESSION);
+  /* An inherited session is ended, never restored: stop leaves none. */
+  State->InheritedSession = (uint8_t)(Devctl & DEVCTL_SESSION);
+  State->OriginalSession = 0U;
   State->OriginalPower = (uint8_t)(Power & POWER_OWNED_MASK);
   State->ExpectedPower = POWER_HOST_SET;
   State->PowerOwnedBits = (uint8_t)((State->OriginalPower ^ POWER_HOST_SET) & POWER_OWNED_MASK);
@@ -1988,8 +2162,9 @@ ColdBeginHost(
   State->StartStep = MtkMusbPlatformColdStartAck;
   Status = MtkMusbPlatformAcknowledgeIdleInterrupts(Io);
   if (Status != MtkMusbPlatformSuccess) return ColdStartFailure(State, Status);
+  /* Endpoints, DMA and QMU must be idle; SESSION itself is ended below. */
   State->StartStep = MtkMusbPlatformColdStartQuiescent;
-  Status = MtkMusbPlatformCheckQuiescent(Io, 1U);
+  Status = MtkMusbPlatformCheckQuiescent(Io, 0U);
   if (Status != MtkMusbPlatformSuccess) return ColdStartFailure(State, Status);
   return ColdStartWait(Callbacks, State, MtkMusbPlatformColdStartSettle);
 }
@@ -2013,9 +2188,23 @@ ColdPrepareHostRole(
   State->StartStep = MtkMusbPlatformColdStartSessionClear;
   Status = ColdSetSession(Io, State, 0);
   if (Status != MtkMusbPlatformSuccess) return ColdStartFailure(State, Status);
-  /* Stock MT6789 keeps the powered PHY in OTG mode while clearing SESSION,
-   * then selects HOST.  An intermediate INVALID PHY state is not part of the
-   * vendor role-switch path and prevents cold Factory entry on this board. */
+  /* With no inherited session the powered PHY stays in OTG mode while
+   * SESSION is clear, then selects HOST: the path proven on this board (an
+   * INVALID hold there prevented cold Factory entry, and on 11-29 the stick
+   * was not seen when every start took it). */
+  if (State->InheritedSession == 0U)
+    return ColdStartWait(Callbacks, State, MtkMusbPlatformColdStartPhySettle);
+  /* A device-side session that LK or an attached charger left: end it as
+   * stock musb_hdrc do_host_work (onn usb20_host.c:446-460) does, with
+   * set_usb_phy_mode(PHY_MODE_INVALID) forcing VBUSVALID, AVALID and BVALID
+   * low and SESSEND high for 5 ms; then SESSION is set and the PHY selects
+   * HOST. */
+  State->OwnedMask |= MTK_MUSB_PLATFORM_COLD_OWNS_PHY;
+  State->PhyInvalidAttempted = 1U;
+  if (Callbacks->SetPhyMode(Callbacks->Context,
+                            MTK_MUSB_PLATFORM_PHY_USB_MODE_INVALID) == 0) {
+    return ColdStartFailure(State, MtkMusbPlatformIoError);
+  }
   return ColdStartWait(Callbacks, State, MtkMusbPlatformColdStartPhySettle);
 }
 
@@ -2032,7 +2221,9 @@ ColdStartPower(
   State->StartStep = MtkMusbPlatformColdStartRecheck;
   Status = ColdGetGuard(Io, Callbacks, State,
                         MtkMusbPlatformColdBeforeSession, 1U,
-                        MTK_MUSB_PLATFORM_PHY_USB_MODE_OTG, &Evidence);
+                        State->InheritedSession != 0U
+                          ? MTK_MUSB_PLATFORM_PHY_USB_MODE_INVALID
+                          : MTK_MUSB_PLATFORM_PHY_USB_MODE_OTG, &Evidence);
   if (Status != MtkMusbPlatformSuccess) return ColdStartFailure(State, Status);
   State->StartStep = MtkMusbPlatformColdStartSession;
   Status = ColdSetSession(Io, State, 1);
@@ -2040,7 +2231,9 @@ ColdStartPower(
   State->StartStep = MtkMusbPlatformColdStartAfterSession;
   Status = ColdGetGuard(Io, Callbacks, State,
                         MtkMusbPlatformColdAfterSession, 1U,
-                        MTK_MUSB_PLATFORM_PHY_USB_MODE_OTG, &Evidence);
+                        State->InheritedSession != 0U
+                          ? MTK_MUSB_PLATFORM_PHY_USB_MODE_INVALID
+                          : MTK_MUSB_PLATFORM_PHY_USB_MODE_OTG, &Evidence);
   if (Status != MtkMusbPlatformSuccess) return ColdStartFailure(State, Status);
   /* Stock do_host_work selects HOST PHY then calls musb_start, whose
    * POWER initialization precedes host readiness. BDEVICE/HOSTMODE/VBUS

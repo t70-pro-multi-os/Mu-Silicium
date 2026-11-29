@@ -28,6 +28,13 @@ EFI_DXE_SERVICES *gDS = &Dxe;
 static VOID *Tree;
 static UINTN TreeBytes;
 static UINT8 Usb[0x10000], Phy[0x10000], Pins[0x1000];
+// The Type-C diagnostic page (0x43F7F400, shown with "dmem 43F7F400 C0")
+// is RAM, not MUSB MMIO: model it outside the MMIO access counters.
+static UINT8 DiagPage[0x100];
+static UINTN QmuWrites, QmuResetWrites;
+static UINT32 QmuStickyActive;
+static BOOLEAN QmuStickyClearsOnReset;
+#define DIAG_PAGE(A,W) ((A)>=0x43F7F400U && (A)+(W)<=0x43F7F500U)
 static UINT32 HandoffWords[HANDOFF_BYTES/sizeof(UINT32)];
 static UINT8 TxSize[16], RxSize[16];
 static UINT16 TxAddress[16], RxAddress[16], TxCsr[16], RxCsr[16];
@@ -187,7 +194,30 @@ static UINT32 U32(CONST VOID *P) { UINT32 V; memcpy(&V,P,4); return V; }
 static VOID Put16(VOID *P,UINT16 V) { memcpy(P,&V,2); }
 static VOID Put32(VOID *P,UINT32 V) { memcpy(P,&V,4); }
 
+// Writes of a QMU recovery call: the QMU block, USB_L1INTM, and after a stuck
+// queue the stock controller reset (DMA channels, SWRST) and host takeover.
+static VOID QmuRecoveryWrite(UINT32 O,UINT32 W,UINT32 V) {
+  ++QmuWrites;
+  if(W==2U&&O==0x74U) {
+    ++QmuResetWrites; if(QmuStickyClearsOnReset) QmuStickyActive=0U;
+    Put16(Usb+O,(UINT16)V); return;
+  }
+  if(W==1U&&O==0x0eU) { CHECK(V<16U); Index=(UINT8)V; return; }
+  if(W==2U&&O==0x12U) { TxCsr[Index]=(UINT16)V; return; }
+  if(W==2U&&O==0x16U) { RxCsr[Index]=(UINT16)V; return; }
+  if(W==1U&&O==0x62U) { TxSize[Index]=(UINT8)V; return; }
+  if(W==1U&&O==0x63U) { RxSize[Index]=(UINT8)V; return; }
+  if(W==2U&&O==0x64U) { TxAddress[Index]=(UINT16)V; return; }
+  if(W==2U&&O==0x66U) { RxAddress[Index]=(UINT16)V; return; }
+  if(W==2U&&(O==2U||O==4U)) { Put16(Usb+O,U16(Usb+O)&(UINT16)~V); return; }
+  if(W==1U&&O==0x200U) { Usb[O]&=(UINT8)~V; return; }
+  if(W==4U&&QmuStickyActive&&O==QmuStickyActive) V|=0x8000U;
+  if(W==4U&&(O==0xc00U||(O>=0xc60U&&O<=0xcc0U&&!(O&0xfU)))) V=U32(Usb+O)&~V;
+  if(W==1U) Usb[O]=(UINT8)V; else if(W==2U) Put16(Usb+O,(UINT16)V); else Put32(Usb+O,V);
+}
+#define QMU_RECOVERY(A,W) (mHandoff.AllowQmuWrites&&(A)>=0x11200000U&&(A)+(W)<=0x11210000U)
 UINT8 EFIAPI MmioRead8(UINTN A) {
+  if(DIAG_PAGE(A,1U)) return DiagPage[A-0x43F7F400U];
   ++Reads; ++UsbReads;
   CHECK(A>=0x11200000 && A<0x11210000);
   UINT32 O=(UINT32)(A-0x11200000);
@@ -262,6 +292,8 @@ static BOOLEAN DeviceRetirementWriteAllowed(VOID) {
     !mHandoff.ExitingBootServices && DeviceRetirementPowerValid();
 }
 UINT8 EFIAPI MmioWrite8(UINTN A,UINT8 V) {
+  if(DIAG_PAGE(A,1U)) { DiagPage[A-0x43F7F400U]=V; return V; }
+  if(QMU_RECOVERY(A,1U)) { QmuRecoveryWrite((UINT32)(A-0x11200000U),1U,V); return V; }
   ++Writes;TracePhysicalReplay(A,8U,V);
   if(A==0x1120000e) { CHECK(V<16); Index=V; ++IndexWrites; return V; }
   if(A==0x1120000b) {
@@ -360,6 +392,8 @@ UINT8 EFIAPI MmioWrite8(UINTN A,UINT8 V) {
   ++AckWrites; if(!StuckAck) Usb[0x200]&=(UINT8)~V; return V;
 }
 UINT16 EFIAPI MmioWrite16(UINTN A,UINT16 V) {
+  if(DIAG_PAGE(A,2U)) { Put16(DiagPage+(A-0x43F7F400U),V); return V; }
+  if(QMU_RECOVERY(A,2U)) { QmuRecoveryWrite((UINT32)(A-0x11200000U),2U,V); return V; }
   ++Writes;TracePhysicalReplay(A,16U,V);
   if(CanColdReset()&&(A==0x11200074U||
      (A>=0x11200204U&&A<=0x11200274U&&((A-0x11200204U)%16U)==0U))) {
@@ -447,6 +481,11 @@ UINT16 EFIAPI MmioWrite16(UINTN A,UINT16 V) {
   return V;
 }
 UINT32 EFIAPI MmioWrite32(UINTN A,UINT32 V) {
+  if(DIAG_PAGE(A,4U)) { Put32(DiagPage+(A-0x43F7F400U),V); return V; }
+  if(QMU_RECOVERY(A,4U)) { QmuRecoveryWrite((UINT32)(A-0x11200000U),4U,V); return V; }
+  // The QMU block and USB_L1INTM are written only by a recovery call.
+  CHECK(!(A>=0x11200000U&&A+4<=0x11210000U&&
+          ((A-0x11200000U)==0xa4U||((A-0x11200000U)>=0x800U&&(A-0x11200000U)<=0xcfcU))));
   TracePhysicalReplay(A,32U,V);
   if(A>=HANDOFF_RECORD && A+4<=HANDOFF_RECORD+HANDOFF_BYTES) {
     CHECK(!(A&3)); HandoffWords[(A-HANDOFF_RECORD)/4]=V; return V;
@@ -1211,12 +1250,13 @@ static VOID CheckDeferredHostStart (VOID) {
   IdLowFixture(TRUE);
   StartRoleTimer();
   TickUntilHostStartStep(MtkMusbPlatformColdStartPhySettle);
+  // Host-first: undocking the pogo keyboard behind the onboard hub is a hub
+  // hotplug. The cold start continues and the host stays up for the OS.
   PogoDocked=FALSE;
-  for (UINTN Count = 0U; Count < 20U && mHandoff.ColdBound; ++Count) Tick();
-  CHECK(!mHandoff.ColdBound && !InstalledReady && UsbHostConnects == 0U);
+  TickUntilReady();
+  CHECK(UsbHostConnects == 1U);
   BeforeExitNotify(mHandoff.BeforeExitEvent, &mHandoff);
-  CHECK(!mHandoff.ColdBound && !mHandoff.ColdHost.Signature &&
-        !mHandoff.ColdClockBound && !mHandoff.PhyBound);
+  CHECK(mHandoff.ColdBound && mHandoff.HostBusConnected && mHandoff.PhyBound);
 
   IdLowFixture(TRUE);
   StartRoleTimer();
@@ -1233,14 +1273,14 @@ static VOID CheckLateColdDispatch (VOID) {
   StartLateRoleTimer();
   TickUntilReady();
   CHECK(mHandoff.PogoEnabled && mHandoff.HostBusConnected &&
-        InstalledReady->HostPowerPath==MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB);
+        InstalledReady->HostPowerPath==MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
 
   ColdBootFixture();
   PogoDocked=FALSE;
   StartLateRoleTimer();
   TickUntilReady();
   CHECK(mHandoff.PogoEnabled && mHandoff.TypecVbus && mHandoff.HostBusConnected &&
-        InstalledReady->HostPowerPath==MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
+        InstalledReady->HostPowerPath==MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
 }
 
 static VOID CheckIdLowHostLocked (VOID) {
@@ -1250,7 +1290,7 @@ static VOID CheckIdLowHostLocked (VOID) {
   CHECK(mHandoff.PogoEnabled && !BoostOn && PowerOn);
   CHECK(HubWrites == 3U && HubTracePin[0] == 99U &&
         HubTracePin[1] == 4U && HubTracePin[2] == 104U);
-  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB);
+  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
 
   // Unplug incoming Type-C charger and attach a Type-C OTG sink while pogo
   // stays docked: boost turns on and both ports work simultaneously.
@@ -1262,7 +1302,7 @@ static VOID CheckIdLowHostLocked (VOID) {
   CHECK(mHandoff.TypecVbus && BoostOn && mHandoff.PogoEnabled);
   CHECK(UsbHostConnects == 1U && !HostDisconnects && HubWrites == 3U &&
         mHandoff.HostBusConnected);
-  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
+  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
   CHECK(LeaseToken == 0U && LeaseAcquires == LeaseReleases);
   Ebs();
   CHECK(Record(0) == 1U && Record(15) == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE &&
@@ -1327,9 +1367,9 @@ static VOID CheckColdHostTimeoutSnapshot (VOID) {
     Tick();
   CHECK(mHandoff.PreparationFailed && !InstalledReady);
   CHECK(ReadHostDiagnostics(&Snapshot) == EFI_SUCCESS);
-  CHECK(Snapshot.Status == EFI_TIMEOUT && Snapshot.BusStep == 0x610bU);
+  CHECK(Snapshot.Status == EFI_TIMEOUT && Snapshot.BusStep == 0x600bU);
   CHECK(Snapshot.ColdStep == MtkMusbPlatformColdStartWaitHost &&
-        Snapshot.ColdPath == MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB &&
+        Snapshot.ColdPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST &&
         Snapshot.ColdRegistersValid && (Snapshot.ColdDevctl & 5U) == 1U &&
         Snapshot.ColdPower == 0x21U && (Snapshot.ColdDtm1 & 0x3f3fU) == 0x3f2dU);
 
@@ -1337,7 +1377,7 @@ static VOID CheckColdHostTimeoutSnapshot (VOID) {
   CHECK(!mHandoff.ColdBound);
   TickUntilHostStartStep(MtkMusbPlatformColdStartSettle);
   CHECK(ReadHostDiagnostics(&Snapshot) == EFI_SUCCESS);
-  CHECK(Snapshot.Status == EFI_TIMEOUT && Snapshot.BusStep == 0x610bU &&
+  CHECK(Snapshot.Status == EFI_TIMEOUT && Snapshot.BusStep == 0x600bU &&
         Snapshot.ColdStep == MtkMusbPlatformColdStartWaitHost);
 }
 
@@ -1348,7 +1388,7 @@ static VOID CheckTypecHostLocked (VOID) {
   TickUntilReady();
   CHECK(mHandoff.PogoEnabled && mHandoff.TypecVbus && BoostOn &&
         mHandoff.HostBusConnected);
-  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
+  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
   // The power bus can be occupied by normal traffic or an exclusive user.
   UINTN Writes = SourceWrites;
   for (UINTN Kind = 0U; Kind < 2U; ++Kind) {
@@ -1363,7 +1403,7 @@ static VOID CheckTypecHostLocked (VOID) {
   // controller bound so Type-C OTG or pogo can re-attach without HCD teardown.
   ColdAutoAttach = FALSE;
   CcRaw = 0U;
-  for (UINTN Count = 0U; Count < 40U && (BoostOn || mHandoff.TypecVbus); ++Count) Tick();
+  for (UINTN Count = 0U; Count < USB_TYPEC_HOLD_TICKS + 40U && (BoostOn || mHandoff.TypecVbus); ++Count) Tick();
   CHECK(!BoostOn && !mHandoff.TypecVbus && InstalledReady &&
         HostDisconnects == 0U && HostReleases == 0U && mHandoff.HostBusConnected);
   CHECK(LeaseToken == 0U && LeaseAcquires == LeaseReleases);
@@ -1375,7 +1415,7 @@ static VOID CheckTypecBeforeHubIsReady (VOID) {
   StartRoleTimer();
   TickUntilReady();
   CHECK(mHandoff.PogoEnabled && mHandoff.TypecVbus && BoostOn);
-  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
+  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
   CHECK(!mHandoff.DiagnosticColdHost.Valid);
   CHECK(HostDisconnects == 0U && LeaseToken == 0U);
 }
@@ -1387,7 +1427,7 @@ static VOID CheckTypecIdChangeDuringAttach (VOID) {
   StartRoleTimer();
   TickUntilReady();
   CHECK(PogoDocked && mHandoff.PogoEnabled && mHandoff.TypecVbus && BoostOn);
-  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
+  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
   Ebs();
   CHECK(Record(0) == 1U);
 }
@@ -1404,19 +1444,19 @@ static VOID CheckPogoFirstOtgHotplug (VOID) {
   MTK_MUSB_HOST_PLATFORM_READY_PROTOCOL *Ready = InstalledReady;
   UINTN InitialHubWrites = HubWrites;
   CHECK(PogoDocked && mHandoff.HostBusConnected && !BoostOn);
-  CHECK(Ready->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB);
+  CHECK(Ready->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
 
   // Plug the sink while the pogo host is already active.
   CHECK(CcRaw == 0U);
   SetTypecSinkAttached(TRUE);
   for (UINTN Count = 0U; Count < 100U && !mHandoff.TypecVbus; ++Count) Tick();
   CHECK(mHandoff.TypecVbus && BoostOn && SourcePin86 && PogoDocked && mHandoff.HostBusConnected);
-  CHECK(InstalledReady == Ready && Ready->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
+  CHECK(InstalledReady == Ready && Ready->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
 
   SetTypecSinkAttached(FALSE);
-  for (UINTN Count = 0U; Count < 100U && (mHandoff.TypecVbus || BoostOn); ++Count) Tick();
+  for (UINTN Count = 0U; Count < USB_TYPEC_HOLD_TICKS + 40U && (mHandoff.TypecVbus || BoostOn); ++Count) Tick();
   CHECK(!mHandoff.TypecVbus && !BoostOn && !SourcePin86 && PogoDocked && mHandoff.HostBusConnected);
-  CHECK(InstalledReady == Ready && Ready->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB);
+  CHECK(InstalledReady == Ready && Ready->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
 
   SetTypecSinkAttached(TRUE);
   for (UINTN Count = 0U; Count < 100U && !mHandoff.TypecVbus; ++Count) Tick();
@@ -1444,13 +1484,13 @@ static VOID CheckPogoDockDuringTypecProbe (VOID) {
   TickUntilReady();
   // Host is ready on pogo, and Type-C OTG probe remains alive for hotplug.
   CHECK(mHandoff.HostBusConnected &&
-        InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB);
+        InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
   // On EBS with no Type-C attached, BeforeExitNotify cleans up the idle probe
   // and hands off cleanly on ID_LOW_HUB.
   Ebs();
   CHECK(TcpcRegisters[0x2fU] == 0x1fU && CcRole == 0x4aU);
   CHECK(!mHandoff.ColdTypecBound && !mHandoff.TypecReleasing);
-  CHECK(Record(0) == 1U && Record(15) == MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB);
+  CHECK(Record(0) == 1U && Record(15) == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
 }
 
 static VOID CheckBeforeExitReleasesTypec (VOID) {
@@ -1468,18 +1508,28 @@ static VOID CheckBeforeExitReleasesTypec (VOID) {
     }
     if (Case < 2U) {
       FailInstall = 2U;
-      Tick();
+      // Host-first starts the controller before Type-C source power, so the
+      // host mode wait spans a few ticks until the receptacle VBUS is up.
+      for (UINTN Count = 0U; Count < 100U &&
+           mHandoff.ColdHost.Kind != MtkMusbPlatformColdStateStarted; ++Count) Tick();
       CHECK(mHandoff.ColdHost.Kind == MtkMusbPlatformColdStateStarted && !InstalledReady);
       if (Case == 1U) mHandoff.ColdHost.Kind = MtkMusbPlatformColdStateNeedsStop;
     } else if (Case == 2U) {
       TickUntilReady();
-      mHandoff.RouteRetiring = TRUE;
     }
     if (Case != 3U) {
       CHECK(mHandoff.OtgBound && BoostOn && mHandoff.ColdTypecBound &&
             CcRole == 0x05U && TcpcRegisters[0x2fU] == 0U);
     }
     Ebs();
+    if (Case == 2U) {
+      // Host-first: a connected host and the Type-C sink it powers stay up
+      // for the operating system.
+      CHECK(mHandoff.ColdBound && mHandoff.HostBusConnected && mHandoff.PhyBound &&
+            BoostOn && mHandoff.OtgBound && mHandoff.ColdTypecBound && CcRole == 0x05U);
+      CHECK(LeaseToken == 0U && LeaseAcquires == LeaseReleases && Record(0) == 1U);
+      continue;
+    }
     CHECK(!mHandoff.ColdBound && !mHandoff.ColdClockBound && !mHandoff.PhyBound &&
           !mHandoff.ColdHost.Signature && ColdUsbOffMask == 7U && !InstalledReady);
     CHECK(!BoostOn && !mHandoff.OtgBound && !mHandoff.ColdTypecBound &&
@@ -1533,7 +1583,7 @@ static VOID CheckFixedHostMode (VOID) {
   IdLowHubVbus = TRUE;
   StartRoleTimer();
   TickUntilReady();
-  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
+  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
   UINTN InitialHubWrites = HubWrites;
   MTK_MUSB_HOST_PLATFORM_READY_PROTOCOL *InitialReady = InstalledReady;
 
@@ -1546,8 +1596,11 @@ static VOID CheckFixedHostMode (VOID) {
   CHECK(HubWrites == InitialHubWrites && mHandoff.PogoEnabled &&
         mHandoff.HostBusConnected);
 
+  // Host-first brings the hub host up before the receptacle source; the
+  // Type-C probe powers the OTG sink on its own schedule, host untouched.
   PogoDocked=FALSE;
-  for (UINTN Count = 0U; Count < 20U; ++Count) Tick();
+  for (UINTN Count = 0U; Count < 4U * USB_TYPEC_HOLD_TICKS &&
+       !(BoostOn && mHandoff.TypecVbus); ++Count) Tick();
   CHECK(UsbHostConnects == 1U && HostDisconnects == 0U && HostReleases == 0U &&
         ReadyUninstalls == 0U && InstalledReady == InitialReady);
   CHECK(HubWrites == InitialHubWrites && mHandoff.PogoEnabled && BoostOn &&
@@ -1562,7 +1615,10 @@ static VOID CheckFixedHostHandoffIdChange (VOID) {
     IdLowHubVbus = TRUE;
     StartRoleTimer();
     TickUntilReady();
-    CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
+    CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
+    // The receptacle source comes up after the host-first hub host.
+    for (UINTN Count = 0U; Count < 4U * USB_TYPEC_HOLD_TICKS &&
+         !(BoostOn && mHandoff.TypecVbus); ++Count) Tick();
 
     if (!ChangeDuringExit) PogoDocked=TRUE;
     BeforeExitNotify(mHandoff.BeforeExitEvent, &mHandoff);
@@ -1573,13 +1629,16 @@ static VOID CheckFixedHostHandoffIdChange (VOID) {
     CHECK(HubLevels[0] == 1U && HubLevels[1] == 1U && HubLevels[2] == 1U);
   }
 
+  // Host-first: undocking right before the handoff is a hub hotplug; the
+  // connected host is still handed to the OS.
   IdLowFixture(TRUE);
   StartRoleTimer();
   TickUntilReady();
-  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB);
+  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
   PogoDocked=FALSE;
   Ebs();
-  CHECK(Record(0) == 0U);
+  CHECK(Record(0) == 1U && Record(15) == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE &&
+        mHandoff.HostBusConnected);
 }
 
 static VOID CheckTypecHandoffRetriesTransientRead (VOID) {
@@ -1607,11 +1666,11 @@ static VOID CheckPogoEbsSurvivesTcpcFailure (VOID) {
   IdLowFixture(TRUE);
   StartRoleTimer();
   TickUntilReady();
-  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB);
+  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
   TcpcFailure = TRUE;
   Ebs();
   CHECK(mHandoff.EbsScBoostSampleValid && !mHandoff.EbsPowerSampleValid);
-  CHECK(Record(0) == 1U && Record(15) == MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB);
+  CHECK(Record(0) == 1U && Record(15) == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
 
   // 2) Simultaneous Pogo + Type-C: if Type-C boost is off and HUSB311 fails
   //    right before I2C exit while pogo remains docked, EBS must still reach
@@ -1622,7 +1681,7 @@ static VOID CheckPogoEbsSurvivesTcpcFailure (VOID) {
   TickUntilReady();
   for (UINTN Count = 0U; Count < 100U && !mHandoff.TypecVbus; ++Count) Tick();
   CHECK(mHandoff.TypecVbus &&
-        InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
+        InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
   BeforeExitNotify(mHandoff.BeforeExitEvent, &mHandoff);
   CHECK(mHandoff.HostBusConnected && HostDisconnects == 0U);
   BoostOn = FALSE;
@@ -1630,19 +1689,21 @@ static VOID CheckPogoEbsSurvivesTcpcFailure (VOID) {
   TcpcFailure = TRUE;
   EbsPowerNotify(NULL, NULL); ControllerExit(); Snapshot(); EbsPublishNotify(NULL, NULL);
   CHECK(mHandoff.EbsScBoostSampleValid && !mHandoff.EbsPowerSampleValid);
-  CHECK(Record(0) == 1U && Record(15) == MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB);
+  CHECK(Record(0) == 1U && Record(15) == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
 
-  // 3) Type-C only (no pogo): HUSB311 failure at EBS must still refuse handoff.
+  // 3) Type-C only (no pogo): host-first hands the connected host to the OS
+  //    even when the final HUSB311 sample fails; a missed sideband read is no
+  //    detach, and refusing the record left Windows without USB.
   ColdBootFixture();
   PogoDocked=FALSE;
   StartRoleTimer();
   TickUntilReady();
-  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
+  CHECK(InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
   BeforeExitNotify(mHandoff.BeforeExitEvent, &mHandoff);
   TcpcFailure = TRUE;
   EbsPowerNotify(NULL, NULL); ControllerExit(); Snapshot(); EbsPublishNotify(NULL, NULL);
   CHECK(mHandoff.EbsScBoostSampleValid && !mHandoff.EbsPowerSampleValid);
-  CHECK(Record(0) == 0U);
+  CHECK(Record(0) == 1U && Record(15) == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
 }
 
 static VOID CheckRetainedHostHandoff (VOID) {
@@ -1657,8 +1718,8 @@ static VOID CheckRetainedHostHandoff (VOID) {
         mHandoff.HostBusConnected && !mHandoff.ColdBound &&
         mHandoff.ColdHost.Signature == 0U && Usb[0x60U] == 0x5dU);
   CHECK(mHandoff.RetainedTypecSource && mHandoff.RouteCcPin==1U && InstalledReady != NULL &&
-        InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE &&
-        InstalledReady->Flags == MTK_MUSB_PLATFORM_READY_REQUIRED &&
+        InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST &&
+        InstalledReady->Flags == MTK_MUSB_PLATFORM_READY_HOST_FIRST_REQUIRED &&
         ColdUsbWrites == 0U && LeaseToken == 0U &&
         LeaseAcquires == LeaseReleases);
 
@@ -1674,13 +1735,13 @@ static VOID CheckRetainedHostHandoff (VOID) {
   StartRoleTimer();
   TickUntilReady();
   CHECK(mHandoff.RetainedTypecSource && mHandoff.RouteCcPin==1U && InstalledReady != NULL &&
-        InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE &&
-        InstalledReady->Flags == MTK_MUSB_PLATFORM_READY_REQUIRED);
+        InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST &&
+        InstalledReady->Flags == MTK_MUSB_PLATFORM_READY_HOST_FIRST_REQUIRED);
   SetHostPowerPath(FALSE,FALSE);
   CHECK(mHandoff.RouteCcPin==1U && mHandoff.RetainedTypecSource &&
         mHandoff.IdLowBound==FALSE && !mHandoff.RouteRetiring &&
-        InstalledReady->HostPowerPath==MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_ONLY &&
-        InstalledReady->Flags==MTK_MUSB_PLATFORM_READY_REQUIRED);
+        InstalledReady->HostPowerPath==MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST &&
+        InstalledReady->Flags==MTK_MUSB_PLATFORM_READY_HOST_FIRST_REQUIRED);
 
   Reset();
   SetSyntheticDevinfo(109U);
@@ -1707,8 +1768,77 @@ static VOID CheckRetainedHostHandoff (VOID) {
   StartRoleTimer();
   TickUntilReady();
   CHECK(mHandoff.RetainedHostOwned && !mHandoff.RetainedTypecSource &&
-        InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB &&
+        InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST &&
         mHandoff.HostBusConnected && !mHandoff.ColdBound && Usb[0x60U] == 0x5dU);
+}
+
+// The stock LK fastboot gadget (f_05830c, f_059404, f_059b30) leaves the EP1
+// RX/TX QMU queues armed on LK memory, QMU interrupts unmasked and
+// USB_L1INTM=0x2f. The first clocked takeover and ExitBootServices stop them.
+static VOID SetLkFastbootQmu (VOID) {
+  Put32(Usb+0x810U,0x8000U); Put32(Usb+0x814U,0x4c5a0000U);
+  Put32(Usb+0xa00U,0x8000U); Put32(Usb+0xa04U,0x4c5b0000U);
+  Put32(Usb+0xb00U,0x00010001U); Put32(Usb+0x800U,0x00010001U);
+  Put32(Usb+0xc00U,0x00010101U); Put32(Usb+0xa4U,0x2fU);
+}
+static BOOLEAN LkQmuQuiesced (VOID) {
+  return U32(Usb+0x810U)==4U&&U32(Usb+0xa00U)==4U&&!U32(Usb+0x814U)&&!U32(Usb+0xa04U)&&
+    !U32(Usb+0xb00U)&&!U32(Usb+0x800U)&&!U32(Usb+0xc00U)&&U32(Usb+0xa4U)==0x0fU&&
+    U32(Usb+0xc0cU)==0x1E03FFFFU;
+}
+static VOID CheckLkQmuQuiesce (VOID) {
+  IdLowFixture(TRUE);
+  ColdUsbOffMask = 0U;
+  SetLkFastbootQmu();
+  QmuStickyActive = 0U; QmuWrites = 0U;
+  StartRoleTimer();
+  for (UINTN Count = 0U; Count < 100U && !mHandoff.QmuQuiesced; ++Count) Tick();
+  CHECK(mHandoff.QmuQuiesced && LkQmuQuiesced() && QmuWrites != 0U);
+  TickUntilReady();
+  CHECK(InstalledReady && mHandoff.HostBusConnected && LkQmuQuiesced());
+
+  // A queue armed again before ExitBootServices is stopped before the record.
+  SetLkFastbootQmu();
+  Ebs();
+  CHECK(LkQmuQuiesced() && Record(0) == 1U);
+
+  CHECK(DiagPage[0xb8] == 0x01U && DiagPage[0xb9] == 0x01U && DiagPage[0xba] == 0U);
+
+  // A queue that ignores STOP at the first takeover is freed by the stock
+  // controller reset, and the takeover continues to a working host.
+  IdLowFixture(TRUE);
+  ColdUsbOffMask = 0U;
+  SetLkFastbootQmu();
+  Put16(Usb+0x74U,0x6108U);
+  QmuStickyActive = 0x810U; QmuStickyClearsOnReset = TRUE; QmuResetWrites = 0U;
+  StartRoleTimer();
+  for (UINTN Count = 0U; Count < 100U && !mHandoff.QmuQuiesced; ++Count) Tick();
+  CHECK(mHandoff.QmuQuiesced && LkQmuQuiesced() && QmuResetWrites == 1U);
+  CHECK(DiagPage[0xb8] == 0x02U && DiagPage[0xba] == 1U);
+  TickUntilReady();
+  CHECK(InstalledReady && mHandoff.HostBusConnected);
+
+  // The same at ExitBootServices: reset, take the host over again and hand it
+  // to the OS with a port that must be reset and enumerated again.
+  SetLkFastbootQmu();
+  QmuStickyActive = 0x810U; QmuStickyClearsOnReset = TRUE;
+  Ebs();
+  CHECK(Record(0) == 1U && LkQmuQuiesced() && QmuResetWrites == 2U && mHandoff.QmuExitReset);
+  CHECK((Record(12) & 3U) == 1U && (Record(13) & 1U) && TxSize[1] == 6U);
+  CHECK(DiagPage[0xb9] == 0x02U && DiagPage[0xba] == 2U);
+
+  // A queue that survives the reset too may still DMA: no record for the OS.
+  IdLowFixture(TRUE);
+  ColdUsbOffMask = 0U;
+  StartRoleTimer();
+  TickUntilReady();
+  CHECK(mHandoff.QmuQuiesced && mHandoff.HostBusConnected && DiagPage[0xb8] == 0x01U);
+  SetLkFastbootQmu();
+  QmuStickyActive = 0x810U; QmuStickyClearsOnReset = FALSE; QmuResetWrites = 0U;
+  Ebs();
+  CHECK(Record(0) == 0U && (U32(Usb+0x810U)&0x8000U) && QmuResetWrites == 1U);
+  CHECK((DiagPage[0xb9] & 0xe0U) == 0xe0U && DiagPage[0xba] == 1U);
+  QmuStickyActive = 0U;
 }
 
 static VOID CheckPassiveInheritedController (VOID) {
@@ -1747,7 +1877,9 @@ static VOID CheckClockOffWithVconn (VOID) {
   for (UINTN Count = 0U; Count < 10U && !mHandoff.ColdProbePending; ++Count) Tick();
   CHECK(VconnWrites == 1U && TcpcRegisters[0x1cU] == 0x80U &&
         VbusDetectEnabled && mHandoff.ColdProbePending && mHandoff.SenseOwnedMask == 0U);
-  CHECK(UsbReads == 0U && ColdClockWrites == 0U && !BoostOn && LeaseToken == 0U);
+  // Host-first: the hub host does not wait for the receptacle. Its cold start
+  // takes the clocks and quiesces the controller while the probe settles.
+  CHECK(ColdClockWrites != 0U && mHandoff.QmuQuiesced && !BoostOn && LeaseToken == 0U);
 }
 
 static VOID CheckEarlySenseRollback (BOOLEAN Timeout) {
@@ -1819,7 +1951,7 @@ static VOID CheckColdBlankUsbPll (VOID) {
   TickUntilReady();
   CHECK(ColdPllSetCalls == 1U && ColdPllProgrammedHz == 2496000000ULL);
   CHECK(mHandoff.HostBusConnected && mHandoff.TypecVbus &&
-        InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
+        InstalledReady->HostPowerPath == MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST);
   Ebs();
   CHECK(Record(0) == 1U && Record(15) == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
 
@@ -1891,6 +2023,7 @@ int main(int argc,char **argv) {
   CHECK(ValidateBoardTree(Tree,TreeBytes)==EFI_SUCCESS);
   CHECK(ValidateBoardTree(Tree,TreeBytes-1)!=EFI_SUCCESS);
   CHECK(ValidateBoardTree(NULL,TreeBytes)!=EFI_SUCCESS);
+  CheckLkQmuQuiesce();
   CheckLateColdDispatch();
   CheckDeferredHostStart();
   CheckColdHostTimeoutSnapshot();

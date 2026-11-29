@@ -334,6 +334,8 @@ OnReadyToBoot (EFI_EVENT Event, VOID *Context)
 
   if (EFI_ERROR (MapMmio (MFG_TOP, SIZE_4KB)) || EFI_ERROR (MapMmio (GPU, GPU_BYTES))) {
     Rec (0x08, RES_FAILED | 1U);
+    // ACPI reads the record through its own mapping: publish this result too.
+    WriteBackDataCacheRange ((VOID *)REC, REC_BYTES);
     return;
   }
   if (EFI_ERROR (gBS->LocateProtocol (&gMediaTekPmicProtocolGuid, NULL, (VOID **)&Pmic))) Pmic = NULL;

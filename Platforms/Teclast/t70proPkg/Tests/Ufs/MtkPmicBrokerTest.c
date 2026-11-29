@@ -1225,10 +1225,19 @@ TestSdPowerInheritedAndFailures(void)
     Model.Pmic[0x1cd8]=1U;
     Model.Pmic[0x1e4c]=Case==3?0x400U:0xD00U;
     Model.Pmic[0x1cc4]=1U;
+    /* Rails left on at another voltage (cases 1 and 3) are moved to 3.3 V
+     * while on, as Linux regulator_set_voltage does, and restored on release.
+     * Only an enable that disagrees with VMCH_EINT_LOW (case 2) is refused. */
     uint64_t Lease=SdPowerJob(MtkPmicBrokerAcquireSdPower,0,
-                              Case==0?MtkPmicBrokerResultSuccess:MtkPmicBrokerResultWrongState);
-    if (Case==0) SdPowerJob(MtkPmicBrokerReleaseSdPower,Lease,MtkPmicBrokerResultSuccess);
-    CHECK(Model.WriteCommandEffects==0 && Core.SdPowerToken==0 && !Core.SdPowerFault);
+                              Case==2?MtkPmicBrokerResultWrongState:MtkPmicBrokerResultSuccess);
+    if (Case!=2) {
+      CHECK((Model.Pmic[0x1e48]&0x700U)==0x500U && (Model.Pmic[0x1e4c]&0xFFFU)==0xD00U);
+      SdPowerJob(MtkPmicBrokerReleaseSdPower,Lease,MtkPmicBrokerResultSuccess);
+      CHECK((Model.Pmic[0x1e48]&0x700U)==(Case==1?0x200U:0x500U) &&
+            (Model.Pmic[0x1e4c]&0xFFFU)==(Case==3?0x400U:0xD00U));
+    }
+    CHECK((Case==1 || Case==3 || Model.WriteCommandEffects==0) &&
+          Core.SdPowerToken==0 && !Core.SdPowerFault);
   }
 
   ResetHarness();

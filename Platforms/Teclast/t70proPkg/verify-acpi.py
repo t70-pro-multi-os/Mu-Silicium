@@ -400,8 +400,9 @@ def main():
             out=subprocess.check_output([acpiexec,"-b","evaluate \\_SB.LDSM %d %d %d"%(uuid_ok,revision,function),str(paths["DSDT"]),*overlays],text=True,stderr=subprocess.STDOUT)
             assert not re.search(r"\bAE_[A-Z_]+\b",out),out
             if uuid_ok and function==1:
-                assert "[Package] Contains 1 Elements" in out and re.findall(r"\[Integer\] = ([0-9A-F]+)",out)==["0000000000000000"],out
-                returned="high-asserted GPIO0"
+                # GPIO0 (hall) and GPIO7 (SD card detect, stock cd-gpios active high).
+                assert "[Package] Contains 2 Elements" in out and re.findall(r"\[Integer\] = ([0-9A-F]+)",out)==["0000000000000000","0000000000000007"],out
+                returned="high-asserted GPIO0 and GPIO7"
             else:
                 expected="03" if uuid_ok and function==0 else "00"
                 assert re.findall(r"\[Buffer\] Length 01 =\s*(?:0000:\s*)?([0-9A-F]{2})",out)==[expected],out
@@ -520,8 +521,10 @@ def main():
         for query in (thermal_uuid+" 1 2 [0]", thermal_uuid+" 0 1 [0]",
                       thermal_uuid+" 0 3 [0]", "(00) 0 2 [0]", "0 0 2 [0]"):
             assert resource_bytes(acpi(thermal_dsm+query)) == b"\x00", query
-        ntc_resources = [(1, adc_reg[1], adc_reg[3]), (0, gate_address, 4), (0, fuse_address, 4),
-                         (0, lvts_reg[1], lvts_reg[3]), (0, cells(clock, "reg")[1]+0x90, 4)]
+        # The two INFRACFG_AO gate status words are read through NTC0.CKST,
+        # not claimed: MFG0 owns that page and Windows rejects overlaps.
+        ntc_resources = [(1, adc_reg[1], adc_reg[3]), (0, fuse_address, 4),
+                         (0, lvts_reg[1], lvts_reg[3])]
         efuse_base = cells(fuse, "reg")[1]
         ntc_resources.extend((0, efuse_base + offset, length) for offset, length in lvts_calibration)
         descriptor = b"".join(struct.pack("<BHBII", 0x86, 9, rw, base, length)
@@ -538,6 +541,11 @@ def main():
                      r"evaluate \_SB.VTRD")
             # The emulator keeps set/clear aliases and live status independent.
             assert integer_results(acpi(steps)) == [status, written], steps
+        assert gate_address == cells(clock, "reg")[1] + 0x94
+        for auxadc, lvts_gate in ((0x400, 0), (0, 0x400), (0x12345678, 0x9abcdef0)):
+            steps = (rf"evaluate \_SB.NSET {auxadc:#x};evaluate \_SB.VTST {lvts_gate:#x};"
+                     r"evaluate \_SB.NTC0.CKST")
+            assert resource_bytes(acpi(steps)) == struct.pack("<II", auxadc, lvts_gate), steps
 
         hall_irq = bytes.fromhex("8c2000010001001500000000e80317000019002300000000005c5f53422e47504f3000")
         charger_irq = bytes.fromhex("8c200001000100030000000000001700001900230000000c005c5f53422e47504f3000")
@@ -602,17 +610,20 @@ def main():
             prefix = r"evaluate \_SB." + name
             out = acpi(";".join(prefix + "." + field for field in ("_HID", "_UID", "_STA", "_CRS")))
             assert re.findall(r'\[String\].* = "([^"]+)"', out) == [hid], out
-            assert integer_results(out) == [0, 15 if name in ("DPM0", "CCF0") else 7], out
+            assert integer_results(out) == [0, 15], out
             memory = b"".join(b"\x86\x09\x00\x01" + struct.pack("<II", *window)
                               for window in windows)
             handoff = b""
             if name == "DPM0":
                 # The fixed CCCI handoff follows the DT MMIO windows and IRQ in _CRS.
                 handoff = b"\x86\x09\x00\x00" + struct.pack("<II", 0x43F7F180, 0x40)
+            elif name == "WCN0":
+                # The fixed CONN EMI handoff (LK consys EMI) follows WCN0's IRQs.
+                handoff = b"\x86\x09\x00\x00" + struct.pack("<II", 0x43F7F1C0, 0x40)
             irq_descriptors = b"".join(b"\x89\x06\x00\x01\x01" + struct.pack("<I", vector)
                                        for vector in vectors)
             assert resource_bytes(out) == memory + irq_descriptors + handoff + b"\x79\x00", out
-            connectivity_acpi[name] = {"hid": hid, "sta": 15 if name in ("DPM0", "CCF0") else 7, "registers": windows, "gsiv": vectors}
+            connectivity_acpi[name] = {"hid": hid, "sta": 15, "registers": windows, "gsiv": vectors}
 
         if "T70AUDIO" in paths:
             afe = "/soc/mt6789-afe-pcm@11210000"
@@ -728,9 +739,9 @@ def main():
     sd_prefix += b"\x89\x06\x00\x01\x01" + struct.pack("<I", irq(sd_node))
     assert sd_resource.startswith(sd_prefix), sd_resource.hex()
     offset = len(sd_prefix)
-    # The slot exposes an exclusive both-edge IRQ followed by the GPIO input.
-    # In the interrupt descriptor, 0x05 encodes edge-triggered and active-both.
-    for kind, flags in ((0, 0x05), (1, 0x01)):
+    # The slot exposes only an exclusive both-edge IRQ: a GpioIo would make
+    # SDPORT read GPIO7 itself as active low. 0x05 is edge, active-both.
+    for kind, flags in ((0, 0x05),):
         size = struct.unpack_from("<H", sd_resource, offset + 1)[0] + 3
         gpio = sd_resource[offset:offset + size]
         assert gpio[:1] == b"\x8c" and gpio[3:10] == bytes([1, kind, 1, 0, flags, 0, 0]), gpio.hex()
@@ -744,12 +755,12 @@ def main():
     assert sd_resource[offset:] == sd_top + b"\x79\x00", sd_resource.hex()
     out = subprocess.check_output([acpiexec,"-b","evaluate \\_SB.SDC1._DEP;evaluate \\_SB.SDC1._DSD;evaluate \\_SB.SDC1._HID;evaluate \\_SB.SDC1._UID;evaluate \\_SB.SDC1._CCA;evaluate \\_SB.SDC1._RMV",str(paths["DSDT"])],text=True,stderr=subprocess.STDOUT)
     assert not re.search(r"\bAE_[A-Z_]+\b",out),out
-    # cd-gpios selects the input descriptor at GPIO resource index one.
+    # cd-gpios selects the GpioInt descriptor, GPIO resource index zero.
     # The final zero preserves the stock active-high presence level.
     assert re.findall(r"Name (\w+) Device",out) == ["GPO0","SDC1"],out
     assert all('"'+name+'"' in out for name in ("bus-width","max-frequency","cd-gpios","HANA6792")),out
     sd_values = [int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]
-    assert sd_values == [*cells(sd_node,"bus-width"),*cells(sd_node,"max-frequency"),1,0,sd_cd[2],1,0,0],out
+    assert sd_values == [*cells(sd_node,"bus-width"),*cells(sd_node,"max-frequency"),0,0,sd_cd[2],1,0,0],out
     sd_acpi = {"node":sd_node,"device":"\\_SB.SDC1","hid":"HANA6792",
         "registers":sd_regs,"gsiv":irq(sd_node),"card_detect_gpio":sd_cd[1:],
         "card_detect_gpio_interrupt":{"pin":sd_cd[1],"trigger":"both-edge","wake":False},
@@ -841,7 +852,12 @@ def main():
             result=subprocess.run([acpiexec,"-b",command,str(paths["DSDT"]),stem+".aml"],capture_output=True,text=True,check=True)
             out=result.stdout+result.stderr
             values=[int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]
-            expected=[1,15] if changes in valid_changes else [0,0]
+            # MHRD is the full handoff check. USB0._STA (since 2026-11-24) needs
+            # only MRAD == 1 and MREV <= 2; MtkUsb validates the rest itself.
+            fields={0:1,1:1}
+            for index,value in changes:
+                if index in fields: fields[index]=value
+            expected=[1 if changes in valid_changes else 0, 15 if fields[0]==1 and fields[1]<=2 else 0]
             assert values==expected and "AE_ERROR" not in out and "AE_NOT_FOUND" not in out,(changes,out)
             musb_cases.append({"changes":changes,"ready_and_sta":values})
         # MCLK returns an opaque identity of the exact retained rate settings.
@@ -976,7 +992,7 @@ def main():
     assert keypad_gsiv==138
     # Extended interrupt flags: consumer + edge, active-high, exclusive,
     # no wake capability. Compare the complete AML resource bytes.
-    expected_keypad=(b"\x86\x09\x00\x00"+struct.pack("<II",keypad_regs[1],keypad_regs[3])+
+    expected_keypad=(b"\x86\x09\x00\x01"+struct.pack("<II",keypad_regs[1],keypad_regs[3])+
         b"\x89\x06\x00\x03\x01"+struct.pack("<I",keypad_gsiv)+b"\x79\x00")
     assert keypad_resource==expected_keypad,(keypad_resource.hex(),expected_keypad.hex())
     assert [int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]==[15],out
@@ -1023,7 +1039,9 @@ def main():
     expected_mali=b"\x86\x09\x00\x01"+struct.pack("<II",mali_regs[1],mali_regs[3])
     expected_mali+=b"".join(b"\x89\x06\x00\x01\x01"+struct.pack("<I",n) for n in mali_gsiv)+b"\x79\x00"
     assert mali_resource==expected_mali,(mali_resource.hex(),expected_mali.hex())
-    assert [int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]==[0,15],out
+    # _CCA 0; _STA 0 here: acpiexec memory holds no GpuPowerDxe record (magic
+    # at 0x43F7F500), and GPU0 is present only when the firmware published one.
+    assert [int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]==[0,0],out
     assert b"HANA678E\0" in tables["DSDT"]
     # Compare every broker resource to the stock tree, not the new ASL text.
     owner_nodes=[("/soc/gpufreq",1),("/soc/gpufreq",5),("/soc/gpufreq",0),

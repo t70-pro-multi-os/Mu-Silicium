@@ -9,6 +9,7 @@
 #include <Library/CacheMaintenanceLib.h>
 #include <Library/MtkDisplayCore.h>
 #include <Library/MtkCcciMemoryHandoff.h>
+#include <Library/MtkConnEmiHandoff.h>
 
 // The bootstrap map uses only the stock preloader's mb_kernel reservation.
 // No EMI-based RAM discovery or other board's reserved ranges are used.
@@ -72,6 +73,8 @@ STATIC CCCI_MD_MEMORY mCcciMemory;
 STATIC UINT32 mCcciExpectedBootStatus;
 STATIC BOOLEAN mCcciHandoffReused;
 STATIC BOOLEAN mCcciTagReadAllowed = TRUE;
+STATIC BOOLEAN mConnEmiValid;
+STATIC T70_CONN_EMI_HANDOFF mConnEmi;
 STATIC UINT32 mRuntimePhase;
 STATIC EFI_STATUS mDisplayAdoptionStatus;
 STATIC UINT32 mRuntimeLastAddress, mRuntimeLastValue, mRuntimeLastOperation;
@@ -660,6 +663,74 @@ STATIC VOID QueryCcciBootStatus (CCCI_MD_MEMORY *Memory) {
   Memory->BootStatusMatched = TRUE;
 }
 
+STATIC BOOLEAN ReadConnEmiCell (CONST VOID *Fdt, INT32 Node, CONST CHAR8 *Name, UINT64 *Value) {
+  INT32 Length;
+  CONST UINT8 *Cells = FdtGetProp (Fdt, Node, Name, &Length);
+  if ((Cells == NULL) || ((Length != 4) && (Length != 8))) return FALSE;
+  *Value = ReadCells (Cells, Length / 4);
+  return TRUE;
+}
+
+// Stock LK allocates the connsys EMI ("consys_emi_reserved" mblock) and patches
+// /soc/consys emi-addr; connsys may DMA only there. Accept it only when one
+// enabled LK /reserved-memory no-map node covers it, it is RAM above the
+// bootstrap DTB area, and it overlaps no other firmware-owned reservation.
+STATIC VOID FindConnEmi (CONST VOID *Fdt, CONST RAM_RANGE *Ram, UINTN RamCount,
+                         CONST RAM_RANGE *Reserved, UINTN ReservedCount) {
+  UINT64 Base, Bytes, End;
+  INT32 Node, Root, Covering = -1;
+  mConnEmiValid = FALSE;
+  ZeroMem (&mConnEmi, sizeof (mConnEmi));
+  Node = FdtPathOffset (Fdt, "/soc/consys");
+  Root = FdtPathOffset (Fdt, "/reserved-memory");
+  if ((Node < 0) || (Root < 0) || !NodeEnabled (Fdt, Node) ||
+      !ReadConnEmiCell (Fdt, Node, "emi-addr", &Base) ||
+      !ReadConnEmiCell (Fdt, Node, "emi-size", &Bytes)) return;
+  if ((Base == 0U) || (Bytes != T70_CONN_EMI_HANDOFF_EMI_BYTES) ||
+      ((Base & (T70_CONN_EMI_HANDOFF_ALIGNMENT - 1U)) != 0U) ||
+      (Base >= T70_CONN_EMI_HANDOFF_LIMIT) ||
+      (Bytes > T70_CONN_EMI_HANDOFF_LIMIT - Base) ||
+      (Base < DTB_END + 0x10000U) ||
+      !RangeInRam (Ram, RamCount, Base, Bytes)) return;
+  End = Base + Bytes;
+  for (UINTN Index = 0U; Index < ReservedCount; ++Index) {
+    if ((Reserved[Index].Owner >= 0) && (Reserved[Index].Start <= Base) &&
+        (End <= Reserved[Index].End)) {
+      if ((Covering >= 0) || (Reserved[Index].Type != EfiReservedMemoryType) ||
+          (FdtParentOffset (Fdt, Reserved[Index].Owner) != Root)) return;
+      Covering = (INT32)Index;
+    }
+  }
+  if (Covering < 0) return;
+  // A plain DT memreserve may repeat the same LK reservation. Any other node,
+  // fixed UEFI range, VRAM or CCCI/MD1 data in the window disqualifies it.
+  for (UINTN Index = 0U; Index < ReservedCount; ++Index) {
+    INT32 Owner = Reserved[Index].Owner;
+    if ((INT32)Index == Covering) continue;
+    if ((Base < Reserved[Index].End) && (Reserved[Index].Start < End) &&
+        ((Owner >= RANGE_OWNER_VIDEO) || (Owner == RANGE_OWNER_CCCI_METADATA) ||
+         (Owner == RANGE_OWNER_MODEM_MEMORY))) return;
+  }
+  mConnEmi.EmiBase = Base;
+  mConnEmi.EmiBytes = Bytes;
+  mConnEmi.ReservedBase = Reserved[Covering].Start;
+  mConnEmi.ReservedBytes = Reserved[Covering].End - Reserved[Covering].Start;
+  mConnEmiValid = TRUE;
+}
+
+// The published range must end up wholly EfiReservedMemoryType in the final map.
+STATIC BOOLEAN ConnEmiReservedInMap (CONST EFI_MEMORY_REGION_DESCRIPTOR *Regions, UINTN Count) {
+  UINT64 Base = mConnEmi.EmiBase, End = mConnEmi.EmiBase + mConnEmi.EmiBytes, Covered = 0U;
+  for (UINTN Index = 0U; Index < Count; ++Index) {
+    UINT64 Start = Regions[Index].Address;
+    UINT64 Stop = Regions[Index].Address + Regions[Index].Length;
+    if ((Stop <= Base) || (Start >= End)) continue;
+    if (Regions[Index].MemoryType != EfiReservedMemoryType) return FALSE;
+    Covered += MIN (Stop, End) - MAX (Start, Base);
+  }
+  return Covered == mConnEmi.EmiBytes;
+}
+
 // Publish both usable RAM and fixed reservations above the bootstrap map.
 // No-map and external LK data get HOBs without an MMU mapping. Other fixed
 // pools remain boot-services data until the OS owns memory after EBS.
@@ -681,6 +752,7 @@ EFI_STATUS BuildRuntimeMemoryMap (CONST VOID *Fdt, UINTN Size,
   if ((Size < sizeof (FDT_HEADER)) || (FdtCheckFull (Fdt, Size) != 0) ||
       (FdtTotalSize (Fdt) != Size)) { return EFI_COMPROMISED_DATA; }
   RuntimePhase (1);
+  mConnEmiValid = FALSE;
   if (!mCcciHandoffReused) {
     mCcciMemoryValid = FALSE;
     ZeroMem (&mCcciMemory, sizeof (mCcciMemory));
@@ -861,6 +933,7 @@ EFI_STATUS BuildRuntimeMemoryMap (CONST VOID *Fdt, UINTN Size,
     HaveFrameBuffer = TRUE;
   }
   RuntimePhase (10);
+  FindConnEmi (Fdt, Ram, RamCount, Reserved, ReservedCount);
   // RAM banks were collected and checked before reading external CCCI tags.
   if (Video.End != 0) {
     BOOLEAN InRam = FALSE;
@@ -922,8 +995,42 @@ EFI_STATUS BuildRuntimeMemoryMap (CONST VOID *Fdt, UINTN Size,
     }
   }
   RuntimePhase (11);
+  if (mConnEmiValid && !ConnEmiReservedInMap (Regions, Output)) {
+    mConnEmiValid = FALSE;
+  }
   *Count = (UINT8)Output;
   return EFI_SUCCESS;
+}
+
+// Publish nothing unless every check passed. The signature is written last and
+// cleared first, so a reader never sees a partly written or stale record.
+STATIC VOID PublishConnEmiHandoff (BOOLEAN Valid) {
+  CONST UINTN Address = (UINTN)T70_CONN_EMI_HANDOFF_ADDRESS;
+  // Unlike the CCCI record this is never reused across images or boots: it is
+  // a pure function of the current LK DTB and is re-derived on every build.
+  MmioWrite64 (Address, 0U);
+  MemoryFence ();
+  WriteBackDataCacheRange ((VOID *)Address, sizeof (UINT64));
+  if (!Valid || !mConnEmiValid) {
+    MemoryFence ();
+    return;
+  }
+  MmioWrite64 (Address + 8U, ((UINT64)sizeof (T70_CONN_EMI_HANDOFF) << 32) |
+                                 T70_CONN_EMI_HANDOFF_VERSION);
+  MmioWrite64 (Address + 16U, mConnEmi.EmiBase);
+  MmioWrite64 (Address + 24U, mConnEmi.EmiBytes);
+  MmioWrite64 (Address + 32U, mConnEmi.ReservedBase);
+  MmioWrite64 (Address + 40U, mConnEmi.ReservedBytes);
+  MmioWrite64 (Address + 48U, 0U);
+  MmioWrite64 (Address + 56U, 0U);
+  MemoryFence ();
+  WriteBackDataCacheRange ((VOID *)(Address + sizeof (UINT64)),
+                           sizeof (T70_CONN_EMI_HANDOFF) - sizeof (UINT64));
+  MemoryFence ();
+  MmioWrite64 (Address, T70_CONN_EMI_HANDOFF_SIGNATURE);
+  MemoryFence ();
+  WriteBackDataCacheRange ((VOID *)Address, sizeof (UINT64));
+  MemoryFence ();
 }
 
 STATIC VOID PublishCcciMemoryHandoff (BOOLEAN Valid) {
@@ -992,6 +1099,9 @@ GetMemoryMap (
       ZeroMem (&mCcciMemory, sizeof (mCcciMemory));
     }
   }
+  // Never leave a record from an earlier boot when this boot does not publish.
+  mConnEmiValid = FALSE;
+  PublishConnEmiHandoff (FALSE);
   mCcciExpectedBootStatus = 0U;
   mRuntimeTraceActive = FALSE;
   mRuntimePhase = 0;
@@ -1014,12 +1124,14 @@ GetMemoryMap (
     // Count is committed only on success. Partial output cannot expose RAM.
     if (EFI_ERROR (Status)) { Count = ARRAY_SIZE (mBootstrap); }
     if (!EFI_ERROR (Status)) {
+      PublishConnEmiHandoff (TRUE);
       PublishCcciMemoryHandoff (TRUE);
       if (!mCcciHandoffReused) MarkCcciMemoryMapState (
           T70_CCCI_MEMORY_MAP_STATE_VALID);
       mCachedCount = Count;
       mMapCached = TRUE;
     } else {
+      PublishConnEmiHandoff (FALSE);
       PublishCcciMemoryHandoff (FALSE);
       if (!mCcciHandoffReused) MarkCcciMemoryMapState (
           T70_CCCI_MEMORY_MAP_STATE_FAILED);

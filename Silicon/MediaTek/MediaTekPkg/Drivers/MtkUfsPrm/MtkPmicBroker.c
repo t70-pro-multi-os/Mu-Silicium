@@ -427,9 +427,10 @@ static MTK_PMIC_BROKER_RESULT ReadSdPower(
       Core->SdBaseline[Index]=Bits;
       if (Index==SdVmcEnable) {
         uint32_t *Saved=Core->SdBaseline;
+        /* Linux regulator_set_voltage takes any inherited voltage; only an
+         * enable that disagrees with VMCH_EINT_LOW is not ours to take. */
         if ((Saved[SdVmchEint]&1U)!=Saved[SdVmchEnable] ||
-            (Saved[SdVmchEnable] && (Saved[SdVmchEint]!=1U || Saved[SdVmchVoltage]!=0x500U)) ||
-            (Saved[SdVmcEnable] && Saved[SdVmcVoltage]!=0xD00U))
+            (Saved[SdVmchEnable] && Saved[SdVmchEint]!=1U))
           return Done(Core,MtkPmicBrokerResultWrongState);
       }
     } else if (Bits!=SdRegisters[Index].Enabled) {
@@ -443,12 +444,9 @@ static MTK_PMIC_BROKER_RESULT ReadSdPower(
   Core->Mask=Step->Mask;
   uint32_t Wanted=Acquire?SdRegisters[Step->Register].Enabled:Core->SdBaseline[Step->Register];
   Core->RequestedValue=(Core->ReadValue&~Core->Mask)|(Wanted&Core->Mask);
+  /* A rail left on at another voltage is moved while on, as the MT6358
+   * regulator's set_voltage_sel does for mmc_regulator_set_ocr. */
   if (Core->RequestedValue!=Core->ReadValue) {
-    if ((Step->Register==SdVmchVoltage && Core->SdBaseline[SdVmchEnable]) ||
-        (Step->Register==SdVmcVoltage && Core->SdBaseline[SdVmcEnable])) {
-      Core->SdPowerFault=1U;
-      return Done(Core,MtkPmicBrokerResultIoError);
-    }
     Core->Phase=PhaseWriteData;
     return MtkPmicBrokerResultInProgress;
   }

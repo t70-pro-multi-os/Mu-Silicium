@@ -40,12 +40,13 @@ int MtkUfsTransportReadCdb(const uint8_t *C, size_t N, uint32_t Bytes) {
   case 0x03: return N==6 && !(C[1]&~1U) && !C[2] && !C[3] && !C[5] && C[4]==Bytes;
   case 0x12: return N==6 && !(C[1]&~1U) && ((C[1]&1U)||!C[2]) && !C[5] &&
                     (((uint32_t)C[3]<<8)|C[4])==Bytes;
-  case 0x1a: return N==6 && !(C[1]&~8U) && !(C[2]&0xc0U) && !C[3] && !C[5] && C[4]==Bytes;
-  case 0x5a: return N==10 && !(C[1]&~0x18U) && !(C[2]&0xc0U) && !C[3] && !C[4] && !C[5] &&
+  /* MODE SENSE: page control only selects which values are read. */
+  case 0x1a: return N==6 && !(C[1]&~8U) && !C[3] && !C[5] && C[4]==Bytes;
+  case 0x5a: return N==10 && !(C[1]&~0x18U) && !C[3] && !C[4] && !C[5] &&
                     !C[6] && !C[9] && (((uint32_t)C[7]<<8)|C[8])==Bytes;
   case 0x25: return N==10 && !C[1] && !B32(C+2) && !C[6] && !C[7] && !C[8] && !C[9] && Bytes==8;
   case 0x9e: return N==16 && C[1]==0x10 && !B64(C+2) && !C[14] && !C[15] &&
-                    B32(C+10)==Bytes && Bytes>=32;
+                    B32(C+10)==Bytes && Bytes;
   /* READ(6/10/12/16); reject protection/FUA/group/control extensions. */
   case 0x08:
     if(N!=6 || C[1]&0xe0U || C[5]) return 0;
@@ -84,6 +85,10 @@ int MtkUfsTransportWriteCdb(const uint8_t *C, size_t N, uint32_t Bytes) {
     if(N!=16 || Bytes || C[1] || C[14] || C[15]) return 0;
     Lba=B64(C+2); Blocks=B32(C+10);
     return Lba<Max && Blocks<=Max-Lba;
+  /* UNMAP of LU2 blocks (Linux sd discard); the parameter list is data-out. */
+  case 0x42:
+    return N==10 && !(C[1]&~1U) && !C[2] && !C[3] && !C[4] && !C[5] && !(C[6]&~0x3fU) &&
+           !C[9] && (((uint32_t)C[7]<<8)|C[8])==Bytes && Bytes>=8 && Bytes<=MTK_UFS_DATA_BYTES;
   default: return 0;
   }
   return MtkUfsTransportReadCdb(Read,N,Bytes);
@@ -100,6 +105,7 @@ MTK_UFS_IO_STATUS MtkUfsTransportAttach(MTK_UFS_TRANSPORT *T,
   if(T->Attached || T->Active || T->Faulted) return MtkUfsIoBusy;
   C.Io=*Io; C.Dma=Dma; C.Physical=Physical;
   C.UicPending=0; C.Hibernate8CommandDone=0;
+  Zero((volatile uint8_t *)C.Uec,sizeof(C.Uec)); C.UicErrors=0;
   Cap=R(&C,0); Version=R(&C,8);
   Limit=(Cap&(1U<<24))?0x1000000000ULL:0x100000000ULL;
   if(Cap==UINT32_MAX || (Version!=0x200U && Version!=0x210U) ||
@@ -107,9 +113,11 @@ MTK_UFS_IO_STATUS MtkUfsTransportAttach(MTK_UFS_TRANSPORT *T,
   Hcs=R(&C,0x30);
   if(Hcs==UINT32_MAX || R(&C,0x34)!=1U || (Hcs&0xfU)!=0xfU || R(&C,0x58) || R(&C,0x78) ||
      R(&C,0x60) || R(&C,0x80) || R(&C,0x24) || R(&C,0x50) || R(&C,0x54) ||
-     R(&C,0x70) || R(&C,0x74) || R(&C,0x18) || (R(&C,0x20)&MTK_UFS_ERROR_INTERRUPTS)) return MtkUfsIoNotReady;
+     R(&C,0x70) || R(&C,0x74) || R(&C,0x18) || MtkUfsTransportErrorsFatal(&C,R(&C,0x20))) return MtkUfsIoNotReady;
   C.ExpectedBytes=0; C.NextTag=1; C.ActiveTag=0; C.ActiveLun=0;
-  C.Attached=1; C.Active=0; C.Nop=0; C.QueryOpcode=0; C.Faulted=0; *T=C;
+  C.Attached=1; C.Active=0; C.Nop=0; C.QueryOpcode=0; C.Faulted=0;
+  C.FaultReason=0; C.FaultOcs=0; C.FaultIs=0; C.FaultDoor=0; Zero(C.FaultResponse,sizeof(C.FaultResponse));
+  *T=C;
   T->StopInProgress=0; T->StopPhase=0;
   Zero(T->Dma,MTK_UFS_DMA_BYTES);
   W(T,0x50,(uint32_t)Physical); W(T,0x54,(uint32_t)(Physical>>32));
@@ -134,6 +142,30 @@ static int HostOwned(MTK_UFS_TRANSPORT *T) {
     R(T,0x74)==(uint32_t)((T->Physical+0x400U)>>32);
 }
 
+static void NoteFault(MTK_UFS_TRANSPORT *T,uint8_t Reason,uint32_t Is,uint32_t Door) {
+  size_t I;
+  if(T->FaultReason) return;
+  T->FaultReason=Reason; T->FaultIs=Is; T->FaultDoor=Door; T->FaultOcs=T->Dma[8];
+  for(I=0;I<sizeof(T->FaultResponse);I++) T->FaultResponse[I]=T->Dma[MTK_UFS_RESPONSE_OFFSET+I];
+}
+
+/* Linux ufshcd_check_errors and ufshcd_update_uic_error. INT_FATAL_ERRORS
+ * need the error handler's host reset. Behind UIC_ERROR only a data link
+ * PA_INIT error does; PHY lane errors and LINERESET are logged, NL/TL/DME
+ * errors are retried by software, and DL NAC/replay errors matter only with a
+ * device quirk this device does not have. Stock LK logs such lane errors. */
+int MtkUfsTransportErrorsFatal(MTK_UFS_TRANSPORT *T,uint32_t Is) {
+  size_t I;
+  if(!T || Is==UINT32_MAX || (Is&MTK_UFS_FATAL_INTERRUPTS)) return 1;
+  if(!(Is&MTK_UFS_UIC_ERROR_INTERRUPT)) return 0;
+  for(I=0;I<5;I++) {
+    T->Uec[I]=R(T,0x38U+4U*(uint32_t)I);
+    if(T->Uec[I]==UINT32_MAX) return 1;
+  }
+  T->UicErrors++;
+  return (T->Uec[1]&0x80000000U) && (T->Uec[1]&0x2000U);
+}
+
 static MTK_UFS_IO_STATUS Submit(MTK_UFS_TRANSPORT *T,const uint8_t *Cdb,size_t N,uint32_t Bytes,int Nop,int Write,const void *Data,uint8_t Lun,int DevicePower,uint8_t QueryOpcode) {
   volatile uint8_t *D,*C;
   uint32_t DmaBytes;
@@ -152,8 +184,8 @@ static MTK_UFS_IO_STATUS Submit(MTK_UFS_TRANSPORT *T,const uint8_t *Cdb,size_t N
   } else if(!Nop && ((!Write && !MtkUfsTransportReadCdb(Cdb,N,Bytes)) ||
                     (Write && (!MtkUfsTransportWriteCdb(Cdb,N,Bytes) || (Bytes && !Data))))) return MtkUfsIoInvalid;
   if(R(T,0x58) || R(T,0x78) || R(T,0x60)!=1U || R(T,0x34)!=1U ||
-     (R(T,0x30)&0xbU)!=0xbU) { T->Faulted=1; return MtkUfsIoError; }
-  if(!HostOwned(T)) { T->Faulted=1; return MtkUfsIoError; }
+     (R(T,0x30)&0xbU)!=0xbU) { NoteFault(T,MTK_UFS_FAULT_SUBMIT,R(T,0x20),R(T,0x58)); T->Faulted=1; return MtkUfsIoError; }
+  if(!HostOwned(T)) { NoteFault(T,MTK_UFS_FAULT_HOST,R(T,0x20),R(T,0x58)); T->Faulted=1; return MtkUfsIoError; }
   D=T->Dma; C=D+MTK_UFS_COMMAND_OFFSET;
   DmaBytes=(Bytes+3U)&~3U;
   Zero(D,32); Zero(C,0x70); Zero(D+MTK_UFS_DATA_OFFSET,DmaBytes);
@@ -175,8 +207,11 @@ static MTK_UFS_IO_STATUS Submit(MTK_UFS_TRANSPORT *T,const uint8_t *Cdb,size_t N
     Le32(D+MTK_UFS_PRD_OFFSET,(uint32_t)A); Le32(D+MTK_UFS_PRD_OFFSET+4,(uint32_t)(A>>32));
     Le32(D+MTK_UFS_PRD_OFFSET+12,DmaBytes-1U);
   }
-  if(R(T,0x20)&MTK_UFS_ERROR_INTERRUPTS) { T->Faulted=1; return MtkUfsIoError; }
-  W(T,0x20,1); Fence(T);
+  {
+    uint32_t Is=R(T,0x20);
+    if(MtkUfsTransportErrorsFatal(T,Is)) { NoteFault(T,MTK_UFS_FAULT_SUBMIT_IS,Is,R(T,0x58)); T->Faulted=1; return MtkUfsIoError; }
+    W(T,0x20,1U|(Is&MTK_UFS_UIC_ERROR_INTERRUPT)); Fence(T);
+  }
   T->Active=1;
   W(T,0x58,1); Fence(T);
   return MtkUfsIoSuccess;
@@ -188,58 +223,84 @@ MTK_UFS_IO_STATUS MtkUfsTransportScsi(MTK_UFS_TRANSPORT *T,const uint8_t *C,size
 MTK_UFS_IO_STATUS MtkUfsTransportWriteScsi(MTK_UFS_TRANSPORT *T,const uint8_t *C,size_t N,uint32_t B,const void *Data) {
   return Submit(T,C,N,B,0,1,Data,MTK_UFS_USER_LUN,0,0);
 }
+/* Completion follows Linux ufshcd_transfer_rsp_status: a residual counts
+ * unless OVERFLOW is set (some devices set neither flag), the SCSI status is
+ * the result, and a bad OCS or response UPIU fails only that command. The
+ * controller is given up only when it is no longer ours or reports an error
+ * that Linux answers with a host reset. */
 MTK_UFS_IO_STATUS MtkUfsTransportPoll(MTK_UFS_TRANSPORT *T, MTK_UFS_IO_RESULT *Result) {
   MTK_UFS_RESPONSE_VIEW View;
   MTK_UFS_IO_RESULT Out={0};
   uint8_t Response[64];
-  uint32_t Is,Door;
-  size_t I;
+  uint32_t Is=0,Door=0,Residual;
+  uint8_t Why=MTK_UFS_FAULT_HOST,Ocs=0;
+  size_t I,Length;
   if(!T || !Result || !T->Attached || T->Faulted) return MtkUfsIoNotReady;
   if(T->UicPending || T->Hibernate8CommandDone) return MtkUfsIoBusy;
   if(!HostOwned(T)) goto Fault;
+  Why=MTK_UFS_FAULT_INTERRUPT;
   Is=R(T,0x20); Door=R(T,0x58);
-  if(Is==UINT32_MAX || Door==UINT32_MAX || (Is&MTK_UFS_ERROR_INTERRUPTS) || (Door&~1U)) goto Fault;
+  if(Is==UINT32_MAX || Door==UINT32_MAX || (Door&~1U) || MtkUfsTransportErrorsFatal(T,Is)) goto Fault;
+  if(Is&MTK_UFS_UIC_ERROR_INTERRUPT) {
+    W(T,0x20,MTK_UFS_UIC_ERROR_INTERRUPT); Fence(T);
+    Is&=~MTK_UFS_UIC_ERROR_INTERRUPT;
+  }
   if(!T->Active) return MtkUfsIoNotReady;
   if(Door&1U) return MtkUfsIoPending;
   Fence(T);
-  if(T->Dma[8]!=0) goto Fault;
   for(I=0;I<sizeof(Response);I++) Response[I]=T->Dma[MTK_UFS_RESPONSE_OFFSET+I];
+  Out.ExceptionEvent=(uint8_t)(Response[9]&1U);
+  /* ufshcd_get_tr_ocs: OCS is the low four bits of UTRD dword 2. */
+  Ocs=(uint8_t)(T->Dma[8]&0x0FU);
+  if(Ocs) {
+    Why=MTK_UFS_FAULT_OCS;
+    Out.Requeue=(uint8_t)(Ocs==6U || Ocs==0x0FU);
+    goto Failed;
+  }
   if(T->QueryOpcode) {
     uint8_t Function=T->QueryOpcode==5U?1U:0x81U;
     uint64_t Command=T->Physical+MTK_UFS_COMMAND_OFFSET;
+    Why=MTK_UFS_FAULT_QUERY;
+    /* A rewritten descriptor means something else wrote this DMA. */
     if(T->Nop || T->ExpectedBytes || T->ActiveLun ||
-       ReadLe32(T->Dma)!=0x11000000U || ReadLe32(T->Dma+8) ||
+       ReadLe32(T->Dma)!=0x11000000U ||
        ReadLe32(T->Dma+16)!=(uint32_t)Command || ReadLe32(T->Dma+20)!=(uint32_t)(Command>>32) ||
-       ReadLe32(T->Dma+24)!=0x00080010U || ReadLe32(T->Dma+28)!=0x00180000U ||
-       Response[0]!=0x36U || Response[1] || Response[2] || Response[3]!=T->ActiveTag ||
-       Response[4] || Response[5]!=Function || Response[6] || Response[7] || Response[8] ||
-       (Response[9]&~1U) || Response[10] || Response[11] ||
-       Response[12]!=T->QueryOpcode || Response[13]!=4U || Response[14] || Response[15] ||
-       Response[16] || Response[17] || Response[18] || Response[19] ||
-       Response[20] || Response[21] || Response[22] || Response[23]>1U ||
-       (T->QueryOpcode==7U && Response[23])) goto Fault;
-    for(I=24;I<32;I++) if(Response[I]) goto Fault;
+       ReadLe32(T->Dma+24)!=0x00080010U || ReadLe32(T->Dma+28)!=0x00180000U) goto Fault;
+    /* ufshcd_check_query_response: transaction, function, query response. */
+    if((Response[0]&0x3fU)!=0x36U || Response[3]!=T->ActiveTag ||
+       Response[5]!=Function || Response[6] ||
+       Response[12]!=T->QueryOpcode || Response[13]!=4U || Response[23]>1U ||
+       (T->QueryOpcode==7U && Response[23])) goto Failed;
     Out.QueryFlagValid=1; Out.QueryFlagValue=Response[23];
   } else if(T->Nop) {
-    if(Response[0]!=0x20 || Response[1] || Response[2] || Response[3]!=T->ActiveTag ||
-       Response[4] || Response[5] || Response[6] || Response[7] || Response[8] ||
-       Response[9] || Response[10] || Response[11]) goto Fault;
+    Why=MTK_UFS_FAULT_NOP;
+    if((Response[0]&0x3fU)!=0x20U || Response[3]!=T->ActiveTag) goto Failed;
   } else {
-    if(Response[0]!=0x21 || Response[8] || Response[4] || Response[5] ||
-       MtkUfsParseResponseUpiu(Response,sizeof(Response),&View)!=MtkUfsCoreSuccess ||
-       View.Lun!=T->ActiveLun || View.TaskTag!=T->ActiveTag || View.Response ||
-       (View.Flags&~0x20U) || View.ResidualTransferCount>T->ExpectedBytes ||
-       (!(View.Flags&0x20U) && View.ResidualTransferCount) ||
-       ((View.Flags&0x20U) && !View.ResidualTransferCount) ||
-       View.SenseDataLength>sizeof(Out.Sense)) goto Fault;
-    Out.ScsiStatus=View.ScsiStatus; Out.Transferred=T->ExpectedBytes-View.ResidualTransferCount;
-    Out.SenseLength=(uint8_t)View.SenseDataLength;
-    for(I=0;I<View.SenseDataLength;I++) Out.Sense[I]=View.SenseData[I];
+    Why=MTK_UFS_FAULT_RESPONSE;
+    if((Response[0]&0x3fU)!=0x21U || Response[2]!=T->ActiveLun || Response[3]!=T->ActiveTag) goto Failed;
+    Residual=B32(Response+12);
+    if(Response[1]&0x40U) Out.Transferred=T->ExpectedBytes;
+    else Out.Transferred=Residual<T->ExpectedBytes?T->ExpectedBytes-Residual:0;
+    Out.ScsiStatus=Response[7];
+    /* ufshcd_copy_sense_data copies at most the sense buffer; a malformed
+     * data segment only loses the sense data. */
+    if(MtkUfsParseResponseUpiu(Response,sizeof(Response),&View)==MtkUfsCoreSuccess) {
+      Length=View.SenseDataLength<sizeof(Out.Sense)?View.SenseDataLength:sizeof(Out.Sense);
+      Out.SenseLength=(uint8_t)Length;
+      for(I=0;I<Length;I++) Out.Sense[I]=View.SenseData[I];
+    }
   }
   W(T,0x20,Is&MTK_UFS_INTERRUPTS); Fence(T);
   T->Active=0; *Result=Out;
   return MtkUfsIoSuccess;
+Failed:
+  Out.Ocs=Ocs; Out.Reason=Why;
+  for(I=0;I<sizeof(Out.Sense) && I<16U;I++) Out.Sense[I]=Response[I];
+  W(T,0x20,Is&MTK_UFS_INTERRUPTS); Fence(T);
+  T->Active=0; *Result=Out;
+  return MtkUfsIoCommandError;
 Fault:
+  NoteFault(T,Why,Is,Door);
   T->Faulted=1;
   return MtkUfsIoError;
 }
@@ -264,7 +325,7 @@ MTK_UFS_IO_STATUS MtkUfsTransportBeginHibernate8(MTK_UFS_TRANSPORT *T) {
   if(!T || !T->Attached || T->Faulted) return MtkUfsIoNotReady;
   if(T->Active || T->UicPending || T->Hibernate8CommandDone) return MtkUfsIoBusy;
   Is=R(T,0x20); Hcs=R(T,0x30); Ie=R(T,0x24);
-  if(Is==UINT32_MAX || Hcs==UINT32_MAX || Ie==UINT32_MAX || (Is&MTK_UFS_ERROR_INTERRUPTS)) goto Fault;
+  if(Is==UINT32_MAX || Hcs==UINT32_MAX || Ie==UINT32_MAX || MtkUfsTransportErrorsFatal(T,Is)) goto Fault;
   /* The DPC owner may already have masked IE while handling the command reply. */
   if(Ie!=0U && Ie!=MTK_UFS_INTERRUPTS) goto Fault;
   if((Hcs&UFS_HC_HCS_UCRDY)==0) return MtkUfsIoNotReady;
@@ -272,8 +333,8 @@ MTK_UFS_IO_STATUS MtkUfsTransportBeginHibernate8(MTK_UFS_TRANSPORT *T) {
      R(T,0x58)!=0U || R(T,0x78)!=0U || R(T,0x50)!=(uint32_t)T->Physical ||
      R(T,0x54)!=(uint32_t)(T->Physical>>32) || R(T,0x70)!=(uint32_t)(T->Physical+0x400U) ||
      R(T,0x74)!=(uint32_t)((T->Physical+0x400U)>>32)) goto Fault;
-  if(Is&UFS_HC_IS_UCCS) {
-    W(T,0x20,UFS_HC_IS_UCCS); Fence(T);
+  if(Is&(UFS_HC_IS_UCCS|MTK_UFS_UIC_ERROR_INTERRUPT)) {
+    W(T,0x20,Is&(UFS_HC_IS_UCCS|MTK_UFS_UIC_ERROR_INTERRUPT)); Fence(T);
     if(R(T,0x20)&UFS_HC_IS_UCCS) goto Fault;
   }
   W(T,0x94,0); W(T,UFS_HC_UIC_ARG2_OFFSET,0); W(T,0x9C,0); Fence(T);
@@ -317,7 +378,8 @@ MTK_UFS_IO_STATUS MtkUfsTransportPollHibernate8(MTK_UFS_TRANSPORT *T) {
     goto Fault;
   if(T->UicPending) {
     Is=R(T,0x20);
-    if(Is==UINT32_MAX || (Is&MTK_UFS_ERROR_INTERRUPTS)) goto Fault;
+    if(MtkUfsTransportErrorsFatal(T,Is)) goto Fault;
+    if(Is&MTK_UFS_UIC_ERROR_INTERRUPT) { W(T,0x20,MTK_UFS_UIC_ERROR_INTERRUPT); Fence(T); }
     if((Is&UFS_HC_IS_UCCS)==0) return MtkUfsIoPending;
     Arg2=R(T,UFS_HC_UIC_ARG2_OFFSET);
     if(Arg2==UINT32_MAX || (Arg2&0xFFU)!=0) goto Fault;
@@ -398,7 +460,7 @@ MTK_UFS_IO_STATUS MtkUfsTransportDetach(MTK_UFS_TRANSPORT *T) {
   W(T,0x24,0); W(T,0x60,0); W(T,0x80,0); Fence(T);
   if(R(T,0x60) || R(T,0x80) || R(T,0x58) || R(T,0x78) || R(T,0x24) ||
      R(T,0x34)!=1 || (R(T,0x30)&0xfU)!=0xfU || R(T,0x30)==UINT32_MAX ||
-     (R(T,0x20)&MTK_UFS_ERROR_INTERRUPTS)) { T->Faulted=1; return MtkUfsIoError; }
+     MtkUfsTransportErrorsFatal(T,R(T,0x20))) { T->Faulted=1; return MtkUfsIoError; }
   W(T,0x50,0); W(T,0x54,0); W(T,0x70,0); W(T,0x74,0); W(T,0x20,MTK_UFS_INTERRUPTS); Fence(T);
   if(R(T,0x50) || R(T,0x54) || R(T,0x70) || R(T,0x74)) { T->Faulted=1; return MtkUfsIoError; }
   T->Attached=0;

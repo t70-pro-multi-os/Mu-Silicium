@@ -20,6 +20,8 @@ static UINTN CcciSmcCalls;
 static UINTN CcciSmcReturn;
 static UINTN CcciSmcBootStatus0 = 0x5443000CU;
 static UINTN CcciSmcBootStatus1;
+static UINT8 ConnHandoffImage[T70_CONN_EMI_HANDOFF_BYTES];
+static UINTN ConnHandoffWrites;
 static VOID TrackCcciHandoffWrite(UINTN Address, UINT64 Value, UINTN Bytes) {
   UINT64 Base=T70_CCCI_MEMORY_HANDOFF_ADDRESS;
   if ((UINT64)Address<Base || (UINT64)Address-Base>=sizeof(CcciHandoffImage) ||
@@ -71,6 +73,13 @@ UINT64 EFIAPI MmioRead64(UINTN Address) {
   return Value;
 }
 UINT64 EFIAPI MmioWrite64(UINTN Address,UINT64 Value) {
+  if ((UINT64)Address>=T70_CONN_EMI_HANDOFF_ADDRESS &&
+      (UINT64)Address-T70_CONN_EMI_HANDOFF_ADDRESS<=sizeof(ConnHandoffImage)-sizeof(Value)) {
+    CHECK(((UINT64)Address&7U)==0U);
+    CopyMem(ConnHandoffImage+((UINT64)Address-T70_CONN_EMI_HANDOFF_ADDRESS),&Value,sizeof(Value));
+    ConnHandoffWrites++;
+    return Value;
+  }
   if ((UINT64)Address==T70_CCCI_MEMORY_MAP_STATE_ADDRESS) {
     CcciMapState=Value;
     return Value;
@@ -589,6 +598,69 @@ static void TestCcciMemoryHandoffPublication(void) {
   CcciSmcBootStatus0=0x5443000CU;
   CcciSmcBootStatus1=0U;
 }
+// LK /soc/consys EMI: publish only a 16 MiB-aligned 0x500000 window below
+// 2 GiB that one enabled no-map /reserved-memory node covers, that sits in
+// runtime RAM, overlaps no other owner and is reserved in the final map.
+static void CheckConnEmiHandoff(const void *original, UINTN size) {
+  enum { Valid, Misaligned, WrongSize, AboveLimit, Uncovered, Reusable, Disabled,
+         Foreign, TwoCells, LowRam, NoAddress, ConsysOff, Kinds };
+  for (UINTN Kind=0;Kind<Kinds;Kind++) {
+    UINTN capacity=size+8192; UINT8 *tree=malloc(capacity); CHECK(tree);
+    CHECK(FdtOpenInto(original,tree,(INT32)capacity)==0);
+    UINT64 Base=Kind==Misaligned?0x7F100000ULL:Kind==AboveLimit?0x80000000ULL:
+                Kind==LowRam?0x47000000ULL:0x7F000000ULL;
+    UINT64 Pool=Kind==Misaligned?0x7F000000ULL:Base;
+    UINT64 PoolBytes=Kind==Misaligned?0x1000000ULL:0x500000ULL;
+    INT32 Soc=FdtAddSubnode(tree,0,"soc"); CHECK(Soc>=0);
+    INT32 Consys=FdtAddSubnode(tree,Soc,"consys@18002000"); CHECK(Consys>=0);
+    if (Kind==TwoCells) SizeCells(tree,Consys,"emi-addr",Base);
+    else if (Kind!=NoAddress) Cell(tree,Consys,"emi-addr",(UINT32)Base);
+    Cell(tree,Consys,"emi-size",Kind==WrongSize?0x600000U:0x500000U);
+    if (Kind==ConsysOff) CHECK(FdtSetPropString(tree,Consys,"status","disabled")==0);
+    INT32 Root=FdtPathOffset(tree,"/reserved-memory"); CHECK(Root>=0);
+    if (Kind!=Uncovered) {
+      INT32 Node=FdtAddSubnode(tree,Root,"mblock-9-consys_emi_reserved"); CHECK(Node>=0);
+      Reg(tree,Node,Pool,PoolBytes);
+      CHECK(FdtSetPropEmpty(tree,Node,Kind==Reusable?"reusable":"no-map")==0);
+      if (Kind==Disabled) CHECK(FdtSetPropString(tree,Node,"status","disabled")==0);
+    }
+    if (Kind==Foreign) {
+      INT32 Node=FdtAddSubnode(tree,Root,"mblock-10-other"); CHECK(Node>=0);
+      Reg(tree,Node,Base+0x100000ULL,0x1000ULL);
+      CHECK(FdtSetPropEmpty(tree,Node,"no-map")==0);
+    }
+    EFI_MEMORY_REGION_DESCRIPTOR r[MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT];
+    UINT8 count=ARRAY_SIZE(mBootstrap);
+    memcpy(r,mBootstrap,sizeof(mBootstrap)); // GetMemoryMap's fixed prefix
+    CHECK(BuildRuntimeMemoryMap(tree,capacity,r,&count)==EFI_SUCCESS);
+    BOOLEAN Expected=Kind==Valid||Kind==TwoCells;
+    CHECK(mConnEmiValid==Expected);
+    memset(ConnHandoffImage,0xA5,sizeof(ConnHandoffImage)); ConnHandoffWrites=0;
+    PublishConnEmiHandoff(TRUE);
+    T70_CONN_EMI_HANDOFF Handoff; CopyMem(&Handoff,ConnHandoffImage,sizeof(Handoff));
+    CHECK(T70ConnEmiHandoffIsValid(&Handoff)==(Expected?1:0));
+    if (Expected) {
+      CHECK(Handoff.EmiBase==0x7F000000ULL && Handoff.EmiBytes==0x500000ULL &&
+            Handoff.ReservedBase==0x7F000000ULL && Handoff.ReservedBytes==0x500000ULL &&
+            ConnHandoffWrites==9U);
+      UINT64 Reserved=0;
+      for (UINTN I=0;I<count;I++)
+        if (r[I].Address<0x7F500000ULL && r[I].Address+r[I].Length>0x7F000000ULL) {
+          CHECK(r[I].MemoryType==EfiReservedMemoryType);
+          Reserved+=MIN(r[I].Address+r[I].Length,0x7F500000ULL)-MAX(r[I].Address,0x7F000000ULL);
+        }
+      CHECK(Reserved==0x500000ULL);
+      // A failed or later-invalid build clears the record with one write.
+      ConnHandoffWrites=0; PublishConnEmiHandoff(FALSE);
+      CopyMem(&Handoff,ConnHandoffImage,sizeof(Handoff));
+      CHECK(!T70ConnEmiHandoffIsValid(&Handoff) && Handoff.Signature==0U && ConnHandoffWrites==1U);
+    } else {
+      CHECK(Handoff.Signature==0U && ConnHandoffWrites==1U);
+    }
+    free(tree);
+  }
+  mConnEmiValid=FALSE;
+}
 static void CheckLkMemory(void) {
   UINT8 Tree[16384]; EFI_MEMORY_REGION_DESCRIPTOR R[MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT];
   UINT8 Count=ARRAY_SIZE(mBootstrap); LkIo=malloc(sizeof(*LkIo)); CHECK(LkIo);
@@ -790,6 +862,7 @@ int main(void) {
   CheckNamedFramebufferContainer();
   CheckFrameBufferCollisions();
   CheckSmallRamTuples();
+  CheckConnEmiHandoff(original,(UINTN)size);
   free(original); free(dtb);
   printf("RUNTIME RAM: %u checks passed (OS dynamic pools, fixed UEFI reservations, no-map/CMA overlaps, preloader/modem data and GOP)\n",Checks);
 }

@@ -92,6 +92,12 @@
 #define MUSB_DEFAULT_TIMEOUT_MS 1000U
 #define MUSB_MAX_TIMEOUT_MS     60000U
 #define MUSB_POLL_DELAY_US      50U
+/* A packet normally completes a few microseconds after its request. Each
+ * wait re-reads the status without sleeping for its first MUSB_SPIN_POLLS
+ * polls and only then sleeps MUSB_POLL_DELAY_US between polls. A fixed
+ * 50 us sleep made every 512-byte bulk packet cost at least 50 us (about
+ * 7 MB/s), so Windows Setup's 663 MB boot.wim took minutes to load. */
+#define MUSB_SPIN_POLLS         64U
 #define MUSB_MAX_POLL_COUNT     1200000U
 #define MUSB_EP0_FLUSH_ATTEMPTS 5U
 #define MUSB_TX_FLUSH_ATTEMPTS  100U
@@ -242,7 +248,7 @@ MakeDeadline(MUSB_HOST *Host, uint32_t TimeoutMilliseconds, MUSB_DEADLINE *Deadl
   TimeoutUs = (uint64_t)TimeoutMilliseconds * 1000U;
   Deadline->StartedUs = Host->Io.NowUs(Host->Io.Context);
   Deadline->TimeoutUs = TimeoutUs;
-  Deadline->PollBudget = (uint32_t)(TimeoutUs / MUSB_POLL_DELAY_US) + 2U;
+  Deadline->PollBudget = (uint32_t)(TimeoutUs / MUSB_POLL_DELAY_US) + 2U + MUSB_SPIN_POLLS;
   if (Deadline->PollBudget > MUSB_MAX_POLL_COUNT) {
     Deadline->PollBudget = MUSB_MAX_POLL_COUNT;
   }
@@ -266,6 +272,14 @@ static void
 Pause(MUSB_HOST *Host, uint32_t Microseconds)
 {
   Host->Io.DelayUs(Host->Io.Context, Microseconds);
+}
+
+static void
+PollPause(MUSB_HOST *Host, uint32_t Polls)
+{
+  if (Polls > MUSB_SPIN_POLLS) {
+    Pause(Host, MUSB_POLL_DELAY_US);
+  }
 }
 
 static MUSB_STATUS
@@ -902,7 +916,7 @@ WaitEp0Tx(MUSB_HOST *Host, const MUSB_DEADLINE *Deadline, uint16_t RetryCommand)
     if (Expired(Host, Deadline, &Polls)) {
       return MusbTimeout;
     }
-    Pause(Host, MUSB_POLL_DELAY_US);
+    PollPause(Host, Polls);
   }
 }
 
@@ -966,7 +980,7 @@ WaitEp0Rx(MUSB_HOST *Host, const MUSB_DEADLINE *Deadline, uint16_t RetryCommand,
     if (Expired(Host, Deadline, &Polls)) {
       return MusbTimeout;
     }
-    Pause(Host, MUSB_POLL_DELAY_US);
+    PollPause(Host, Polls);
   }
 }
 
@@ -1029,7 +1043,7 @@ WaitTx(MUSB_HOST *Host, const MUSB_DEADLINE *Deadline)
     if (Expired(Host, Deadline, &Polls)) {
       return MusbTimeout;
     }
-    Pause(Host, MUSB_POLL_DELAY_US);
+    PollPause(Host, Polls);
   }
 }
 
@@ -1052,9 +1066,71 @@ RequestRxPacket(MUSB_HOST *Host)
   return Write16(Host, Offset, Csr);
 }
 
+/* Ends an interrupt IN poll at its deadline without dropping a report. The
+ * endpoint keeps issuing IN tokens while REQPKT is set, and a split
+ * transaction may still be completing through the hub's TT, so flushing at
+ * once can discard a packet the device already counts as delivered (a lost
+ * key release repeats the key). Stop further tokens with REQPKT alone (the
+ * write-zero-to-clear bits are written as one, so RXPKTRDY is kept), give
+ * a transaction already on the bus SettleUs to finish, and return a packet
+ * that arrives like any other. */
+static MUSB_STATUS
+StopRxPoll(MUSB_HOST *Host, uint32_t SettleUs, uint16_t *PacketLength,
+           uint8_t *DataToggle)
+{
+  MUSB_STATUS Status;
+  uint16_t Csr;
+  uint32_t Offset;
+  uint32_t Waited;
+
+  Offset = EpReg(MUSB_HOST_PIO_ENDPOINT, REG_RXCSR);
+  Status = Read16(Host, Offset, &Csr);
+  if (Status != MusbOk) {
+    return ReturnRxWaitError(Host, DataToggle, Status);
+  }
+  if ((Csr & RXCSR_RXPKTRDY) == 0U) {
+    Csr |= RXCSR_H_WZC_BITS;
+    Csr &= (uint16_t)~RXCSR_H_REQPKT;
+    Status = Write16(Host, Offset, Csr);
+    if (Status != MusbOk) {
+      return ReturnRxWaitError(Host, DataToggle, Status);
+    }
+    for (Waited = 0U;; Waited += MUSB_POLL_DELAY_US) {
+      Status = Read16(Host, Offset, &Csr);
+      if (Status != MusbOk) {
+        return ReturnRxWaitError(Host, DataToggle, Status);
+      }
+      if (((Csr & (RXCSR_RXPKTRDY | RXCSR_H_RXSTALL | RXCSR_H_ERROR |
+                   RXCSR_INCOMPRX)) != 0U) || (Waited >= SettleUs)) {
+        break;
+      }
+      Pause(Host, MUSB_POLL_DELAY_US);
+    }
+  }
+  if ((Csr & RXCSR_H_RXSTALL) != 0U) {
+    return ReturnRxWaitError(Host, DataToggle, MusbStall);
+  }
+  if ((Csr & (RXCSR_H_ERROR | RXCSR_INCOMPRX)) != 0U) {
+    return ReturnRxWaitError(Host, DataToggle, MusbProtocolError);
+  }
+  if ((Csr & RXCSR_RXPKTRDY) == 0U) {
+    return ReturnRxWaitError(Host, DataToggle, MusbTimeout);
+  }
+  Status = ReadRxToggle(Host, MUSB_HOST_PIO_ENDPOINT, DataToggle);
+  if (Status != MusbOk) {
+    return Status;
+  }
+  Status = Read16(Host, EpReg(MUSB_HOST_PIO_ENDPOINT, REG_RXCOUNT),
+                  PacketLength);
+  return (Status == MusbOk) ? Status :
+         ReturnRxWaitError(Host, DataToggle, Status);
+}
+
+/* StopSettleUs is nonzero only for an interrupt IN poll (see StopRxPoll). */
 static MUSB_STATUS
 WaitRxPacket(MUSB_HOST *Host, const MUSB_DEADLINE *Deadline,
-             uint16_t *PacketLength, uint8_t *DataToggle, int SinglePoll)
+             uint16_t *PacketLength, uint8_t *DataToggle, int SinglePoll,
+             uint32_t StopSettleUs)
 {
   MUSB_STATUS Status;
   uint16_t Csr;
@@ -1128,9 +1204,12 @@ WaitRxPacket(MUSB_HOST *Host, const MUSB_DEADLINE *Deadline,
              ReturnRxWaitError(Host, DataToggle, Status);
     }
     if (Expired(Host, Deadline, &Polls)) {
+      if (StopSettleUs != 0U) {
+        return StopRxPoll(Host, StopSettleUs, PacketLength, DataToggle);
+      }
       return ReturnRxWaitError(Host, DataToggle, MusbTimeout);
     }
-    Pause(Host, MUSB_POLL_DELAY_US);
+    PollPause(Host, Polls);
   }
 }
 
@@ -1520,6 +1599,7 @@ DataTransferLocked(MUSB_HOST *Host, uint8_t TransferType,
   uint8_t Receive;
   uint8_t Toggle;
   int SinglePoll;
+  int NakYield;
 
   *BytesTransferred = 0U;
   Status = CheckCancelled(Host);
@@ -1532,6 +1612,13 @@ DataTransferLocked(MUSB_HOST *Host, uint8_t TransferType,
       return MusbInvalid;
     }
     TransferType = MUSB_TRANSFER_INTERRUPT;
+  }
+  NakYield = (TransferType == MUSB_TRANSFER_BULK_NAK_YIELD);
+  if (NakYield) {
+    if (!Receive || (Interval < 2U) || (Interval > 16U)) {
+      return MusbInvalid;
+    }
+    TransferType = MUSB_TRANSFER_BULK;
   }
   if (((TransferType != MUSB_TRANSFER_BULK) &&
        (TransferType != MUSB_TRANSFER_INTERRUPT)) ||
@@ -1633,7 +1720,9 @@ DataTransferLocked(MUSB_HOST *Host, uint8_t TransferType,
         if (Status != MusbOk) {
           goto Error;
         }
-        Status = WaitRxPacket(Host, &Deadline, &PacketLength, DataToggle, 0);
+        // The NAK limit ends the IN transaction in hardware, so a yield
+        // there leaves no packet in flight to be flushed.
+        Status = WaitRxPacket(Host, &Deadline, &PacketLength, DataToggle, NakYield, 0U);
         Toggle = *DataToggle;
         if (Status != MusbOk) {
           goto Error;
@@ -1680,8 +1769,12 @@ DataTransferLocked(MUSB_HOST *Host, uint8_t TransferType,
         if (Status != MusbOk) {
           goto Error;
         }
+        // A high-speed transaction ends within its microframe; a full- or
+        // low-speed one, direct or split through a TT, within its frame.
         Status = WaitRxPacket(Host, &Deadline, &PacketLength, DataToggle,
-                              SinglePoll);
+                              SinglePoll, SinglePoll ?
+                              ((DeviceSpeed == MUSB_SPEED_HIGH) ? 250U : 1250U) :
+                              0U);
         Toggle = *DataToggle;
         if (Status != MusbOk) {
           goto Error;

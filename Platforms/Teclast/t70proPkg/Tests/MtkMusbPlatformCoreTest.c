@@ -21,7 +21,9 @@
 #define REG_RXFIFOADD    0x066U
 #define REG_HSDMA_INTR   0x200U
 #define REG_HSDMA_CTRL0  0x204U
-#define REG_QMU_GCSR     0x300U
+/* Stock QMU: qmu_base=USB+0x800, USBGCSR at +0x300 (LK: USB+0xb00). */
+#define REG_QMU_GCSR     0xB00U
+#define REG_L1INTM       0x0A4U
 #define DEVCTL_SESSION   0x01U
 #define DEVCTL_HOSTMODE  0x04U
 #define DEVCTL_VBUS_VALID 0x18U
@@ -83,6 +85,9 @@ typedef struct {
   unsigned ResetResponse;
   uint32_t ResetStickyMask;
   int ResetResponseInjected;
+  /* QMU: a queue control that ignores STOP, and write-one-to-clear status. */
+  uint32_t QmuStickyActive;
+  int QmuW1c, QmuStickyClearsOnReset;
 } MOCK;
 
 typedef struct {
@@ -108,6 +113,7 @@ typedef struct {
   int ClockFailed;
   unsigned SettleCalls, OtgHoldCalls;
   unsigned FailStartupDelay;
+  unsigned ExpectInvalidHold;
   unsigned SessionSetFailure, Reset32FailAt, Reset32Count, Reset32After;
   unsigned DropSessionBeforeReset, ResetSessionFault;
   unsigned PhyCalls;
@@ -340,6 +346,7 @@ Write16(void *Context, uint32_t Offset, uint16_t Value)
     RecordColdReset(Offset,16U,Value);
   if (Offset == REG_SWRST) {
     ++Bus.ResetWrites;
+    if (Bus.QmuStickyClearsOnReset) Bus.QmuStickyActive = 0U;
     Bus.ResetTrace = (WRITE_TRACE){Offset,16U,Value};
     WriteRegister16(Offset,Value);
     if (Bus.ResetResponse) {
@@ -418,6 +425,14 @@ Write32(void *Context, uint32_t Offset, uint32_t Value)
   if ((Offset + 3U >= sizeof(Bus.Registers)) || FailWrite(Offset)) return 0;
   int ResetFailure=Offset==0x204U && ++Cold.Reset32Count==Cold.Reset32FailAt;
   if (ResetFailure && !Cold.Reset32After) return 0;
+  if (Bus.QmuStickyActive != 0U && Offset == Bus.QmuStickyActive) Value |= 0x8000U;
+  if (Bus.QmuW1c && (Offset == 0xC00U || ((Offset >= 0xC60U && Offset <= 0xCC0U) &&
+      (Offset & 0xFU) == 0U && Offset != 0xC80U))) {
+    uint32_t Old;
+    (void)Read32(NULL, Offset, &Old);
+    --Bus.ReadCount;
+    Value = Old & ~Value;
+  }
   Bus.Registers[Offset] = (uint8_t)Value;
   Bus.Registers[Offset + 1U] = (uint8_t)(Value >> 8);
   Bus.Registers[Offset + 2U] = (uint8_t)(Value >> 16);
@@ -724,9 +739,12 @@ ColdDelayUs(void *Context, uint32_t Microseconds)
       ++Mock->SettleCalls;
       return Mock->FailStartupDelay != 1U;
     }
+    /* SESSION clear for 5 ms: the PHY stays OTG, or is held INVALID when a
+     * session was inherited (stock do_host_work). */
     ++Mock->OtgHoldCalls;
     return Mock->FailStartupDelay != 2U &&
-           Mock->PhyMode == MTK_MUSB_PLATFORM_PHY_USB_MODE_OTG &&
+           Mock->PhyMode == (Mock->ExpectInvalidHold ? MTK_MUSB_PLATFORM_PHY_USB_MODE_INVALID
+                                                     : MTK_MUSB_PLATFORM_PHY_USB_MODE_OTG) &&
            (Bus.Registers[REG_DEVCTL] & 1U) == 0U;
   }
   if (Microseconds != MTK_MUSB_PLATFORM_COLD_POLL_US) return 0;
@@ -1095,7 +1113,8 @@ TestIdLowReadyEvidence(void)
 
   Evidence.Gpio[2].PhysicalInput = 1U;
   Evidence.Gpio[0].PhysicalInput = 0U;
-  Evidence.HostPowerPath = 4U;
+  /* Path 4 is the host-first path; the next value is undefined. */
+  Evidence.HostPowerPath = MTK_MUSB_PLATFORM_POWER_PATH_HOST_FIRST + 1U;
   CHECK(MtkMusbPlatformEvaluateReady(&Io, &Evidence, &Result) == MtkMusbPlatformNotReady);
   CHECK(Result.Flags == 0U);
   return 1;
@@ -2309,9 +2328,16 @@ TestColdHostInheritedDeviceRole(void)
   CHECK(MtkMusbPlatformStopColdHost(&Io,&Callbacks,&State)==MtkMusbPlatformSuccess);
   CHECK(Bus.Registers[REG_DEVCTL]==0x98U && State.Signature==0U);
 
-  for (unsigned Unsafe=0U; Unsafe<3U; ++Unsafe) {
+  /* A B-device session LK left (DEVCTL 0x99) is ended as stock does. */
+  ResetBus(); ResetColdMock(); Io=MakeIo(); Callbacks=MakeColdCallbacks();
+  Cold.DeviceIdHigh=1; Cold.ReadyAfterPolls=1U; Cold.ExpectInvalidHold=1; SetRegister8(REG_DEVCTL,0x99U);
+  CHECK(DriveColdStart(&Io,&Callbacks,&State)==MtkMusbPlatformSuccess);
+  CHECK(State.PhyInvalidAttempted && Cold.PhyCalls==2U && Bus.ColdTrace[0].Value==0x98U);
+  CHECK(MtkMusbPlatformStopColdHost(&Io,&Callbacks,&State)==MtkMusbPlatformSuccess);
+  CHECK((Bus.Registers[REG_DEVCTL]&DEVCTL_SESSION)==0U);
+  for (unsigned Unsafe=1U; Unsafe<3U; ++Unsafe) {
     ResetBus(); ResetColdMock(); Io=MakeIo(); Callbacks=MakeColdCallbacks();
-    Cold.DeviceIdHigh=1; SetRegister8(REG_DEVCTL,Unsafe==0U ? 0x99U : 0x98U);
+    Cold.DeviceIdHigh=1; SetRegister8(REG_DEVCTL,0x98U);
     if (Unsafe==1U) Cold.DataRoleToken=0U;
     if (Unsafe==2U) SetRegister16(REG_HSDMA_CTRL0,1U);
     CHECK(DriveColdStart(&Io,&Callbacks,&State)!=MtkMusbPlatformSuccess);
@@ -2581,6 +2607,31 @@ TestColdHostTimeoutAndCleanupRetry(void)
   return 1;
 }
 
+/* LK (device mode, charger boot) or VBUS may leave a device-side SESSION.
+ * Stock do_host_work ends it: SESSION clear, PHY INVALID for 5 ms, SESSION,
+ * HOST. The start no longer refuses an inherited session. */
+static int
+TestColdHostEndsInheritedSession(void)
+{
+  MTK_MUSB_PLATFORM_IO Io;
+  MTK_MUSB_PLATFORM_COLD_HOST_CALLBACKS Callbacks;
+  MTK_MUSB_PLATFORM_COLD_HOST_STATE State = {0};
+
+  ResetBus(); ResetColdMock(); Io = MakeIo(); Callbacks = MakeColdCallbacks();
+  Cold.ExpectInvalidHold = 1;
+  SetRegister8(REG_DEVCTL, 0x1DU);
+  CHECK(DriveColdStart(&Io, &Callbacks, &State) == MtkMusbPlatformSuccess);
+  CHECK(State.OriginalSession == 0U && State.PhyInvalidAttempted && State.PhyHostVerified);
+  CHECK(Cold.OtgHoldCalls == 1U && Cold.PhyCalls == 2U &&
+        Cold.PhyMode == MTK_MUSB_PLATFORM_PHY_USB_MODE_HOST);
+  CHECK(Bus.ColdTrace[0].Offset == REG_DEVCTL && Bus.ColdTrace[0].Value == 0x1CU);
+  CHECK(MtkMusbPlatformStopColdHost(&Io, &Callbacks, &State) == MtkMusbPlatformSuccess);
+  CHECK(State.Signature == 0U && Cold.PhyMode == MTK_MUSB_PLATFORM_PHY_USB_MODE_OTG &&
+        (Bus.Registers[REG_DEVCTL] & DEVCTL_SESSION) == 0U);
+  CHECK(!Cold.CallbackWhileLocked && !Bus.Locked);
+  return 1;
+}
+
 static int
 TestColdHostFaultedPhyCleanupRetry(void)
 {
@@ -2742,10 +2793,116 @@ TestColdHostDriftAndStopRetry(void)
   return 1;
 }
 
+static void
+Put32(uint32_t Offset, uint32_t Value)
+{
+  Bus.Registers[Offset] = (uint8_t)Value;
+  Bus.Registers[Offset + 1U] = (uint8_t)(Value >> 8);
+  Bus.Registers[Offset + 2U] = (uint8_t)(Value >> 16);
+  Bus.Registers[Offset + 3U] = (uint8_t)(Value >> 24);
+}
+
+static uint32_t
+Get32(uint32_t Offset)
+{
+  uint32_t Value = 0U;
+  (void)Read32(NULL, Offset, &Value);
+  return Value;
+}
+
+/* State left by the stock LK fastboot gadget (f_05830c, f_059404, f_059b30):
+ * EP1 RX/TX queues armed on LK memory, QMU interrupts enabled, L1INTM=0x2f. */
+static void
+SetLkFastbootQmu(void)
+{
+  ResetBus();
+  Bus.QmuW1c = 1;
+  Put32(0x810U, 0x8000U); Put32(0x814U, 0x4c5a0000U);   /* RQCSR1 active, RQSAR1 */
+  Put32(0xA00U, 0x8000U); Put32(0xA04U, 0x4c5b0000U);   /* TQCSR1 active, TQSAR1 */
+  Put32(REG_QMU_GCSR, 0x00010001U);                     /* Rx1/Tx1 enabled */
+  Put32(0x800U, 0x00010001U);                           /* QCR0 RQCS/TQCS_EN(1) */
+  Put32(0x808U, 0x01000000U);                           /* QCR2 TX_ZLP(1) */
+  Put32(0xC00U, 0x00010101U);                           /* QISAR: done and empty */
+  Put32(0xC90U, 0x00000100U); Put32(0xCC0U, 1U);        /* RX LEN, TX EP errors */
+  Put32(REG_L1INTM, 0xa02fU);
+}
+
+static int
+TestQmuQuiesce(void)
+{
+  MTK_MUSB_PLATFORM_IO Io = MakeIo();
+
+  SetLkFastbootQmu();
+  CHECK(MtkMusbPlatformQuiesceQmu(&Io) == MtkMusbPlatformSuccess && !Bus.Locked);
+  CHECK(Get32(0x810U) == 0x0004U && Get32(0xA00U) == 0x0004U);
+  CHECK(Get32(0x814U) == 0U && Get32(0xA04U) == 0U);
+  CHECK(Get32(REG_QMU_GCSR) == 0U && Get32(0x800U) == 0U && Get32(0x808U) == 0U);
+  CHECK(Get32(0xC0CU) == 0x1E03FFFFU);
+  CHECK(Get32(0xC6CU) == 0xffU && Get32(0xC7CU) == 0xffU && Get32(0xC9CU) == 0xFF00FFFFU &&
+        Get32(0xCACU) == 0xffU && Get32(0xCBCU) == 0x00FFFFFFU && Get32(0xCCCU) == 0xffU);
+  CHECK(Get32(0xC00U) == 0U && Get32(0xC90U) == 0U && Get32(0xCC0U) == 0U);
+  CHECK(Get32(REG_L1INTM) == 0x0fU);
+  /* No endpoint, session, power or interrupt-enable register was written. */
+  CHECK(Bus.CsrWrites == 0U && Bus.IrqWrites == 0U && Bus.Registers[REG_DEVCTL] == 0U &&
+        Bus.Registers[REG_POWER] == 0U && Bus.Registers[REG_INTRUSBE] == 0U);
+
+  /* An idle controller is left as it is apart from the masks. */
+  ResetBus();
+  Bus.QmuW1c = 1;
+  Put32(REG_L1INTM, 0x0fU);
+  CHECK(MtkMusbPlatformQuiesceQmu(&Io) == MtkMusbPlatformSuccess);
+  CHECK(Get32(REG_L1INTM) == 0x0fU && Get32(0x810U) == 0U && Get32(0xC0CU) == 0x1E03FFFFU);
+
+  /* A queue that never leaves ACTIVE is reported, bounded, and nothing past
+   * it (enables, masks, L1INTM) is claimed as quiesced. */
+  SetLkFastbootQmu();
+  Bus.QmuStickyActive = 0x810U;
+  CHECK(MtkMusbPlatformQuiesceQmu(&Io) == MtkMusbPlatformTimeout && !Bus.Locked);
+  CHECK(Get32(REG_QMU_GCSR) == 0x00010001U && Get32(REG_L1INTM) == 0xa02fU);
+
+  /* Escalation: the stock controller reset frees a queue that ignored STOP,
+   * the second quiesce completes and the caller is told to bring the host up. */
+  {
+    uint32_t Reset = 9U;
+    SetLkFastbootQmu();
+    Put32(REG_HSDMA_CTRL0, 0U); Bus.Registers[REG_SWRST] = 0x08U; Bus.Registers[REG_SWRST + 1U] = 0x61U;
+    Bus.QmuStickyActive = 0x810U; Bus.QmuStickyClearsOnReset = 1;
+    CHECK(MtkMusbPlatformRecoverQmu(&Io, &Reset) == MtkMusbPlatformSuccess && Reset == 1U);
+    CHECK(Bus.ResetWrites == 1U && Bus.ResetTrace.Value == 0x610bU && !Bus.Locked);
+    CHECK((Get32(REG_HSDMA_CTRL0) & 0x4600U) == 0x4600U && Bus.Registers[REG_INTRUSBE] == 0U);
+    CHECK(Get32(0x810U) == 0x0004U && Get32(0x814U) == 0U && Get32(REG_QMU_GCSR) == 0U &&
+          Get32(REG_L1INTM) == 0x0fU && Get32(0xC00U) == 0U);
+    /* A queue that stays active after the reset is reported, still bounded. */
+    SetLkFastbootQmu();
+    Bus.QmuStickyActive = 0x810U; Bus.QmuStickyClearsOnReset = 0;
+    CHECK(MtkMusbPlatformRecoverQmu(&Io, &Reset) == MtkMusbPlatformTimeout && Reset == 1U);
+    CHECK(Bus.ResetWrites == 1U && (Get32(0x810U) & 0x8000U) && !Bus.Locked);
+    /* A queue that stops needs no reset. */
+    SetLkFastbootQmu();
+    CHECK(MtkMusbPlatformRecoverQmu(&Io, &Reset) == MtkMusbPlatformSuccess && Reset == 0U &&
+          Bus.ResetWrites == 0U);
+    CHECK(MtkMusbPlatformRecoverQmu(&Io, NULL) == MtkMusbPlatformInvalid);
+  }
+
+  /* Write32 is required. */
+  SetLkFastbootQmu();
+  Io.Write32 = NULL;
+  CHECK(MtkMusbPlatformQuiesceQmu(&Io) == MtkMusbPlatformUnsupported && !Bus.Locked);
+  CHECK(Get32(0x810U) == 0x8000U);
+
+  /* An active quiescence check now sees the real queue enable register. */
+  Io = MakeIo();
+  SetLkFastbootQmu();
+  CHECK(MtkMusbPlatformCheckQuiescent(&Io, 0U) == MtkMusbPlatformQuiescenceFailed);
+  CHECK(MtkMusbPlatformQuiesceQmu(&Io) == MtkMusbPlatformSuccess);
+  CHECK(MtkMusbPlatformCheckQuiescent(&Io, 0U) == MtkMusbPlatformSuccess);
+  return 1;
+}
+
 int
 main(void)
 {
-  if (!TestFifoProfile() || !TestQuiescenceGates() ||
+  if (!TestFifoProfile() || !TestQuiescenceGates() || !TestQmuQuiesce() ||
       !TestFailureRestoresIndex() || !TestReadyEvidence() || !TestIdLowReadyEvidence() ||
       !TestHusb311SourceAttach() ||
       !TestInvalidAndBusyInputs() || !TestIdleDiagnostic() ||
@@ -2770,6 +2927,7 @@ main(void)
       !TestColdHostRejectsUnqualifiedAndBusyStarts() ||
       !TestColdHostTimeoutAndCleanupRetry() ||
       !TestColdHostFaultedPhyCleanupRetry() ||
+      !TestColdHostEndsInheritedSession() ||
       !TestColdHostPartialWritesAndGuardFailureCleanup() ||
       !TestColdHostDriftAndStopRetry()) return 1;
   printf("MUSB platform core: %u checks passed (stock FIFO profile, idle gates, raw readiness evidence, inherited PHY, no device access)\n", Checks);

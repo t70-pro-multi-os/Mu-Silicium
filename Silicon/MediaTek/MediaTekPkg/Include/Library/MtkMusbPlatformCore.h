@@ -279,11 +279,37 @@ MtkMusbPlatformRestoreRetainedHostFifo(
 /* Reset an idle, powered host whose live clock and board route have been
  * verified by the caller. The caller owns IRQ masking and restores PIO
  * configuration after reset. The reset does not program VBUS or SESSION. */
-/* Stop the endpoints a previous owner left active and install the host FIFO
- * layout. Session, VBUS, PHY and role stay as they are. */
+/* Stop the endpoints a previous owner left active, including the QMU queues
+ * of the stock LK fastboot gadget (with the stock controller reset if a queue
+ * does not stop), and install the host FIFO layout.
+ * Session, VBUS, PHY and role stay as they are. Requires Write32. */
 MTK_MUSB_PLATFORM_STATUS
 MtkMusbPlatformTakeOverHost(
   const MTK_MUSB_PLATFORM_IO *Io
+  );
+
+/* Quiesce what a previous owner (the stock LK fastboot gadget) left in the
+ * QMU, as the stock mtk_qmu_stop/mtk_qmu_disable do: stop every TX/RX queue
+ * with a bounded wait, clear the queue start addresses and enables, mask and
+ * acknowledge every QMU interrupt, and clear the level-1 interrupt groups
+ * that no host owner services (QMU and above). Endpoint FIFOs, session, VBUS
+ * and role are not changed. An active queue that does not stop returns
+ * MtkMusbPlatformTimeout. Requires Write32. */
+MTK_MUSB_PLATFORM_STATUS
+MtkMusbPlatformQuiesceQmu(
+  const MTK_MUSB_PLATFORM_IO *Io
+  );
+
+/* MtkMusbPlatformQuiesceQmu, escalating to the stock musb_platform_reset
+ * (DMA channels cleared, channel-0 config, SWRST|DISUSBRESET|SWRST, interrupt
+ * enables masked) when a queue does not stop, followed by a second quiesce.
+ * *Reset is 1 when the controller was reset; the caller then brings the host
+ * up again (FIFO layout, port reset). Returns MtkMusbPlatformTimeout only if
+ * the queue is still active after the reset. */
+MTK_MUSB_PLATFORM_STATUS
+MtkMusbPlatformRecoverQmu(
+  const MTK_MUSB_PLATFORM_IO *Io,
+  uint32_t *Reset
   );
 
 MTK_MUSB_PLATFORM_STATUS
@@ -485,6 +511,10 @@ typedef struct {
   uint32_t ClockIdentity;
   uint32_t HostPowerPath;
   uint8_t OriginalSession;
+  /* SESSION was already set when the start began (LK or a charger left a
+   * device-side session): only then does the start take the stock INVALID
+   * hold to end it. */
+  uint8_t InheritedSession;
   uint8_t OriginalPower;
   uint8_t ExpectedPower;
   uint8_t PowerOwnedBits;

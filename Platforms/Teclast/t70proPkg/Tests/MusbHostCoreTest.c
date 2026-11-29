@@ -7,6 +7,9 @@
 
 #include <Library/MusbHostCore.h>
 
+// MusbHostCore.c MUSB_SPIN_POLLS: polls of one wait that do not sleep.
+#define MUSB_SPIN_POLLS 64U
+
 #define TEST_REG_BYTES 0x500U
 #define REG_INTRUSB 0x00AU
 #define REG_INDEX 0x00EU
@@ -66,6 +69,10 @@ typedef struct {
   uint8_t RxPacketIndex;
   uint8_t RxHardwareToggle;
   uint8_t RxNakRemaining;
+  /* Interrupt IN as hardware sees it: REQPKT keeps polling a NAKing device
+   * with no status, and a packet can land just as software clears REQPKT. */
+  uint8_t RxPollIdle;
+  uint8_t RxLateOnStop;
   uint8_t InjectRxStall;
   uint8_t TxStall;
   uint8_t TxNakOnce;
@@ -308,6 +315,10 @@ FakeIssueRx(FAKE_MUSB *Bus)
     *Csr = RXCSR_DATAERROR;
     return;
   }
+  if (Bus->RxPollIdle) {
+    *Csr = RXCSR_H_REQPKT;
+    return;
+  }
   if (Bus->RxPacketIndex < Bus->RxPacketCount) {
     uint8_t Packet;
 
@@ -502,7 +513,18 @@ FakeWrite16(void *Context, uint32_t Offset, uint16_t Value)
       } else if ((Value & RXCSR_H_REQPKT) != 0U) {
         FakeIssueRx(Bus);
       } else {
-        *Csr = (uint8_t)(Value & 0xFFU);
+        /* RXSTALL, DATAERROR, ERROR and RXPKTRDY clear only on a zero. */
+        uint8_t Wzc = (uint8_t)(RXCSR_H_RXSTALL | RXCSR_DATAERROR | 0x04U | RXCSR_RXPKTRDY);
+        uint8_t Old = *Csr;
+
+        *Csr = (uint8_t)(((uint8_t)Value & (uint8_t)~Wzc) |
+                         (Old & (uint8_t)Value & Wzc));
+        if (Bus->RxLateOnStop && ((Old & RXCSR_H_REQPKT) != 0U) &&
+            ((Value & RXCSR_H_REQPKT) == 0U)) {
+          Bus->RxLateOnStop = 0U;
+          Bus->RxPollIdle = 0U;
+          FakeIssueRx(Bus);
+        }
       }
     } else {
       uint8_t Index;
@@ -1046,6 +1068,48 @@ TestInterruptMultiPacket(void)
   CHECK(!Bus.LockHeld);
 }
 
+/* A report that lands as an idle interrupt poll ends is returned, not
+ * flushed; an idle poll still ends as a timeout with nothing consumed. */
+static void
+TestInterruptPollStopKeepsLatePacket(void)
+{
+  FAKE_MUSB Bus;
+  MUSB_HOST Host;
+  uint8_t Report[8] = {0x00U, 0x00U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
+  uint8_t Data[8] = {0};
+  uint8_t Toggle;
+  uint32_t Bytes;
+  uint32_t Flushes;
+
+  InitFakeHost(&Bus, &Host);
+  CHECK(MusbHostSetState(&Host, MUSB_HOST_STATE_OPERATIONAL) == MusbOk);
+  CHECK(MusbHostSetPortFeature(&Host, 0U, MUSB_PORT_FEATURE_RESET) == MusbOk);
+  QueueRxPacket(&Bus, Report, sizeof(Report));
+  Bus.RxPollIdle = 1U;
+  Bus.RxLateOnStop = 1U;
+  Flushes = Bus.RxFlushWriteCount;
+  Toggle = 0U;
+  Bytes = 99U;
+  CHECK(MusbHostDataTransfer(&Host, MUSB_TRANSFER_INTERRUPT_POLL, 3U, 0x81U,
+          MUSB_SPEED_FULL, 8U, 1U, Data, sizeof(Data), &Toggle, 3U, &Bytes) == MusbOk);
+  CHECK(Bytes == 8U && Toggle == 1U && Bus.RxPacketIndex == 1U);
+  /* Only the two flush writes that prepare the endpoint; none after it. */
+  CHECK(Data[2] == 0x04U && Bus.RxFlushWriteCount == Flushes + 2U && !Bus.LockHeld);
+  CHECK((Bus.Indexed[1][REG_RXCSR] & (RXCSR_RXPKTRDY | RXCSR_H_REQPKT)) == 0U);
+
+  InitFakeHost(&Bus, &Host);
+  CHECK(MusbHostSetState(&Host, MUSB_HOST_STATE_OPERATIONAL) == MusbOk);
+  CHECK(MusbHostSetPortFeature(&Host, 0U, MUSB_PORT_FEATURE_RESET) == MusbOk);
+  QueueRxPacket(&Bus, Report, sizeof(Report));
+  Bus.RxPollIdle = 1U;
+  Toggle = 1U;
+  Bytes = 99U;
+  CHECK(MusbHostDataTransfer(&Host, MUSB_TRANSFER_INTERRUPT_POLL, 3U, 0x81U,
+          MUSB_SPEED_HIGH, 8U, 1U, Data, sizeof(Data), &Toggle, 3U, &Bytes) == MusbTimeout);
+  CHECK(Bytes == 0U && Toggle == 1U && Bus.RxPacketIndex == 0U && !Bus.LockHeld);
+  CHECK((Bus.Indexed[1][REG_RXCSR] & (RXCSR_RXPKTRDY | RXCSR_H_REQPKT)) == 0U);
+}
+
 static void
 TestBulkOutZeroLengthAndInterruptTimeouts(void)
 {
@@ -1081,6 +1145,50 @@ TestBulkOutZeroLengthAndInterruptTimeouts(void)
       MUSB_SPEED_FULL,8U,1U,Data,sizeof(Data),&Toggle,10U,&Bytes)==MusbTimeout);
   CHECK(Bytes==0U && Toggle==0U && Bus.RxPacketIndex==0U &&
         Bus.RxNakRemaining==0U && !Bus.LockHeld);
+}
+
+/* A sliced bulk IN stops at the hardware NAK limit with the packets it has
+ * and the toggle to continue with; nothing in flight is flushed. */
+static void
+TestBulkInNakYield(void)
+{
+  FAKE_MUSB Bus;
+  MUSB_HOST Host;
+  uint8_t Data[256] = {0};
+  uint8_t Packet[64];
+  uint8_t Toggle;
+  uint32_t Bytes;
+
+  memset(Packet, 0x5a, sizeof(Packet));
+  InitFakeHost(&Bus, &Host);
+  CHECK(MusbHostSetState(&Host, MUSB_HOST_STATE_OPERATIONAL) == MusbOk);
+  CHECK(MusbHostSetPortFeature(&Host, 0U, MUSB_PORT_FEATURE_RESET) == MusbOk);
+  Toggle = 0U; Bytes = 99U;
+  CHECK(MusbHostDataTransfer(&Host, MUSB_TRANSFER_BULK_NAK_YIELD, 2U, 0x81U,
+      MUSB_SPEED_FULL, 64U, 3U, Data, sizeof(Data), &Toggle, 100U, &Bytes) == MusbTimeout);
+  CHECK(Bytes == 0U && Toggle == 0U && Bus.RxPacketIndex == 0U && !Bus.LockHeld);
+
+  InitFakeHost(&Bus, &Host);
+  CHECK(MusbHostSetState(&Host, MUSB_HOST_STATE_OPERATIONAL) == MusbOk);
+  CHECK(MusbHostSetPortFeature(&Host, 0U, MUSB_PORT_FEATURE_RESET) == MusbOk);
+  QueueRxPacket(&Bus, Packet, 64U);
+  QueueRxPacket(&Bus, Packet, 64U);
+  Toggle = 0U; Bytes = 99U;
+  CHECK(MusbHostDataTransfer(&Host, MUSB_TRANSFER_BULK_NAK_YIELD, 2U, 0x81U,
+      MUSB_SPEED_FULL, 64U, 3U, Data, sizeof(Data), &Toggle, 100U, &Bytes) == MusbTimeout);
+  CHECK(Bytes == 128U && Toggle == 0U && Bus.RxPacketIndex == 2U &&
+        Data[0] == 0x5aU && Data[127] == 0x5aU && Data[128] == 0U && !Bus.LockHeld);
+  /* The continuation receives the next packet with the returned toggle. */
+  QueueRxPacket(&Bus, Packet, 10U);
+  CHECK(MusbHostDataTransfer(&Host, MUSB_TRANSFER_BULK_NAK_YIELD, 2U, 0x81U,
+      MUSB_SPEED_FULL, 64U, 3U, Data + 128U, 128U, &Toggle, 100U, &Bytes) == MusbOk);
+  CHECK(Bytes == 10U && Toggle == 1U && Bus.RxPacketIndex == 3U);
+
+  Toggle = 0U;
+  CHECK(MusbHostDataTransfer(&Host, MUSB_TRANSFER_BULK_NAK_YIELD, 2U, 0x81U,
+      MUSB_SPEED_FULL, 64U, 1U, Data, sizeof(Data), &Toggle, 100U, &Bytes) == MusbInvalid);
+  CHECK(MusbHostDataTransfer(&Host, MUSB_TRANSFER_BULK_NAK_YIELD, 2U, 0x01U,
+      MUSB_SPEED_FULL, 64U, 3U, Data, sizeof(Data), &Toggle, 100U, &Bytes) == MusbInvalid);
 }
 
 static void
@@ -1583,7 +1691,9 @@ TestCancellationDuringNakRetry(void)
   CHECK(MusbHostSetState(&Host, MUSB_HOST_STATE_OPERATIONAL) == MusbOk);
   CHECK(MusbHostSetPortFeature(&Host, 0U, MUSB_PORT_FEATURE_RESET) == MusbOk);
   EnableCancellation(&Host);
-  Bus.RxNakRemaining = 3U;
+  // The first MUSB_SPIN_POLLS polls of a wait do not sleep, so the device
+  // must keep NAKing past them before the first sleep can cancel.
+  Bus.RxNakRemaining = MUSB_SPIN_POLLS + 3U;
   Bus.DelayCount = 0U;
   Bus.CancelAfterDelay = 1U;
   Toggle = 0U;
@@ -1592,7 +1702,7 @@ TestCancellationDuringNakRetry(void)
                              MUSB_SPEED_FULL, 8U, 0U, Data, sizeof(Data),
                              &Toggle, 10U, &Bytes) == MusbCancelled);
   CHECK(Bytes == 0U && Toggle == 0U);
-  CHECK(Bus.DelayCount >= 1U && Bus.RxNakRemaining == 1U);
+  CHECK(Bus.DelayCount >= 1U && Bus.RxNakRemaining >= 1U && Bus.RxNakRemaining <= 3U);
   CHECK(Bus.CancelCaptured && Bus.RxFlushWriteCount - Bus.RxFlushAtCancel == 2U && !Bus.LockHeld);
 }
 
@@ -2066,6 +2176,8 @@ main(int Argc, char **Argv)
   TestBulkOutWidthsToggleAndStall();
   TestInterruptMultiPacket();
   TestBulkOutZeroLengthAndInterruptTimeouts();
+  TestInterruptPollStopKeepsLatePacket();
+  TestBulkInNakYield();
   TestBulkInNakShortAndOverflow();
   TestBulkInZeroLength();
   TestTimeoutDisconnectAndReset();

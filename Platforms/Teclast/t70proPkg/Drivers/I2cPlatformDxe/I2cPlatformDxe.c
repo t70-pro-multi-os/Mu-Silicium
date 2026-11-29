@@ -222,7 +222,8 @@ static EFI_STATUS PinsHighMmio(UINTN Index) {
 }
 static EFI_STATUS ControllerIdle(UINTN Index) {
   for(UINTN I=0;I<2;I++) {
-    if((MmioRead32(Bases[Index]+0x24)&1) || (MmioRead32(Dmas[Index]+8)&1))return EFI_NOT_READY;
+    /* Stock i2c-mt65xx.c: 16-bit controller registers, 32-bit APDMA. */
+    if((MmioRead16(Bases[Index]+0x24)&1) || (MmioRead32(Dmas[Index]+8)&1))return EFI_NOT_READY;
     if(I==0)MicroSecondDelay(10);
   }
   return EFI_SUCCESS;

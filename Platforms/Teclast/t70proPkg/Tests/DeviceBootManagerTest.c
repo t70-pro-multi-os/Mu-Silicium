@@ -14,9 +14,15 @@ static VOID EFIAPI TrackFreePool(VOID *Ptr)
   Frees++;
   free(Ptr);
 }
+// Charger mode has its own test (ChargerCoreTest); here it only must run
+// first in BeforeConsole, before any board device is connected.
+static UINTN ChargerModeCalls;
+static BOOLEAN ChargerModeFirstConnecting = TRUE;
+VOID T70ChargerMode(VOID);
 #define FreePool TrackFreePool
 #include "../Library/DeviceBootManagerLib/DeviceBootManager.c"
 #undef FreePool
+VOID T70ChargerMode(VOID) { if (ChargerModeCalls++ == 0) ChargerModeFirstConnecting = mConnecting; }
 
 EFI_GUID gEfiSimpleTextOutProtocolGuid = {1};
 EFI_GUID gEfiSimpleTextInProtocolGuid = {2};
@@ -649,6 +655,84 @@ static void TestLateInputConsole(void)
   CHECK(InputConnections==3 && Registrations==3 && !mConnecting);
 }
 
+/* Boot options for the USB-first policy: Boot0000 internal disk, Boot0001
+ * USB stick (messaging/USB node), Boot0002 internal disk, in variable order. */
+typedef struct { EFI_DEVICE_PATH_PROTOCOL Node; EFI_DEVICE_PATH_PROTOCOL End; } TEST_BOOT_PATH;
+static TEST_BOOT_PATH BootPaths[3];
+static BOOLEAN UsbOptionPresent=TRUE;
+static UINTN SortCalls, OptionLookups, OptionFrees;
+static UINT16 SortedOrder[3];
+UINT8 EFIAPI DevicePathType(CONST VOID *Node) { return ((CONST EFI_DEVICE_PATH_PROTOCOL *)Node)->Type; }
+UINT8 EFIAPI DevicePathSubType(CONST VOID *Node) { return ((CONST EFI_DEVICE_PATH_PROTOCOL *)Node)->SubType; }
+BOOLEAN EFIAPI IsDevicePathEnd(CONST VOID *Node)
+{ return DevicePathType(Node)==END_DEVICE_PATH_TYPE && DevicePathSubType(Node)==END_ENTIRE_DEVICE_PATH_SUBTYPE; }
+EFI_DEVICE_PATH_PROTOCOL *EFIAPI NextDevicePathNode(CONST VOID *Node)
+{
+  CONST EFI_DEVICE_PATH_PROTOCOL *N=Node;
+  return (EFI_DEVICE_PATH_PROTOCOL *)((CONST UINT8 *)N + (N->Length[0] | (N->Length[1] << 8)));
+}
+static VOID TestBootOptions(EFI_BOOT_MANAGER_LOAD_OPTION *Options)
+{
+  UINTN I;
+  memset(BootPaths,0,sizeof(BootPaths));memset(Options,0,3*sizeof(*Options));
+  for(I=0;I<3;I++) {
+    BOOLEAN Usb=(I==1 && UsbOptionPresent);
+    BootPaths[I].Node.Type=Usb?MESSAGING_DEVICE_PATH:MEDIA_DEVICE_PATH;
+    BootPaths[I].Node.SubType=Usb?MSG_USB_DP:MEDIA_HARDDRIVE_DP;
+    BootPaths[I].Node.Length[0]=sizeof(EFI_DEVICE_PATH_PROTOCOL);
+    BootPaths[I].End.Type=END_DEVICE_PATH_TYPE;BootPaths[I].End.SubType=END_ENTIRE_DEVICE_PATH_SUBTYPE;
+    BootPaths[I].End.Length[0]=sizeof(EFI_DEVICE_PATH_PROTOCOL);
+    Options[I].OptionNumber=I;Options[I].OptionType=LoadOptionTypeBoot;
+    Options[I].FilePath=&BootPaths[I].Node;
+  }
+}
+EFI_BOOT_MANAGER_LOAD_OPTION *EFIAPI EfiBootManagerGetLoadOptions(UINTN *Count, EFI_BOOT_MANAGER_LOAD_OPTION_TYPE Type)
+{
+  EFI_BOOT_MANAGER_LOAD_OPTION *Options;
+  CHECK(Type==LoadOptionTypeBoot && Count!=NULL);
+  OptionLookups++;
+  Options=malloc(3*sizeof(*Options));CHECK(Options!=NULL);
+  TestBootOptions(Options);*Count=3;
+  return Options;
+}
+EFI_STATUS EFIAPI EfiBootManagerFreeLoadOptions(EFI_BOOT_MANAGER_LOAD_OPTION *Options, UINTN Count)
+{
+  CHECK(Options!=NULL && Count==3);
+  OptionFrees++;free(Options);return EFI_SUCCESS;
+}
+VOID EFIAPI EfiBootManagerSortLoadOptionVariable(EFI_BOOT_MANAGER_LOAD_OPTION_TYPE Type, SORT_COMPARE Compare)
+{
+  EFI_BOOT_MANAGER_LOAD_OPTION Options[3],Swap;
+  UINTN I,J;
+  CHECK(Type==LoadOptionTypeBoot && Compare!=NULL);
+  SortCalls++;TestBootOptions(Options);
+  for(I=1;I<3;I++) for(J=I;J>0 && Compare(&Options[J-1],&Options[J])>0;J--) {
+    Swap=Options[J];Options[J]=Options[J-1];Options[J-1]=Swap;
+  }
+  for(I=0;I<3;I++) SortedOrder[I]=(UINT16)Options[I].OptionNumber;
+}
+
+static void TestUsbFirstRamTrial(void)
+{
+  /* Normal boot: internal disks first, USB last; no setup browser. */
+  Reset();Ready=TRUE;SortCalls=OptionLookups=OptionFrees=0;UsbOptionPresent=TRUE;
+  CHECK(DeviceBootManagerAfterConsole()==NULL && SortCalls==1);
+  CHECK(SortedOrder[0]==0 && SortedOrder[1]==2 && SortedOrder[2]==1);
+  CHECK(OptionLookups==0 && SetupLoads==0 && SetupBoots==0);
+  /* RAM trial with a USB option: USB first and booted directly. */
+  Reset();Ready=TRUE;TraceEnabled=TrialCookie=TRUE;SortCalls=OptionLookups=OptionFrees=0;
+  CHECK(DeviceBootManagerAfterConsole()==NULL && SortCalls==1);
+  CHECK(SortedOrder[0]==1 && SortedOrder[1]==0 && SortedOrder[2]==2);
+  CHECK(OptionLookups==1 && OptionFrees==1 && SetupLoads==0 && SetupBoots==0);
+  /* RAM trial without a USB option: the setup browser opens. */
+  Reset();Ready=TRUE;TraceEnabled=TrialCookie=TRUE;SortCalls=OptionLookups=OptionFrees=0;
+  UsbOptionPresent=FALSE;
+  CHECK(DeviceBootManagerAfterConsole()==NULL && SortCalls==1);
+  CHECK(SortedOrder[0]==0 && SortedOrder[1]==1 && SortedOrder[2]==2);
+  CHECK(OptionLookups==1 && OptionFrees==1 && SetupLoads==1 && SetupBoots==1);
+  UsbOptionPresent=TRUE;
+}
+
 static void TestBootLogoDisplay(void)
 {
   Reset();Ready=TRUE;
@@ -665,6 +749,7 @@ int main(void)
   BDS_CONSOLE_CONNECT_ENTRY *Consoles=(VOID *)1;
   Reset(); Reenter=TRUE;
   CHECK(DeviceBootManagerBeforeConsole(&Device,&Consoles) == NULL);
+  CHECK(ChargerModeCalls >= 1 && !ChargerModeFirstConnecting);
   CHECK(Device == NULL && Consoles == NULL && Connects == 1 && Lookups == 4);
   CHECK(Registrations == 5 && ConOutCount == 1 && ErrOutCount == 1 && ConInCount == 3);
   CHECK(DeviceBootManagerAfterConsole() == NULL && Connects == 2 && Refreshes == 1);
@@ -710,6 +795,7 @@ int main(void)
   TestBdsProgress();
   TestInteractiveSetupSession();
   TestBootLogoDisplay();
+  TestUsbFirstRamTrial();
   TestLateInputConsole();
   TestLateOutputConsole();
   printf("T70 board boot policy: %u checks passed (recursive storage/input connection, real console paths, empty/failing providers, reentry, filesystem enumeration, transient -nostartup recovery Shell, lookup/initialization failures and cleanup)\n",Checks);

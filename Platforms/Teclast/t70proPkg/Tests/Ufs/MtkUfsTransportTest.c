@@ -83,32 +83,49 @@ static void TestPrivatePowerTransport(void) {
           !Out.QueryFlagValid && !Out.QueryFlagValue);
     CHECK(MtkUfsTransportStop(&T)==MtkUfsIoSuccess);
   }
-  /* Every wire identity, function, reserved field and flag value is checked.
-   * A malformed/unknown response keeps the active slot and caller output. */
+  /* As ufshcd_check_query_response: the transaction code, tag, function,
+   * query response, opcode/IDN and flag value are checked. A mismatch fails
+   * only that query; other bytes (device information, reserved) are ignored. */
   for(Mode=0;Mode<2;Mode++) for(I=0;I<sizeof(BadResponse);I++) {
     uint8_t *P=Memory+MTK_UFS_RESPONSE_OFFSET;
+    unsigned B=BadResponse[I];
+    int Checked=B==0||B==3||B==5||B==6||B==12||B==13||B==23;
     Reset(&T);
     CHECK(MtkUfsTransportAttach(&T,&Io,Memory,sizeof(Memory),0x80000000)==MtkUfsIoSuccess);
     CHECK((Mode?MtkUfsTransportDisableAutoBkops(&T):MtkUfsTransportReadAutoBkops(&T))==MtkUfsIoSuccess);
     CompleteQuery(&T,0);
-    if(BadResponse[I]==9) P[9]=2;
-    else if(BadResponse[I]==23) P[23]=Mode?1U:2U;
-    else P[BadResponse[I]]++;
-    memset(&Out,0xcc,sizeof(Out)); Before=Out; Saved=Writes;
-    CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoError && T.Faulted && T.Active &&
-          !memcmp(&Out,&Before,sizeof(Out)) && Writes==Saved);
-    CHECK(MtkUfsTransportReadAutoBkops(&T)==MtkUfsIoNotReady &&
-          MtkUfsTransportDisableAutoBkops(&T)==MtkUfsIoNotReady && Writes==Saved);
+    if(B==9) P[9]=2;
+    else if(B==23) P[23]=Mode?1U:2U;
+    else P[B]++;
+    memset(&Out,0xcc,sizeof(Out));
+    if(Checked) {
+      CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoCommandError && !T.Faulted && !T.Active &&
+            Out.Reason==MTK_UFS_FAULT_QUERY && !Out.Ocs && !Out.QueryFlagValid);
+    } else {
+      CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoSuccess && !T.Faulted && !T.Active &&
+            Out.QueryFlagValid);
+    }
+    CHECK(MtkUfsTransportReadAutoBkops(&T)==MtkUfsIoSuccess);
     CHECK(MtkUfsTransportStop(&T)==MtkUfsIoSuccess);
   }
+  /* A rewritten descriptor (other than OCS, which fails the command) means
+   * foreign DMA: fault, keep the slot and the caller's output. */
   for(I=0;I<sizeof(BadDescriptor);I++) {
+    unsigned B=BadDescriptor[I];
     Reset(&T);
     CHECK(MtkUfsTransportAttach(&T,&Io,Memory,sizeof(Memory),0x80000000)==MtkUfsIoSuccess);
     CHECK(MtkUfsTransportReadAutoBkops(&T)==MtkUfsIoSuccess); CompleteQuery(&T,0);
-    Memory[BadDescriptor[I]]^=1U;
+    Memory[B]^=1U;
     memset(&Out,0xcc,sizeof(Out)); Before=Out; Saved=Writes;
-    CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoError && T.Faulted && T.Active &&
-          !memcmp(&Out,&Before,sizeof(Out)) && Writes==Saved);
+    if(B==8) {
+      CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoCommandError && !T.Faulted && !T.Active &&
+            Out.Ocs==1 && Out.Reason==MTK_UFS_FAULT_OCS && !Out.Requeue);
+    } else if(B>=9 && B<=11) {
+      CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoSuccess && !T.Faulted && Out.QueryFlagValid);
+    } else {
+      CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoError && T.Faulted && T.Active &&
+            !memcmp(&Out,&Before,sizeof(Out)) && Writes==Saved);
+    }
     CHECK(MtkUfsTransportStop(&T)==MtkUfsIoSuccess);
   }
   /* Fresh ownership gates are checked both before query submission and
@@ -266,33 +283,91 @@ int main(void) {
   CHECK(MtkUfsTransportDetach(&T)==MtkUfsIoSuccess);
   Reset(&T); Reg[0x30/4]=UINT32_MAX;
   CHECK(MtkUfsTransportAttach(&T,&Io,Memory,sizeof(Memory),0x80000000)==MtkUfsIoNotReady && !Writes);
-  /* Malformed DMA replies never release the slot, modify the result or permit reuse. */
-  for(I=0;I<14;I++) {
-    Reset(&T); CHECK(MtkUfsTransportAttach(&T,&Io,Memory,sizeof(Memory),0x80000000)==MtkUfsIoSuccess);
-    CHECK(MtkUfsTransportScsi(&T,Cdb,10,4096)==MtkUfsIoSuccess); Complete(&T,0);
-    switch(I) {
-    case 0: Memory[8]=1; break;
-    case 1: Memory[MTK_UFS_RESPONSE_OFFSET]=0x61; break;
-    case 2: Memory[MTK_UFS_RESPONSE_OFFSET+2]=0; break;
-    case 3: Memory[MTK_UFS_RESPONSE_OFFSET+3]++; break;
-    case 4: Memory[MTK_UFS_RESPONSE_OFFSET+4]=1; break;
-    case 5: Memory[MTK_UFS_RESPONSE_OFFSET+6]=1; break;
-    case 6: Memory[MTK_UFS_RESPONSE_OFFSET+8]=1; break;
-    case 7: Memory[MTK_UFS_RESPONSE_OFFSET+1]=0x40; break;
-    case 8: Memory[MTK_UFS_RESPONSE_OFFSET+15]=1; break;
-    case 9: Memory[MTK_UFS_RESPONSE_OFFSET+1]=0x20; break;
-    case 10: Memory[MTK_UFS_RESPONSE_OFFSET+1]=0x20; Memory[MTK_UFS_RESPONSE_OFFSET+14]=0x20; break;
-    case 11: Memory[MTK_UFS_RESPONSE_OFFSET+11]=33; break;
-    case 12: Reg[0x20/4]=1<<16; break;
-    case 13: Reg[0x58/4]=2; break;
+  /* Completion as Linux ufshcd_transfer_rsp_status. Expect: 0 success with
+   * Transferred, 1 command error (slot released, host kept), 2 fault. */
+  {
+    static const struct { int Expect; uint32_t Transferred; uint8_t Reason, Ocs, Requeue; } Cases[]={
+      {1,0,MTK_UFS_FAULT_OCS,1,0},        /* 0 OCS invalid command table attributes */
+      {1,0,MTK_UFS_FAULT_RESPONSE,0,0},   /* 1 reject UPIU */
+      {1,0,MTK_UFS_FAULT_RESPONSE,0,0},   /* 2 other LUN */
+      {1,0,MTK_UFS_FAULT_RESPONSE,0,0},   /* 3 other task tag */
+      {0,4096,0,0,0},                     /* 4 command set byte */
+      {0,4096,0,0,0},                     /* 5 response byte: Linux uses the status */
+      {0,4096,0,0,0},                     /* 6 EHS length */
+      {0,4096,0,0,0},                     /* 7 OVERFLOW: residual ignored */
+      {0,4095,0,0,0},                     /* 8 residual without UNDERFLOW (device sets no flag) */
+      {0,4096,0,0,0},                     /* 9 UNDERFLOW with zero residual */
+      {0,0,0,0,0},                        /* 10 residual above the expected length */
+      {0,4096,0,0,0},                     /* 11 malformed data segment: no sense */
+      {2,0,0,0,0},                        /* 12 controller fatal error */
+      {2,0,0,0,0},                        /* 13 foreign doorbell */
+      {0,4096,0,0,0},                     /* 14 UIC lane error: logged */
+      {2,0,0,0,0},                        /* 15 UIC DL PA_INIT error */
+      {1,0,MTK_UFS_FAULT_OCS,0x0f,1},     /* 16 OCS invalid: requeue */
+      {1,0,MTK_UFS_FAULT_OCS,6,1},        /* 17 OCS aborted: requeue */
+      {0,4096,0,0,0},                     /* 18 OCS high bits are not OCS */
+      {0,4096,0,0,0},                     /* 19 UTP error is not enabled, as in Linux */
+      {0,4096,0,0,0},                     /* 20 HD/DD bits beside the transaction code */
+    };
+    for(I=0;I<sizeof(Cases)/sizeof(Cases[0]);I++) {
+      MTK_UFS_IO_STATUS Status;
+      uint8_t *P=Memory+MTK_UFS_RESPONSE_OFFSET;
+      Reset(&T); CHECK(MtkUfsTransportAttach(&T,&Io,Memory,sizeof(Memory),0x80000000)==MtkUfsIoSuccess);
+      CHECK(MtkUfsTransportScsi(&T,Cdb,10,4096)==MtkUfsIoSuccess); Complete(&T,0);
+      switch(I) {
+      case 0: Memory[8]=1; break;
+      case 1: P[0]=0x3f; break;
+      case 2: P[2]=0; break;
+      case 3: P[3]++; break;
+      case 4: P[4]=1; break;
+      case 5: P[6]=1; break;
+      case 6: P[8]=1; break;
+      case 7: P[1]=0x40; P[15]=8; break;
+      case 8: P[15]=1; break;
+      case 9: P[1]=0x20; break;
+      case 10: P[1]=0x20; P[14]=0x20; break;
+      case 11: P[11]=33; break;
+      case 12: Reg[0x20/4]=1<<16; break;
+      case 13: Reg[0x58/4]=2; break;
+      case 14: Reg[0x20/4]|=4; Reg[0x38/4]=0x80000001; break;
+      case 15: Reg[0x20/4]|=4; Reg[0x3c/4]=0x80002000; break;
+      case 16: Memory[8]=0x0f; break;
+      case 17: Memory[8]=6; break;
+      case 18: Memory[8]=0x10; break;
+      case 19: Reg[0x20/4]|=1<<12; break;
+      case 20: P[0]=0x61; break;
+      }
+      memset(&Out,0xcc,sizeof(Out)); Before=Out;
+      Status=MtkUfsTransportPoll(&T,&Out);
+      if(Cases[I].Expect==0) {
+        CHECK(Status==MtkUfsIoSuccess && !T.Faulted && !T.Active &&
+              Out.Transferred==Cases[I].Transferred && !Out.ScsiStatus && !Out.SenseLength);
+        CHECK(!(Reg[0x20/4]&MTK_UFS_INTERRUPTS));
+        if(I==14) CHECK(T.UicErrors==1 && T.Uec[0]==0x80000001);
+        CHECK(MtkUfsTransportScsi(&T,Cdb,10,4096)==MtkUfsIoSuccess);
+      } else if(Cases[I].Expect==1) {
+        CHECK(Status==MtkUfsIoCommandError && !T.Faulted && !T.Active &&
+              Out.Reason==Cases[I].Reason && Out.Ocs==Cases[I].Ocs && Out.Requeue==Cases[I].Requeue);
+        CHECK(MtkUfsTransportScsi(&T,Cdb,10,4096)==MtkUfsIoSuccess);
+      } else {
+        CHECK(Status==MtkUfsIoError && T.Faulted && T.Active);
+        CHECK(!memcmp(&Out,&Before,sizeof(Out)));
+        CHECK(MtkUfsTransportScsi(&T,Cdb,10,4096)==MtkUfsIoNotReady);
+        if(I==15) CHECK(T.UicErrors==1 && T.Uec[1]==0x80002000);
+      }
+      if(I&1) { Stuck=1; CHECK(MtkUfsTransportStop(&T)==MtkUfsIoUnsafeDma && T.Attached && Stalls==100); }
+      Stuck=0; CHECK(MtkUfsTransportStop(&T)==MtkUfsIoSuccess && !T.Attached);
     }
-    memset(&Out,0xcc,sizeof(Out)); Before=Out;
-    CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoError && T.Faulted && T.Active);
-    CHECK(!memcmp(&Out,&Before,sizeof(Out)));
-    CHECK(MtkUfsTransportScsi(&T,Cdb,10,4096)==MtkUfsIoNotReady);
-    if(I&1) { Stuck=1; CHECK(MtkUfsTransportStop(&T)==MtkUfsIoUnsafeDma && T.Attached && Stalls==100); }
-    Stuck=0; CHECK(MtkUfsTransportStop(&T)==MtkUfsIoSuccess && !T.Attached);
   }
+  /* A logged UIC error pending from the firmware does not refuse attach;
+   * a PA_INIT error or a fatal interrupt does. */
+  Reset(&T); Reg[0x20/4]=4; Reg[0x38/4]=0x80000002;
+  CHECK(MtkUfsTransportAttach(&T,&Io,Memory,sizeof(Memory),0x80000000)==MtkUfsIoSuccess &&
+        T.UicErrors==1 && T.Uec[0]==0x80000002 && !(Reg[0x20/4]&4));
+  Reset(&T); Reg[0x20/4]=4; Reg[0x3c/4]=0x80002000;
+  CHECK(MtkUfsTransportAttach(&T,&Io,Memory,sizeof(Memory),0x80000000)==MtkUfsIoNotReady && !Writes);
+  Reset(&T); Reg[0x20/4]=1<<11;
+  CHECK(MtkUfsTransportAttach(&T,&Io,Memory,sizeof(Memory),0x80000000)==MtkUfsIoNotReady && !Writes);
   for(I=0;I<256;I++) for(J=0;J<17;J++) {
     uint8_t C[16]={0}; C[0]=(uint8_t)I;
     if(I==0 && J==6) CHECK(MtkUfsTransportReadCdb(C,J,0));
@@ -355,15 +430,16 @@ int main(void) {
     CHECK(MtkUfsTransportScsi(&T,Wrong,sizeof(Wrong),0)==MtkUfsIoInvalid);
     CHECK(MtkUfsTransportStop(&T)==MtkUfsIoSuccess);
   }
-  /* Powerdown responses must echo the device WLUN and active tag. */
+  /* A powerdown response that does not echo the device WLUN and active tag
+   * fails that command; the caller does not take it as the device's answer. */
   for(I=0;I<2;I++) {
     Reset(&T); CHECK(MtkUfsTransportAttach(&T,&Io,Memory,sizeof(Memory),0x80000000)==MtkUfsIoSuccess);
     CHECK(MtkUfsTransportPowerDown(&T)==MtkUfsIoSuccess); Complete(&T,0);
     if(I==0) Memory[MTK_UFS_RESPONSE_OFFSET+2]=MTK_UFS_USER_LUN;
     else Memory[MTK_UFS_RESPONSE_OFFSET+3]++;
-    memset(&Out,0xCC,sizeof(Out)); Before=Out;
-    CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoError && T.Faulted && T.Active &&
-          !memcmp(&Out,&Before,sizeof(Out)));
+    memset(&Out,0xCC,sizeof(Out));
+    CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoCommandError && !T.Faulted && !T.Active &&
+          Out.Reason==MTK_UFS_FAULT_RESPONSE);
     CHECK(MtkUfsTransportStop(&T)==MtkUfsIoSuccess && !T.Attached);
   }
   /* Hibern8 enter is a separate UIC operation and requires a confirmed link probe. */

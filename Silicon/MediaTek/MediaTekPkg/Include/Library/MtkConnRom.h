@@ -28,7 +28,7 @@ typedef enum {
   MtkConnRomMcuCfg,  // 0x18002000
   // Additional register windows used by MtkConnBoot.
   MtkConnHostCsr,   // 0x18007000
-  MtkConnSysram,   // 0x18004000
+  MtkConnSysram,   // 0x180c1000 (consys reg[8], mcu_top_misc_on); not 0x18004000 WLAN HIF
   MtkConnMcuMem,   // 0x180c0000
   MtkConnGpio,     // 0x10005000
   MtkConnIoCfg,    // 0x11ea0000

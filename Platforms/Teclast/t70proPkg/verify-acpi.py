@@ -136,11 +136,16 @@ def main():
         assert kind == 0 and size == 20 and pos+size <= len(pptt)
         nodes[pos] = struct.unpack_from("<4I", pptt, pos+4)
         pos += size
-    assert len(nodes) == 11
+    assert len(nodes) == 10
     packages = [p for p, v in nodes.items() if v[0] & 1]
     assert len(packages) == 1 and nodes[packages[0]][1] == 0
     clusters = [p for p, v in nodes.items() if v[1] == packages[0]]
-    assert len(clusters) == 2
+    # One DynamIQ cluster: the DSU PMU covers all eight CPUs. The cpu-map's two
+    # groups are the A55/A76 performance domains, checked per CPU below.
+    assert len(clusters) == 1
+    dsu = "/soc/dsu-pmu-0"
+    assert b"arm,dsu-pmu" in raw_property(dsu, "compatible").split(b"\x00")
+    assert sorted(cpu_uid[p] for p in cells(dsu, "cpus")) == list(range(8))
     performance_controller = "/soc/performance-controller@0011bc00"
     compatible = raw_property(performance_controller, "compatible").split(b"\x00")
     assert b"mediatek,cpufreq-hw" in compatible
@@ -151,20 +156,20 @@ def main():
     performance_names = raw_property(performance_controller, "reg-names").split(b"\x00")[:-1]
     assert performance_names == [b"performance-domain0", b"performance-domain1"]
     performance_domains = [cells("/cpus/"+n, "performance-domains") for n in cpu_nodes]
+    actual = []
+    for pos, (flags, owner, uid, resources) in nodes.items():
+        assert resources == 0
+        if owner == clusters[0]:
+            assert flags & 10 == 10
+            actual.append(uid)
     topology = []
-    for i, cluster in enumerate(clusters):
-        parent, actual = cluster, []
-        for pos, (flags, owner, uid, resources) in nodes.items():
-            assert resources == 0
-            if owner == parent:
-                assert flags & 10 == 10
-                actual.append(uid)
+    for i in range(2):
         expected = [
             cpu_uid[cells("/cpus/cpu-map/cluster%d/%s" % (i, n), "cpu")[0]]
             for n in children("/cpus/cpu-map/cluster%d" % i)]
-        assert actual == expected
         assert all(performance_domains[uid] == [performance_phandle, i] for uid in expected)
-        topology.append(actual)
+        topology.append(expected)
+    assert actual == topology[0] + topology[1]
 
     commands = ";".join("evaluate \\_SB.CPU%d._UID" % i for i in range(8))
     result = subprocess.run([acpiexec, "-b", commands, str(paths["DSDT"]), *ssdts.values()],
@@ -197,16 +202,17 @@ def main():
         entry_latency, = cells(core_idle, "entry-latency-us")
         exit_latency, = cells(core_idle, "exit-latency-us")
         wake_latency = entry_latency + exit_latency
-        assert re.findall(r"\[Package\] Contains (\d+) Elements:", package) == ["5", "10", "10"], package
+        # GTDT exposes no always-on wake timer yet, so _LPI keeps WFI only
+        # (core-off with local-timer-stop would trigger Windows 0x5C 0x113 0x21).
+        assert re.findall(r"\[Package\] Contains (\d+) Elements:", package) == ["4", "10"], package
         values = [int(x, 16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)", package)]
-        assert values == [0, 0, 2, 1, 1, 1, 0, 0, 0, residency, wake_latency, 1, 1, 0, 0], package
+        assert values == [0, 0, 1, 1, 1, 1, 0, 0, 0], package
         buffers = re.findall(r"^\s*[0-9A-F]{4}: ((?:[0-9A-F]{2} )+)", package, re.M)
         ffh = b"\x82\x0c\x00\x7f\x20\x00\x03"
         wfi = ffh + struct.pack("<Q", 0xFFFFFFFF) + b"\x79\0"
-        core_off = ffh + struct.pack("<Q", psci_state) + b"\x79\0"
-        assert bytes.fromhex("".join(buffers)) == (wfi + no_counter * 2 + core_off + no_counter * 2), package
-        cpu_lpi.append({"uid": uid, "psci_state": hex(psci_state), "min_residency_us": residency,
-                        "wake_latency_us": wake_latency, "core_context_lost": True})
+        assert bytes.fromhex("".join(buffers)) == (wfi + no_counter * 2), package
+        cpu_lpi.append({"uid": uid, "wfi_only": True, "stock_dt_core_off_psci": hex(psci_state),
+                        "stock_dt_min_residency_us": residency, "stock_dt_wake_latency_us": wake_latency})
 
     # Exercise the actual guarded AML using simulated SystemMemory only.
     # TSET belongs to a test-only SSDT, never included in the device firmware.
@@ -737,33 +743,21 @@ def main():
     sd_resource = bytes.fromhex("".join(rows))
     sd_prefix = b"\x86\x09\x00\x01" + struct.pack("<II", sd_regs[1], sd_regs[3])
     sd_prefix += b"\x89\x06\x00\x01\x01" + struct.pack("<I", irq(sd_node))
-    assert sd_resource.startswith(sd_prefix), sd_resource.hex()
-    offset = len(sd_prefix)
-    # The slot exposes only an exclusive both-edge IRQ: a GpioIo would make
-    # SDPORT read GPIO7 itself as active low. 0x05 is edge, active-both.
-    for kind, flags in ((0, 0x05),):
-        size = struct.unpack_from("<H", sd_resource, offset + 1)[0] + 3
-        gpio = sd_resource[offset:offset + size]
-        assert gpio[:1] == b"\x8c" and gpio[3:10] == bytes([1, kind, 1, 0, flags, 0, 0]), gpio.hex()
-        assert struct.unpack_from("<H", gpio, 12)[0] == 0, gpio.hex()
-        pin_offset = struct.unpack_from("<H", gpio, 14)[0]
-        source_offset = struct.unpack_from("<H", gpio, 17)[0]
-        assert source_offset - pin_offset == 2 and struct.unpack_from("<H", gpio, pin_offset)[0] == sd_cd[1], gpio.hex()
-        assert gpio[source_offset:] == b"\\_SB.GPO0\0", gpio.hex()
-        offset += size
     sd_top = b"\x86\x09\x00\x01" + struct.pack("<II", sd_regs[5], sd_regs[7])
-    assert sd_resource[offset:] == sd_top + b"\x79\x00", sd_resource.hex()
-    out = subprocess.check_output([acpiexec,"-b","evaluate \\_SB.SDC1._DEP;evaluate \\_SB.SDC1._DSD;evaluate \\_SB.SDC1._HID;evaluate \\_SB.SDC1._UID;evaluate \\_SB.SDC1._CCA;evaluate \\_SB.SDC1._RMV",str(paths["DSDT"])],text=True,stderr=subprocess.STDOUT)
+    # Omit GpioInt and _DEP on GPO0 so SD boot does not pull MtkGpio / inbox
+    # GPIOClx0101 before \SystemRoot is mounted; SDCD samples GPIO7 via MMIO.
+    assert sd_resource == sd_prefix + sd_top + b"\x79\x00", sd_resource.hex()
+    dep_out = subprocess.check_output([acpiexec,"-b","evaluate \\_SB.SDC1._DEP",str(paths["DSDT"])],text=True,stderr=subprocess.STDOUT)
+    assert "AE_NOT_FOUND" in dep_out, dep_out
+    out = subprocess.check_output([acpiexec,"-b","evaluate \\_SB.SDC1._DSD;evaluate \\_SB.SDC1._HID;evaluate \\_SB.SDC1._UID;evaluate \\_SB.SDC1._CCA;evaluate \\_SB.SDC1._RMV",str(paths["DSDT"])],text=True,stderr=subprocess.STDOUT)
     assert not re.search(r"\bAE_[A-Z_]+\b",out),out
-    # cd-gpios selects the GpioInt descriptor, GPIO resource index zero.
-    # The final zero preserves the stock active-high presence level.
-    assert re.findall(r"Name (\w+) Device",out) == ["GPO0","SDC1"],out
-    assert all('"'+name+'"' in out for name in ("bus-width","max-frequency","cd-gpios","HANA6792")),out
+    assert all('"'+name+'"' in out for name in ("bus-width","max-frequency","HANA6792")),out
+    assert '"cd-gpios"' not in out, out
     sd_values = [int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]
-    assert sd_values == [*cells(sd_node,"bus-width"),*cells(sd_node,"max-frequency"),0,0,sd_cd[2],1,0,0],out
+    assert sd_values == [*cells(sd_node,"bus-width"),*cells(sd_node,"max-frequency"),1,0,0],out
     sd_acpi = {"node":sd_node,"device":"\\_SB.SDC1","hid":"HANA6792",
         "registers":sd_regs,"gsiv":irq(sd_node),"card_detect_gpio":sd_cd[1:],
-        "card_detect_gpio_interrupt":{"pin":sd_cd[1],"trigger":"both-edge","wake":False},
+        "card_detect_gpio_interrupt":None,"gpio_dep_omitted_for_sd_boot":True,
         "resource_bytes":sd_resource.hex(),"gpio_dependency_cases":sd_cases,
         "properties_evaluated":True,"sta_scope":"fixed controller presence with valid GPIO provider, not media readiness",
         "SDHCI_compatibility_claimed":False,"Windows_host_driver_implemented":False,

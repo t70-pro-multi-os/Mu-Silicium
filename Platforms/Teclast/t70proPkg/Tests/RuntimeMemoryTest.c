@@ -23,6 +23,7 @@ static UINTN CcciSmcBootStatus0 = 0x5443000CU;
 static UINTN CcciSmcBootStatus1;
 static UINT8 ConnHandoffImage[MTK_CONN_EMI_HANDOFF_BYTES];
 static UINTN ConnHandoffWrites;
+static UINTN GpsSmcCalls, GpsSmcFailAt;
 static VOID TrackCcciHandoffWrite(UINTN Address, UINT64 Value, UINTN Bytes) {
   UINT64 Base=MTK_CCCI_MEMORY_HANDOFF_ADDRESS;
   if ((UINT64)Address<Base || (UINT64)Address-Base>=sizeof(CcciHandoffImage) ||
@@ -38,6 +39,14 @@ static VOID TrackCcciHandoffWrite(UINTN Address, UINT64 Value, UINTN Bytes) {
   CopyMem(CcciHandoffImage+Offset,&Value,Bytes);
 }
 static VOID EFIAPI TestArmCallSmc (ARM_SMC_ARGS *Args) {
+  if (Args != NULL && Args->Arg0 == 0xC200050BU) {
+    UINTN Group = GpsSmcCalls % 2U == 0 ? 1U : 0U;
+    CHECK(Args->Arg1 == 0 && Args->Arg2 == (0x7F40U | (29U << 24)) &&
+          Args->Arg3 == (0x7F4FU | (Group << 24)) &&
+          Args->Arg4 == (Group ? 0xB6DB6DU : 0xB6DB6DU & ~(7U | (7U << 6))));
+    Args->Arg0 = ++GpsSmcCalls == GpsSmcFailAt ? 1U : 0U;
+    return;
+  }
   CHECK(Args!=NULL && Args->Arg0==MTK_CCCI_SMC_BOOT_STATUS_FID &&
       Args->Arg1==T70_CCCI_SMC_POWER_CONFIG &&
       Args->Arg2==T70_CCCI_SMC_MD_BOOT_STATUS);
@@ -701,6 +710,15 @@ static void CheckConnEmiHandoff(const void *original, UINTN size) {
     else if (Kind!=NoAddress) Cell(tree,Consys,"emi-addr",(UINT32)Base);
     Cell(tree,Consys,"emi-size",Kind==WrongSize?0x600000U:0x500000U);
     if (Kind==ConsysOff) CHECK(FdtSetPropString(tree,Consys,"status","disabled")==0);
+    if (Kind == Valid || Kind == TwoCells) {
+      INT32 Gps = FdtAddSubnode(tree, 0, "gps@18c00000");
+      CHECK(Gps>=0);
+      Cell(tree,Gps,"emi-region",Kind==Valid?29U:28U);
+      Cell(tree,Gps,"emi-offset",0x400000U);
+      Cell(tree,Gps,"emi-size",0xFFFFFU);
+      Cell(tree,Gps,"emi-domain-ap",0U);
+      Cell(tree,Gps,"emi-domain-conn",2U);
+    }
     INT32 Root=FdtPathOffset(tree,"/reserved-memory"); CHECK(Root>=0);
     if (Kind!=Uncovered) {
       INT32 Node=FdtAddSubnode(tree,Root,"mblock-9-consys_emi_reserved"); CHECK(Node>=0);
@@ -720,6 +738,7 @@ static void CheckConnEmiHandoff(const void *original, UINTN size) {
     BOOLEAN Expected=Kind==Valid||Kind==TwoCells;
     CHECK(mConnEmiValid==Expected);
     memset(ConnHandoffImage,0xA5,sizeof(ConnHandoffImage)); ConnHandoffWrites=0;
+    GpsSmcCalls=0;
     PublishConnEmiHandoff(TRUE);
     MTK_CONN_EMI_HANDOFF Handoff; CopyMem(&Handoff,ConnHandoffImage,sizeof(Handoff));
     CHECK(MtkConnEmiHandoffIsValid(&Handoff)==(Expected?1:0));
@@ -727,6 +746,18 @@ static void CheckConnEmiHandoff(const void *original, UINTN size) {
       CHECK(Handoff.EmiBase==0x7F000000ULL && Handoff.EmiBytes==0x500000ULL &&
             Handoff.ReservedBase==0x7F000000ULL && Handoff.ReservedBytes==0x500000ULL &&
             ConnHandoffWrites==9U);
+      CHECK(Handoff.Features==(Kind==Valid?MTK_CONN_EMI_GPS_PROTECTED:0U));
+      CHECK(Handoff.Version==(Kind==Valid?MTK_CONN_EMI_HANDOFF_VERSION:MTK_CONN_EMI_HANDOFF_LEGACY));
+      CHECK(GpsSmcCalls==(Kind==Valid?2U:0U));
+      if (Kind == Valid) {
+        GpsSmcCalls=0;
+        GpsSmcFailAt=2;
+        PublishConnEmiHandoff(TRUE);
+        CopyMem(&Handoff,ConnHandoffImage,sizeof(Handoff));
+        CHECK(GpsSmcCalls==2 && Handoff.Version==MTK_CONN_EMI_HANDOFF_LEGACY &&
+              Handoff.Features==0 && MtkConnEmiHandoffIsValid(&Handoff));
+        GpsSmcFailAt=0;
+      }
       UINT64 Reserved=0;
       for (UINTN I=0;I<count;I++)
         if (r[I].Address<0x7F500000ULL && r[I].Address+r[I].Length>0x7F000000ULL) {

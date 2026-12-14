@@ -112,7 +112,7 @@ typedef struct {
   uint64_t (*NowUs)(void *);
 } MTK_PMIC_BROKER_IO;
 
-#define MTK_PMIC_CONN_REG_COUNT 12U
+#define MTK_PMIC_CONN_REG_COUNT 15U
 
 /* Scalar journal only. Firmware supplies converted MMIO callbacks each call.
  * One common firmware CAS lock encloses both this core and the UFS power core.

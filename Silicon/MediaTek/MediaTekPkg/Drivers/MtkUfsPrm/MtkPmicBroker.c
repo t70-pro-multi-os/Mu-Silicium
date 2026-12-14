@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <stddef.h>
 #include <Library/MtkPmicBroker.h>
+#include <Library/MtkVcn28Core.h>
 
 #define PMIC_TIMEOUT_US 10000U
 #define PMIC_MAX_POLLS 4096U
@@ -83,7 +84,9 @@ static const struct {
   {0x1D1CU,1U,1U}, {0x1D1EU,3U,3U}, {0x1D24U,3U,2U},
   {0x1E28U,0x30FU,0x100U},                   /* VCN33_BT 3.3 V */
   {0x172AU,0xFFFFU,0x46U}, {0x172EU,0xFFFFU,0x4DU}, {0x170AU,0xFFFFU,0x46U},
-  {CONN_VS2_VOTER,CONN_VS2_VOTE,CONN_VS2_VOTE}
+  {CONN_VS2_VOTER,CONN_VS2_VOTE,CONN_VS2_VOTE},
+  {MTK_VCN28_ENABLE,1U,1U}, {MTK_VCN28_OP_ENABLE,3U,3U},
+  {MTK_VCN28_OP_CONFIG,3U,0U}
 };
 typedef char ConnRegisterCountMatches[
   sizeof(ConnRegisters)/sizeof(*ConnRegisters)==MTK_PMIC_CONN_REG_COUNT?1:-1];
@@ -100,7 +103,8 @@ static uint32_t ConnRegisterIndex(uint32_t Address)
 static int ConnReadable(uint32_t Address)
 {
   return Address==0x1C66U || Address==0x1D2CU || Address==0x1D2AU /* Wi-Fi vote */ ||
-         Address==0x1720U || ConnRegisterIndex(Address)<MTK_PMIC_CONN_REG_COUNT;
+         Address==0x1720U || Address==MTK_VCN28_STATUS ||
+         ConnRegisterIndex(Address)<MTK_PMIC_CONN_REG_COUNT;
 }
 
 static int ConnVoterAlias(uint32_t Address)
@@ -451,6 +455,9 @@ static MTK_PMIC_BROKER_RESULT ReadConnWrite(
   if (Index>=MTK_PMIC_CONN_REG_COUNT) return Fault(Core,MtkPmicBrokerResultIoError);
   uint32_t Bit=1U<<Index, Live=Core->ReadValue&Core->Mask, Wanted=ConnDesired(Core);
   uint32_t Saved=(Core->ConnCaptured&Bit)?Core->ConnBaseline[Index]:Live;
+  // The board marks VCN28 always-on. Restore its inherited mode fields, and
+  // allow only enable=1 even if firmware inherited the supply disabled.
+  if (Core->Address==MTK_VCN28_ENABLE) Saved=1U;
 
   if (!Verify) {
     if ((!ConnVoterAlias(Core->Address) &&

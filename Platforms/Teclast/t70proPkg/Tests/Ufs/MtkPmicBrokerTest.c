@@ -1380,6 +1380,27 @@ TestConnLease(void)
 }
 
 static void
+TestConnVcn28(void)
+{
+  ResetHarness();
+  uint64_t Lease=AcquireConnLease();
+  Model.Pmic[0x1d88U]=0x1200U;
+  Model.Pmic[0x1d8aU]=0x1200U;
+  Model.Pmic[0x1d90U]=0x1103U;
+  CHECK(MtkPmicBrokerConnAddressAllowed(0x1d96U));
+  CHECK(SendVersion(ConnVersion,MtkPmicBrokerBeginConnWrite,Lease,0x1d96U,0,0,NULL)==MtkPmicBrokerResultInvalid);
+  ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1d8aU,0x1203U,MtkPmicBrokerResultSuccess);
+  ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1d90U,0x1100U,MtkPmicBrokerResultSuccess);
+  ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1d88U,0x1201U,MtkPmicBrokerResultSuccess);
+  ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1d88U,0x1200U,MtkPmicBrokerResultInvalid);
+  CHECK(Model.Pmic[0x1d88U]==0x1201U && Core.ConnDirty);
+  ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1d8aU,0x1200U,MtkPmicBrokerResultSuccess);
+  ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1d90U,0x1103U,MtkPmicBrokerResultSuccess);
+  CHECK(!Core.ConnDirty);
+  CHECK(SendVersion(ConnVersion,MtkPmicBrokerReleaseConnRails,Lease,0,0,0,NULL)==MtkPmicBrokerResultSuccess);
+}
+
+static void
 TestConnVs2VoteAndFault(void)
 {
   ResetHarness();
@@ -1787,6 +1808,7 @@ main(void)
   TestAudioLeaseAndFieldScope();
   TestConnLease();
   TestConnVs2VoteAndFault();
+  TestConnVcn28();
   TestSdPowerLease();
   TestSdPowerInheritedAndFailures();
   TestSdPowerGenerationReserve();

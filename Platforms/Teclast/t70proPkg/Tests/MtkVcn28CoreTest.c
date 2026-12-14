@@ -80,7 +80,7 @@ static int SharedTest(void) {
     CHECK(MtkVcn28Initialize(&Rail,&Io,0x6631)==MtkVcn28Busy && !Model.Calls);
     CHECK(MtkVcn28Set(&Rail,U,1)==MtkVcn28Ok);
     CHECK(Rail.Users==U && Rail.Captured && !Rail.Faulted);
-    CHECK(Model.Reg[0]==(E|1U) && Model.Reg[1]==3 && Model.Reg[2]==0);
+    CHECK(Model.Reg[0]==(E|1U) && Model.Reg[1]==(SavedOpEnable|3U) && Model.Reg[2]==(SavedOpConfig&~3U));
     CHECK(Model.DelayTotal==((E&1U)?0U:270U));
     Writes=Model.Writes;
     CHECK(MtkVcn28Set(&Rail,U,1)==MtkVcn28Ok && Model.Writes==Writes);

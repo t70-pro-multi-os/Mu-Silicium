@@ -80,6 +80,7 @@ STATIC UINT32 mCcciExpectedBootStatus;
 STATIC BOOLEAN mCcciHandoffReused;
 STATIC BOOLEAN mCcciTagReadAllowed = TRUE;
 STATIC BOOLEAN mConnEmiValid;
+STATIC BOOLEAN mGpsEmiValid;
 STATIC MTK_CONN_EMI_HANDOFF mConnEmi;
 STATIC UINT32 mRuntimePhase;
 STATIC EFI_STATUS mDisplayAdoptionStatus;
@@ -771,6 +772,7 @@ STATIC VOID FindConnEmi (CONST VOID *Fdt, CONST RAM_RANGE *Ram, UINTN RamCount,
   UINT64 Base, Bytes, End;
   INT32 Node, Root, Covering = -1;
   mConnEmiValid = FALSE;
+  mGpsEmiValid = FALSE;
   ZeroMem (&mConnEmi, sizeof (mConnEmi));
   Node = FdtPathOffset (Fdt, "/soc/consys");
   Root = FdtPathOffset (Fdt, "/reserved-memory");
@@ -807,6 +809,15 @@ STATIC VOID FindConnEmi (CONST VOID *Fdt, CONST RAM_RANGE *Ram, UINTN RamCount,
   mConnEmi.ReservedBase = Reserved[Covering].Start;
   mConnEmi.ReservedBytes = Reserved[Covering].End - Reserved[Covering].Start;
   mConnEmiValid = TRUE;
+
+  INT32 Gps = FdtPathOffset (Fdt, "/gps");
+  UINT64 Region, Offset, Size, Ap, Conn;
+  mGpsEmiValid = Gps >= 0 && NodeEnabled (Fdt, Gps) &&
+                 ReadConnEmiCell (Fdt, Gps, "emi-region", &Region) && Region == 29U &&
+                 ReadConnEmiCell (Fdt, Gps, "emi-offset", &Offset) && Offset == MTK_CONN_GPS_EMI_OFFSET &&
+                 ReadConnEmiCell (Fdt, Gps, "emi-size", &Size) && Size == MTK_CONN_GPS_EMI_BYTES &&
+                 ReadConnEmiCell (Fdt, Gps, "emi-domain-ap", &Ap) && Ap == 0U &&
+                 ReadConnEmiCell (Fdt, Gps, "emi-domain-conn", &Conn) && Conn == 2U;
 }
 
 // The published range must end up wholly EfiReservedMemoryType in the final map.
@@ -1120,12 +1131,33 @@ EFI_STATUS BuildRuntimeMemoryMap (CONST VOID *Fdt, UINTN Size,
   return EFI_SUCCESS;
 }
 
+// Stock gps_emi_mpu_set_region_protection on MT6789 allows AP domain 0 and
+// CONN domain 2 in region 29. Program the reserved CONN tail before publishing
+// it to WCN0. An incomplete SMC sequence leaves ordinary CONN available.
+STATIC BOOLEAN ProtectGpsEmi (VOID) {
+  CONST UINTN Start = (UINTN)(mConnEmi.EmiBase + MTK_CONN_GPS_EMI_OFFSET);
+  CONST UINTN End = Start + (UINTN)MTK_CONN_GPS_EMI_BYTES - 1U;
+  CONST UINTN Forbidden = 0xB6DB6DU; // eight three-bit fields, permission 5
+  for (INTN Group = 1; Group >= 0; --Group) {
+    ARM_SMC_ARGS Args;
+    ZeroMem (&Args, sizeof (Args));
+    Args.Arg0 = 0xC200050BU; // MTK_SIP_EMIMPU_CONTROL
+    Args.Arg1 = 0;          // MTK_EMIMPU_SET
+    Args.Arg2 = (Start >> 16) | (29U << 24);
+    Args.Arg3 = (End >> 16) | ((UINTN)Group << 24);
+    Args.Arg4 = Group ? Forbidden : Forbidden & ~(7U | (7U << 6));
+    ArmCallSmc (&Args);
+    if (Args.Arg0 != 0U) return FALSE;
+  }
+  return TRUE;
+}
+
 // Publish nothing unless every check passed. The signature is written last and
 // cleared first, so a reader never sees a partly written or stale record.
 STATIC VOID PublishConnEmiHandoff (BOOLEAN Valid) {
   CONST UINTN Address = (UINTN)MTK_CONN_EMI_HANDOFF_ADDRESS;
   // Unlike the CCCI record this is never reused across images or boots: it is
-  // a pure function of the current LK DTB and is re-derived on every build.
+  // derived from the current LK DTB and GNSS MPU result every boot.
   MmioWrite64 (Address, 0U);
   MemoryFence ();
   WriteBackDataCacheRange ((VOID *)Address, sizeof (UINT64));
@@ -1133,13 +1165,14 @@ STATIC VOID PublishConnEmiHandoff (BOOLEAN Valid) {
     MemoryFence ();
     return;
   }
+  CONST BOOLEAN GpsProtected = mGpsEmiValid && ProtectGpsEmi ();
   MmioWrite64 (Address + 8U, ((UINT64)sizeof (MTK_CONN_EMI_HANDOFF) << 32) |
-                                 MTK_CONN_EMI_HANDOFF_VERSION);
+                                 (GpsProtected ? MTK_CONN_EMI_HANDOFF_VERSION : MTK_CONN_EMI_HANDOFF_LEGACY));
   MmioWrite64 (Address + 16U, mConnEmi.EmiBase);
   MmioWrite64 (Address + 24U, mConnEmi.EmiBytes);
   MmioWrite64 (Address + 32U, mConnEmi.ReservedBase);
   MmioWrite64 (Address + 40U, mConnEmi.ReservedBytes);
-  MmioWrite64 (Address + 48U, 0U);
+  MmioWrite64 (Address + 48U, GpsProtected ? MTK_CONN_EMI_GPS_PROTECTED : 0U);
   MmioWrite64 (Address + 56U, 0U);
   MemoryFence ();
   WriteBackDataCacheRange ((VOID *)(Address + sizeof (UINT64)),

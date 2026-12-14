@@ -37,7 +37,7 @@ static MTK_VCN28_STATUS_CODE Ready(MTK_VCN28 *D) {
   if (R!=MtkVcn28Ok) return R;
   R=Read(D,MTK_VCN28_OP_ENABLE,&M); if (R!=MtkVcn28Ok) return R;
   R=Read(D,MTK_VCN28_OP_CONFIG,&S); if (R!=MtkVcn28Ok) return R;
-  if (!(E&1U) || M!=3 || S!=0) return MtkVcn28Busy;
+  if (!(E&1U) || (M&3U)!=3U || (S&3U)!=0U) return MtkVcn28Busy;
   return WaitOn(D);
 }
 MTK_VCN28_STATUS_CODE MtkVcn28Initialize(MTK_VCN28 *D,
@@ -72,8 +72,8 @@ MTK_VCN28_STATUS_CODE MtkVcn28Set(MTK_VCN28 *D,unsigned User,unsigned Enable) {
     D->SavedEnable=E; D->SavedOpEnable=M; D->SavedOpConfig=S;
     /* Save ownership before any write that might reach the physical rail. */
     D->Captured=1; D->Users=User;
-    R=WriteChecked(D,MTK_VCN28_OP_ENABLE,3); if (R!=MtkVcn28Ok) goto Failed;
-    R=WriteChecked(D,MTK_VCN28_OP_CONFIG,0); if (R!=MtkVcn28Ok) goto Failed;
+    R=WriteChecked(D,MTK_VCN28_OP_ENABLE,M|3U); if (R!=MtkVcn28Ok) goto Failed;
+    R=WriteChecked(D,MTK_VCN28_OP_CONFIG,S&~3U); if (R!=MtkVcn28Ok) goto Failed;
     if (!(E&1U)) D->DelayPending=1;
     R=WriteChecked(D,MTK_VCN28_ENABLE,E|1U); if (R!=MtkVcn28Ok) goto Failed;
     R=Settle(D); if (R!=MtkVcn28Ok) goto Failed;

@@ -395,6 +395,76 @@
 </td></tr>
 </table>
 
+## Samsung Galaxy Tab A 10.1 (2019, 4G)
+
+<table>
+<tr><td>
+
+> [!CAUTION]
+> `BIT-8` Version is Required on this Device!
+
+</td></tr>
+</table>
+
+<img align="right" src="Resources/Pictures/Samsung-Galaxy-A-10-1-2019.png" width="500" alt="Preview">
+
+**State:** Active <br>
+**Codename:** gta3xllte
+
+**Contributors:** [halal-beef](https://github.com/halal-beef/)
+
+### UEFI Status
+
+| Feature            | Description | State |
+|:-------------------|:------------|:-----:|
+| Display            |             | ✅    |
+| Internal Storage   |             | ✅    |
+| Side Buttons       |             | ✅    |
+| USB Host Mode      |             | ❌    |
+| USB Device Mode    |             | ✅    |
+| USB Power Delivery |             | ❌    |
+| SD Card            |             | ✅    |
+| Windows Boot       |             | ✅    |
+| Linux Boot         |             | ❌    |
+
+<table>
+<tr><th>Windows</th>
+</tr>
+<tr><td>
+
+> [!IMPORTANT]
+> Only 23H2 Windows Builds and Lower are able to Boot.
+
+| Feature              | Description  | State |
+|:---------------------|:-------------|:-----:|
+| Internal Storage     |              | ✅    |
+| Side Buttons         |              | ✅    |
+| Proximity Sensor     |              | ❌    |
+| Light Sensor         |              | ❌    |
+| Accelerometer Sensor |              | ❌    |
+| Compass Sensor       |              | ❌    | 
+| Gyroscope Sensor     |              | ❌    |
+| Temperature Sensor   |              | ❌    |
+| Battery              |              | ❌    |
+| USB Host Mode        |              | ❌    |
+| USB Device Mode      |              | ❌    |
+| USB Power Delivery   |              | ❌    |
+| Charging             |              | ❌    |
+| WLAN                 |              | ❌    |
+| CPU                  |              | ✅    |
+| Touchscreen          |              | ✅    |
+| Bluetooth            |              | ❌    |
+| GPS                  |              | ❌    |
+| Speakers             |              | ❌    |
+| Microphone           |              | ❌    |
+| GPU                  |              | ❌    |
+| Camera               |              | ❌    |
+| Mobile Data          |              | ❌    |
+| Display              |              | ✅    | 
+
+</td></tr>
+</table>
+
 ## Samsung Galaxy A10
 
 <table>
@@ -421,11 +491,16 @@
 | Internal Storage   |             | ✅    |
 | Side Buttons       |             | ✅    |
 | USB Host Mode      |             | ❌    |
-| USB Device Mode    |             | ❌    |
+| USB Device Mode    |             | ✅    |
 | USB Power Delivery |             | ❌    |
 | SD Card            |             | ❌    |
 | Windows Boot       |             | ✅    |
 | Linux Boot         |             | ❌    |
+
+<table>
+<tr><th>Windows</th>
+</tr>
+<tr><td>
 
 > [!IMPORTANT]
 > Only Windows PE boots.
@@ -459,6 +534,79 @@
 | Mobile Data          |              | ❌    |
 | Display              |              | ✅    | 
 | Vibration            |              | ❌    |
+
+</td></tr>
+</table>
+
+## Samsung Galaxy A30
+
+<table>
+<tr><td>
+
+> [!CAUTION]
+> `BIT-9` Version is Required on this Device!
+
+</td></tr>
+</table>
+
+<img align="right" src="Resources/Pictures/Samsung-Galaxy-A30.png" width="500" alt="Preview">
+
+**State:** Inactive <br>
+**Codename:** a30
+
+**Contributors:** [vizPilot](https://github.com/vizPilot/)
+
+### UEFI Status
+
+| Feature            | Description | State |
+|:-------------------|:------------|:-----:|
+| Display            |             | ✅    |
+| Internal Storage   |             | ✅    |
+| Side Buttons       |             | ✅    |
+| USB Host Mode      |             | ❌    |
+| USB Device Mode    |             | ✅    |
+| USB Power Delivery |             | ❌    |
+| SD Card            |             | ❌    |
+| Windows Boot       |             | ✅    |
+| Linux Boot         |             | ❌    |
+
+<table>
+<tr><th>Windows</th>
+</tr>
+<tr><td>
+
+| Feature              | Description  | State |
+|:---------------------|:-------------|:-----:|
+| Internal Storage     |              | ✅    |
+| Side Buttons         |              | ✅    |
+| Proximity Sensor     |              | ❌    |
+| Light Sensor         |              | ❌    |
+| Accelerometer Sensor |              | ❌    |
+| Compass Sensor       |              | ❌    | 
+| Gyroscope Sensor     |              | ❌    |
+| Fingerprint Sensor   |              | ❌    |
+| NFC Sensor           |              | ❌    |
+| Temperature Sensor   |              | ❌    |
+| Battery              |              | ❌    |
+| USB Host Mode        |              | ❌    |
+| USB Device Mode      |              | ❌    |
+| USB Power Delivery   |              | ❌    |
+| Charging             |              | ❌    |
+| WLAN                 |              | ❌    |
+| CPU                  | 			  | ✅    |
+| Touchscreen          |              | ❌    |
+| Bluetooth            |              | ❌    |
+| GPS                  |              | ❌    |
+| Speakers             |              | ❌    |
+| Microphone           |              | ❌    |
+| GPU                  |              | ❌    |
+| Camera               |              | ❌    |
+| Mobile Data          |              | ❌    |
+| Display              |              | ✅    | 
+| Vibration            |              | ❌    |
+
+</td></tr>
+</table>
 
 ## Samsung Galaxy A7 (2018)
 
@@ -695,6 +843,41 @@
 
 </td></tr>
 </table>
+
+</details>
+
+</details>
+
+<details>
+<summary><b><strong>MediaTek MT6735/MT8735 Devices</strong></b></summary>
+
+<br>
+
+<details>
+<summary><b><strong>Lenovo Devices</strong></b></summary>
+
+## Lenovo TAB 2 A8-50LC
+
+<img align="right" src="Resources/Pictures/Lenovo-TAB-2-A8-50LC.png" width="400" alt="Preview">
+
+**State:** Inactive <br>
+**Codename:** a850lc
+
+**Contributors:** [NORTCHOT](https://github.com/NORTCHOT/)
+
+### UEFI Status
+
+| Feature            | Description    | State |
+|:-------------------|:---------------|:-----:|
+| Display            |                | ✅    |
+| Internal Storage   |                | ❌    |
+| Side Buttons       |                | ✅    |
+| USB Host Mode      |                | ❌    |
+| USB Device Mode    |                | ❌    |
+| USB Power Delivery |                | ❌    |
+| SD Card            |                | ❌    |
+| Windows Boot       | No ACPI Tables | ❌    |
+| Linux Boot         |                | ❔    |
 
 </details>
 
@@ -5366,7 +5549,7 @@
 | Side Buttons       |                                          | ✅    |
 | USB Host Mode      |                                          | ❌    |
 | USB Device Mode    |                                          | ✅    |
-| USB Power Delivery |                                          | ❌    |
+| USB Power Delivery |                                          | ✅    |
 | Mass Storage       |                                          | ✅    |
 | SD Card            | Tries to Init non-existent eMMC instead? | ❌    |
 | Windows Boot       |                                          | ✅    |

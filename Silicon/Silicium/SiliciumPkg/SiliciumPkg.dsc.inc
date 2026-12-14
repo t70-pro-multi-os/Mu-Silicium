@@ -30,12 +30,12 @@
   # ACPI
   #
   gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorId|0x4C495350
-  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorRevision|0x00000041
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorRevision|0x00000042
 
   #
   # Firmware Details
   #
-  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString|L"4.1"
+  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString|L"4.2"
   gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVendor|L"Project Silicium"
 
   #
@@ -465,6 +465,7 @@
   MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
   MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
   MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+  SiliciumPkg/Drivers/UsbMsdDxe/UsbMsdDxe.inf
 
   #
   # Graphics
@@ -516,3 +517,4 @@
   #
   MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
   SiliciumPkg/Applications/UFPLoader/UFPLoader.inf
+  SiliciumPkg/Applications/MassStorage/MassStorage.inf

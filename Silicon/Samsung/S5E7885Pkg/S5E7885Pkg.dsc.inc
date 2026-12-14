@@ -28,8 +28,13 @@
   #
   # ACPI
   #
+!if $(SOC_TYPE) == 0
   gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemTableId|0x2035383837453553
   gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemRevision|0x7885
+!elseif $(SOC_TYPE) == 1
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemTableId|0x2034303937453553
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemRevision|0x7904
+!endif
 
   #
   # CPU
@@ -58,8 +63,13 @@
   #
   # SMBIOS
   #
+!if $(SOC_TYPE) == 0
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorModel|"Exynos (TM) 7885 @ 2.20 GHz"
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorPartNumber|"S5E7885"
+!elseif $(SOC_TYPE) == 1
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorModel|"Exynos (TM) 7904 @ 1.80 GHz"
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorPartNumber|"S5E7904"
+!endif
 
 [LibraryClasses]
   #
@@ -76,8 +86,25 @@
   # IO Libraries
   #
   GpioBankLib|S5E7885Pkg/Library/GpioBankLib/GpioBankLib.inf
+  HsI2cLib|S5E7885Pkg/Library/HsI2cLib/HsI2cLib.inf
+  I2cLib|S5E7885Pkg/Library/I2cLib/I2cLib.inf
+
+  #
+  # Samsung Libraries
+  #
+  UsiLib|S5E7885Pkg/Library/UsiLib/UsiLib.inf
+
+  #
+  # Power Management Libraries
+  #
+  PmicLib|S5E7885Pkg/Library/PmicLib/PmicLib.inf
 
   #
   # Storage Libraries
   #
   PlatformMshcLib|S5E7885Pkg/Library/PlatformMshcLib/PlatformMshcLib.inf
+
+  #
+  # USB Libraries
+  #
+  PlatformUsbfnLib|S5E7885Pkg/Library/PlatformUsbfnLib/PlatformUsbfnLib.inf

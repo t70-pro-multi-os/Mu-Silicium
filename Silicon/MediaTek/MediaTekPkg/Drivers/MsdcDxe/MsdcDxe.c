@@ -636,7 +636,6 @@ MsdcGetSlotNumber (
   }
 
   Private = MSDC_PRIVATE_FROM_THIS (This);
-
   if ((DevicePath->Type != MESSAGING_DEVICE_PATH) ||
       (DevicePath->SubType != (Private->Index == 0 ? MSG_EMMC_DP : MSG_SD_DP)) ||
       (DevicePathNodeLength (DevicePath) != (Private->Index == 0 ?

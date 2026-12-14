@@ -25,6 +25,12 @@
   FLASH_DEFINITION               = a10Pkg/a10.fdf
   USE_CUSTOM_DISPLAY_DRIVER      = 0
 
+  #
+  # 0 = S5E7885
+  # 1 = S5E7904
+  #
+  SOC_TYPE                       = 0
+
 !include S5E7885Pkg/S5E7885Pkg.dsc.inc
 
 [PcdsFixedAtBuild]
@@ -36,7 +42,7 @@
   #
   # UEFI Stack
   #
-  gArmPlatformTokenSpaceGuid.PcdCPUCoresStackBase|0x8F200000
+  gArmPlatformTokenSpaceGuid.PcdCPUCoresStackBase|0x8F400000
   gArmPlatformTokenSpaceGuid.PcdCPUCorePrimaryStackSize|0x40000
 
   #
@@ -70,7 +76,7 @@
   #
   # ACPI Tables
   #
-  #a10/AcpiTables.inf
+  a10/AcpiTables.inf
 
   #
   # Input

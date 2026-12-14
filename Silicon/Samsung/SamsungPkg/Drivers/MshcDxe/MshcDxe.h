@@ -15,6 +15,7 @@
 
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
+#include <Protocol/DiskInfo.h>
 
 #include <Library/MshcHostBridge.h>
 
@@ -77,21 +78,67 @@ typedef struct {
   UINT32    CSD[4];
 } CARD_INFO;
 
+#pragma pack(1)
 typedef struct {
-  VENDOR_DEVICE_PATH  Mmc;
-  EFI_DEVICE_PATH     End;
+  VENDOR_DEVICE_PATH        Mmc;
+  EFI_DEVICE_PATH_PROTOCOL  End;
 } MSHC_DEVICE_PATH;
+#pragma pack()
 
-//
-// Global Variables
-//
-extern CARD_INFO gCardInfo;
+#define MSHC_INSTANCE_SIGNATURE        SIGNATURE_32 ('m', 's', 'h', 'c')
+#define MSHC_INSTANCE_FROM_BLOCKIO(a)  CR (a, MSHC_INSTANCE, BlockIo, MSHC_INSTANCE_SIGNATURE)
+#define MSHC_INSTANCE_FROM_DISKINFO(a) CR (a, MSHC_INSTANCE, DiskInfo, MSHC_INSTANCE_SIGNATURE)
+
+typedef struct {
+  UINT32                Signature;
+  MSHC_CONTROLLER       Controller;
+  CARD_INFO             CardInfo;
+  BOOLEAN               SkipUhs;
+  EFI_HANDLE            Handle;
+  EFI_BLOCK_IO_MEDIA    Media;
+  EFI_BLOCK_IO_PROTOCOL BlockIo;
+  EFI_DISK_INFO_PROTOCOL DiskInfo;
+  MSHC_DEVICE_PATH      DevicePath;
+} MSHC_INSTANCE;
+
+EFI_STATUS
+EFIAPI
+MshcDiskInfoInquiry (
+  IN EFI_DISK_INFO_PROTOCOL *This,
+  IN OUT VOID              *InquiryData,
+  IN OUT UINT32            *InquiryDataSize
+  );
+
+EFI_STATUS
+EFIAPI
+MshcDiskInfoIdentify (
+  IN EFI_DISK_INFO_PROTOCOL *This,
+  IN OUT VOID              *IdentifyData,
+  IN OUT UINT32            *IdentifyDataSize
+  );
+
+EFI_STATUS
+EFIAPI
+MshcDiskInfoSenseData (
+  IN EFI_DISK_INFO_PROTOCOL *This,
+  IN OUT VOID              *SenseData,
+  IN OUT UINT32            *SenseDataSize,
+  OUT UINT8                *SenseDataNumber
+  );
+
+EFI_STATUS
+EFIAPI
+MshcDiskInfoWhichIde (
+  IN EFI_DISK_INFO_PROTOCOL *This,
+  OUT UINT32               *IdeChannel,
+  OUT UINT32               *IdeDevice
+  );
 
 /**
   Works out how many Blocks the Card holds from its CSD.
 **/
 EFI_STATUS
-MshcDecodeCsd (VOID);
+MshcDecodeCsd (IN OUT MSHC_INSTANCE *Instance);
 
 /**
   Brings an eMMC from Idle to Standby.
@@ -99,12 +146,12 @@ MshcDecodeCsd (VOID);
   @retval EFI_UNSUPPORTED       Nothing Answered, there is no eMMC here.
 **/
 EFI_STATUS
-MshcMmcIdentify (VOID);
+MshcMmcIdentify (IN OUT MSHC_INSTANCE *Instance);
 
 /**
   Takes an Identified eMMC up to its Working Width and Speed.
 **/
 EFI_STATUS
-MshcMmcConfigure (VOID);
+MshcMmcConfigure (IN OUT MSHC_INSTANCE *Instance);
 
 #endif /* _MSHCDXE_H_ */

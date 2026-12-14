@@ -11,6 +11,7 @@
 #include <Library/MtkCcciMemoryHandoff.h>
 #include <Library/MtkCcciRuntimeHandoff.h>
 #include <Library/MtkConnEmiHandoff.h>
+#include "T70BootFdt.h"
 
 // The bootstrap map uses only the stock preloader's mb_kernel reservation.
 // No EMI-based RAM discovery or other board's reserved ranges are used.
@@ -80,6 +81,7 @@ STATIC UINT32 mCcciExpectedBootStatus;
 STATIC BOOLEAN mCcciHandoffReused;
 STATIC BOOLEAN mCcciTagReadAllowed = TRUE;
 STATIC BOOLEAN mConnEmiValid;
+STATIC CONST VOID *mBootFdt;
 STATIC BOOLEAN mGpsEmiValid;
 STATIC MTK_CONN_EMI_HANDOFF mConnEmi;
 STATIC UINT32 mRuntimePhase;
@@ -1297,6 +1299,7 @@ GetMemoryMap (
     // Count is committed only on success. Partial output cannot expose RAM.
     if (EFI_ERROR (Status)) { Count = ARRAY_SIZE (mBootstrap); }
     if (!EFI_ERROR (Status)) {
+      mBootFdt = (CONST VOID *)(UINTN)Address;
       PublishConnEmiHandoff (TRUE);
       PublishCcciMemoryHandoff (TRUE);
       if (!mCcciHandoffReused) MarkCcciMemoryMapState (
@@ -1331,4 +1334,12 @@ GetMemoryMap (
   }
   *MemoryDescriptor = mRegions;
   *MemoryDescriptorCount = Count;
+}
+
+CONST VOID *
+T70GetBootFdt (
+  VOID
+  )
+{
+  return mBootFdt;
 }

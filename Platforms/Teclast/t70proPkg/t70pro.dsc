@@ -110,8 +110,10 @@
   MsdcImplLib|MT6789Pkg/Library/MsdcImplLib/MsdcImplLib.inf
   MemoryMapLib|t70proPkg/Library/MemoryMapLib/MemoryMapLib.inf
   PlatformSecLib|t70proPkg/Library/PlatformSecLib/PlatformSecLib.inf
+  PlatformPeiLib|t70proPkg/Library/PlatformPeiLib/PlatformPeiLib.inf
 
 [Components]
+  ArmPkg/Drivers/ArmPsciMpServicesDxe/ArmPsciMpServicesDxe.inf
   t70proPkg/Drivers/T70PlatformLogoDxe/T70PlatformLogoDxe.inf
 !ifdef T70_DEVICE_CHECK
   t70proPkg/Applications/DeviceCheck/T70DeviceCheck.inf

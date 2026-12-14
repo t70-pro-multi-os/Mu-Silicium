@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+
+[Defines]
+  INF_VERSION   = 1.27
+  BASE_NAME     = T70ProPlatformPeiLib
+  FILE_GUID     = E0513A26-4A6D-4237-8B4E-D298DD295028
+  MODULE_TYPE   = SEC
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS = PlatformPeiLib|SEC
+
+[Sources]
+  PlatformPei.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  ArmLib
+  BaseLib
+  BaseMemoryLib
+  FdtLib
+  HobLib
+  MemoryMapLib
+  PcdLib
+
+[Guids]
+  gArmMpCoreInfoGuid ## PRODUCES
+
+[FixedPcd]
+  gArmTokenSpaceGuid.PcdFvBaseAddress
+  gArmTokenSpaceGuid.PcdFvSize

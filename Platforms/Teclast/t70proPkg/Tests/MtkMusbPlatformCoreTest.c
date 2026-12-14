@@ -1176,6 +1176,46 @@ TestHusb311VconnSourceAttach(void)
 }
 
 static int
+TestHusb311DebugAccessoryAttach(void)
+{
+  const uint8_t RpRp = (uint8_t)(MTK_MUSB_PLATFORM_HUSB311_ROLE_RP |
+    (MTK_MUSB_PLATFORM_HUSB311_ROLE_RP << MTK_MUSB_PLATFORM_HUSB311_ROLE_CC2_SHIFT));
+  const uint8_t RdRd = (uint8_t)(MTK_MUSB_PLATFORM_HUSB311_SRC_RD |
+    (MTK_MUSB_PLATFORM_HUSB311_SRC_RD << MTK_MUSB_PLATFORM_HUSB311_CC2_SHIFT));
+  uint8_t Cc;
+  uint8_t Role;
+  unsigned Accepted = 0U;
+
+  CHECK(MtkMusbPlatformHusb311DebugAccessoryAttached(RdRd, RpRp, 0U) == 1);
+  CHECK(MtkMusbPlatformHusb311DebugAccessoryAttached(RdRd, (uint8_t)(RpRp | 0x10U), 0U) == 1);
+  CHECK(MtkMusbPlatformHusb311DebugAccessoryAttached(RdRd, (uint8_t)(RpRp | 0x20U), 0U) == 1);
+  /* Reserved Rp level, DRP, VCONN on, looking, connect result, one pin
+   * left: no debug accessory. It is never a USB data sink either. */
+  CHECK(MtkMusbPlatformHusb311DebugAccessoryAttached(RdRd, (uint8_t)(RpRp | 0x30U), 0U) == 0);
+  CHECK(MtkMusbPlatformHusb311DebugAccessoryAttached(RdRd,
+          (uint8_t)(RpRp | MTK_MUSB_PLATFORM_HUSB311_ROLE_DRP), 0U) == 0);
+  CHECK(MtkMusbPlatformHusb311DebugAccessoryAttached(RdRd, RpRp,
+          MTK_MUSB_PLATFORM_HUSB311_POWER_VCONN) == 0);
+  CHECK(MtkMusbPlatformHusb311DebugAccessoryAttached(
+          (uint8_t)(RdRd | MTK_MUSB_PLATFORM_HUSB311_CC_LOOKING_FOR_CONNECTION), RpRp, 0U) == 0);
+  CHECK(MtkMusbPlatformHusb311DebugAccessoryAttached(
+          (uint8_t)(RdRd | MTK_MUSB_PLATFORM_HUSB311_CC_CONNECT_RESULT), RpRp, 0U) == 0);
+  CHECK(MtkMusbPlatformHusb311DebugAccessoryAttached(MTK_MUSB_PLATFORM_HUSB311_SRC_RD, RpRp, 0U) == 0);
+  CHECK(MtkMusbPlatformHusb311SourceAttached(RdRd, RpRp) == 0);
+  /* Exactly one CC_STATUS and one Rp level set per role byte. */
+  for (Cc = 0U; Cc < 0x40U; ++Cc) {
+    for (Role = 0U; Role < 0x80U; ++Role) {
+      if (MtkMusbPlatformHusb311DebugAccessoryAttached(Cc, Role, 0U)) {
+        CHECK(Cc == RdRd && (Role & 0x0FU) == RpRp && (Role & 0x40U) == 0U);
+        ++Accepted;
+      }
+    }
+  }
+  CHECK(Accepted == 3U);
+  return 1;
+}
+
+static int
 TestHusb311SourceAttach(void)
 {
   /* DRP currently presenting Rp, with the sink Rd on CC1. */
@@ -2960,6 +3000,7 @@ main(void)
   if (!TestFifoProfile() || !TestQuiescenceGates() || !TestQmuQuiesce() ||
       !TestFailureRestoresIndex() || !TestReadyEvidence() || !TestIdLowReadyEvidence() ||
       !TestHusb311SourceAttach() || !TestHusb311VconnSourceAttach() ||
+      !TestHusb311DebugAccessoryAttach() ||
       !TestInvalidAndBusyInputs() || !TestIdleDiagnostic() ||
       !TestIdleDeviceInterruptRetirement() || !TestIdleDeviceDmaRequestRetirement() ||
       !TestPendingDeviceStatusDisconnect() ||

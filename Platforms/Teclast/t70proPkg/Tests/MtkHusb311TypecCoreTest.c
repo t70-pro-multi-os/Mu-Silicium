@@ -1459,7 +1459,7 @@ CheckVconnPartner(void)
 
   /* Options: only known bits, only while idle. */
   InitializeFake(&Fake, &Core);
-  CHECK(MtkHusb311TypecSetOptions(&Core, 0x04U) == MtkHusb311TypecInvalid);
+  CHECK(MtkHusb311TypecSetOptions(&Core, 0x10U) == MtkHusb311TypecInvalid);
   CHECK(MtkHusb311TypecSetOptions(0, 0U) == MtkHusb311TypecInvalid);
   CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
                                   MTK_HUSB311_TYPEC_OPTION_CC_EVENTS) == MtkHusb311TypecSuccess);
@@ -1504,12 +1504,23 @@ CheckVconnPartner(void)
     CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] == 0U &&
           Fake.Registers[MTK_HUSB311_TYPEC_REG_IDLE_CTRL] == MTK_HUSB311_TYPEC_IDLE_RUN &&
           Fake.Registers[MTK_HUSB311_TYPEC_REG_TCPC_CONTROL] == 0U);
+    /* The source stays valid with VCONN off (VCONN_Swap, PD hard reset),
+     * but not with VCONN on behind the core's back. */
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] = MTK_HUSB311_TYPEC_POWER_VCONN_MASK;
     CHECK(MtkHusb311TypecValidateSource(&Core, Token) != MtkHusb311TypecSuccess);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] = 0U;
     Before = Fake.UpdateCount;
     CHECK(MtkHusb311TypecStopVconn(&Core, Token) == MtkHusb311TypecSuccess &&
           Fake.UpdateCount == Before);
+    /* And back on, as after a PD hard reset. */
+    CHECK(MtkHusb311TypecResumeVconn(&Core, Token) == MtkHusb311TypecSuccess);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] == MTK_HUSB311_TYPEC_POWER_VCONN_MASK &&
+          Fake.Registers[MTK_HUSB311_TYPEC_REG_IDLE_CTRL] == MTK_HUSB311_TYPEC_IDLE_VCONN);
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+    CHECK(MtkHusb311TypecStopVconn(&Core, Token) == MtkHusb311TypecSuccess);
     CHECK(MtkHusb311TypecReleaseSource(&Core, Token) == MtkHusb311TypecSuccess);
-    CHECK(Core.State == MtkHusb311TypecStateIdle);
+    CHECK(Core.State == MtkHusb311TypecStateIdle && !Core.VbusExternal);
     CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == 0x52U &&
           Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] == 0x07U &&
           Fake.Registers[MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER] == 0x06U);
@@ -1549,7 +1560,8 @@ CheckVconnPartner(void)
         Fake.Registers[MTK_HUSB311_TYPEC_REG_TCPC_CONTROL] == 0U &&
         Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == 0x52U);
 
-  /* Ra alone, Ra+Ra and Rd+Rd stay unattached and never get VCONN. */
+  /* Without the accessory option Ra alone, Ra+Ra and Rd+Rd stay unattached
+   * and never get VCONN. */
   for (Pin = 0U; Pin < 3U; ++Pin) {
     InitializeFake(&Fake, &Core);
     Fake.RaPin = Pin == 0U ? MTK_HUSB311_TYPEC_CC_PIN_1 : Pin == 1U ? 3U : 0U;
@@ -1564,6 +1576,334 @@ CheckVconnPartner(void)
     CHECK(FindUpdate(&Fake, 0U, MTK_HUSB311_TYPEC_REG_TCPC_CONTROL) == Fake.UpdateCount);
     CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == 0x52U);
   }
+}
+
+/* The PD option: a plain sink gets the plug orientation too, a PD layer can
+ * run message reception on the owned source, and a release that finds it
+ * still running stops it before the role opens. */
+static void
+CheckPdReceive(void)
+{
+  FAKE_TCPC Fake;
+  MTK_HUSB311_TYPEC_CORE Core;
+  MTK_HUSB311_TOKEN Token;
+  unsigned Round;
+
+  InitializeFake(&Fake, &Core);
+  Fake.AttachPin = MTK_HUSB311_TYPEC_CC_PIN_2;
+  CHECK(MtkHusb311TypecAcquireSource(&Core, &Token) == MtkHusb311TypecSuccess);
+  CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_TCPC_CONTROL] == 0U);
+  CHECK(MtkHusb311TypecSetPdRx(&Core, Token, MTK_HUSB311_TYPEC_RX_PD_SOP) ==
+        MtkHusb311TypecInvalid);
+  CHECK(MtkHusb311TypecReleaseSource(&Core, Token) == MtkHusb311TypecSuccess);
+
+  for (Round = 0U; Round < 2U; ++Round) {
+    InitializeFake(&Fake, &Core);
+    /* Round 1: the RX field was not changed by the probe (found off). */
+    if (Round == 1U) Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] = 0U;
+    Fake.AttachPin = MTK_HUSB311_TYPEC_CC_PIN_2;
+    CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
+                                    MTK_HUSB311_TYPEC_OPTION_PD) == MtkHusb311TypecSuccess);
+    CHECK(MtkHusb311TypecSetPdRx(&Core, 1U, MTK_HUSB311_TYPEC_RX_PD_SOP) ==
+          MtkHusb311TypecStaleToken);
+    CHECK(MtkHusb311TypecAcquireSource(&Core, &Token) == MtkHusb311TypecSuccess);
+    CHECK(Core.Partner == MTK_HUSB311_TYPEC_PARTNER_SINK &&
+          Fake.Registers[MTK_HUSB311_TYPEC_REG_TCPC_CONTROL] == MTK_HUSB311_TYPEC_TCPC_ORIENT_MASK &&
+          Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] == 0U);
+    CHECK(MtkHusb311TypecSetPdRx(&Core, Token, 0x22U) == MtkHusb311TypecInvalid);
+    CHECK(MtkHusb311TypecSetPdRx(&Core, Token, MTK_HUSB311_TYPEC_RX_PD_SOP) ==
+          MtkHusb311TypecSuccess);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] == MTK_HUSB311_TYPEC_RX_PD_SOP);
+    /* Messages, transmit results and a received Hard Reset are the PD
+     * layer's; a TCPC that cleared RECEIVE_DETECT on the Hard Reset is fine. */
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_ALERT] = 0x4CU;
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_ALERT_HIGH] = 0x04U;
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_ALERT] = 0x30U;
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] = 0U;
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+    /* Anything else in RECEIVE_DETECT, or a fault alert, is not. */
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] = 0x07U;
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) != MtkHusb311TypecSuccess);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] = 0U;
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_ALERT_HIGH] = 0x02U;
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) != MtkHusb311TypecSuccess);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_ALERT_HIGH] = 0U;
+    /* Back on after the Hard Reset, with SOP' for a VCONN source. */
+    CHECK(MtkHusb311TypecSetPdRx(&Core, Token, MTK_HUSB311_TYPEC_RX_PD_SOP_CABLE) ==
+          MtkHusb311TypecSuccess);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] == MTK_HUSB311_TYPEC_RX_PD_SOP_CABLE);
+    if (Round == 0U) {
+      /* The PD layer stops: alerts cleared, then reception off and a new
+       * transmit baseline. */
+      Fake.Registers[MTK_HUSB311_TYPEC_REG_ALERT] = 0x40U;
+      CHECK(MtkHusb311TypecSetPdRx(&Core, Token, 0U) == MtkHusb311TypecSuccess);
+      CHECK(Core.PdRx == 0U && Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] == 0U);
+      CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+      Fake.Registers[MTK_HUSB311_TYPEC_REG_ALERT] = 0x44U;
+      CHECK(MtkHusb311TypecValidateSource(&Core, Token) != MtkHusb311TypecSuccess);
+      Fake.Registers[MTK_HUSB311_TYPEC_REG_ALERT] = 0x40U;
+    }
+    /* The release turns reception off before the role opens, then gives
+     * every field back. */
+    CHECK(MtkHusb311TypecReleaseSource(&Core, Token) == MtkHusb311TypecSuccess);
+    CHECK(Core.State == MtkHusb311TypecStateIdle && Core.PdRx == 0U);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == 0x52U &&
+          Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] == (Round == 0U ? 0x07U : 0U) &&
+          Fake.Registers[MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER] == 0x06U &&
+          Fake.Registers[MTK_HUSB311_TYPEC_REG_TCPC_CONTROL] == 0U);
+  }
+}
+
+/* The Rp level of the owned source (stock pd_set_sink_tx and
+ * pd_notify_pe_src_explicit_contract): the level field only, held by the
+ * source checks, given back by the release. */
+static void
+CheckSourceRp(void)
+{
+  FAKE_TCPC Fake;
+  MTK_HUSB311_TYPEC_CORE Core;
+  MTK_HUSB311_TOKEN Token;
+  MTK_HUSB311_U8 Base;
+  unsigned Partner, Updates;
+
+  /* Without the PD option the level stays. */
+  InitializeFake(&Fake, &Core);
+  Fake.AttachPin = MTK_HUSB311_TYPEC_CC_PIN_1;
+  CHECK(MtkHusb311TypecAcquireSource(&Core, &Token) == MtkHusb311TypecSuccess);
+  CHECK(MtkHusb311TypecSetSourceRp(&Core, Token, MTK_HUSB311_TYPEC_RP_3000) ==
+        MtkHusb311TypecInvalid);
+  CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == MTK_HUSB311_TYPEC_ROLE_SOURCE_RP_DFT);
+  CHECK(MtkHusb311TypecReleaseSource(&Core, Token) == MtkHusb311TypecSuccess);
+
+  for (Partner = 0U; Partner < 3U; ++Partner) {
+    InitializeFake(&Fake, &Core);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_IDLE_CTRL] = MTK_HUSB311_TYPEC_IDLE_RUN;
+    /* A sink on CC1, an Rd+Ra adapter either way round. */
+    Fake.AttachPin = Partner == 2U ? MTK_HUSB311_TYPEC_CC_PIN_2 : MTK_HUSB311_TYPEC_CC_PIN_1;
+    Fake.RaPin = Partner == 0U ? 0U : (MTK_HUSB311_U8)(3U - Fake.AttachPin);
+    CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
+                                    MTK_HUSB311_TYPEC_OPTION_PD) == MtkHusb311TypecSuccess);
+    CHECK(MtkHusb311TypecSetSourceRp(&Core, 1U, MTK_HUSB311_TYPEC_RP_3000) ==
+          MtkHusb311TypecStaleToken);
+    CHECK(MtkHusb311TypecAcquireSource(&Core, &Token) == MtkHusb311TypecSuccess);
+    Base = Partner == 0U ? MTK_HUSB311_TYPEC_ROLE_SOURCE_RP_DFT :
+           Partner == 1U ? MTK_HUSB311_TYPEC_ROLE_VCONN_CC1 : MTK_HUSB311_TYPEC_ROLE_VCONN_CC2;
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == Base);
+    CHECK(MtkHusb311TypecSetSourceRp(&Core, Token, 3U) == MtkHusb311TypecInvalid);
+    CHECK(MtkHusb311TypecSetSourceRp(&Core, Token, MTK_HUSB311_TYPEC_RP_3000) ==
+          MtkHusb311TypecSuccess);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == (MTK_HUSB311_U8)(Base | 0x20U));
+    CHECK(Core.ExpectedRoleControl == (MTK_HUSB311_U8)(Base | 0x20U));
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+    /* Unchanged level: no write. */
+    Updates = Fake.UpdateCount;
+    CHECK(MtkHusb311TypecSetSourceRp(&Core, Token, MTK_HUSB311_TYPEC_RP_3000) ==
+          MtkHusb311TypecSuccess);
+    CHECK(Fake.UpdateCount == Updates);
+    /* SinkTxNG, then the default level again. */
+    CHECK(MtkHusb311TypecSetSourceRp(&Core, Token, MTK_HUSB311_TYPEC_RP_1500) ==
+          MtkHusb311TypecSuccess);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == (MTK_HUSB311_U8)(Base | 0x10U));
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+    /* A level this core did not set is drift, for the checks and the call. */
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] = (MTK_HUSB311_U8)(Base | 0x20U);
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecConflict);
+    CHECK(MtkHusb311TypecSetSourceRp(&Core, Token, MTK_HUSB311_TYPEC_RP_DEFAULT) ==
+          MtkHusb311TypecNotReady);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == (MTK_HUSB311_U8)(Base | 0x20U));
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] = (MTK_HUSB311_U8)(Base | 0x10U);
+    CHECK(MtkHusb311TypecSetSourceRp(&Core, Token, MTK_HUSB311_TYPEC_RP_DEFAULT) ==
+          MtkHusb311TypecSuccess);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == Base);
+    CHECK(MtkHusb311TypecSetSourceRp(&Core, Token, MTK_HUSB311_TYPEC_RP_3000) ==
+          MtkHusb311TypecSuccess);
+    if (Partner != 0U) {
+      /* VCONN off and on again for a PD Hard Reset, after which the TCPC
+       * may have cleared RECEIVE_DETECT; any other value is refused and
+       * leaves VCONN off. */
+      CHECK(MtkHusb311TypecSetPdRx(&Core, Token, MTK_HUSB311_TYPEC_RX_PD_SOP_CABLE) ==
+            MtkHusb311TypecSuccess);
+      CHECK(MtkHusb311TypecStopVconn(&Core, Token) == MtkHusb311TypecSuccess);
+      Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] = 0x07U;
+      CHECK(MtkHusb311TypecResumeVconn(&Core, Token) != MtkHusb311TypecSuccess);
+      CHECK((Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] & 0x01U) == 0U);
+      Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] = 0U;
+      CHECK(MtkHusb311TypecResumeVconn(&Core, Token) == MtkHusb311TypecSuccess);
+      CHECK((Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] & 0x01U) != 0U);
+      CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+      CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == (MTK_HUSB311_U8)(Base | 0x20U));
+    }
+    /* The release gives the probe's level back with the rest. */
+    CHECK(MtkHusb311TypecReleaseSource(&Core, Token) == MtkHusb311TypecSuccess);
+    CHECK(Core.State == MtkHusb311TypecStateIdle);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == 0x52U);
+    CHECK(MtkHusb311TypecSetSourceRp(&Core, Token, MTK_HUSB311_TYPEC_RP_3000) ==
+          MtkHusb311TypecStaleToken);
+  }
+
+  /* An accessory keeps the default level. */
+  InitializeFake(&Fake, &Core);
+  Fake.RaPin = 3U;
+  Fake.AttachPin = MTK_HUSB311_TYPEC_CC_PIN_NONE;
+  CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
+                                  MTK_HUSB311_TYPEC_OPTION_PD |
+                                  MTK_HUSB311_TYPEC_OPTION_ACCESSORY) == MtkHusb311TypecSuccess);
+  CHECK(MtkHusb311TypecAcquireSource(&Core, &Token) == MtkHusb311TypecSuccess);
+  CHECK(Core.Partner == MTK_HUSB311_TYPEC_PARTNER_AUDIO);
+  CHECK(MtkHusb311TypecSetSourceRp(&Core, Token, MTK_HUSB311_TYPEC_RP_3000) ==
+        MtkHusb311TypecInvalid);
+  CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == MTK_HUSB311_TYPEC_ROLE_SOURCE_RP_DFT);
+  CHECK(MtkHusb311TypecReleaseSource(&Core, Token) == MtkHusb311TypecSuccess);
+}
+
+/* Accessories: Ra+Ra and Rd+Rd attach after the debounce with Rp on both
+ * pins, no VCONN and no orientation, and stay until either pin opens. Ra
+ * alone still attaches nothing. */
+static void
+CheckAccessories(void)
+{
+  FAKE_TCPC Fake;
+  MTK_HUSB311_TYPEC_CORE Core;
+  MTK_HUSB311_TOKEN Token;
+  unsigned Kind;
+
+  for (Kind = 0U; Kind < 2U; ++Kind) {
+    InitializeFake(&Fake, &Core);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_IDLE_CTRL] = MTK_HUSB311_TYPEC_IDLE_RUN;
+    Fake.RaPin = Kind == 0U ? 3U : 0U;
+    Fake.AttachPin = Kind == 0U ? MTK_HUSB311_TYPEC_CC_PIN_NONE : 3U;
+    Fake.AttachAfterMs = 40U;
+    CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
+                                    MTK_HUSB311_TYPEC_OPTION_CC_EVENTS |
+                                    MTK_HUSB311_TYPEC_OPTION_PD |
+                                    MTK_HUSB311_TYPEC_OPTION_ACCESSORY) == MtkHusb311TypecSuccess);
+    CHECK(MtkHusb311TypecAcquireSource(&Core, &Token) == MtkHusb311TypecSuccess);
+    /* The CC debounce: the same pair for a whole attach debounce. */
+    CHECK(Fake.NowMs >= Fake.AttachAfterMs + MTK_HUSB311_TYPEC_ATTACH_DEBOUNCE_MS);
+    CHECK(Core.Partner == (Kind == 0U ? MTK_HUSB311_TYPEC_PARTNER_AUDIO :
+                                        MTK_HUSB311_TYPEC_PARTNER_DEBUG));
+    CHECK(Core.AttachedCcPin == MTK_HUSB311_TYPEC_CC_PIN_BOTH);
+    CHECK(Core.ProbeCcStatus == (Kind == 0U ? 0x05U : 0x0AU));
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == MTK_HUSB311_TYPEC_ROLE_SOURCE_RP_DFT);
+    CHECK(FindUpdate(&Fake, 0U, MTK_HUSB311_TYPEC_REG_POWER_CONTROL) == Fake.UpdateCount);
+    CHECK(FindUpdate(&Fake, 0U, MTK_HUSB311_TYPEC_REG_TCPC_CONTROL) == Fake.UpdateCount);
+    CHECK(FindUpdate(&Fake, 0U, MTK_HUSB311_TYPEC_REG_IDLE_CTRL) == Fake.UpdateCount);
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+    /* Both pins keep the accessory's termination (stock typec_is_cc_attach):
+     * Ra and Rd mixed, one pin open, or both open is a detach. */
+    Fake.RaPin = MTK_HUSB311_TYPEC_CC_PIN_1;
+    Fake.AttachPin = MTK_HUSB311_TYPEC_CC_PIN_2;
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecConflict);
+    Fake.AttachPin = MTK_HUSB311_TYPEC_CC_PIN_NONE;
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecConflict);
+    Fake.RaPin = 0U;
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecConflict);
+    Fake.RaPin = Kind == 0U ? 3U : 0U;
+    Fake.AttachPin = Kind == 0U ? MTK_HUSB311_TYPEC_CC_PIN_NONE : 3U;
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+    /* VBUS the audio accessory supplies later holds up neither the checks
+     * nor the release; for the debug accessory the source checks stay. */
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_STATUS] |= 4U;
+    Fake.Guards.HusbVbusSafe0V = 0U;
+    CHECK(Core.VbusExternal == (Kind == 0U ? 1U : 0U));
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+    if (Kind != 0U) {
+      CHECK(MtkHusb311TypecStepCleanup(&Core, Token) == MtkHusb311TypecNotReady);
+      CHECK(Core.State == MtkHusb311TypecStateOwned);
+      Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_STATUS] &= (MTK_HUSB311_U8)~4U;
+      Fake.Guards.HusbVbusSafe0V = 1U;
+    }
+    CHECK(MtkHusb311TypecReleaseSource(&Core, Token) == MtkHusb311TypecSuccess);
+    CHECK(Core.State == MtkHusb311TypecStateIdle);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == 0x52U &&
+          Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] == 0x07U &&
+          Fake.Registers[MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER] == 0x06U);
+  }
+
+  /* A pair that changes during the debounce starts it again. */
+  InitializeFake(&Fake, &Core);
+  Fake.RaPin = 3U;
+  CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
+                                  MTK_HUSB311_TYPEC_OPTION_ACCESSORY) == MtkHusb311TypecSuccess);
+  CHECK(MtkHusb311TypecBeginSourceProbe(&Core) == MtkHusb311TypecPending);
+  while (Fake.NowMs < 100U) {
+    CHECK(MtkHusb311TypecPollSourceProbe(&Core, &Token) == MtkHusb311TypecPending);
+    Fake.NowMs += MTK_HUSB311_TYPEC_SAMPLE_PERIOD_MS;
+  }
+  Fake.RaPin = 0U;
+  Fake.AttachPin = 3U;
+  {
+    MTK_HUSB311_U32 Changed = Fake.NowMs;
+    MTK_HUSB311_TYPEC_STATUS Status;
+    do {
+      Status = MtkHusb311TypecPollSourceProbe(&Core, &Token);
+      Fake.NowMs += MTK_HUSB311_TYPEC_SAMPLE_PERIOD_MS;
+    } while (Status == MtkHusb311TypecPending);
+    CHECK(Status == MtkHusb311TypecSuccess && Core.Partner == MTK_HUSB311_TYPEC_PARTNER_DEBUG);
+    CHECK(Fake.NowMs >= Changed + MTK_HUSB311_TYPEC_ATTACH_DEBOUNCE_MS);
+  }
+  CHECK(MtkHusb311TypecReleaseSource(&Core, Token) == MtkHusb311TypecSuccess);
+
+  /* VBUS from another supply: the accessory probe attaches an audio
+   * accessory, and nothing else; the plain probe refuses to start. */
+  {
+    unsigned Partner;
+
+    for (Partner = 0U; Partner < 4U; ++Partner) {
+      MTK_HUSB311_TYPEC_STATUS Status;
+
+      InitializeFake(&Fake, &Core);
+      Fake.Registers[MTK_HUSB311_TYPEC_REG_IDLE_CTRL] = MTK_HUSB311_TYPEC_IDLE_RUN;
+      Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_STATUS] |= 4U;
+      Fake.Guards.HusbVbusSafe0V = 0U;
+      /* 0 audio, 1 debug, 2 a sink, 3 an alternate mode adapter */
+      Fake.RaPin = Partner == 0U ? 3U : Partner == 3U ? MTK_HUSB311_TYPEC_CC_PIN_2 : 0U;
+      Fake.AttachPin = Partner == 1U ? 3U : Partner >= 2U ? MTK_HUSB311_TYPEC_CC_PIN_1 :
+                                                            MTK_HUSB311_TYPEC_CC_PIN_NONE;
+      CHECK(MtkHusb311TypecBeginAccessoryProbe(&Core) == MtkHusb311TypecInvalid);
+      CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
+                                      MTK_HUSB311_TYPEC_OPTION_CC_EVENTS |
+                                      MTK_HUSB311_TYPEC_OPTION_ACCESSORY) == MtkHusb311TypecSuccess);
+      CHECK(MtkHusb311TypecBeginSourceProbe(&Core) == MtkHusb311TypecNotReady);
+      CHECK(Core.State == MtkHusb311TypecStateIdle && !Core.VbusExternal);
+      Status = MtkHusb311TypecBeginAccessoryProbe(&Core);
+      CHECK(Status == MtkHusb311TypecPending && Core.VbusExternal);
+      while (Status == MtkHusb311TypecPending) {
+        Fake.NowMs += MTK_HUSB311_TYPEC_SAMPLE_PERIOD_MS;
+        CHECK(Fake.NowMs < 10000U);
+        Status = MtkHusb311TypecPollSourceProbe(&Core, &Token);
+      }
+      if (Partner == 0U) {
+        CHECK(Status == MtkHusb311TypecSuccess && Core.Partner == MTK_HUSB311_TYPEC_PARTNER_AUDIO);
+        CHECK(FindUpdate(&Fake, 0U, MTK_HUSB311_TYPEC_REG_POWER_CONTROL) == Fake.UpdateCount);
+        CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+        /* Released with VBUS still there. */
+        Fake.RaPin = 0U;
+        CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecConflict);
+        CHECK(MtkHusb311TypecReleaseSource(&Core, Token) == MtkHusb311TypecSuccess);
+      } else {
+        CHECK(Status == MtkHusb311TypecTimeout && Core.Partner == MTK_HUSB311_TYPEC_PARTNER_NONE);
+        CHECK(FindUpdate(&Fake, 0U, MTK_HUSB311_TYPEC_REG_POWER_CONTROL) == Fake.UpdateCount);
+      }
+      CHECK(Core.State == MtkHusb311TypecStateIdle && !Core.VbusExternal);
+      CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == 0x52U);
+      /* The boost is never acceptable. */
+      Fake.Guards.ScBoostEnabled = 1U;
+      CHECK(MtkHusb311TypecBeginAccessoryProbe(&Core) == MtkHusb311TypecNotReady);
+      CHECK(Core.State == MtkHusb311TypecStateIdle && !Core.VbusExternal);
+    }
+  }
+
+  /* Ra alone is a cable with nothing at the far end. */
+  InitializeFake(&Fake, &Core);
+  Fake.RaPin = MTK_HUSB311_TYPEC_CC_PIN_2;
+  CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
+                                  MTK_HUSB311_TYPEC_OPTION_ACCESSORY) == MtkHusb311TypecSuccess);
+  CHECK(MtkHusb311TypecAcquireSource(&Core, &Token) == MtkHusb311TypecTimeout);
+  CHECK(Core.State == MtkHusb311TypecStateIdle && Core.ProbePartner == MTK_HUSB311_TYPEC_PARTNER_CABLE);
+  CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == 0x52U);
 }
 
 int
@@ -1593,6 +1933,9 @@ main(void)
   CheckDriftDoesNotGetOverwritten();
   CheckCleanupRetryAndBaselineTxAlert();
   CheckVconnPartner();
-  printf("HUSB311 Type-C core: %u checks passed (stock power-up, source/DFP attach, bounded TX quiet period, guarded rollback and quarantine, VCONN partners)\n", Checks);
+  CheckPdReceive();
+  CheckSourceRp();
+  CheckAccessories();
+  printf("HUSB311 Type-C core: %u checks passed (stock power-up, source/DFP attach, bounded TX quiet period, guarded rollback and quarantine, VCONN partners, PD reception, source Rp level, audio and debug accessories)\n", Checks);
   return 0;
 }

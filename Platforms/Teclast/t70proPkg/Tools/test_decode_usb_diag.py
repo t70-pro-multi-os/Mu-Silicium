@@ -144,6 +144,60 @@ def main():
     assert "TcRaTimeout: 4 probes timed out after Ra alone" in lines
     assert "TcRaAttach: 1 sources enabled after Ra alone then stable Rd" in lines
 
+    # Accessories: an audio accessory with its own VBUS, a debug accessory on
+    # both CC pins, and the stopped port.
+    other = "\n".join(diag.decode_driver({"TcStage": 0x0a070002, "TcState": 7, "TcAccessory": 0x01000105,
+                                           "TcAccessories": 0x00020005, "TcAccessoryCalls": 0x00040001,
+                                           "TcPartner": 0x04040305}))
+    assert "TcStage: 0x0a070002 10 audio accessory (Rp stays, no VBUS), state audio accessory, TCPC start-ups 2" in other
+    assert "TcState: 7 audio accessory" in other
+    assert ("TcAccessory: 0x01000105 1 audio accessory, 0 orientation unknown, VBUS from the accessory, "
+            "CC_STATUS 0x05 (CC1 Ra, CC2 Ra)") in other
+    assert "TcAccessories: 0x00020005 accessories attached 2, published state 5" in other
+    assert "TcAccessoryCalls: 0x00040001 client called 4 times, 1 over the callback time" in other
+    assert ("TcPartner: 0x04040305 last probe saw 4 audio accessory (Ra+Ra) (CC_STATUS 0x05: CC1 Ra, CC2 Ra); "
+            "served 4 audio accessory (Ra+Ra) on both CC pins") in other
+    other = "\n".join(diag.decode_driver({"TcAccessory": 0x0200000a, "TcPartner": 0x0505030a}))
+    assert "TcAccessory: 0x0200000a 2 debug accessory, 0 orientation unknown, CC_STATUS 0x0a (CC1 Rd, CC2 Rd)" in other
+    assert "served 5 debug accessory (Rd+Rd) on both CC pins" in other
+    other = "\n".join(diag.decode_driver({"TcAccessory": 0x00000200}))
+    assert "TcAccessory: 0x00000200 0 none, 0 orientation unknown, port stopped, CC_STATUS 0x00 (CC1 open, CC2 open)" in other
+
+    # USB Power Delivery: an adapter with a contract, its identity and
+    # SVIDs, the counters and the last messages; then an error recovery.
+    other = "\n".join(diag.decode_driver({
+        "TcPd": 0x0702f001, "TcPdPdo": 0x26019032, "TcPdRdo": 0x1300c832, "TcPdError": 0,
+        "TcPdResets": 0x01010002, "TcPdCounts": 0x00020201, "TcPdTx": 0x03000001,
+        "TcPdId": 0xa80005ac, "TcPdProduct": 0x12ab0100, "TcPdCable": 0x180020c2,
+        "TcPdSvids": 0xff010000, "TcPdSvids2": 0, "TcPdLog0": 0x80001161, "TcPdLog1": 0x00001242,
+        "TcPdLog2": 0xd0000000, "TcPdLog3": 0x90001a4f, "TcPdLog4": 0x8000a5a1, "TcPdLog7": 0}))
+    assert "TcPd: 0x0702f001 7 source ready, PD 3.0, contract, source/DFP, VCONN source, started 1 times" in other
+    assert ("TcPdPdo: 0x26019032 fixed 5000 mV 500 mA "
+            "(dual-role data,USB communications,dual-role power)") in other
+    assert ("TcPdRdo: 0x1300c832 position 1, operating 500 mA, maximum 500 mA "
+            "(no USB suspend,USB communications)") in other
+    assert "TcPdError: 0 (none)" in other
+    assert "TcPdResets: 0x01010002 Hard Resets sent 1, received 1, Soft Resets 0, error recoveries 2" in other
+    assert "TcPdCounts: 0x00020201 Source_Capabilities sent 2, contracts 2, swaps 1" in other
+    assert "TcPdTx: 0x03000001 no GoodCRC 3, discarded 0, protocol errors 0, I/O errors 1" in other
+    assert "TcPdId: 0xa80005ac VID 0x05ac, 5 alternate mode adapter, USB host" in other
+    assert "TcPdProduct: 0x12ab0100 PID 0x12ab, bcdDevice 0x0100" in other
+    assert "TcPdCable: 0x180020c2 VID 0x20c2, 3 passive cable" in other
+    assert "TcPdSvids: 0xff010000 0xff01 DisplayPort" in other and "TcPdSvids2: 0x00000000 none" in other
+    assert "TcPdLog0: 0x80001161 sent SOP Source_Capabilities, ID 0, PD 2.0, 1 objects" in other
+    assert "TcPdLog1: 0x00001242 received SOP Request, ID 1, PD 2.0, 1 objects" in other
+    assert "TcPdLog2: 0xd0000000 sent Hard Reset" in other
+    assert "TcPdLog3: 0x90001a4f sent SOP' Vendor_Defined, ID 5, PD 2.0, 1 objects" in other
+    assert "TcPdLog4: 0x8000a5a1 sent SOP Source_Capabilities_Extended, ID 2, PD 3.0, 2 objects" in other
+    assert "TcPdLog7: 0 (empty)" in other
+    other = "\n".join(diag.decode_driver({"TcLast": 0x0d080403, "TcPdError": 0x04080003,
+                                           "TcPdPdo": 0x8b4190c8, "TcPd": 0x00010000}))
+    assert ("TcLast: 0x0d080403 at 13 PD error recovery, reason 8 no response, "
+            "in 4 source sending capabilities, detail 3") in other
+    assert "TcPdError: 0x04080003 8 no response in 4 source sending capabilities, detail 3" in other
+    assert "TcPdPdo: 0x8b4190c8 variable 5000-9000 mV 2000 mA" in other
+    assert "TcPd: 0x00010000 0 off, PD 2.0, no contract, sink/UFP, started 0 times" in other
+
     # The newer entry is applied; an older one and one after a gap are not.
     page = later[0x1000:0x2000]
     stale = log_entry(6, [(0, b"\xff" * 4096)])

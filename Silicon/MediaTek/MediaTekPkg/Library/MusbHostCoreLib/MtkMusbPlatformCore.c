@@ -1148,6 +1148,34 @@ MtkMusbPlatformHusb311SourceAttached(
 }
 
 int
+MtkMusbPlatformHusb311DebugAccessoryAttached(
+  uint8_t CcStatus,
+  uint8_t RoleControl,
+  uint8_t PowerControl
+  )
+{
+  if (((CcStatus & (MTK_MUSB_PLATFORM_HUSB311_CC_RESERVED_MASK |
+                    MTK_MUSB_PLATFORM_HUSB311_CC_LOOKING_FOR_CONNECTION |
+                    MTK_MUSB_PLATFORM_HUSB311_CC_CONNECT_RESULT)) != 0U) ||
+      ((RoleControl & (MTK_MUSB_PLATFORM_HUSB311_ROLE_RESERVED_MASK |
+                       MTK_MUSB_PLATFORM_HUSB311_ROLE_DRP)) != 0U) ||
+      (((RoleControl & MTK_MUSB_PLATFORM_HUSB311_ROLE_RP_VALUE_MASK) >>
+        MTK_MUSB_PLATFORM_HUSB311_ROLE_RP_VALUE_SHIFT) ==
+       MTK_MUSB_PLATFORM_HUSB311_ROLE_RP_VALUE_RESERVED) ||
+      ((PowerControl & MTK_MUSB_PLATFORM_HUSB311_POWER_VCONN) != 0U) ||
+      ((RoleControl & MTK_MUSB_PLATFORM_HUSB311_ROLE_CC1_MASK) !=
+       MTK_MUSB_PLATFORM_HUSB311_ROLE_RP) ||
+      (((RoleControl & MTK_MUSB_PLATFORM_HUSB311_ROLE_CC2_MASK) >>
+        MTK_MUSB_PLATFORM_HUSB311_ROLE_CC2_SHIFT) != MTK_MUSB_PLATFORM_HUSB311_ROLE_RP)) {
+    return 0;
+  }
+  return (((CcStatus >> MTK_MUSB_PLATFORM_HUSB311_CC1_SHIFT) &
+           MTK_MUSB_PLATFORM_HUSB311_CC_STATE_MASK) == MTK_MUSB_PLATFORM_HUSB311_SRC_RD) &&
+         (((CcStatus >> MTK_MUSB_PLATFORM_HUSB311_CC2_SHIFT) &
+           MTK_MUSB_PLATFORM_HUSB311_CC_STATE_MASK) == MTK_MUSB_PLATFORM_HUSB311_SRC_RD);
+}
+
+int
 MtkMusbPlatformHusb311VconnSourceAttached(
   uint8_t CcStatus,
   uint8_t RoleControl,

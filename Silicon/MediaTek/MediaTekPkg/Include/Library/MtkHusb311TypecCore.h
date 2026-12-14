@@ -163,6 +163,12 @@ typedef struct {
   /* The observation that ended the last probe, taken before its cleanup
    * reads replace Diagnostic. Cleared when a probe begins. */
   MTK_HUSB311_TYPEC_DIAGNOSTIC ProbeAbort;
+  /* RECEIVE_DETECT a PD layer runs with; zero while it does not. */
+  MTK_HUSB311_U8 PdRx;
+  /* VBUS from another supply is no reason to refuse: set by the accessory
+   * probe and for an attached audio accessory, cleared back at idle. The
+   * SC8989x boost must still be off. */
+  MTK_HUSB311_U8 VbusExternal;
 } MTK_HUSB311_TYPEC_CORE;
 
 #define MTK_HUSB311_TYPEC_REG_VENDOR_ID       0x00U
@@ -217,6 +223,7 @@ typedef struct {
 #define MTK_HUSB311_TYPEC_CC_PIN_NONE         0U
 #define MTK_HUSB311_TYPEC_CC_PIN_1            1U
 #define MTK_HUSB311_TYPEC_CC_PIN_2            2U
+#define MTK_HUSB311_TYPEC_CC_PIN_BOTH         3U  // an accessory
 #define MTK_HUSB311_TYPEC_TOKEN_FIELD_RX      0x01U
 #define MTK_HUSB311_TYPEC_TOKEN_FIELD_ROLE    0x02U
 #define MTK_HUSB311_TYPEC_TOKEN_FIELD_HEADER  0x04U
@@ -249,6 +256,29 @@ typedef struct {
  * refuses a step. */
 #define MTK_HUSB311_TYPEC_OPTION_VCONN        0x01U
 #define MTK_HUSB311_TYPEC_OPTION_CC_EVENTS    0x02U
+/* PD: a sink on CC2 also gets the plug orientation (stock set_polarity on
+ * every attach) so the TCPC talks BMC on its pin, and MtkHusb311TypecSetPdRx
+ * may hand message reception and the PD alert bits to a PD layer. */
+#define MTK_HUSB311_TYPEC_OPTION_PD           0x04U
+/* ACCESSORY: Ra on both pins (Audio Adapter Accessory) and Rd on both pins
+ * (Debug Accessory) attach after the CC debounce with Rp kept on both pins,
+ * as stock tcpci_typec typec_audio_acc_attached_entry and
+ * typec_debug_acc_attached_entry (CONFIG_TYPEC_CAP_DBGACC). Neither gets
+ * VCONN or a plug orientation; the attached pin is
+ * MTK_HUSB311_TYPEC_CC_PIN_BOTH. The source checks then hold both pins at
+ * that termination, the stock typec_is_cc_attach rule for those states.
+ * MtkHusb311TypecBeginAccessoryProbe also finds an audio accessory while
+ * VBUS from another supply is present: stock attaches Ra on both pins
+ * whatever VBUS does and then sinks it (CONFIG_TYPEC_CAP_AUDIO_ACC_SINK_VBUS). */
+#define MTK_HUSB311_TYPEC_OPTION_ACCESSORY    0x08U
+
+/* RECEIVE_DETECT for a PD layer: SOP and Hard Reset, plus SOP' while this
+ * port is the VCONN source (stock PD_RX_CAP_PE_*). */
+#define MTK_HUSB311_TYPEC_RX_PD_SOP           0x21U
+#define MTK_HUSB311_TYPEC_RX_PD_SOP_CABLE     0x23U
+/* ALERT bits a PD layer owns: RX status, received Hard Reset, the transmit
+ * results and RX buffer overflow. */
+#define MTK_HUSB311_TYPEC_ALERT_PD_MASK       0x047CU
 
 #define MTK_HUSB311_TYPEC_PARTNER_NONE        0U  // open
 #define MTK_HUSB311_TYPEC_PARTNER_SINK        1U  // Rd and open
@@ -308,6 +338,46 @@ MtkHusb311TypecStopVconn(
   MTK_HUSB311_TOKEN Token
   );
 
+/* Turn VCONN back on for the owned Rd+Ra source after StopVconn (PD hard
+ * reset recovery, VCONN_Swap back to this port): VCONN and auto idle off,
+ * then the VCONN source checks (steps 17 and 18). */
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecResumeVconn(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token
+  );
+
+/* With MTK_HUSB311_TYPEC_OPTION_PD, the Rp level of the owned source for PD
+ * 3.0 collision avoidance (stock pd_set_sink_tx): MTK_HUSB311_TYPEC_RP_DEFAULT,
+ * MTK_HUSB311_TYPEC_RP_1500 (SinkTxNG) or MTK_HUSB311_TYPEC_RP_3000
+ * (SinkTxOk), written to the ROLE_CONTROL level field only. The CC fields stay
+ * as the probe set them, the source checks hold the level this sets, and the
+ * cleanup gives the level found at the probe back. A sink or an Rd+Ra partner
+ * only; an accessory keeps the default level. */
+#define MTK_HUSB311_TYPEC_RP_DEFAULT          0U
+#define MTK_HUSB311_TYPEC_RP_1500             1U
+#define MTK_HUSB311_TYPEC_RP_3000             2U
+
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecSetSourceRp(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token,
+  MTK_HUSB311_U8 Level
+  );
+
+/* With MTK_HUSB311_TYPEC_OPTION_PD, set RECEIVE_DETECT of the owned source
+ * to Rx (0, MTK_HUSB311_TYPEC_RX_PD_SOP or MTK_HUSB311_TYPEC_RX_PD_SOP_CABLE)
+ * and read it back. While it is nonzero the PD alert bits and transmit
+ * results belong to the caller; a TCPC that cleared RECEIVE_DETECT on a Hard
+ * Reset is accepted. Setting zero takes the transmit results found then as
+ * the new baseline: clear the PD alert bits first. */
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecSetPdRx(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token,
+  MTK_HUSB311_U8 Rx
+  );
+
 MTK_HUSB311_TYPEC_STATUS
 MtkHusb311TypecAcquireSource(
   MTK_HUSB311_TYPEC_CORE *Core,
@@ -327,6 +397,12 @@ MtkHusb311TypecProbeSource(
 // until the probe returns its original failure or an ownership error.
 MTK_HUSB311_TYPEC_STATUS
 MtkHusb311TypecBeginSourceProbe(MTK_HUSB311_TYPEC_CORE *Core);
+
+// The same probe with VBUS from another supply present (OPTION_ACCESSORY):
+// only an audio accessory attaches; anything else ends it as a timeout.
+// Poll it with MtkHusb311TypecPollSourceProbe.
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecBeginAccessoryProbe(MTK_HUSB311_TYPEC_CORE *Core);
 
 MTK_HUSB311_TYPEC_STATUS
 MtkHusb311TypecPollSourceProbe(

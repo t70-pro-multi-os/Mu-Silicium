@@ -556,6 +556,24 @@ TestFreshSourceEvidence(void)
     }
   }
 
+  /* A debug accessory: Rp and Rd on both pins, VCONN off. */
+  ResetHardware(&Hardware);
+  Hardware.Evidence.Husb311RoleControl = 0x05U;
+  Hardware.Evidence.Husb311CcStatus = 0x0AU;
+  CHECK(MtkSc8989xOtgEnable(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CHECK(MtkSc8989xOtgDisable(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CheckOriginalState(&Hardware);
+  /* Not with VCONN on, and not with Ra on both pins (an audio accessory
+   * never gets VBUS). */
+  for (unsigned Kind = 0U; Kind < 2U; ++Kind) {
+    ResetHardware(&Hardware);
+    Hardware.Evidence.Husb311RoleControl = 0x05U;
+    Hardware.Evidence.Husb311CcStatus = Kind == 0U ? 0x0AU : 0x05U;
+    Hardware.Evidence.Husb311PowerControl = Kind == 0U ? 1U : 0U;
+    CHECK(MtkSc8989xOtgEnable(&Hardware.Core) != MtkSc8989xOtgSuccess);
+    CHECK(Hardware.WriteCalls == 0U && Hardware.Core.State == MtkSc8989xOtgStateIdle);
+  }
+
   ResetHardware(&Hardware);
   Hardware.MutationReadAt = 4U;
   Hardware.Mutation = MutateDetach;
@@ -830,7 +848,7 @@ main(void)
       !TestAdoptInheritedSource()) {
     return 1;
   }
-  printf("SC8989x OTG core: %u checks passed (guarded writes, raw T70 limits, per-step source evidence, side-effect errors, reverse ownership cleanup, adopted source release and final-vector quarantine, VCONN source evidence)\n",
+  printf("SC8989x OTG core: %u checks passed (guarded writes, raw T70 limits, per-step source evidence, side-effect errors, reverse ownership cleanup, adopted source release and final-vector quarantine, VCONN source and debug accessory evidence)\n",
          Checks);
   return 0;
 }

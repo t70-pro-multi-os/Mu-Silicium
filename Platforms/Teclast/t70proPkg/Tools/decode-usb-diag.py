@@ -86,11 +86,37 @@ DRIVER_STAGE = {1: "add", 2: "prepare", 3: "D0 entry", 4: "take-over", 5: "core 
                 10: "VBUS wait", 11: "route halt", 12: "session restart", 13: "resume",
                 14: "D0 exit", 15: "D0 off", 16: "failed", 17: "released"}
 TC_MARK = {0: "none", 1: "start", 2: "adopt", 3: "TCPC start-up", 4: "probe", 5: "enable (boost on next)",
-           6: "sourcing", 7: "release", 8: "fault", 9: "stop"}
-TC_STATE = ["stopped", "init", "idle", "probing", "sourcing", "releasing", "faulted"]
+           6: "sourcing", 7: "release", 8: "fault", 9: "stop", 10: "audio accessory (Rp stays, no VBUS)"}
+TC_STATE = ["stopped", "init", "idle", "probing", "sourcing", "releasing", "faulted", "audio accessory"]
 TC_WHERE = {0: "none", 1: "identity", 2: "pins", 3: "adopt", 4: "port", 5: "probe", 6: "enable",
             7: "disable", 8: "cleanup", 9: "restore", 10: "boost lost", 11: "TCPC start-up",
-            12: "VCONN"}
+            12: "VCONN", 13: "PD error recovery"}
+# USB Power Delivery engine (Windows/MtkUsb/UsbPd.h).
+PD_STATE = ["off", "error recovery", "source start-up", "source cable discovery",
+            "source sending capabilities", "source waiting for Request", "source transition",
+            "source ready", "source disabled (Type-C only)", "source Hard Reset", "source to default",
+            "sink start-up", "sink waiting for capabilities", "sink Request sent", "sink transition",
+            "sink ready", "sink disabled", "sink to default", "Soft Reset", "Discover Identity",
+            "Discover SVIDs", "PR_Swap source off", "PR_Swap sink waiting for VBUS off",
+            "PR_Swap new source on", "VCONN_Swap", "BIST test data"]
+PD_REASON = {0: "none", 1: "I/O", 2: "transmit failed", 3: "timeout", 4: "unexpected message",
+             5: "Hard Reset", 6: "port", 7: "Request", 8: "no response"}
+PD_REVISION = {0: "1.0", 1: "2.0", 2: "3.0", 3: "reserved"}
+PD_CONTROL = {1: "GoodCRC", 2: "GotoMin", 3: "Accept", 4: "Reject", 5: "Ping", 6: "PS_RDY",
+              7: "Get_Source_Cap", 8: "Get_Sink_Cap", 9: "DR_Swap", 10: "PR_Swap", 11: "VCONN_Swap",
+              12: "Wait", 13: "Soft_Reset", 14: "Data_Reset", 15: "Data_Reset_Complete",
+              16: "Not_Supported", 17: "Get_Source_Cap_Extended", 18: "Get_Status", 19: "FR_Swap",
+              20: "Get_PPS_Status", 21: "Get_Country_Codes"}
+PD_DATA = {1: "Source_Capabilities", 2: "Request", 3: "BIST", 4: "Sink_Capabilities",
+           5: "Battery_Status", 6: "Alert", 7: "Get_Country_Info", 15: "Vendor_Defined"}
+PD_EXTENDED = {1: "Source_Capabilities_Extended", 2: "Status", 3: "Get_Battery_Cap",
+               4: "Get_Battery_Status", 5: "Battery_Capabilities", 6: "Get_Manufacturer_Info",
+               7: "Manufacturer_Info", 14: "Country_Codes"}
+PD_FRAME = {0: "SOP", 1: "SOP'", 2: "SOP''"}
+SVID = {0xff00: "PD SID", 0xff01: "DisplayPort", 0x8087: "Thunderbolt", 0x05ac: "Apple"}
+PD_PRODUCT = {0: "undefined", 1: "PDUSB hub", 2: "PDUSB peripheral", 3: "PSD", 5: "alternate mode adapter",
+              6: "VCONN-powered device"}
+CABLE_PRODUCT = {0: "undefined", 3: "passive cable", 4: "active cable"}
 # HUSB311 core partner classes (MTK_HUSB311_TYPEC_PARTNER_*).
 PARTNER = {0: "none", 1: "sink (Rd)", 2: "VCONN sink (Rd+Ra, e.g. alternate mode adapter)",
            3: "cable (Ra only)", 4: "audio accessory (Ra+Ra)", 5: "debug accessory (Rd+Rd)",
@@ -98,6 +124,9 @@ PARTNER = {0: "none", 1: "sink (Rd)", 2: "VCONN sink (Rd+Ra, e.g. alternate mode
 ROLE_CC = ["Ra", "Rp", "Rd", "open"]
 SRC_CC = ["open", "Ra", "Rd", "reserved"]
 RP_LEVEL = ["default", "1.5 A", "3.0 A", "reserved"]
+# MtkTypecAccessoryInterface.h state as MtkUsb publishes it.
+ACCESSORY_KIND = {0: "none", 1: "audio accessory", 2: "debug accessory"}
+ORIENTATION = {0: "orientation unknown", 1: "CC1", 2: "CC2"}
 TCPC_REGISTER = {0x10: "ALERT", 0x11: "ALERT_HIGH", 0x19: "TCPC_CONTROL", 0x1a: "ROLE_CONTROL",
                  0x1c: "POWER_CONTROL",
                  0x1d: "CC_STATUS", 0x1e: "POWER_STATUS", 0x1f: "FAULT_STATUS", 0x23: "COMMAND",
@@ -177,6 +206,9 @@ def tc_last(value):
     if not value:
         return "0 (none)"
     where, status = value >> 24, value >> 16 & 0xff
+    if where == 13:
+        return (f"{value:#010x} at {name(TC_WHERE, where)}, reason {name(PD_REASON, status)}, "
+                f"in {name(PD_STATE, value >> 8 & 0xff)}, detail {value & 0xff}")
     text = f"{value:#010x} at {name(TC_WHERE, where)}, status {name(STATUS, status)}"
     if where in (4, 5, 8, 9, 11, 12):
         text += f", {tcpc_detail(where, value & 0xffff)}"
@@ -241,8 +273,17 @@ def tc_partner(value):
     seen, served, pin, cc = value >> 24, value >> 16 & 0xff, value >> 8 & 0xff, value & 0xff
     text = f"{value:#010x} last probe saw {name(PARTNER, seen)} (CC_STATUS {cc:#04x}: {cc_status(cc)})"
     if served:
-        text += f"; served {name(PARTNER, served)} on CC{pin}"
+        text += f"; served {name(PARTNER, served)} on " + ("both CC pins" if pin == 3 else f"CC{pin}")
     return text
+
+
+def tc_accessory(value):
+    kind, orientation, flags, cc = value >> 24, value >> 16 & 0xff, value >> 8 & 0xff, value & 0xff
+    text = f"{value:#010x} {name(ACCESSORY_KIND, kind)}, {name(ORIENTATION, orientation)}"
+    text += "".join(f", {n}" for bit, n in ((1, "VBUS from the accessory"), (2, "port stopped")) if flags & bit)
+    if flags & ~3:
+        text += f", flags {flags:#04x}"
+    return text + f", CC_STATUS {cc:#04x} ({cc_status(cc)})"
 
 
 def tc_pins(value):
@@ -253,6 +294,87 @@ def tc_pins(value):
         out.append(f"GPIO{pin} mode {byte >> 4} {'out' if byte & 2 else 'in'} latch {byte >> 2 & 1} "
                    f"level {byte & 1}")
     return f"{value:#010x} " + "; ".join(out)
+
+
+def pd_header(header):
+    """A PD message header: the message, its ID, revision and roles."""
+    kind, count = header & 0x1f, header >> 12 & 7
+    if header & 0x8000:
+        message = PD_EXTENDED.get(kind, f"extended {kind}")
+    elif count:
+        message = PD_DATA.get(kind, f"data {kind}")
+    else:
+        message = PD_CONTROL.get(kind, f"control {kind}")
+    text = f"{message}, ID {header >> 9 & 7}, PD {PD_REVISION[header >> 6 & 3]}"
+    return text + (f", {count} objects" if count else "")
+
+
+def pd_log(value):
+    if not value:
+        return "0 (empty)"
+    way = "sent" if value >> 31 else "received"
+    frame = value >> 28 & 7
+    if frame == 5:
+        return f"{value:#010x} {way} Hard Reset"
+    return f"{value:#010x} {way} {PD_FRAME.get(frame, frame)} {pd_header(value & 0xffff)}"
+
+
+def pdo(value):
+    """A power data object."""
+    kind = value >> 30
+    if kind == 0:
+        text = f"{value:#010x} fixed {(value >> 10 & 0x3ff) * 50} mV {(value & 0x3ff) * 10} mA"
+        flags = bits(value >> 25 & 0x1f, ["dual-role data", "USB communications", "unconstrained",
+                                          "USB suspend", "dual-role power"])
+        return text + ("" if flags == "none" else f" ({flags})")
+    if kind == 1:
+        return (f"{value:#010x} battery {(value >> 10 & 0x3ff) * 50}-{(value >> 20 & 0x3ff) * 50} mV "
+                f"{(value & 0x3ff) * 250} mW")
+    if kind == 2:
+        return (f"{value:#010x} variable {(value >> 10 & 0x3ff) * 50}-{(value >> 20 & 0x3ff) * 50} mV "
+                f"{(value & 0x3ff) * 10} mA")
+    return (f"{value:#010x} programmable {(value >> 8 & 0xff) * 100}-{(value >> 17 & 0xff) * 100} mV "
+            f"{(value & 0x7f) * 50} mA")
+
+
+def rdo(value):
+    """A fixed or variable request data object."""
+    if not value:
+        return "0 (none)"
+    flags = bits(value >> 24 & 0xf, ["no USB suspend", "USB communications", "capability mismatch",
+                                     "GiveBack"])
+    text = (f"{value:#010x} position {value >> 28 & 0xf}, operating {(value >> 10 & 0x3ff) * 10} mA, "
+            f"maximum {(value & 0x3ff) * 10} mA")
+    return text + ("" if flags == "none" else f" ({flags})")
+
+
+def tc_pd(value):
+    state = value >> 24
+    text = (f"{value:#010x} {name(PD_STATE, state)}, PD {PD_REVISION.get(value >> 16 & 0xff, '?')}, "
+            f"{'contract' if value >> 15 & 1 else 'no contract'}, "
+            f"{'source' if value >> 13 & 1 else 'sink'}/{'DFP' if value >> 12 & 1 else 'UFP'}")
+    return text + (", VCONN source" if value >> 14 & 1 else "") + f", started {value & 0xfff} times"
+
+
+def pd_error(value):
+    if not value:
+        return "0 (none)"
+    return (f"{value:#010x} {name(PD_REASON, value >> 16 & 0xff)} in {name(PD_STATE, value >> 24)}, "
+            f"detail {value & 0xffff}")
+
+
+def pd_identity(value):
+    if not value:
+        return "0 (none)"
+    text = f"{value:#010x} VID {value & 0xffff:#06x}, {name(PD_PRODUCT, value >> 27 & 7)}"
+    text += "".join(f", {n}" for bit, n in ((31, "USB host"), (30, "USB device"), (26, "modal"))
+                    if value >> bit & 1)
+    return text
+
+
+def svids(value):
+    out = [f"{v:#06x} {SVID.get(v, '')}".rstrip() for v in (value >> 16, value & 0xffff) if v]
+    return f"{value:#010x} " + (", ".join(out) if out else "none")
 
 
 def l1_groups(value):
@@ -278,6 +400,26 @@ DRIVER_FIELDS = {
     "TcRaAttach": lambda v: f"{v} sources enabled after Ra alone then stable Rd",
     "TcVconn": lambda v: f"{v:#010x} turned on {v >> 16}, turned off {v & 0xffff}"
                          + (" (on now)" if (v >> 16) != (v & 0xffff) else ""),
+    "TcAccessory": tc_accessory,
+    "TcAccessories": lambda v: f"{v:#010x} accessories attached {v >> 16}, published state {v & 0xffff}",
+    "TcAccessoryCalls": lambda v: f"{v:#010x} client called {v >> 16} times, {v & 0xffff} over "
+                                  "the callback time",
+    "TcPd": tc_pd,
+    "TcPdPdo": lambda v: pdo(v) if v else "0 (none)",
+    "TcPdRdo": rdo,
+    "TcPdError": pd_error,
+    "TcPdResets": lambda v: (f"{v:#010x} Hard Resets sent {v >> 24}, received {v >> 16 & 0xff}, "
+                             f"Soft Resets {v >> 8 & 0xff}, error recoveries {v & 0xff}"),
+    "TcPdCounts": lambda v: (f"{v:#010x} Source_Capabilities sent {v >> 16}, contracts {v >> 8 & 0xff}, "
+                             f"swaps {v & 0xff}"),
+    "TcPdTx": lambda v: (f"{v:#010x} no GoodCRC {v >> 24}, discarded {v >> 16 & 0xff}, "
+                         f"protocol errors {v >> 8 & 0xff}, I/O errors {v & 0xff}"),
+    "TcPdId": pd_identity,
+    "TcPdProduct": lambda v: f"{v:#010x} PID {v >> 16:#06x}, bcdDevice {v & 0xffff:#06x}" if v else "0 (none)",
+    "TcPdCable": lambda v: (f"{v:#010x} VID {v & 0xffff:#06x}, {name(CABLE_PRODUCT, v >> 27 & 7)}"
+                            if v else "0 (none)"),
+    "TcPdCableVdo": lambda v: f"{v:#010x}" if v else "0 (none)",
+    "TcPdSvids": svids, "TcPdSvids2": svids,
     "D0Failed": ntstatus, "PrevD0Failed": ntstatus, "D0ExitFailed": ntstatus,
     "UcxFailedAt": lambda v: f"{v:#010x} from {'D0' if v >> 24 == 1 else 'controller reset' if v >> 24 == 2 else v >> 24}, "
                              f"in {name(DRIVER_STAGE, v & 0xff)}",
@@ -295,6 +437,8 @@ DRIVER_FIELDS = {
                                      2: "take-over refused", 3: "session not up, retrying",
                                      4: "core start failed"}.get(v, ""),
 }
+for _index in range(8):
+    DRIVER_FIELDS[f"TcPdLog{_index}"] = pd_log
 for _name in ("PrevVbusWait", "PrevVbusLostAt", "PrevRouteHalt", "PrevRestoreFailed",
               "PrevIsrLastStatus", "PrevIsrLastMask", "PrevUcxFailedAt"):
     DRIVER_FIELDS[_name] = DRIVER_FIELDS[_name[4:]]

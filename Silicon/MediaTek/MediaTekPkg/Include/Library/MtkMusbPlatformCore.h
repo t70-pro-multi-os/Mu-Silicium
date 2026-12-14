@@ -382,6 +382,17 @@ MtkMusbPlatformHusb311VconnSourceAttached(
   uint8_t PowerControl
   );
 
+/* A Debug Accessory the source serves (stock tcpci_typec
+ * typec_debug_acc_attached_entry, CONFIG_TYPEC_CAP_DBGACC): a fixed role
+ * with Rp on both pins and Rd on both, VCONN off. Not a USB data partner:
+ * MtkMusbPlatformHusb311SourceAttached still refuses it. */
+int
+MtkMusbPlatformHusb311DebugAccessoryAttached(
+  uint8_t CcStatus,
+  uint8_t RoleControl,
+  uint8_t PowerControl
+  );
+
 #define MTK_MUSB_PLATFORM_USB_DATA_ROLE_UNKNOWN 0U
 #define MTK_MUSB_PLATFORM_USB_DATA_ROLE_DFP     1U
 #define MTK_MUSB_PLATFORM_USB_DATA_ROLE_UFP     2U

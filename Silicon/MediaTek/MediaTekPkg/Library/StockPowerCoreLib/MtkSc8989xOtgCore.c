@@ -86,11 +86,17 @@ CheckIdentityAndSource(
     return MtkSc8989xOtgNotReady;
   }
 
+  /* A sink, an Rd+Ra partner with VCONN, or a debug accessory (stock
+   * CONFIG_TYPEC_CAP_DBGACC sources it VBUS too). */
   if ((RequireSource != 0U) &&
       !MtkMusbPlatformHusb311VconnSourceAttached(
          Evidence->Husb311CcStatus,
          Evidence->Husb311RoleControl,
          Evidence->Husb311TcpcControl,
+         Evidence->Husb311PowerControl) &&
+      !MtkMusbPlatformHusb311DebugAccessoryAttached(
+         Evidence->Husb311CcStatus,
+         Evidence->Husb311RoleControl,
          Evidence->Husb311PowerControl)) {
     return MtkSc8989xOtgNotReady;
   }

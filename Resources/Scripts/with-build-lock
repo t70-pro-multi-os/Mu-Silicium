@@ -11,9 +11,9 @@ import uuid
 
 if len(sys.argv) < 5 or sys.argv[3] != "--":
     sys.exit("usage: with-build-lock MODEL DESCRIPTION -- COMMAND [ARG ...]")
-marker = Path("/mnt/mac/Users/you/.tmp/build.lock")
-if sys.platform == "darwin":
-    marker = Path(str(marker).removeprefix("/mnt/mac"))
+# A host and its builder can opt into the same marker on a shared volume.
+marker = Path(os.environ.get("T70_BUILD_LOCK") or (Path.home() / ".tmp" / "build.lock"))
+marker.parent.mkdir(parents=True, exist_ok=True)
 token = uuid.uuid4().hex
 try:
     handle = marker.open("x")

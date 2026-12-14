@@ -71,6 +71,10 @@ typedef struct {
    * that trips the over-current fault as soon as it is turned on. */
   MTK_HUSB311_U8 RaPin;
   MTK_HUSB311_U8 VconnOverload;
+  /* Source model: its Rp, as a sink reads it (1 default, 2 1.5 A, 3 3.0 A),
+   * on this pin while the pin presents Rd. */
+  MTK_HUSB311_U8 SourcePin;
+  MTK_HUSB311_U8 SourceLevel;
 } FAKE_TCPC;
 
 static MTK_HUSB311_TYPEC_STATUS
@@ -117,6 +121,10 @@ FakeReadRegisters(
         MTK_HUSB311_TYPEC_ROLE_CC_MASK) == MTK_HUSB311_TYPEC_ROLE_OPEN_FIELDS;
     if (Fake->NowMs < Fake->CcLookingUntilMs[Open]) {
       CcStatus = 0x20U;
+    } else if ((Fake->SourcePin != MTK_HUSB311_TYPEC_CC_PIN_NONE) &&
+               (((Fake->Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] >>
+                  ((Fake->SourcePin - 1U) * 2U)) & 3U) == MTK_HUSB311_TYPEC_CC_RD)) {
+      CcStatus = (MTK_HUSB311_U8)(Fake->SourceLevel << ((Fake->SourcePin - 1U) * 2U));
     } else if (Open) {
       CcStatus = ((Fake->StaleOpenCcAfterMs != 0U) &&
                   (Fake->NowMs >= Fake->StaleOpenCcAfterMs)) ?
@@ -1659,6 +1667,206 @@ CheckPdReceive(void)
 /* The Rp level of the owned source (stock pd_set_sink_tx and
  * pd_notify_pe_src_explicit_contract): the level field only, held by the
  * source checks, given back by the release. */
+/* The sink lease: the charger's Rp on one pin of the sink presentation. */
+static void
+InitializeSinkFake(
+  FAKE_TCPC *Fake,
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_U8 Pin
+  )
+{
+  InitializeFake(Fake, Core);
+  Fake->Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] = MTK_HUSB311_TYPEC_ROLE_SINK;
+  Fake->Registers[MTK_HUSB311_TYPEC_REG_POWER_STATUS] = 0x0CU;
+  Fake->Guards.HusbVbusSafe0V = 0U;
+  Fake->SourcePin = Pin;
+  Fake->SourceLevel = 3U;
+  CHECK(MtkHusb311TypecSetOptions(Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
+                                  MTK_HUSB311_TYPEC_OPTION_PD) == MtkHusb311TypecSuccess);
+}
+
+static void
+CheckSink(void)
+{
+  FAKE_TCPC Fake;
+  MTK_HUSB311_TYPEC_CORE Core;
+  MTK_HUSB311_TOKEN Token;
+  MTK_HUSB311_TOKEN Other;
+  MTK_HUSB311_U8 Pin, Level;
+  unsigned Case, Updates;
+
+  /* Without the PD option there is no sink lease. */
+  InitializeFake(&Fake, &Core);
+  Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] = MTK_HUSB311_TYPEC_ROLE_SINK;
+  Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_STATUS] = 0x0CU;
+  Fake.SourcePin = MTK_HUSB311_TYPEC_CC_PIN_1;
+  Fake.SourceLevel = 1U;
+  CHECK(MtkHusb311TypecAcquireSink(&Core, &Token) == MtkHusb311TypecInvalid);
+  CHECK(Fake.UpdateCount == 0U);
+
+  for (Pin = MTK_HUSB311_TYPEC_CC_PIN_1; Pin <= MTK_HUSB311_TYPEC_CC_PIN_2; ++Pin) {
+    InitializeSinkFake(&Fake, &Core, Pin);
+    CHECK(MtkHusb311TypecAcquireSink(&Core, &Token) == MtkHusb311TypecSuccess);
+    CHECK(Token != 0U && Core.Sink == 1U && Core.State == MtkHusb311TypecStateOwned);
+    CHECK(Core.Partner == MTK_HUSB311_TYPEC_PARTNER_SOURCE && Core.AttachedCcPin == Pin);
+    CHECK(Core.ProbePartner == MTK_HUSB311_TYPEC_PARTNER_SOURCE);
+    /* The role is never written; reception that was on stops; the plug
+     * orientation follows the Rp pin; the header is already sink and UFP. */
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == MTK_HUSB311_TYPEC_ROLE_SINK);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] == 0U);
+    CHECK((Fake.Registers[MTK_HUSB311_TYPEC_REG_TCPC_CONTROL] & 1U) ==
+          (Pin == MTK_HUSB311_TYPEC_CC_PIN_2 ? 1U : 0U));
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER] == 0x06U);
+    for (Case = 0U; Case < Fake.UpdateCount; ++Case) {
+      CHECK(Fake.UpdateRegister[Case] != MTK_HUSB311_TYPEC_REG_ROLE_CONTROL);
+    }
+    CHECK(MtkHusb311TypecAcquireSink(&Core, &Other) == MtkHusb311TypecBusy && Other == 0U);
+    /* The Rp level the source shows, for SinkTxOk. */
+    CHECK(MtkHusb311TypecValidateSink(&Core, Token, &Level) == MtkHusb311TypecSuccess);
+    CHECK(Level == 3U);
+    Fake.SourceLevel = 2U;
+    CHECK(MtkHusb311TypecValidateSink(&Core, Token, &Level) == MtkHusb311TypecSuccess);
+    CHECK(Level == 2U);
+    CHECK(MtkHusb311TypecValidateSink(&Core, Token + 1U, &Level) == MtkHusb311TypecStaleToken);
+    /* The source calls do not apply to a sink lease. */
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecInvalid);
+    CHECK(MtkHusb311TypecSetSourceRp(&Core, Token, MTK_HUSB311_TYPEC_RP_3000) ==
+          MtkHusb311TypecInvalid);
+    /* PD reception, and a Hard Reset that cleared it. */
+    CHECK(MtkHusb311TypecSetPdRx(&Core, Token, MTK_HUSB311_TYPEC_RX_PD_SOP) ==
+          MtkHusb311TypecSuccess);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] == MTK_HUSB311_TYPEC_RX_PD_SOP);
+    CHECK(MtkHusb311TypecValidateSink(&Core, Token, &Level) == MtkHusb311TypecSuccess);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] = 0U;
+    CHECK(MtkHusb311TypecValidateSink(&Core, Token, &Level) == MtkHusb311TypecSuccess);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] = 0x07U;
+    CHECK(MtkHusb311TypecValidateSink(&Core, Token, &Level) == MtkHusb311TypecNotReady);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] = MTK_HUSB311_TYPEC_RX_PD_SOP;
+    /* Rp gone from the pin: level 0, still the lease's to judge. */
+    Fake.SourceLevel = 0U;
+    CHECK(MtkHusb311TypecValidateSink(&Core, Token, &Level) == MtkHusb311TypecSuccess);
+    CHECK(Level == 0U);
+    Fake.SourceLevel = 1U;
+    /* A role someone else wrote. */
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] = 0x05U;
+    CHECK(MtkHusb311TypecValidateSink(&Core, Token, &Level) == MtkHusb311TypecNotReady);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] = MTK_HUSB311_TYPEC_ROLE_SINK;
+    CHECK(MtkHusb311TypecValidateSink(&Core, Token, &Level) == MtkHusb311TypecSuccess);
+    /* DR_Swap to DFP and back; a sink stays a sink. */
+    CHECK(MtkHusb311TypecSetPdRoles(&Core, Token, 1U, 1U) == MtkHusb311TypecInvalid);
+    CHECK(MtkHusb311TypecSetPdRoles(&Core, Token, 0U, 2U) == MtkHusb311TypecInvalid);
+    CHECK(MtkHusb311TypecSetPdRoles(&Core, Token, 0U, 1U) == MtkHusb311TypecSuccess);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER] == 0x0EU);
+    Updates = Fake.UpdateCount;
+    CHECK(MtkHusb311TypecSetPdRoles(&Core, Token, 0U, 1U) == MtkHusb311TypecSuccess);
+    CHECK(Fake.UpdateCount == Updates);
+    CHECK(MtkHusb311TypecSetPdRoles(&Core, Token, 0U, 0U) == MtkHusb311TypecSuccess);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER] == 0x06U);
+    CHECK(MtkHusb311TypecSetPdRoles(&Core, Token, 0U, 1U) == MtkHusb311TypecSuccess);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER] = 0x06U;
+    CHECK(MtkHusb311TypecSetPdRoles(&Core, Token, 0U, 0U) == MtkHusb311TypecNotReady);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER] = 0x0EU;
+    /* The release gives back what the lease took and leaves the role, with
+     * VBUS still there. */
+    CHECK(MtkHusb311TypecReleaseSource(&Core, Token) == MtkHusb311TypecSuccess);
+    CHECK(Core.State == MtkHusb311TypecStateIdle && Core.Sink == 0U && Core.VbusExternal == 0U);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == MTK_HUSB311_TYPEC_ROLE_SINK);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] == 0x07U);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER] == 0x06U);
+    CHECK((Fake.Registers[MTK_HUSB311_TYPEC_REG_TCPC_CONTROL] & 1U) == 0U);
+    CHECK(MtkHusb311TypecValidateSink(&Core, Token, &Level) == MtkHusb311TypecStaleToken);
+    /* And again, as a reattach would. */
+    CHECK(MtkHusb311TypecAcquireSink(&Core, &Other) == MtkHusb311TypecSuccess && Other != Token);
+    CHECK(MtkHusb311TypecReleaseSource(&Core, Other) == MtkHusb311TypecSuccess);
+  }
+
+  /* Refused, each leaving nothing behind: no VBUS, the boost on, a role that
+   * is not the sink presentation, Rp on no pin or on both, VCONN on, a fault,
+   * a failed read. */
+  for (Case = 0U; Case < 8U; ++Case) {
+    InitializeSinkFake(&Fake, &Core, MTK_HUSB311_TYPEC_CC_PIN_1);
+    if (Case == 0U) Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_STATUS] = 0x08U;
+    if (Case == 1U) Fake.Guards.ScBoostEnabled = 1U;
+    if (Case == 2U) Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] = 0x52U;
+    if (Case == 3U) Fake.SourceLevel = 0U;
+    if (Case == 4U) Fake.SourceLevel = 0x0BU;  /* 3.0 A on CC1, 1.5 A on CC2 */
+    if (Case == 5U) Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] = 0x01U;
+    if (Case == 6U) Fake.Registers[MTK_HUSB311_TYPEC_REG_FAULT_STATUS] = 0x02U;
+    if (Case == 7U) {
+      Fake.FailReadEnabled = 1U;
+      Fake.FailReadRegister = MTK_HUSB311_TYPEC_REG_CC_STATUS;
+    }
+    CHECK(MtkHusb311TypecAcquireSink(&Core, &Token) ==
+          (Case == 7U ? MtkHusb311TypecIoError : MtkHusb311TypecNotReady));
+    CHECK(Token == 0U && Core.State == MtkHusb311TypecStateIdle && Core.Sink == 0U);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] == 0x07U);
+    CHECK((Fake.Registers[MTK_HUSB311_TYPEC_REG_TCPC_CONTROL] & 1U) == 0U);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER] == 0x06U);
+    if (Case != 2U) {
+      CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == MTK_HUSB311_TYPEC_ROLE_SINK);
+    }
+  }
+}
+
+/* PR_Swap of an owned source: Rd on the attached pin (and on the other one
+ * unless VCONN is there), then a sink lease; the release gives the probe's
+ * role back. */
+static void
+CheckPresentSink(void)
+{
+  FAKE_TCPC Fake;
+  MTK_HUSB311_TYPEC_CORE Core;
+  MTK_HUSB311_TOKEN Token;
+  MTK_HUSB311_U8 Level;
+  unsigned Partner;
+  static const MTK_HUSB311_U8 Swapped[3] = {0x0AU, 0x0EU, 0x0BU};
+
+  InitializeFake(&Fake, &Core);
+  Fake.AttachPin = MTK_HUSB311_TYPEC_CC_PIN_1;
+  CHECK(MtkHusb311TypecAcquireSource(&Core, &Token) == MtkHusb311TypecSuccess);
+  CHECK(MtkHusb311TypecPresentSink(&Core, Token) == MtkHusb311TypecInvalid);
+  CHECK(MtkHusb311TypecReleaseSource(&Core, Token) == MtkHusb311TypecSuccess);
+
+  for (Partner = 0U; Partner < 3U; ++Partner) {
+    InitializeFake(&Fake, &Core);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_IDLE_CTRL] = MTK_HUSB311_TYPEC_IDLE_RUN;
+    Fake.AttachPin = Partner == 2U ? MTK_HUSB311_TYPEC_CC_PIN_2 : MTK_HUSB311_TYPEC_CC_PIN_1;
+    Fake.RaPin = Partner == 0U ? 0U : (MTK_HUSB311_U8)(3U - Fake.AttachPin);
+    CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
+                                    MTK_HUSB311_TYPEC_OPTION_PD) == MtkHusb311TypecSuccess);
+    CHECK(MtkHusb311TypecAcquireSource(&Core, &Token) == MtkHusb311TypecSuccess);
+    CHECK(MtkHusb311TypecPresentSink(&Core, Token + 1U) == MtkHusb311TypecStaleToken);
+    /* Our VBUS must be off first. */
+    Fake.Guards.ScBoostEnabled = 1U;
+    CHECK(MtkHusb311TypecPresentSink(&Core, Token) == MtkHusb311TypecNotReady);
+    Fake.Guards.ScBoostEnabled = 0U;
+    /* A role someone else changed is not swapped. */
+    Level = Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL];
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] = 0x0AU;
+    CHECK(MtkHusb311TypecPresentSink(&Core, Token) == MtkHusb311TypecNotReady);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] = Level;
+    CHECK(MtkHusb311TypecPresentSink(&Core, Token) == MtkHusb311TypecSuccess);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == Swapped[Partner]);
+    CHECK(Core.Sink == 1U && Core.Partner == MTK_HUSB311_TYPEC_PARTNER_SOURCE);
+    CHECK(((Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] & 1U) != 0U) == (Partner != 0U));
+    CHECK(MtkHusb311TypecPresentSink(&Core, Token) == MtkHusb311TypecInvalid);
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecInvalid);
+    /* The new source's Rp on the attached pin. */
+    Fake.SourcePin = Fake.AttachPin;
+    Fake.SourceLevel = 2U;
+    CHECK(MtkHusb311TypecValidateSink(&Core, Token, &Level) == MtkHusb311TypecSuccess && Level == 2U);
+    CHECK(MtkHusb311TypecSetPdRoles(&Core, Token, 0U, 1U) == MtkHusb311TypecSuccess);
+    /* Released with the new source's VBUS still on. */
+    Fake.Guards.HusbVbusSafe0V = 0U;
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_STATUS] |= 4U;
+    CHECK(MtkHusb311TypecReleaseSource(&Core, Token) == MtkHusb311TypecSuccess);
+    CHECK(Core.State == MtkHusb311TypecStateIdle && Core.Sink == 0U);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == 0x52U);
+    CHECK((Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] & 1U) == 0U);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER] == 0x06U);
+  }
+}
+
 static void
 CheckSourceRp(void)
 {
@@ -1935,7 +2143,9 @@ main(void)
   CheckVconnPartner();
   CheckPdReceive();
   CheckSourceRp();
+  CheckSink();
+  CheckPresentSink();
   CheckAccessories();
-  printf("HUSB311 Type-C core: %u checks passed (stock power-up, source/DFP attach, bounded TX quiet period, guarded rollback and quarantine, VCONN partners, PD reception, source Rp level, audio and debug accessories)\n", Checks);
+  printf("HUSB311 Type-C core: %u checks passed (stock power-up, source/DFP attach, bounded TX quiet period, guarded rollback and quarantine, VCONN partners, PD reception, source Rp level, PD sink lease and PR_Swap, audio and debug accessories)\n", Checks);
   return 0;
 }

@@ -169,6 +169,9 @@ typedef struct {
    * probe and for an attached audio accessory, cleared back at idle. The
    * SC8989x boost must still be off. */
   MTK_HUSB311_U8 VbusExternal;
+  /* Nonzero while the lease is a sink's (MtkHusb311TypecAcquireSink): the
+   * role is never written, VBUS belongs to the source. */
+  MTK_HUSB311_U8 Sink;
 } MTK_HUSB311_TYPEC_CORE;
 
 #define MTK_HUSB311_TYPEC_REG_VENDOR_ID       0x00U
@@ -287,6 +290,7 @@ typedef struct {
 #define MTK_HUSB311_TYPEC_PARTNER_AUDIO       4U  // Ra and Ra
 #define MTK_HUSB311_TYPEC_PARTNER_DEBUG       5U  // Rd and Rd
 #define MTK_HUSB311_TYPEC_PARTNER_LOOKING     6U  // CC status not valid yet
+#define MTK_HUSB311_TYPEC_PARTNER_SOURCE      7U  // Rp on one pin of the sink presentation
 
 #define MTK_HUSB311_TYPEC_ERROR_RECOVERY_MS   25U
 #define MTK_HUSB311_TYPEC_ATTACH_DEBOUNCE_MS  200U
@@ -365,8 +369,83 @@ MtkHusb311TypecSetSourceRp(
   MTK_HUSB311_U8 Level
   );
 
+/* The sink presentation: Rd on both CC pins, no DRP toggling. */
+#define MTK_HUSB311_TYPEC_ROLE_SINK           0x0AU
+
+/* With MTK_HUSB311_TYPEC_OPTION_PD, a lease for PD as a sink (stock
+ * typec_sink_attach_entry, then the PD sink policy): the sink presentation
+ * with a source's Rp on exactly one CC pin and VBUS present. The plug
+ * orientation goes to that pin and the header roles to sink and UFP. The role
+ * is checked and never written; VBUS belongs to the source, and the cleanup
+ * (MtkHusb311TypecStepCleanup or MtkHusb311TypecReleaseSource) gives back
+ * only the fields the lease took, without waiting for 0 V. The SC8989x boost
+ * must be off. */
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecAcquireSink(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN *Token
+  );
+
+/* While a sink lease is held: the role is still the sink presentation, Rp is
+ * on no pin but the attached one, and RECEIVE_DETECT is what the lease set
+ * (or zero after a Hard Reset). RpLevel receives the attached pin's CC_STATUS
+ * as a sink reads it: 0 open, 1 default, 2 1.5 A, 3 3.0 A (SinkTxOk). */
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecValidateSink(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token,
+  MTK_HUSB311_U8 *RpLevel
+  );
+
+/* With MTK_HUSB311_TYPEC_OPTION_PD, PR_Swap of an owned source (stock
+ * pe_prs_src_snk_assert_rd_entry): once the boost is off, Rd goes on the
+ * attached CC pin, and on the other pin too unless VCONN is on there. The
+ * lease is then a sink's (MtkHusb311TypecValidateSink); VCONN stays as it
+ * was, and the cleanup gives the role found at the probe back without
+ * opening it first. */
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecPresentSink(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token
+  );
+
+/* Turn a DFP sink into the new source after the previous source withdrew
+ * VBUS. The power provider still checks fresh Rd and vSafe0V before boost. */
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecPresentSource(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token
+  );
+
+/* Apply VCONN to the unused pin or turn it off, preserving PD orientation. */
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecSetPdVconn(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token,
+  int Enable
+  );
+
+/* Error recovery after stopping RX. The caller holds Open/Open before release. */
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecOpenSink(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token
+  );
+
+/* With MTK_HUSB311_TYPEC_OPTION_PD, the MESSAGE_HEADER_INFO roles the TCPC's
+ * GoodCRC carries. A source lease keeps source and DFP; a sink lease is a
+ * sink and either UFP or DFP (after a DR_Swap). PowerRole and DataRole are 0
+ * or 1, as the PD header has them. */
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecSetPdRoles(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token,
+  MTK_HUSB311_U8 PowerRole,
+  MTK_HUSB311_U8 DataRole
+  );
+
 /* With MTK_HUSB311_TYPEC_OPTION_PD, set RECEIVE_DETECT of the owned source
- * to Rx (0, MTK_HUSB311_TYPEC_RX_PD_SOP or MTK_HUSB311_TYPEC_RX_PD_SOP_CABLE)
+ * or sink lease to Rx (0, MTK_HUSB311_TYPEC_RX_PD_SOP or MTK_HUSB311_TYPEC_RX_PD_SOP_CABLE)
  * and read it back. While it is nonzero the PD alert bits and transmit
  * results belong to the caller; a TCPC that cleared RECEIVE_DETECT on a Hard
  * Reset is accepted. Setting zero takes the transmit results found then as

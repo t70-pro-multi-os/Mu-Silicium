@@ -197,6 +197,19 @@ def main():
     assert "TcPdError: 0x04080003 8 no response in 4 source sending capabilities, detail 3" in other
     assert "TcPdPdo: 0x8b4190c8 variable 5000-9000 mV 2000 mA" in other
     assert "TcPd: 0x00010000 0 off, PD 2.0, no contract, sink/UFP, started 0 times" in other
+    # As a sink: a charger's Rp 3.0 A on CC2 and a 9 V contract.
+    other = "\n".join(diag.decode_driver({"TcState": 8, "TcStage": 0x0b080001, "TcSink": 0x03002003,
+                                           "TcSinkInput": 0x23280708, "TcPartner": 0x0707020c,
+                                           "TcLast": 0x0e020c1d, "TcValue": 0x0f}))
+    assert "TcState: 8 sinking" in other
+    assert "TcStage: 0x0b080001 11 sink (PD with a source), state sinking, TCPC start-ups 1" in other
+    assert "TcSink: 0x03002003 source Rp 3.0 A, sink attaches 2, PD inputs 3" in other
+    assert "TcSinkInput: 0x23280708 9000 mV 1800 mA" in other
+    assert ("TcPartner: 0x0707020c last probe saw 7 source (Rp, e.g. a charger) (CC_STATUS 0x0c: "
+            "CC1 Rp open, CC2 Rp 3.0 A); served 7 source (Rp, e.g. a charger) on CC2") in other
+    assert "TcLast: 0x0e020c1d at 14 sink lease, status 2 NotReady, step 12 attach, register 0x1d CC_STATUS" in other
+    assert "TcSinkInput: 0x00000000 Type-C current (no PD limit)" in "\n".join(
+        diag.decode_driver({"TcSinkInput": 0}))
 
     # The newer entry is applied; an older one and one after a gap are not.
     page = later[0x1000:0x2000]

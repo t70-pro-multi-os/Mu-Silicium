@@ -107,6 +107,9 @@ typedef enum {
 #define MTK_CHARGER_INPUT_UNCONSTRAINED 0x08U
 /* A PD request is sent and not yet accepted: hold the previous contract. */
 #define MTK_CHARGER_INPUT_REQUESTING    0x10U
+/* PR_Swap or sink error recovery: isolate the charger input synchronously.
+ * Use only when QuerySinkPolicy advertised MTK_CHARGER_SINK_POLICY_SUSPEND. */
+#define MTK_CHARGER_INPUT_SUSPEND_SINK  0x20U
 
 typedef struct {
   uint32_t Size;         /* sizeof(MTK_CHARGER_INPUT) */
@@ -127,6 +130,8 @@ typedef struct {
   uint32_t PpsMaxMa;
 } MTK_CHARGER_INPUT;
 
+#define MTK_CHARGER_SINK_POLICY_SUSPEND 0x01U
+
 /* What the owner will accept from a PD source: the stock "pdc" limits.
  * MtkUsb picks the PDO and RDO within them. */
 typedef struct {
@@ -136,7 +141,8 @@ typedef struct {
   uint32_t MaxCurrentMa;   /* highest operating current to request */
   uint32_t MaxPowerMw;     /* highest operating power to request */
   uint8_t AllowPps;        /* nonzero if a PPS contract may be requested */
-  uint8_t Reserved[3];
+  uint8_t Features;        /* MTK_CHARGER_SINK_POLICY_*, zero in older owners */
+  uint8_t Reserved[2];
 } MTK_CHARGER_SINK_POLICY;
 
 /* One fresh HUSB311 sample, the TCPC half of MTK_SC8989X_OTG_EVIDENCE. */

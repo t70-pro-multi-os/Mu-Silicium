@@ -827,6 +827,7 @@ ClearToIdle(
   Core->ExpectedIdleControl = 0U;
   Core->PdRx = 0U;
   Core->VbusExternal = 0U;
+  Core->Sink = 0U;
 }
 
 /* Give one owned VCONN-source field back. An I/O error is accepted only when
@@ -868,7 +869,8 @@ RestoreVconnField(
  * latched while it was on is cleared once it is off. */
 static MTK_HUSB311_TYPEC_STATUS
 RestoreVconnFields(
-  MTK_HUSB311_TYPEC_CORE *Core
+  MTK_HUSB311_TYPEC_CORE *Core,
+  int RestoreOrientation
   )
 {
   MTK_HUSB311_TYPEC_STATUS Status;
@@ -889,7 +891,7 @@ RestoreVconnFields(
                                &Core->ExpectedIdleControl,
                                Core->OriginalIdleControl, &First);
   }
-  if (Status == MtkHusb311TypecSuccess) {
+  if ((Status == MtkHusb311TypecSuccess) && RestoreOrientation) {
     Status = RestoreVconnField(Core, MTK_HUSB311_TYPEC_REG_TCPC_CONTROL,
                                MTK_HUSB311_TYPEC_TCPC_ORIENT_MASK,
                                MTK_HUSB311_TYPEC_TOKEN_FIELD_ORIENT,
@@ -1012,7 +1014,7 @@ CleanupOwned(MTK_HUSB311_TYPEC_CORE *Core)
     Core->State = MtkHusb311TypecStateCleaning;
     Core->CleanupFirstError = MtkHusb311TypecSuccess;
     /* VCONN goes first: its fault would refuse the quiet check below. */
-    Status = RestoreVconnFields(Core);
+    Status = RestoreVconnFields(Core, 1);
     if (Status != MtkHusb311TypecSuccess) {
       if ((Status != MtkHusb311TypecIoError) ||
           ((Core->OwnedFields & (MTK_HUSB311_TYPEC_TOKEN_FIELD_ORIENT |
@@ -1053,7 +1055,9 @@ CleanupOwned(MTK_HUSB311_TYPEC_CORE *Core)
       }
     }
 
-    if (((Core->OwnedFields & (MTK_HUSB311_TYPEC_TOKEN_FIELD_ROLE |
+    /* A sink lease never wrote the role: the source's Rp stays seen. */
+    if ((Core->Sink == 0U) &&
+        ((Core->OwnedFields & (MTK_HUSB311_TYPEC_TOKEN_FIELD_ROLE |
                                MTK_HUSB311_TYPEC_TOKEN_FIELD_RX)) != 0U) &&
         (Core->RoleOwnedMask != MTK_HUSB311_TYPEC_ROLE_RP_LEVEL_MASK)) {
       Status = ReadCleanupRole(Core, &Current);
@@ -1276,16 +1280,13 @@ SetOrientation(
                      &Core->ExpectedTcpcControl, &Restoring);
 }
 
-/* Steps 17 and 18: VCONN on, auto idle off, then the VCONN source checks. */
 static MTK_HUSB311_TYPEC_STATUS
-VconnOn(
-  MTK_HUSB311_TYPEC_CORE *Core,
-  MTK_HUSB311_U8 Pin
+EnableVconnFields(
+  MTK_HUSB311_TYPEC_CORE *Core
   )
 {
   MTK_HUSB311_TYPEC_STATUS Status;
   MTK_HUSB311_U8 Idle;
-  MTK_HUSB311_U8 Rx;
   int Restoring = 0;
 
   Core->Diagnostic.Step = 17U;
@@ -1307,11 +1308,24 @@ VconnOn(
   }
   Core->OriginalIdleControl = Idle;
   Core->ExpectedIdleControl = Idle;
-  Status = ApplyUpdate(Core, MTK_HUSB311_TYPEC_REG_IDLE_CTRL,
+  return ApplyUpdate(Core, MTK_HUSB311_TYPEC_REG_IDLE_CTRL,
                        MTK_HUSB311_TYPEC_IDLE_AUTO_MASK, Idle,
                        (MTK_HUSB311_U8)(Idle & (MTK_HUSB311_U8)~MTK_HUSB311_TYPEC_IDLE_AUTO_MASK),
                        MTK_HUSB311_TYPEC_TOKEN_FIELD_IDLE, 0U,
                        &Core->ExpectedIdleControl, &Restoring);
+}
+
+/* Steps 17 and 18: VCONN on, auto idle off, then the VCONN source checks. */
+static MTK_HUSB311_TYPEC_STATUS
+VconnOn(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_U8 Pin
+  )
+{
+  MTK_HUSB311_TYPEC_STATUS Status;
+  MTK_HUSB311_U8 Rx;
+
+  Status = EnableVconnFields(Core);
   if (Status != MtkHusb311TypecSuccess) {
     return Status;
   }
@@ -2113,6 +2127,9 @@ MtkHusb311TypecValidateSource(
   if (!MtkHusb311TypecTokenActive(Core, Token)) {
     return MtkHusb311TypecStaleToken;
   }
+  if (Core->Sink != 0U) {
+    return MtkHusb311TypecInvalid;
+  }
   Status = CheckGuards(Core, 0);
   if (Status != MtkHusb311TypecSuccess) {
     return Status;
@@ -2144,8 +2161,7 @@ MtkHusb311TypecValidateSource(
   }
   if (Core->Partner == MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK) {
     if (!RxAsOwned(Core, Rx) ||
-        ((Header & MTK_HUSB311_TYPEC_HEADER_ROLE_MASK) !=
-         MTK_HUSB311_TYPEC_HEADER_DFP_SOURCE)) {
+        (((Header ^ Core->ExpectedMessageHeader) & MTK_HUSB311_TYPEC_HEADER_ROLE_MASK) != 0U)) {
       return MtkHusb311TypecConflict;
     }
     return CheckVconnSource(Core, Role, Core->AttachedCcPin);
@@ -2157,8 +2173,7 @@ MtkHusb311TypecValidateSource(
       ((Role & Core->RoleOwnedMask) !=
        (Core->ExpectedRoleControl & Core->RoleOwnedMask)) ||
       !RxAsOwned(Core, Rx) ||
-      ((Header & MTK_HUSB311_TYPEC_HEADER_ROLE_MASK) !=
-       MTK_HUSB311_TYPEC_HEADER_DFP_SOURCE)) {
+      (((Header ^ Core->ExpectedMessageHeader) & MTK_HUSB311_TYPEC_HEADER_ROLE_MASK) != 0U)) {
     return MtkHusb311TypecConflict;
   }
   Status = ReadCc(Core, &Cc);
@@ -2218,10 +2233,11 @@ MtkHusb311TypecResumeVconn(
   if ((Core->OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN) != 0U) {
     return MtkHusb311TypecSuccess;
   }
-  Status = VconnOn(Core, Core->AttachedCcPin);
+  Status = SetOrientation(Core);
+  if (Status == MtkHusb311TypecSuccess) Status = VconnOn(Core, Core->AttachedCcPin);
   if (Status != MtkHusb311TypecSuccess) {
     /* Never leave VCONN on behind a failed check. */
-    (void)RestoreVconnFields(Core);
+    (void)RestoreVconnFields(Core, 1);
   }
   return Status;
 }
@@ -2271,6 +2287,497 @@ MtkHusb311TypecSetSourceRp(
                                                : MtkHusb311TypecConflict;
 }
 
+/* The CC pin with a source's Rp as a sink reads CC_STATUS (SNK.Default 1,
+ * SNK.Power1.5 2, SNK.Power3.0 3): one pin, the other open. */
+static MTK_HUSB311_U8
+SinkRpPin(
+  MTK_HUSB311_U8 Cc
+  )
+{
+  MTK_HUSB311_U8 Cc1 = (MTK_HUSB311_U8)(Cc & 3U);
+  MTK_HUSB311_U8 Cc2 = (MTK_HUSB311_U8)((Cc >> 2) & 3U);
+
+  if (((Cc & 0xE0U) != 0U) || ((Cc1 != 0U) == (Cc2 != 0U))) {
+    return MTK_HUSB311_TYPEC_CC_PIN_NONE;
+  }
+  return (Cc1 != 0U) ? MTK_HUSB311_TYPEC_CC_PIN_1 : MTK_HUSB311_TYPEC_CC_PIN_2;
+}
+
+static int
+SinkRole(
+  MTK_HUSB311_U8 Role
+  )
+{
+  return (Role & (MTK_HUSB311_U8)~MTK_HUSB311_TYPEC_ROLE_RP_LEVEL_MASK) ==
+         MTK_HUSB311_TYPEC_ROLE_SINK;
+}
+
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecAcquireSink(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN *Token
+  )
+{
+  MTK_HUSB311_TYPEC_STATUS Status;
+  MTK_HUSB311_U8 Role;
+  MTK_HUSB311_U8 Rx;
+  MTK_HUSB311_U8 Header;
+  MTK_HUSB311_U8 TcpcControl;
+  MTK_HUSB311_U8 PowerControl;
+  MTK_HUSB311_U8 Fault;
+  MTK_HUSB311_U8 Power;
+  MTK_HUSB311_U8 Cc;
+  MTK_HUSB311_U8 Pin;
+  MTK_HUSB311_U16 Alert;
+
+  if ((Core == 0) || (Token == 0) || (Core->Signature != HUSB311_TYPEC_SIGNATURE) ||
+      ((Core->Options & MTK_HUSB311_TYPEC_OPTION_PD) == 0U)) {
+    return MtkHusb311TypecInvalid;
+  }
+  *Token = 0U;
+  if (Core->State == MtkHusb311TypecStateQuarantined) {
+    return MtkHusb311TypecQuarantined;
+  }
+  if (Core->State != MtkHusb311TypecStateIdle) {
+    return MtkHusb311TypecBusy;
+  }
+  ZeroBytes(&Core->Diagnostic, (MTK_HUSB311_U32)sizeof(Core->Diagnostic));
+  ZeroBytes(&Core->ProbeAbort, (MTK_HUSB311_U32)sizeof(Core->ProbeAbort));
+  Core->ProbePartner = MTK_HUSB311_TYPEC_PARTNER_NONE;
+  Core->ProbeCcStatus = 0U;
+  Core->State = MtkHusb311TypecStatePreparing;
+  Core->LastError = MtkHusb311TypecSuccess;
+  Core->VbusExternal = 1U;
+  Core->Sink = 1U;
+
+  Core->Diagnostic.Step = 1U;
+  Status = CheckGuards(Core, 1);
+  if (Status != MtkHusb311TypecSuccess) {
+    return AbortAcquire(Core, Status);
+  }
+  Core->Diagnostic.Step = 2U;
+  Status = ReadIdentity(Core);
+  if (Status != MtkHusb311TypecSuccess) {
+    return AbortAcquire(Core, Status);
+  }
+  Core->Diagnostic.Step = 20U;
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_POWER_STATUS, &Power);
+  if (Status != MtkHusb311TypecSuccess) {
+    return AbortAcquire(Core, Status);
+  }
+  if ((Power & 0x04U) == 0U) {
+    return AbortAcquire(Core, RejectRegister(Core, MTK_HUSB311_TYPEC_REG_POWER_STATUS,
+                                             1U, Power));
+  }
+  Core->Diagnostic.Step = 4U;
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_TCPC_CONTROL, &TcpcControl);
+  if (Status != MtkHusb311TypecSuccess) {
+    return AbortAcquire(Core, Status);
+  }
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_POWER_CONTROL, &PowerControl);
+  if (Status != MtkHusb311TypecSuccess) {
+    return AbortAcquire(Core, Status);
+  }
+  if ((TcpcControl & MTK_HUSB311_TYPEC_TCPC_BIST_MASK) != 0U) {
+    return AbortAcquire(Core, RejectRegister(
+      Core, MTK_HUSB311_TYPEC_REG_TCPC_CONTROL, 1U, TcpcControl));
+  }
+  if ((PowerControl & MTK_HUSB311_TYPEC_POWER_VCONN_MASK) != 0U) {
+    return AbortAcquire(Core, RejectRegister(
+      Core, MTK_HUSB311_TYPEC_REG_POWER_CONTROL, 1U, PowerControl));
+  }
+  Core->Diagnostic.Step = 5U;
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_FAULT_STATUS, &Fault);
+  if ((Status != MtkHusb311TypecSuccess) || (Fault != 0U)) {
+    return AbortAcquire(Core, Status == MtkHusb311TypecSuccess
+                               ? MtkHusb311TypecNotReady : Status);
+  }
+  Core->Diagnostic.Step = 6U;
+  Status = ReadAlert(Core, &Alert);
+  if (Status != MtkHusb311TypecSuccess) {
+    return AbortAcquire(Core, Status);
+  }
+  Core->TxResultBaseline = (MTK_HUSB311_U16)(
+    Alert & MTK_HUSB311_TYPEC_ALERT_TX_RESULT_MASK);
+  Core->Diagnostic.Step = 7U;
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_ROLE_CONTROL, &Role);
+  if (Status != MtkHusb311TypecSuccess) {
+    return AbortAcquire(Core, Status);
+  }
+  if (!SinkRole(Role)) {
+    return AbortAcquire(Core, RejectRegister(Core, MTK_HUSB311_TYPEC_REG_ROLE_CONTROL,
+                                             1U, Role));
+  }
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_RX_DETECT, &Rx);
+  if (Status != MtkHusb311TypecSuccess) {
+    return AbortAcquire(Core, Status);
+  }
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER, &Header);
+  if (Status != MtkHusb311TypecSuccess) {
+    return AbortAcquire(Core, Status);
+  }
+  Core->OriginalRoleControl = Role;
+  Core->OriginalRxDetect = Rx;
+  Core->OriginalMessageHeader = Header;
+  Core->ExpectedRoleControl = Role;
+  Core->ExpectedRxDetect = Rx;
+  Core->ExpectedMessageHeader = Header;
+  Core->OriginalTcpcControl = TcpcControl;
+  Core->OriginalPowerControl = PowerControl;
+  Core->ExpectedTcpcControl = TcpcControl;
+  Core->ExpectedPowerControl = PowerControl;
+  Core->AttachedCcPin = MTK_HUSB311_TYPEC_CC_PIN_NONE;
+  Core->Partner = MTK_HUSB311_TYPEC_PARTNER_NONE;
+
+  Core->Diagnostic.Step = 12U;
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_CC_STATUS, &Cc);
+  if (Status != MtkHusb311TypecSuccess) {
+    return AbortAcquire(Core, Status);
+  }
+  Pin = SinkRpPin(Cc);
+  Core->ProbeCcStatus = Cc;
+  if (Pin == MTK_HUSB311_TYPEC_CC_PIN_NONE) {
+    return AbortAcquire(Core, RejectRegister(Core, MTK_HUSB311_TYPEC_REG_CC_STATUS, 1U, Cc));
+  }
+  Core->ProbePartner = MTK_HUSB311_TYPEC_PARTNER_SOURCE;
+  Core->ProbeCcPin = Pin;
+  /* Reception left on by someone else stops until the PD layer sets it. */
+  if (Rx != 0U) {
+    Core->Diagnostic.Step = 8U;
+    Status = SetRxDetect(Core, Rx, 0U, 0);
+    if (Status != MtkHusb311TypecSuccess) {
+      return AbortAcquire(Core, Status);
+    }
+  }
+  /* Stock set_polarity on attach, then the sink's header roles. */
+  Status = SetOrientation(Core);
+  if (Status != MtkHusb311TypecSuccess) {
+    return AbortAcquire(Core, Status);
+  }
+  Core->Diagnostic.Step = 13U;
+  Status = SetMessageHeader(Core, Core->ExpectedMessageHeader,
+                            (MTK_HUSB311_U8)(Core->ExpectedMessageHeader &
+                                             (MTK_HUSB311_U8)~MTK_HUSB311_TYPEC_HEADER_ROLE_MASK),
+                            (Core->OriginalMessageHeader &
+                             MTK_HUSB311_TYPEC_HEADER_ROLE_MASK) == 0U);
+  if (Status != MtkHusb311TypecSuccess) {
+    return AbortAcquire(Core, Status);
+  }
+  Core->Diagnostic.Step = 14U;
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_ROLE_CONTROL, &Role);
+  if (Status != MtkHusb311TypecSuccess) {
+    return AbortAcquire(Core, Status);
+  }
+  if (Role != Core->ExpectedRoleControl) {
+    return AbortAcquire(Core, RejectRegister(Core, MTK_HUSB311_TYPEC_REG_ROLE_CONTROL,
+                                             1U, Role));
+  }
+
+  if (Core->TokenCounter == ~(MTK_HUSB311_TOKEN)0U) {
+    return AbortAcquire(Core, MtkHusb311TypecNotReady);
+  }
+  Core->TokenCounter++;
+  if (Core->TokenCounter == 0U) {
+    return AbortAcquire(Core, MtkHusb311TypecNotReady);
+  }
+  Core->ActiveToken = Core->TokenCounter;
+  Core->AttachedCcPin = Pin;
+  Core->Partner = MTK_HUSB311_TYPEC_PARTNER_SOURCE;
+  Core->State = MtkHusb311TypecStateOwned;
+  Core->LastError = MtkHusb311TypecSuccess;
+  *Token = Core->ActiveToken;
+  return MtkHusb311TypecSuccess;
+}
+
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecValidateSink(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token,
+  MTK_HUSB311_U8 *RpLevel
+  )
+{
+  MTK_HUSB311_TYPEC_STATUS Status;
+  MTK_HUSB311_U16 TxResult;
+  MTK_HUSB311_U8 Role;
+  MTK_HUSB311_U8 Rx;
+  MTK_HUSB311_U8 Cc;
+  MTK_HUSB311_U8 Other;
+
+  if ((Core == 0) || (RpLevel == 0) || (Core->Signature != HUSB311_TYPEC_SIGNATURE)) {
+    return MtkHusb311TypecInvalid;
+  }
+  *RpLevel = 0U;
+  if (!MtkHusb311TypecTokenActive(Core, Token)) {
+    return MtkHusb311TypecStaleToken;
+  }
+  if (Core->Sink == 0U) {
+    return MtkHusb311TypecInvalid;
+  }
+  Status = CheckGuards(Core, 0);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  Status = ReadIdentity(Core);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  Status = ReadProtocolState(Core, &TxResult);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_ROLE_CONTROL, &Role);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  if (Role != Core->ExpectedRoleControl) {
+    return RejectRegister(Core, MTK_HUSB311_TYPEC_REG_ROLE_CONTROL, 1U, Role);
+  }
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_RX_DETECT, &Rx);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  if ((Core->PdRx == 0U) ? (Rx != Core->ExpectedRxDetect) : !RxAsOwned(Core, Rx)) {
+    return RejectRegister(Core, MTK_HUSB311_TYPEC_REG_RX_DETECT, 1U, Rx);
+  }
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_CC_STATUS, &Cc);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  Other = (MTK_HUSB311_U8)((Core->AttachedCcPin == MTK_HUSB311_TYPEC_CC_PIN_1) ?
+                           (Cc >> 2) & 3U : Cc & 3U);
+  if (((Cc & 0xE0U) != 0U) || (Other != 0U)) {
+    return RejectRegister(Core, MTK_HUSB311_TYPEC_REG_CC_STATUS, 1U, Cc);
+  }
+  *RpLevel = (MTK_HUSB311_U8)((Core->AttachedCcPin == MTK_HUSB311_TYPEC_CC_PIN_1) ?
+                              Cc & 3U : (Cc >> 2) & 3U);
+  return MtkHusb311TypecSuccess;
+}
+
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecPresentSink(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token
+  )
+{
+  MTK_HUSB311_TYPEC_GUARDS Guards;
+  MTK_HUSB311_TYPEC_STATUS Status;
+  MTK_HUSB311_U8 Role;
+  MTK_HUSB311_U8 Target;
+  MTK_HUSB311_U8 Other;
+
+  if ((Core == 0) || (Core->Signature != HUSB311_TYPEC_SIGNATURE) ||
+      ((Core->Options & MTK_HUSB311_TYPEC_OPTION_PD) == 0U)) {
+    return MtkHusb311TypecInvalid;
+  }
+  if (!MtkHusb311TypecTokenActive(Core, Token)) {
+    return MtkHusb311TypecStaleToken;
+  }
+  if ((Core->Sink != 0U) ||
+      ((Core->OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_ROLE) == 0U) ||
+      ((Core->AttachedCcPin != MTK_HUSB311_TYPEC_CC_PIN_1) &&
+       (Core->AttachedCcPin != MTK_HUSB311_TYPEC_CC_PIN_2)) ||
+      ((Core->Partner != MTK_HUSB311_TYPEC_PARTNER_SINK) &&
+       (Core->Partner != MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK))) {
+    return MtkHusb311TypecInvalid;
+  }
+  Status = CheckGuards(Core, 0);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  ZeroBytes(&Guards, (MTK_HUSB311_U32)sizeof(Guards));
+  Status = Core->Io.ReadGuards(Core->Io.Context, &Guards);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  if ((Guards.ScBoostEnabled != 0U) || (Guards.HusbVbusSafe0V != 1U)) {
+    return MtkHusb311TypecNotReady;
+  }
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_ROLE_CONTROL, &Role);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  if (Role != Core->ExpectedRoleControl) {
+    return RejectRegister(Core, MTK_HUSB311_TYPEC_REG_ROLE_CONTROL, 1U, Role);
+  }
+  Other = (((Core->OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN) != 0U) &&
+           ((Core->ExpectedPowerControl & MTK_HUSB311_TYPEC_POWER_VCONN_MASK) != 0U)) ?
+          3U : MTK_HUSB311_TYPEC_CC_RD;
+  Target = (MTK_HUSB311_U8)((Role & (MTK_HUSB311_U8)~MTK_HUSB311_TYPEC_ROLE_CC_MASK) |
+    ((Core->AttachedCcPin == MTK_HUSB311_TYPEC_CC_PIN_1) ?
+     (MTK_HUSB311_TYPEC_CC_RD | (Other << 2)) : (Other | (MTK_HUSB311_TYPEC_CC_RD << 2))));
+  Status = SetRoleControl(Core, MTK_HUSB311_TYPEC_ROLE_CC_MASK, Role, Target, 0);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  if (Core->ExpectedRoleControl != Target) {
+    return MtkHusb311TypecConflict;
+  }
+  Core->Sink = 1U;
+  Core->VbusExternal = 1U;
+  Core->Partner = MTK_HUSB311_TYPEC_PARTNER_SOURCE;
+  return MtkHusb311TypecSuccess;
+}
+
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecPresentSource(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token
+  )
+{
+  MTK_HUSB311_TYPEC_GUARDS Guards;
+  MTK_HUSB311_TYPEC_STATUS Status;
+  MTK_HUSB311_U8 Level, Target;
+  int Vconn;
+
+  Status = MtkHusb311TypecValidateSink(Core, Token, &Level);
+  if (Status != MtkHusb311TypecSuccess) return Status;
+  if ((Level != 0U) ||
+      ((Core->ExpectedMessageHeader & MTK_HUSB311_TYPEC_HEADER_ROLE_MASK) != 0x08U)) {
+    return MtkHusb311TypecNotReady;
+  }
+  ZeroBytes(&Guards, (MTK_HUSB311_U32)sizeof(Guards));
+  Status = Core->Io.ReadGuards(Core->Io.Context, &Guards);
+  if (Status != MtkHusb311TypecSuccess) return Status;
+  if ((Guards.PowerBusLeaseHeld != 1U) || (Guards.TcpcInitialized != 1U) ||
+      (Guards.CcDetectionEnabled != 1U) || (Guards.ScBoostEnabled != 0U) ||
+      (Guards.HusbVbusSafe0V != 1U)) return MtkHusb311TypecNotReady;
+  Vconn = (Core->ExpectedPowerControl & MTK_HUSB311_TYPEC_POWER_VCONN_MASK) != 0U;
+  Target = MTK_HUSB311_TYPEC_ROLE_SOURCE_RP_DFT;
+  if (Vconn) {
+    Target = Core->AttachedCcPin == MTK_HUSB311_TYPEC_CC_PIN_1 ?
+             MTK_HUSB311_TYPEC_ROLE_VCONN_CC1 : MTK_HUSB311_TYPEC_ROLE_VCONN_CC2;
+  }
+  Status = SetRoleControl(Core, HUSB311_ROLE_WRITABLE_MASK, Core->ExpectedRoleControl, Target, 0);
+  if (Status != MtkHusb311TypecSuccess) return Status;
+  if (Core->ExpectedRoleControl != Target) return MtkHusb311TypecConflict;
+  Core->Sink = 0U;
+  Core->VbusExternal = 0U;
+  Core->Partner = Vconn ? MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK : MTK_HUSB311_TYPEC_PARTNER_SINK;
+  return MtkHusb311TypecSuccess;
+}
+
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecSetPdVconn(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token,
+  int Enable
+  )
+{
+  MTK_HUSB311_TYPEC_STATUS Status;
+  MTK_HUSB311_U8 Level, Power, Mask, Role, Orientation;
+
+  if (!MtkHusb311TypecTokenActive(Core, Token)) return MtkHusb311TypecStaleToken;
+  if ((Core->Options & MTK_HUSB311_TYPEC_OPTION_PD) == 0U) return MtkHusb311TypecInvalid;
+  if (!Enable) return RestoreVconnFields(Core, 0);
+  if (Core->Sink == 0U) {
+    if (Core->Partner != MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK) return MtkHusb311TypecInvalid;
+    Status = MtkHusb311TypecValidateSource(Core, Token);
+    if (Status != MtkHusb311TypecSuccess) return Status;
+    if (Core->ExpectedPowerControl & MTK_HUSB311_TYPEC_POWER_VCONN_MASK)
+      return MtkHusb311TypecSuccess;
+    Status = Read8(Core, MTK_HUSB311_TYPEC_REG_TCPC_CONTROL, &Orientation);
+    if (Status != MtkHusb311TypecSuccess) return Status;
+    if (!!(Orientation & MTK_HUSB311_TYPEC_TCPC_ORIENT_MASK) !=
+        (Core->AttachedCcPin == MTK_HUSB311_TYPEC_CC_PIN_2))
+      return MtkHusb311TypecNotReady;
+    Status = EnableVconnFields(Core);
+    if (Status == MtkHusb311TypecSuccess) Status = MtkHusb311TypecValidateSource(Core, Token);
+    if (Status != MtkHusb311TypecSuccess) (void)RestoreVconnFields(Core, 0);
+    return Status;
+  }
+  Status = MtkHusb311TypecValidateSink(Core, Token, &Level);
+  if (Status != MtkHusb311TypecSuccess) return Status;
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_POWER_STATUS, &Power);
+  if (Status != MtkHusb311TypecSuccess) return Status;
+  if ((Level == 0U) || ((Power & 0x04U) == 0U)) return MtkHusb311TypecNotReady;
+  if ((Core->ExpectedPowerControl & MTK_HUSB311_TYPEC_POWER_VCONN_MASK) != 0U)
+    return MtkHusb311TypecSuccess;
+  Mask = (Core->AttachedCcPin == MTK_HUSB311_TYPEC_CC_PIN_1) ? 0x0cU : 0x03U;
+  Role = (MTK_HUSB311_U8)(Core->ExpectedRoleControl | Mask);
+  if (Role != Core->ExpectedRoleControl) {
+    Status = SetRoleControl(Core, Mask, Core->ExpectedRoleControl, Role, 0);
+    if (Status != MtkHusb311TypecSuccess) return Status;
+    if (Core->ExpectedRoleControl != Role) return MtkHusb311TypecConflict;
+  }
+  Status = EnableVconnFields(Core);
+  if (Status == MtkHusb311TypecSuccess) Status = MtkHusb311TypecValidateSink(Core, Token, &Level);
+  if ((Status == MtkHusb311TypecSuccess) && (Level == 0U)) Status = MtkHusb311TypecNotReady;
+  if (Status != MtkHusb311TypecSuccess) (void)RestoreVconnFields(Core, 0);
+  return Status;
+}
+
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecOpenSink(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token
+  )
+{
+  MTK_HUSB311_TYPEC_STATUS Status;
+  MTK_HUSB311_U8 Role;
+  MTK_HUSB311_U8 Target;
+
+  if (!MtkHusb311TypecTokenActive(Core, Token)) return MtkHusb311TypecStaleToken;
+  if (Core->Sink == 0U || Core->PdRx != 0U) return MtkHusb311TypecInvalid;
+  Status = CheckGuards(Core, 1);
+  if (Status != MtkHusb311TypecSuccess) return Status;
+  Status = MtkHusb311TypecSetPdVconn(Core, Token, 0);
+  if (Status != MtkHusb311TypecSuccess) return Status;
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_ROLE_CONTROL, &Role);
+  if (Status != MtkHusb311TypecSuccess) return Status;
+  if (Role != Core->ExpectedRoleControl)
+    return RejectRegister(Core, MTK_HUSB311_TYPEC_REG_ROLE_CONTROL, 1U, Role);
+  Target = (MTK_HUSB311_U8)(Role | MTK_HUSB311_TYPEC_ROLE_CC_MASK);
+  Status = SetRoleControl(Core, MTK_HUSB311_TYPEC_ROLE_CC_MASK, Role, Target, 0);
+  if ((Status == MtkHusb311TypecSuccess) && (Core->ExpectedRoleControl != Target))
+    return MtkHusb311TypecConflict;
+  return Status;
+}
+
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecSetPdRoles(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token,
+  MTK_HUSB311_U8 PowerRole,
+  MTK_HUSB311_U8 DataRole
+  )
+{
+  MTK_HUSB311_TYPEC_STATUS Status;
+  MTK_HUSB311_U8 Header;
+  MTK_HUSB311_U8 Target;
+
+  if ((Core == 0) || (Core->Signature != HUSB311_TYPEC_SIGNATURE) ||
+      ((Core->Options & MTK_HUSB311_TYPEC_OPTION_PD) == 0U) ||
+      (PowerRole > 1U) || (DataRole > 1U)) {
+    return MtkHusb311TypecInvalid;
+  }
+  if (!MtkHusb311TypecTokenActive(Core, Token)) {
+    return MtkHusb311TypecStaleToken;
+  }
+  /* A source stays source and DFP; a sink stays a sink. */
+  if ((Core->Sink == 0U) ? ((PowerRole != 1U) || (DataRole != 1U)) : (PowerRole != 0U)) {
+    return MtkHusb311TypecInvalid;
+  }
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER, &Header);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  if (((Header ^ Core->ExpectedMessageHeader) & MTK_HUSB311_TYPEC_HEADER_ROLE_MASK) != 0U) {
+    return RejectRegister(Core, MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER, 1U, Header);
+  }
+  Target = (MTK_HUSB311_U8)((Header & (MTK_HUSB311_U8)~MTK_HUSB311_TYPEC_HEADER_ROLE_MASK) |
+                            (PowerRole != 0U ? 0x01U : 0U) | (DataRole != 0U ? 0x08U : 0U));
+  if (Target == Header) return MtkHusb311TypecSuccess;
+  Status = SetMessageHeader(Core, Header, Target,
+                            (Target & MTK_HUSB311_TYPEC_HEADER_ROLE_MASK) ==
+                            (Core->OriginalMessageHeader & MTK_HUSB311_TYPEC_HEADER_ROLE_MASK));
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  return ((Core->ExpectedMessageHeader & MTK_HUSB311_TYPEC_HEADER_ROLE_MASK) ==
+          (Target & MTK_HUSB311_TYPEC_HEADER_ROLE_MASK)) ? MtkHusb311TypecSuccess
+                                                          : MtkHusb311TypecConflict;
+}
+
 MTK_HUSB311_TYPEC_STATUS
 MtkHusb311TypecSetPdRx(
   MTK_HUSB311_TYPEC_CORE *Core,
@@ -2292,7 +2799,8 @@ MtkHusb311TypecSetPdRx(
     return MtkHusb311TypecStaleToken;
   }
   if ((Core->State != MtkHusb311TypecStateOwned) ||
-      ((Core->OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_ROLE) == 0U)) {
+      (((Core->OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_ROLE) == 0U) &&
+       (Core->Sink == 0U))) {
     return MtkHusb311TypecInvalid;
   }
   Status = Read8(Core, MTK_HUSB311_TYPEC_REG_RX_DETECT, &Now);
@@ -2361,7 +2869,7 @@ MtkHusb311TypecStopVconn(
     return MtkHusb311TypecSuccess;
   }
   Core->Diagnostic.Step = 19U;
-  return RestoreVconnFields(Core);
+  return RestoreVconnFields(Core, 1);
 }
 
 MTK_HUSB311_TYPEC_STATUS

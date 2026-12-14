@@ -36,7 +36,7 @@ STEP = {1: "guards", 2: "identity", 3: "VBUS 0 V", 4: "TCPC/power control", 5: "
         6: "alert", 7: "saved fields", 8: "RX stop", 9: "CC open", 10: "quiet",
         11: "Rp advertised", 12: "attach", 13: "header", 14: "final validation",
         15: "plug orientation", 16: "Ra pin open", 17: "VCONN on", 18: "VCONN validation",
-        19: "VCONN off"}
+        19: "VCONN off", 20: "VBUS present (sink)"}
 EXIT = {1: "releasing route", 2: "retry wait", 3: "sense read failed", 4: "contended, host up",
         5: "read failed, OTG not bound", 6: "read failed, holding", 7: "retained source live",
         8: "VBUS dip held", 9: "detach debounce", 10: "source not allowed yet",
@@ -86,11 +86,13 @@ DRIVER_STAGE = {1: "add", 2: "prepare", 3: "D0 entry", 4: "take-over", 5: "core 
                 10: "VBUS wait", 11: "route halt", 12: "session restart", 13: "resume",
                 14: "D0 exit", 15: "D0 off", 16: "failed", 17: "released"}
 TC_MARK = {0: "none", 1: "start", 2: "adopt", 3: "TCPC start-up", 4: "probe", 5: "enable (boost on next)",
-           6: "sourcing", 7: "release", 8: "fault", 9: "stop", 10: "audio accessory (Rp stays, no VBUS)"}
-TC_STATE = ["stopped", "init", "idle", "probing", "sourcing", "releasing", "faulted", "audio accessory"]
+           6: "sourcing", 7: "release", 8: "fault", 9: "stop", 10: "audio accessory (Rp stays, no VBUS)",
+           11: "sink (PD with a source)"}
+TC_STATE = ["stopped", "init", "idle", "probing", "sourcing", "releasing", "faulted", "audio accessory",
+            "sinking"]
 TC_WHERE = {0: "none", 1: "identity", 2: "pins", 3: "adopt", 4: "port", 5: "probe", 6: "enable",
             7: "disable", 8: "cleanup", 9: "restore", 10: "boost lost", 11: "TCPC start-up",
-            12: "VCONN", 13: "PD error recovery"}
+            12: "VCONN", 13: "PD error recovery", 14: "sink lease"}
 # USB Power Delivery engine (Windows/MtkUsb/UsbPd.h).
 PD_STATE = ["off", "error recovery", "source start-up", "source cable discovery",
             "source sending capabilities", "source waiting for Request", "source transition",
@@ -101,6 +103,7 @@ PD_STATE = ["off", "error recovery", "source start-up", "source cable discovery"
             "PR_Swap new source on", "VCONN_Swap", "BIST test data"]
 PD_REASON = {0: "none", 1: "I/O", 2: "transmit failed", 3: "timeout", 4: "unexpected message",
              5: "Hard Reset", 6: "port", 7: "Request", 8: "no response"}
+SINK_RP = ["open", "default", "1.5 A", "3.0 A"]
 PD_REVISION = {0: "1.0", 1: "2.0", 2: "3.0", 3: "reserved"}
 PD_CONTROL = {1: "GoodCRC", 2: "GotoMin", 3: "Accept", 4: "Reject", 5: "Ping", 6: "PS_RDY",
               7: "Get_Source_Cap", 8: "Get_Sink_Cap", 9: "DR_Swap", 10: "PR_Swap", 11: "VCONN_Swap",
@@ -120,7 +123,7 @@ CABLE_PRODUCT = {0: "undefined", 3: "passive cable", 4: "active cable"}
 # HUSB311 core partner classes (MTK_HUSB311_TYPEC_PARTNER_*).
 PARTNER = {0: "none", 1: "sink (Rd)", 2: "VCONN sink (Rd+Ra, e.g. alternate mode adapter)",
            3: "cable (Ra only)", 4: "audio accessory (Ra+Ra)", 5: "debug accessory (Rd+Rd)",
-           6: "looking (CC not valid yet)", 0xff: "reserved CC state"}
+           6: "looking (CC not valid yet)", 7: "source (Rp, e.g. a charger)", 0xff: "reserved CC state"}
 ROLE_CC = ["Ra", "Rp", "Rd", "open"]
 SRC_CC = ["open", "Ra", "Rd", "reserved"]
 RP_LEVEL = ["default", "1.5 A", "3.0 A", "reserved"]
@@ -210,7 +213,7 @@ def tc_last(value):
         return (f"{value:#010x} at {name(TC_WHERE, where)}, reason {name(PD_REASON, status)}, "
                 f"in {name(PD_STATE, value >> 8 & 0xff)}, detail {value & 0xff}")
     text = f"{value:#010x} at {name(TC_WHERE, where)}, status {name(STATUS, status)}"
-    if where in (4, 5, 8, 9, 11, 12):
+    if where in (4, 5, 8, 9, 11, 12, 14):
         text += f", {tcpc_detail(where, value & 0xffff)}"
     else:
         text += f", detail {value & 0xffff:#06x}"
@@ -222,9 +225,13 @@ def role(value):
     return text + (", DRP" if value & 0x40 else "") + (", reserved bit 7" if value & 0x80 else "")
 
 
-def cc_status(value):
-    """CC_STATUS as a source sees it (Rp presented on the pin)."""
-    text = f"CC1 {SRC_CC[value & 3]}, CC2 {SRC_CC[value >> 2 & 3]}"
+def cc_status(value, sink=False):
+    """CC_STATUS as a source sees it (Rp presented on the pin), or as a sink
+    (Rd presented: the source's Rp)."""
+    if sink:
+        text = f"CC1 Rp {SINK_RP[value & 3]}, CC2 Rp {SINK_RP[value >> 2 & 3]}"
+    else:
+        text = f"CC1 {SRC_CC[value & 3]}, CC2 {SRC_CC[value >> 2 & 3]}"
     if value & 0x10:
         text += ", connect result"
     if value & 0x20:
@@ -253,7 +260,7 @@ TCPC_VALUE = {
 def tc_value(value, last=None):
     """The value read at the register TcLast names."""
     text = f"{value:#04x}"
-    if last is None or not last or last >> 24 not in (4, 5, 8, 9, 11, 12):
+    if last is None or not last or last >> 24 not in (4, 5, 8, 9, 11, 12, 14):
         return text
     register = last & 0xff
     if last >> 24 == 5 and register == 0x2f and value == 0xffff:
@@ -271,7 +278,8 @@ def tc_port(value):
 
 def tc_partner(value):
     seen, served, pin, cc = value >> 24, value >> 16 & 0xff, value >> 8 & 0xff, value & 0xff
-    text = f"{value:#010x} last probe saw {name(PARTNER, seen)} (CC_STATUS {cc:#04x}: {cc_status(cc)})"
+    text = (f"{value:#010x} last probe saw {name(PARTNER, seen)} "
+            f"(CC_STATUS {cc:#04x}: {cc_status(cc, seen == 7)})")
     if served:
         text += f"; served {name(PARTNER, served)} on " + ("both CC pins" if pin == 3 else f"CC{pin}")
     return text
@@ -404,6 +412,10 @@ DRIVER_FIELDS = {
     "TcAccessories": lambda v: f"{v:#010x} accessories attached {v >> 16}, published state {v & 0xffff}",
     "TcAccessoryCalls": lambda v: f"{v:#010x} client called {v >> 16} times, {v & 0xffff} over "
                                   "the callback time",
+    "TcSink": lambda v: (f"{v:#010x} source Rp {SINK_RP[v >> 24 & 3]}, sink attaches {v >> 12 & 0xfff}, "
+                         f"PD inputs {v & 0xfff}"),
+    "TcSinkInput": lambda v: (f"{v:#010x} " + (f"{v >> 16} mV {v & 0xffff} mA" if v >> 16 else
+                                                 "Type-C current (no PD limit)")),
     "TcPd": tc_pd,
     "TcPdPdo": lambda v: pdo(v) if v else "0 (none)",
     "TcPdRdo": rdo,

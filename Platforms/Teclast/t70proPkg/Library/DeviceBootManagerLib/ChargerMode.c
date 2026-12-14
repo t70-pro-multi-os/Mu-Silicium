@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Power-off charging for the UEFI slot. When the charger switched the tablet
-// on, LK says so in /chosen atag,boot (mode 8) and boots the active slot as
+// on, LK signals power-off charging in /chosen atag,boot and boots the active slot as
 // it would boot Android's charger mode. The stock tablet then shows the
 // battery for a few seconds and keeps charging with the screen dark; this
 // does the same before any boot device is connected. The policy and its
@@ -30,6 +30,7 @@
 #define T70_ATAG_BOOT_MAGIC         0x41000802U
 #define T70_ATAG_BOOT_TRAILER       2U
 #define T70_LK_POWER_OFF_CHARGING   8U
+#define T70_LK_LOW_POWER_OFF_CHARGING 9U
 
 // Panel backlight enable (stock LK panel driver; MtkPanelCore GPIO 15).
 #define T70_BACKLIGHT_PIN           15U
@@ -65,6 +66,7 @@ LkSwitchedOnByCharger (
   INT32        Node;
   INT32        Length;
   CONST UINT8  *Tag;
+  UINT32       Mode;
 
   if (EFI_ERROR (EfiGetSystemConfigurationTable (&gFdtTableGuid, &Fdt)) || (Fdt == NULL) ||
       (FdtCheckHeader (Fdt) != 0)) {
@@ -75,11 +77,15 @@ LkSwitchedOnByCharger (
     return FALSE;
   }
   Tag = FdtGetProp (Fdt, Node, "atag,boot", &Length);
-  return Tag != NULL && Length == 16 &&
-         ReadUnaligned32 ((CONST UINT32 *)Tag) == T70_ATAG_BOOT_SIZE &&
-         ReadUnaligned32 ((CONST UINT32 *)(Tag + 4)) == T70_ATAG_BOOT_MAGIC &&
-         ReadUnaligned32 ((CONST UINT32 *)(Tag + 12)) == T70_ATAG_BOOT_TRAILER &&
-         ReadUnaligned32 ((CONST UINT32 *)(Tag + 8)) == T70_LK_POWER_OFF_CHARGING;
+  if ((Tag == NULL) || (Length != T70_ATAG_BOOT_SIZE) ||
+      (ReadUnaligned32 ((CONST UINT32 *)Tag) != T70_ATAG_BOOT_SIZE) ||
+      (ReadUnaligned32 ((CONST UINT32 *)(Tag + 4)) != T70_ATAG_BOOT_MAGIC) ||
+      (ReadUnaligned32 ((CONST UINT32 *)(Tag + 12)) != T70_ATAG_BOOT_TRAILER)) {
+    return FALSE;
+  }
+
+  Mode = ReadUnaligned32 ((CONST UINT32 *)(Tag + 8));
+  return (Mode == T70_LK_POWER_OFF_CHARGING) || (Mode == T70_LK_LOW_POWER_OFF_CHARGING);
 }
 
 // LK's panel suspend turns the backlight off *and* drops the panel rails.

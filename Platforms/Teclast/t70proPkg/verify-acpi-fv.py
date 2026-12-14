@@ -45,10 +45,32 @@ def files(volume):
     return result
 
 
+GPU_POWER_DXE = 'f98d2f01-9acc-418d-a230-53ac3ff7288c'
+
+
+def verify_gpu_power_driver(packaged, build=None):
+    """The DXE whose boot record makes GPU0 visible must be in this FV."""
+    records = list(sections(packaged[GPU_POWER_DXE]))
+    images = [d for k, d in records if k == 0x10]
+    dependencies = [d for k, d in records if k == 0x13]
+    assert len(images) == len(dependencies) == 1
+    if build is not None:
+        assert images[0] == (build/'AARCH64/GpuPowerDxe.efi').read_bytes()
+    else:
+        image = images[0]
+        assert len(image) >= 64 and image[:2] == b'MZ'
+        pe_offset = struct.unpack_from('<I', image, 0x3c)[0]
+        assert pe_offset + 6 <= len(image) and image[pe_offset:pe_offset+6] == b'PE\0\0\x64\xaa'
+    assert dependencies[0] == (b'\x02' + uuid.UUID('13a3f0f6-264a-3ef0-f2e0-dec512342f34').bytes_le + b'\x08')
+    return dict(module='GpuPowerDxe', embedded_pe_matches_build=build is not None, depex=dependencies[0].hex(),
+                gpu_sta_record='0x43F7F500')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', type=Path, required=True)
     parser.add_argument('--tables-dir', type=Path, required=True)
+    parser.add_argument('--gpu-accelerated', action='store_true')
     args = parser.parse_args()
     build, tables = args.build_dir, args.tables_dir
     fd = (build/'FV/SILICIUM_UEFI.fd').read_bytes()
@@ -133,6 +155,11 @@ def main():
     assert all(d == template for k,d in records if k == 0x19)
     drivers.append(dict(module='DevinfoAcpiDxe', embedded_pe_matches_build=True, depex=dependencies[0].hex(),
                         ssdt_template_bytes=len(template), ssdt_template_in_image=True))
+    # GPU0._STA is gated by the record GpuPowerDxe publishes at ReadyToBoot.
+    # Checking only the DSDT would let a perfectly matched GPU INF disappear
+    # from PnP when that DXE is absent from the shipped firmware volume.
+    if args.gpu_accelerated or GPU_POWER_DXE in packaged:
+        drivers.append(verify_gpu_power_driver(packaged, build))
     print(json.dumps(dict(status='pass', scope='existing FD/FV packaging; no DXE execution or device boot', fd_sha256=hashlib.sha256(fd).hexdigest(), tables=result, ssdt_install_order=ssdt_files, drivers=drivers), indent=2))
 
 

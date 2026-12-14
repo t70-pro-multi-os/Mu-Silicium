@@ -13,6 +13,14 @@ DefinitionBlock ("", "SSDT", 2, "TECLST", "MUSBTEST", 1)
     External (\_SB.UPC0, FieldUnitObj)
     External (\_SB.UPC1, FieldUnitObj)
     External (\_SB.UPWR, FieldUnitObj)
+    External (\_SB.USB0.UDR1, FieldUnitObj)
+    External (\_SB.USB0.UDO1, FieldUnitObj)
+    External (\_SB.USB0.UDI1, FieldUnitObj)
+    External (\_SB.USB0.UMB0, FieldUnitObj)
+    External (\_SB.USB0.UDR2, FieldUnitObj)
+    External (\_SB.USB0.UDO2, FieldUnitObj)
+    External (\_SB.USB0.UDI2, FieldUnitObj)
+    External (\_SB.USB0.UMA0, FieldUnitObj)
     Scope (\_SB)
     {
         Field (MHHO, DWordAcc, NoLock, Preserve) { MRWS, 512 }
@@ -36,6 +44,21 @@ DefinitionBlock ("", "SSDT", 2, "TECLST", "MUSBTEST", 1)
             Store (Arg6, UPWR)
         }
         Method (MSTC, 1, Serialized) { Store (Arg0, MUPD) }
+        // GPIO48 and GPIO86 direction, output latch, input and mode words.
+        Method (MPN1, 4, Serialized)
+        {
+            Store (Arg0, \_SB.USB0.UDR1)
+            Store (Arg1, \_SB.USB0.UDO1)
+            Store (Arg2, \_SB.USB0.UDI1)
+            Store (Arg3, \_SB.USB0.UMB0)
+        }
+        Method (MPN2, 4, Serialized)
+        {
+            Store (Arg0, \_SB.USB0.UDR2)
+            Store (Arg1, \_SB.USB0.UDO2)
+            Store (Arg2, \_SB.USB0.UDI2)
+            Store (Arg3, \_SB.USB0.UMA0)
+        }
         Method (MGWR, 1, Serialized) { Store (Arg0, MUGC) }
         Method (MGRD, 0, Serialized) { Return (MUGC) }
         Method (MSET, 2, Serialized)

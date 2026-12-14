@@ -207,7 +207,13 @@ UpdateSmBiosType4 ()
   // Update Processor Family
   mSmBiosType4.Table.ProcessorFamily2 = Armv9 ? ProcessorFamilyARMv9 : ProcessorFamilyARMv8;
 
+  // Update Processor Speeds (MHz, 0 = Unknown)
+  mSmBiosType4.Table.MaxSpeed      = FixedPcdGet16 (PcdSmbiosProcessorMaxSpeed);
+  mSmBiosType4.Table.CurrentSpeed  = FixedPcdGet16 (PcdSmbiosProcessorCurrentSpeed);
+  mSmBiosType4.Table.ExternalClock = FixedPcdGet16 (PcdSmbiosProcessorExternalClock);
+
   // Update Processor Strings
+  mSmBiosType4.Strings[1] = (CHAR8 *)FixedPcdGetPtr (PcdSmbiosProcessorManufacturer);
   mSmBiosType4.Strings[2] = (CHAR8 *)FixedPcdGetPtr (PcdSmbiosProcessorModel);
   mSmBiosType4.Strings[5] = (CHAR8 *)FixedPcdGetPtr (PcdSmbiosProcessorPartNumber);
 }

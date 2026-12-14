@@ -1,0 +1,51 @@
+## @file
+#  Starts the firmware TPM from the image stored on the ESP or kept in RAM,
+#  runs pending physical-presence requests and measures PCR0.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = EmuTpmStoreDxe
+  FILE_GUID      = 254554C2-E36E-441E-B108-CBAC1B7EDAC8
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = EmuTpmStoreDxeInitialize
+
+[Sources]
+  EmuTpmStoreDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  SecurityPkg/SecurityPkg.dec
+  t70proPkg/EmuTpmPkg/EmuTpmPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  EmuTpmNvLib
+  HobLib
+  MemoryAllocationLib
+  PcdLib
+  ReportStatusCodeLib
+  Tpm2CommandLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEmuTpmEngineProtocolGuid         ## CONSUMES
+  gEmuTpmReadyProtocolGuid          ## PRODUCES
+  gEfiSimpleFileSystemProtocolGuid  ## CONSUMES
+  gEfiTcg2ProtocolGuid              ## NOTIFY
+
+[Pcd]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString       ## CONSUMES
+  gEfiSecurityPkgTokenSpaceGuid.PcdStatusCodeSubClassTpmDevice  ## CONSUMES
+
+[Depex]
+  # File systems exist only once BDS has connected the devices; BDS then
+  # dispatches this driver, and Tcg2Dxe right after it.
+  gEfiSimpleFileSystemProtocolGuid AND gEmuTpmEngineProtocolGuid

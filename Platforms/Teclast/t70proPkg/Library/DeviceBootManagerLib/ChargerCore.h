@@ -24,6 +24,9 @@
 #define T70_CHARGER_UNPLUGGED_SHOW_MS 3000U
 #define T70_CHARGER_LEVEL_UNKNOWN     0xFFU
 #define T70_CHARGER_NEVER             (-1)
+// SC8989x REG0B VBUS_STAT: 0 no input, 7 OTG (tablet supplies VBUS).
+#define T70_CHARGER_SC_VBUS_NONE      0U
+#define T70_CHARGER_SC_VBUS_OTG       7U
 
 typedef enum {
   T70ChargerStay = 0,
@@ -31,11 +34,17 @@ typedef enum {
   T70ChargerPowerOff
 } T70_CHARGER_ACTION;
 
+typedef enum {
+  T70ChargerSupplyUnknown = 0,
+  T70ChargerSupplyOffline,
+  T70ChargerSupplyOnline
+} T70_CHARGER_SUPPLY;
+
 typedef struct {
-  INT64   Now;            // ms since charger mode started
-  BOOLEAN PowerKeyDown;
-  BOOLEAN ChargerOnline;  // callers pass TRUE while the state is unknown
-  UINT8   Level;          // 0..100 or T70_CHARGER_LEVEL_UNKNOWN
+  INT64              Now;     // ms since charger mode started
+  BOOLEAN            PowerKeyDown;
+  T70_CHARGER_SUPPLY Supply;
+  UINT8              Level;   // 0..100 or T70_CHARGER_LEVEL_UNKNOWN
 } T70_CHARGER_INPUT;
 
 typedef struct {
@@ -53,6 +62,7 @@ typedef struct {
   UINT8   CurCycle;
   UINT8   CurLevel;
   BOOLEAN ScreenOn;
+  BOOLEAN ChargerOnline;  // last known supply state for the animation
   INT64   NextTransition;
   INT64   NextPowerCheck;
   INT64   KeyDownAt;
@@ -63,6 +73,14 @@ VOID
 T70ChargerInit (
   OUT T70_CHARGER_STATE *State,
   IN  INT64             Now
+  );
+
+// Retry the visible animation when the hardware/UI gate becomes ready after
+// the initial three cycles were consumed while the display was unavailable.
+VOID
+T70ChargerRequestAnimation (
+  IN OUT T70_CHARGER_STATE *State,
+  IN     INT64             Now
   );
 
 VOID
@@ -76,6 +94,13 @@ T70ChargerStep (
 UINT8
 T70ChargerLevelFromMillivolts (
   IN UINT32 Millivolts
+  );
+
+// Conflicting PG_STAT and VBUS_STAT readings are unknown, not online/offline.
+T70_CHARGER_SUPPLY
+T70ChargerSupplyFromStatus (
+  IN BOOLEAN PowerGood,
+  IN UINT8   VbusStateCode
   );
 
 #endif

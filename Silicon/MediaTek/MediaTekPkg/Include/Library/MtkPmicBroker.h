@@ -8,12 +8,14 @@
 #define MTK_PMIC_BROKER_VERSION_SD_POWER 3U
 #define MTK_PMIC_BROKER_VERSION_CONN_RAILS 4U
 #define MTK_PMIC_BROKER_VERSION_GAUGE 5U
+#define MTK_PMIC_BROKER_VERSION_AUDIO 6U
 #define MTK_PMIC_BROKER_SIGNATURE 0x504D4231U
 #define MTK_PMIC_BROKER_CAP_KEY_IRQ_LEASE (1U << 0)
 #define MTK_PMIC_BROKER_CAP_CAPTURED_KEY_ACK (1U << 1)
 #define MTK_PMIC_BROKER_CAP_SD_POWER_LEASE (1U << 2)
 #define MTK_PMIC_BROKER_CAP_CONN_RAIL_LEASE (1U << 3)
 #define MTK_PMIC_BROKER_CAP_GAUGE_LEASE (1U << 4)
+#define MTK_PMIC_BROKER_CAP_AUDIO_LEASE (1U << 5)
 #define MTK_PMIC_PRM_HANDLER_GUID \
   {0x9f58ca73,0x6bc4,0x45b8,{0xb6,0x9c,0xf3,0x3c,0x62,0x61,0xd0,0x81}}
 
@@ -26,7 +28,9 @@ typedef enum {
   MtkPmicBrokerAcquireConnRails, MtkPmicBrokerReleaseConnRails,
   MtkPmicBrokerBeginConnRead, MtkPmicBrokerBeginConnWrite,
   MtkPmicBrokerAcquireGaugeLease, MtkPmicBrokerReleaseGaugeLease,
-  MtkPmicBrokerBeginGaugeRead, MtkPmicBrokerBeginGaugeWrite
+  MtkPmicBrokerBeginGaugeRead, MtkPmicBrokerBeginGaugeWrite,
+  MtkPmicBrokerAcquireAudioLease, MtkPmicBrokerReleaseAudioLease,
+  MtkPmicBrokerBeginAudioRead, MtkPmicBrokerBeginAudioWrite
 } MTK_PMIC_BROKER_OPERATION;
 typedef enum {
   MtkPmicBrokerStateIdle=0, MtkPmicBrokerStatePending,
@@ -77,7 +81,18 @@ typedef enum {
  * Release uses the lease generation and zero address/value. Once all changed
  * fields have been observed restored, it returns Idle with the lease generation
  * and can be retried without MMIO. Return CONN and GPIO to their saved state
- * before releasing this lease. v4 Query advertises only the CONN capability. */
+ * before releasing this lease. v4 Query advertises only the CONN capability.
+ * Version 6 adds a lease for the MT6366 audio codec uplink fields: the ADC,
+ * PGA and MICBIAS0 controls, the codec clock and top power-down bits, the
+ * MTKAIF TX pad, the four MISO pad modes, the audio clock buffer and the
+ * always-on VAUD28 enable. Acquire and Release work like the gauge lease.
+ * Read uses the lease generation, an allowed address and zero value. Write
+ * uses the lease generation, an allowed address and Value = mask << 16 |
+ * data: the broker reads the register, replaces only the masked bits with
+ * data, writes only when that changes the register and verifies the masked
+ * bits. Shared registers accept only their audio field, and fields with a
+ * fixed stock value accept only that value. v6 Query advertises only the
+ * audio capability. */
 typedef struct {
   uint32_t Size;
   uint16_t Version,Operation;
@@ -123,6 +138,8 @@ typedef struct {
   uint32_t ConnCaptured,ConnDirty;
   uint64_t GaugeLeaseToken,GaugeReleasedToken;
   uint32_t GaugeWriteData;
+  uint64_t AudioLeaseToken,AudioReleasedToken;
+  uint32_t AudioWriteData;
   uint16_t ConnBaseline[MTK_PMIC_CONN_REG_COUNT];
 } MTK_PMIC_BROKER;
 
@@ -135,4 +152,6 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
  * operation/state specific; no raw PMIC register write interface is exposed. */
 int MtkPmicBrokerWacsWriteAllowed(const MTK_PMIC_BROKER *,uint32_t Offset,uint32_t Value);
 int MtkPmicBrokerConnAddressAllowed(uint32_t Address);
+int MtkPmicBrokerGaugeAddressAllowed(uint32_t Address);
+int MtkPmicBrokerAudioAddressAllowed(uint32_t Address);
 #endif

@@ -1428,7 +1428,8 @@ AcquireGaugeLease(void)
   CHECK(Reply.State==MtkPmicBrokerStateDone && Reply.Generation!=0U && !Reply.Address && !Reply.Value);
   uint64_t Lease=Reply.Generation;
   CHECK(AckVersion(GaugeVersion,Lease)==MtkPmicBrokerResultSuccess);
-  CHECK(Core.GaugeLeaseToken==Lease && MtkPmicBrokerBlocksUfs(&Core));
+  /* A lease owns gauge fields, not WACS: an idle broker leaves UFS free. */
+  CHECK(Core.GaugeLeaseToken==Lease && !MtkPmicBrokerBlocksUfs(&Core));
   return Lease;
 }
 
@@ -1461,7 +1462,17 @@ TestGaugeLeaseAndRegisterScope(void)
   CHECK(!Core.GaugeLeaseToken);
 
   uint64_t Lease=AcquireGaugeLease();
-  CHECK(SendVersion(1U,MtkPmicBrokerBeginRead,0,0x1520U,0,0,NULL)==MtkPmicBrokerResultBusy);
+  /* Other clients' fields stay reachable between gauge jobs. */
+  {
+    uint64_t Gpu;
+    Model.Pmic[0x1520U]=0x1234U;
+    CHECK(BeginRead(0x1520U,&Gpu)==MtkPmicBrokerResultInProgress);
+    CHECK(MtkPmicBrokerBlocksUfs(&Core));
+    CHECK(SendVersion(GaugeVersion,MtkPmicBrokerBeginGaugeRead,Lease,0x0D8AU,0,0,NULL)==
+          MtkPmicBrokerResultBusy);
+    CHECK(DriveToTerminal(Gpu,&Reply)==MtkPmicBrokerResultSuccess && Reply.Value==0x1234U);
+    CHECK(Ack(Gpu)==MtkPmicBrokerResultSuccess && Core.GaugeLeaseToken==Lease);
+  }
   CHECK(SendVersion(GaugeVersion,MtkPmicBrokerBeginGaugeRead,Lease+1U,0x0D8AU,0,0,NULL)==
         MtkPmicBrokerResultStaleGeneration);
   CHECK(SendVersion(GaugeVersion,MtkPmicBrokerBeginGaugeRead,Lease,0x91CU,0,0,NULL)==
@@ -1495,10 +1506,22 @@ TestGaugeLeaseAndRegisterScope(void)
   static const struct {uint32_t Output,Request,Raw;} Adc[]={
     {0x1088U,1U,0x9234U}, {0x108EU,8U,0x85ABU}, {0x1090U,16U,0x89CDU}
   };
+  CHECK(MtkPmicBrokerGaugeAddressAllowed(0x11CEU) &&
+        MtkPmicBrokerGaugeAddressAllowed(0x1108U) &&
+        MtkPmicBrokerGaugeAddressAllowed(0x1088U) &&
+        MtkPmicBrokerGaugeAddressAllowed(0x012EU) &&
+        MtkPmicBrokerGaugeAddressAllowed(0x038AU) &&
+        MtkPmicBrokerGaugeAddressAllowed(0x0D0AU) &&
+        !MtkPmicBrokerGaugeAddressAllowed(0x1508U));
   for (uint32_t Index=0;Index<sizeof(Adc)/sizeof(Adc[0]);++Index) {
     GaugeJob(MtkPmicBrokerBeginGaugeWrite,Lease,0x1108U,Adc[Index].Request,
              MtkPmicBrokerResultSuccess,&Reply);
     CHECK(Model.Pmic[0x1108U]==Adc[Index].Request && Reply.Value==Adc[Index].Request);
+    /* Repeat write of the same trigger bit must still write hardware (W1T). */
+    uint32_t CommandsBefore=Model.WriteCommandEffects;
+    GaugeJob(MtkPmicBrokerBeginGaugeWrite,Lease,0x1108U,Adc[Index].Request,
+             MtkPmicBrokerResultSuccess,&Reply);
+    CHECK(Model.WriteCommandEffects>CommandsBefore && Reply.Value==Adc[Index].Request);
     Model.Pmic[Adc[Index].Output]=Adc[Index].Raw;
     GaugeJob(MtkPmicBrokerBeginGaugeRead,Lease,Adc[Index].Output,0,
              MtkPmicBrokerResultSuccess,&Reply);
@@ -1528,10 +1551,240 @@ TestGaugeLeaseAndRegisterScope(void)
         MtkPmicBrokerResultInvalid);
 }
 
+static const uint16_t AudioVersion=MTK_PMIC_BROKER_VERSION_AUDIO;
+
+static uint64_t
+AcquireAudioLease(void)
+{
+  MTK_PMIC_BROKER_REQUEST Reply;
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerAcquireAudioLease,0,0,0,0,&Reply)==
+        MtkPmicBrokerResultSuccess);
+  CHECK(Reply.State==MtkPmicBrokerStateDone && Reply.Generation!=0U && !Reply.Address);
+  uint64_t Lease=Reply.Generation;
+  CHECK(AckVersion(AudioVersion,Lease)==MtkPmicBrokerResultSuccess);
+  CHECK(Core.AudioLeaseToken==Lease && !MtkPmicBrokerBlocksUfs(&Core));
+  return Lease;
+}
+
+static MTK_PMIC_BROKER_RESULT
+AudioJob(MTK_PMIC_BROKER_OPERATION Operation,uint64_t Lease,uint32_t Address,
+         uint32_t Value,MTK_PMIC_BROKER_RESULT Expected,MTK_PMIC_BROKER_REQUEST *Final)
+{
+  MTK_PMIC_BROKER_REQUEST Reply;
+  CHECK(SendVersion(AudioVersion,Operation,Lease,Address,Value,0,&Reply)==
+        MtkPmicBrokerResultInProgress);
+  uint64_t Job=Reply.Generation;
+  MTK_PMIC_BROKER_RESULT Result=DriveVersionToTerminal(AudioVersion,Job,&Reply);
+  CHECK(Result==Expected);
+  if (Core.State==MtkPmicBrokerStateDone)
+    CHECK(AckVersion(AudioVersion,Job)==MtkPmicBrokerResultSuccess);
+  if (Final) *Final=Reply;
+  return Result;
+}
+
+static uint32_t
+AudioUpdate(uint64_t Lease,uint32_t Address,uint32_t Mask,uint32_t Data)
+{
+  MTK_PMIC_BROKER_REQUEST Reply;
+  AudioJob(MtkPmicBrokerBeginAudioWrite,Lease,Address,(Mask<<16)|Data,
+           MtkPmicBrokerResultSuccess,&Reply);
+  CHECK((Reply.Value&Mask)==Data);
+  return Reply.Value;
+}
+
+/* The codec uplink lease: field-scoped update_bits on an allowlist, stock
+ * values only where the stock driver writes a fixed value. */
+static void
+TestAudioLeaseAndFieldScope(void)
+{
+  MTK_PMIC_BROKER_REQUEST Reply;
+  ResetHarness();
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerQuery,0,0,0,0,&Reply)==
+        MtkPmicBrokerResultSuccess && Reply.Flags==MTK_PMIC_BROKER_CAP_AUDIO_LEASE);
+  /* Older wire versions do not reach the audio operations. */
+  for (uint16_t Version=1U;Version<AudioVersion;++Version)
+    CHECK(SendVersion(Version,MtkPmicBrokerAcquireAudioLease,0,0,0,0,NULL)==
+          MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerBeginRead,0,0x1520U,0,0,NULL)==
+        MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerBeginAudioRead,1U,0x23A0U,0,0,NULL)==
+        MtkPmicBrokerResultWrongState);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerAcquireAudioLease,0,0,0,1,NULL)==
+        MtkPmicBrokerResultBusy && !Core.AudioLeaseToken);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerAcquireAudioLease,0,0x2388U,0,0,NULL)==
+        MtkPmicBrokerResultInvalid && !Core.AudioLeaseToken);
+
+  uint64_t Lease=AcquireAudioLease();
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerAcquireAudioLease,0,0,0,0,NULL)==
+        MtkPmicBrokerResultBusy && Core.AudioLeaseToken==Lease);
+  /* The audio lease and the gauge lease own disjoint fields. */
+  uint64_t Gauge=AcquireGaugeLease();
+  CHECK(Core.AudioLeaseToken==Lease && Core.GaugeLeaseToken==Gauge);
+
+  CHECK(MtkPmicBrokerAudioAddressAllowed(0x2388U) && MtkPmicBrokerAudioAddressAllowed(0x23A0U) &&
+        MtkPmicBrokerAudioAddressAllowed(0x07ACU) && MtkPmicBrokerAudioAddressAllowed(0x1AC4U) &&
+        !MtkPmicBrokerAudioAddressAllowed(0x1508U) && !MtkPmicBrokerAudioAddressAllowed(0x0D8AU) &&
+        !MtkPmicBrokerAudioAddressAllowed(0x23A2U) && !MtkPmicBrokerAudioAddressAllowed(0x00D8U));
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerBeginAudioRead,Lease+1U,0x23A0U,0,0,NULL)==
+        MtkPmicBrokerResultStaleGeneration);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerBeginAudioRead,Lease,0x91CU,0,0,NULL)==
+        MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerBeginAudioRead,Lease,0x23A0U,1U,0,NULL)==
+        MtkPmicBrokerResultInvalid);
+  Model.Pmic[0x23A0U]=0x0A0BU;
+  AudioJob(MtkPmicBrokerBeginAudioRead,Lease,0x23A0U,0,MtkPmicBrokerResultSuccess,&Reply);
+  CHECK(Reply.Value==0x0A0BU);
+  /* Another client's job holds WACS: audio waits with its lease kept. */
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerBeginAudioRead,Lease,0x23A0U,0,1,&Reply)==
+        MtkPmicBrokerResultBusy && Reply.Generation==Lease && Core.State==MtkPmicBrokerStateIdle);
+
+  static const struct {uint32_t Address,Value;} Refused[]={
+    {0x1508U,(1U<<16)|1U},          /* not an audio field */
+    {0x23A0U,(1U<<16)|1U},          /* read-only status */
+    {0x07ACU,(1U<<16)|1U},          /* DCXO: only RG_XO_AUDIO_EN_M */
+    {0x07ACU,(0x2000U<<16)|0x2001U},/* data outside the mask */
+    {0x07ACU,0U},                   /* empty mask */
+    {0x0030U,(0x0FF0U<<16)|0U},     /* pad schmitt is set only */
+    {0x1AC4U,(1U<<16)|0U},          /* always-on VAUD28 is never disabled */
+    {0x0088U,(0xF000U<<16)|0x1000U},/* MISO directions only to input */
+    {0x0088U,(0x0F00U<<16)|0U},     /* MOSI directions are not ours */
+    {0x00DEU,(0xFFFFU<<16)|0x0248U},/* MISO modes: 0 or 0x0249 only */
+    {0x00DEU,(0x0FFFU<<16)|0x0249U},
+    {0x22CCU,(0xFFFFU<<16)|0x3100U},/* PAD_TOP: TX byte only */
+    {0x22CCU,(0xFF00U<<16)|0x3800U},
+    {0x22B4U,(0xFFFFU<<16)|0x0001U},/* protocol 1 only */
+    {0x239AU,(0xFFFFU<<16)|0x0071U},/* MICBIAS0 1.9 V or off */
+    {0x239CU,(1U<<16)|1U},          /* MICBIAS1 off only */
+    {0x2388U,(0x0002U<<16)|0x0002U},/* DCC enable is not used */
+    {0x2292U,(0x0040U<<16)|0U},     /* AUDIO_TOP_CON0 DAC/testmodel bits */
+    {0x2292U,(0x0010U<<16)|0x0010U},/* AUDIO_TOP_CON0 has no bit 4 */
+    {0x2424U,(0xFFFFU<<16)|0x2500U},
+  };
+  for (unsigned Index=0;Index<sizeof(Refused)/sizeof(Refused[0]);++Index)
+    CHECK(SendVersion(AudioVersion,MtkPmicBrokerBeginAudioWrite,Lease,
+                      Refused[Index].Address,Refused[Index].Value,0,NULL)==
+          MtkPmicBrokerResultInvalid);
+  CHECK(Model.WriteCommandEffects==0U);
+
+  /* Masked update keeps every other bit of a shared register. */
+  Model.Pmic[0x07ACU]=0x5A5AU;
+  CHECK(AudioUpdate(Lease,0x07ACU,0x2000U,0x2000U)==0x7A5AU && Model.Pmic[0x07ACU]==0x7A5AU);
+  unsigned Writes=Model.WriteCommandEffects;
+  CHECK(AudioUpdate(Lease,0x07ACU,0x2000U,0x2000U)==0x7A5AU && Model.WriteCommandEffects==Writes);
+  CHECK(AudioUpdate(Lease,0x07ACU,0x2000U,0U)==0x5A5AU && Model.Pmic[0x07ACU]==0x5A5AU);
+  Model.Pmic[0x0088U]=0xF0F0U;
+  CHECK(AudioUpdate(Lease,0x0088U,0xF000U,0U)==0x00F0U);
+  Model.Pmic[0x00DEU]=0xF000U;
+  CHECK(AudioUpdate(Lease,0x00DEU,0xFFFFU,0x0249U)==0x0249U);
+  CHECK(AudioUpdate(Lease,0x00DEU,0xFFFFU,0U)==0U);
+  Model.Pmic[0x22CCU]=0x0031U;
+  CHECK(AudioUpdate(Lease,0x22CCU,0xFF00U,0x3100U)==0x3131U);
+  CHECK(AudioUpdate(Lease,0x22CCU,0xFF00U,0x3000U)==0x3031U);
+  Model.Pmic[0x239AU]=0x1234U;
+  CHECK(AudioUpdate(Lease,0x239AU,0xFF00U,0U)==0x0034U);
+  CHECK(AudioUpdate(Lease,0x239AU,0x00FFU,0x0021U)==0x0021U);
+  Model.Pmic[0x1AC4U]=0x0000U;
+  CHECK(AudioUpdate(Lease,0x1AC4U,1U,1U)==1U);
+  Model.Pmic[0x0030U]=0x000FU;
+  CHECK(AudioUpdate(Lease,0x0030U,0x0FF0U,0x0FF0U)==0x0FFFU);
+  Model.Pmic[0x2388U]=0x0002U;
+  CHECK(AudioUpdate(Lease,0x2388U,0xF8FDU,0U)==0x0002U);
+  CHECK(AudioUpdate(Lease,0x2388U,0x0700U,0x0400U)==0x0402U);
+
+  /* A write that does not land is reported, not retried. */
+  Model.IgnoreWriteAddress=0x2394U;
+  Model.Pmic[0x2394U]=0U;
+  Writes=Model.WriteCommandEffects;
+  AudioJob(MtkPmicBrokerBeginAudioWrite,Lease,0x2394U,(1U<<16)|1U,
+           MtkPmicBrokerResultIoError,&Reply);
+  CHECK(Model.WriteCommandEffects==Writes+1U && Model.Pmic[0x2394U]==0U &&
+        Core.State==MtkPmicBrokerStateIdle && Core.AudioLeaseToken==Lease);
+  Model.IgnoreWriteAddress=0U;
+
+  /* The WACS gate refuses an audio command outside an executing audio job. */
+  CHECK(!MtkPmicBrokerWacsWriteAllowed(&Core,0x880U,0x20002388U));
+  CHECK(!MtkPmicBrokerWacsWriteAllowed(&Core,0x884U,0x0400U));
+
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerReleaseAudioLease,Lease+1U,0,0,0,NULL)==
+        MtkPmicBrokerResultStaleGeneration);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerReleaseAudioLease,Lease,0,0,1,NULL)==
+        MtkPmicBrokerResultBusy && Core.AudioLeaseToken==Lease);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerReleaseAudioLease,Lease,0,0,0,&Reply)==
+        MtkPmicBrokerResultSuccess && !Core.AudioLeaseToken);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerReleaseAudioLease,Lease,0,0,0,&Reply)==
+        MtkPmicBrokerResultSuccess);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerBeginAudioRead,Lease,0x23A0U,0,0,NULL)==
+        MtkPmicBrokerResultWrongState);
+  CHECK(Core.GaugeLeaseToken==Gauge);
+  CHECK(SendVersion(GaugeVersion,MtkPmicBrokerReleaseGaugeLease,Gauge,0,0,0,NULL)==
+        MtkPmicBrokerResultSuccess);
+  uint64_t Again=AcquireAudioLease();
+  CHECK(Again!=Lease && !Core.AudioReleasedToken);
+}
+
+/* Each lease owns disjoint PMIC fields. The battery's gauge lease must be
+ * obtainable while the button driver holds its key lease for its lifetime,
+ * and the key path must keep working while a gauge sample is in progress. */
+static void
+TestGaugeLeaseBesideKeyLease(void)
+{
+  MTK_PMIC_BROKER_REQUEST Reply;
+  ResetHarness();
+  Model.Pmic[0x910]=0xA0U;
+  uint64_t Key=V2Job(MtkPmicBrokerAcquireKeyLease,0,MtkPmicBrokerResultSuccess);
+  CHECK(Core.KeyLeaseState!=0U && Model.Pmic[0x910]==0xA5U);
+  uint64_t Gauge=AcquireGaugeLease();
+  CHECK(SendVersion(GaugeVersion,MtkPmicBrokerAcquireGaugeLease,0,0,0,0,NULL)==
+        MtkPmicBrokerResultBusy);
+  CHECK(Core.GaugeLeaseToken==Gauge);
+  Model.Pmic[0x0D8AU]=0x0123U;
+  GaugeJob(MtkPmicBrokerBeginGaugeRead,Gauge,0x0D8AU,0,MtkPmicBrokerResultSuccess,&Reply);
+  CHECK(Reply.Value==0x0123U);
+  /* A key event between gauge jobs is captured and acknowledged normally. */
+  Model.Pmic[0x19e]=4U;Model.Pmic[0x91c]=1U;Model.Pmic[0x28]=2U;
+  uint64_t Snap=V2Job(MtkPmicBrokerBeginKeySnapshot,Key,MtkPmicBrokerResultSuccess);
+  CHECK(Core.KeySnapshotValid && Core.KeySnapshotToken==Snap && Core.GaugeLeaseToken==Gauge);
+  V2Job(MtkPmicBrokerAckKeySnapshot,Snap,MtkPmicBrokerResultSuccess);
+  CHECK(!Core.KeySnapshotValid && Model.Pmic[0x91c]==0U);
+  CHECK(SendVersion(GaugeVersion,MtkPmicBrokerReleaseGaugeLease,Gauge,0,0,0,&Reply)==
+        MtkPmicBrokerResultSuccess);
+  CHECK(!Core.GaugeLeaseToken && Core.KeyLeaseToken==Key);
+  V2Job(MtkPmicBrokerReleaseKeyLease,Key,MtkPmicBrokerResultSuccess);
+  CHECK(Model.Pmic[0x910]==0xA0U && !MtkPmicBrokerBlocksUfs(&Core));
+}
+
+/* Windows steps a job with one PRM call per poll and can be descheduled
+ * between calls for a clock tick (15.6 ms) or more. A transfer that finished
+ * meanwhile must complete; only a channel still not ready may time out. */
+static void
+TestLateStepIsNotTimeout(void)
+{
+  MTK_PMIC_BROKER_REQUEST Reply;
+  uint64_t Generation;
+  ResetHarness();
+  Model.TimeIncrement=15625U;
+  Model.Pmic[0x1520U]=0x5AA5U;
+  CHECK(BeginRead(0x1520U,&Generation)==MtkPmicBrokerResultInProgress);
+  CHECK(DriveToTerminal(Generation,&Reply)==MtkPmicBrokerResultSuccess);
+  CHECK(Reply.Value==0x5AA5U && Ack(Generation)==MtkPmicBrokerResultSuccess);
+  CHECK(BeginWrite(0x1508U,1U,&Generation)==MtkPmicBrokerResultInProgress);
+  CHECK(DriveToTerminal(Generation,NULL)==MtkPmicBrokerResultSuccess);
+  CHECK(Model.Pmic[0x1508U]==1U && Ack(Generation)==MtkPmicBrokerResultSuccess);
+  /* A channel that is still not ready after the budget times out and
+   * faults closed. */
+  Model.HoldReadValid=1;
+  CHECK(BeginRead(0x1520U,&Generation)==MtkPmicBrokerResultInProgress);
+  CHECK(DriveToTerminal(Generation,NULL)==MtkPmicBrokerResultTimeout);
+  CHECK(Core.State==MtkPmicBrokerStateFault && MtkPmicBrokerBlocksUfs(&Core));
+}
+
 int
 main(void)
 {
+  TestGaugeLeaseBesideKeyLease();
+  TestLateStepIsNotTimeout();
   TestGaugeLeaseAndRegisterScope();
+  TestAudioLeaseAndFieldScope();
   TestConnLease();
   TestConnVs2VoteAndFault();
   TestSdPowerLease();

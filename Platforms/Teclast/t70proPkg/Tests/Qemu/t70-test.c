@@ -261,6 +261,10 @@ static void t70_init(MachineState *machine)
     s->usb_board_cold_attach = ((T70MachineState *)machine)->usb_board_cold_attach;
     object_property_set_bool(OBJECT(cpu), "has_el3", false, &error_fatal);
     object_property_set_bool(OBJECT(cpu), "has_el2", true, &error_fatal);
+    /* Deliver SMCs to QEMU's PSCI implementation. Its unsupported-call
+     * result lets EmuTpmRuntimeDxe use its own entropy fallback. */
+    object_property_set_int(OBJECT(cpu), "psci-conduit",
+                            QEMU_PSCI_CONDUIT_SMC, &error_fatal);
     object_property_set_int(OBJECT(cpu), "cntfrq", 13000000, &error_fatal);
     qdev_realize_and_unref(cpudev, NULL, &error_fatal);
 
@@ -310,6 +314,9 @@ static void t70_init(MachineState *machine)
     DeviceState *musb = qdev_new("t70-musb");
     qdev_prop_set_bit(musb, "inherited-quiescent", s->usb_board &&
                      !((T70MachineState *)machine)->usb_board_active);
+    if (((T70MachineState *)machine)->usb_board_active) {
+        qdev_prop_set_bit(musb, "hold-intrusbe", true);
+    }
     qdev_prop_set_bit(musb, "cold-attach", s->usb_board_cold_attach);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(musb), &error_fatal);
     s->usb_vbus = qdev_get_gpio_in_named(musb, "vbus", 0);

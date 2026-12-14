@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <Library/MtkUfsPowerCore.h>
+#include <Library/MtkUfsLinkPowerMode.h>
 
 static unsigned Checks;
 #define CHECK(X) do { \
@@ -87,11 +88,22 @@ typedef struct {
   unsigned UicClearBusyAtCommand;
   unsigned UicClearBusyCount;
   int AdvanceTime;
+  uint32_t StepUs;   /* time each NowUs call adds; 0 means 100 us */
   int64_t SmcRawResult;
   unsigned FailSmcAt;
   uint64_t TimeUs;
   uint32_t ActivePmicAddress;
   uint32_t UfsProbeValue;
+  /* UniPro answers for the power mode change after a restore's link startup:
+   * connected lanes, host and device PA_MaxRxHSGear, the HCS.UPMCRS and extra
+   * IS bits PA_PWRMODE completes with, and one DME_SET (by ARG1) the
+   * controller refuses with a non-zero ConfigResultCode. */
+  uint32_t LinkRxLanes, LinkTxLanes, HostGear, PeerGear;
+  uint32_t PmcUpmcrs, PmcExtraIs, RejectSetArg1;
+  int PmcNoResponse;
+  unsigned PowerModeRequests, PeerGets;
+  /* IS bits and UECPA/UECDL raised with DME_LINKSTARTUP or Hibern8 entry. */
+  uint32_t LinkStartupExtraIs, LinkStartupUecpa, LinkStartupUecdl, H8ExtraIs;
 } MODEL;
 
 static MODEL M;
@@ -161,6 +173,10 @@ ModelRead32(void *Context, MTK_UFS_POWER_BANK Bank, uint32_t Offset, uint32_t *V
     V = M.Pmic[M.ActivePmicAddress & 0x7FFFU];
   } else if (Bank == MtkUfsPowerBankHci && Offset == 0x22C8U) {
     V = M.UfsProbeValue;
+  } else if (Bank == MtkUfsPowerBankHci && Offset >= 0x038U && Offset <= 0x048U) {
+    /* UECPA..UECDME are read-to-clear. */
+    V = M.Reg[Bank][Offset / 4U];
+    M.Reg[Bank][Offset / 4U] = 0U;
   } else if (Bank == MtkUfsPowerBankHci && Offset == 0x030U &&
              M.HoldUicReady && Core.Phase == MtkUfsPowerPhasePrepareHibernate) {
     V = M.Reg[Bank][Offset / 4U] & ~(1U << 3);
@@ -195,7 +211,8 @@ ModelWrite32(void *Context, MTK_UFS_POWER_BANK Bank, uint32_t Offset, uint32_t V
     return MtkUfsPowerIoFailed;
   }
   LogEvent(Drop ? 'D' : 'W', Bank, Offset, Value);
-  if (!Drop) M.Reg[Bank][Offset / 4U] = Value;
+  /* IS is write-one-to-clear (below); every other register stores the value. */
+  if (!Drop && !(Bank == MtkUfsPowerBankHci && Offset == 0x020U)) M.Reg[Bank][Offset / 4U] = Value;
   if (!Drop && Bank == MtkUfsPowerBankPwrap && Offset == WACS_CMD) {
     M.CommandWrites++;
     M.ActivePmicAddress = Value & 0x7FFFU;
@@ -213,16 +230,37 @@ ModelWrite32(void *Context, MTK_UFS_POWER_BANK Bank, uint32_t Offset, uint32_t V
     M.GateWrites++;
     M.Reg[Bank][GATE_STATUS / 4U] &= ~Value;
   } else if (!Drop && Bank == MtkUfsPowerBankHci && Offset == 0x090U) {
+    uint32_t Arg1 = M.Reg[Bank][0x094U / 4U];
+    uint32_t Attr = Arg1 >> 16;
+    int Refused = (Value & 0xFFU) == 2U && M.RejectSetArg1 != 0U && Arg1 == M.RejectSetArg1;
     M.UicWrites++;
     if (M.HoldUic) M.Reg[Bank][0x020U / 4U] &= ~UIC_COMPLETE;
     else M.Reg[Bank][0x020U / 4U] |= UIC_COMPLETE;
     if ((Value & 0xFFU) == 1U) {
-      M.Reg[Bank][0x09CU / 4U] = 0xA5A500F0U;
+      M.Reg[Bank][0x09CU / 4U] = Attr == 0x1581U ? M.LinkRxLanes : Attr == 0x1561U ? M.LinkTxLanes :
+                                 Attr == 0x1587U ? M.HostGear : 0xA5A500F0U;
+    } else if ((Value & 0xFFU) == 3U) {
+      M.PeerGets++;
+      M.Reg[Bank][0x09CU / 4U] = Attr == 0x1587U ? M.PeerGear : 0U;
     } else if ((Value & 0xFFU) == 2U && M.UicSetArg3ReturnZero) {
       M.Reg[Bank][0x09CU / 4U] = 0U;
     }
+    if (Refused) M.Reg[Bank][0x098U / 4U] = 1U;
+    if ((Value & 0xFFU) == 2U && Arg1 == 0x15710000U && !Refused && !M.HoldUic) {
+      M.PowerModeRequests++;
+      if (!M.PmcNoResponse) {
+        M.Reg[Bank][0x020U / 4U] |= 0x10U | M.PmcExtraIs;
+        M.Reg[Bank][0x030U / 4U] = (M.Reg[Bank][0x030U / 4U] & ~0x700U) | (M.PmcUpmcrs << 8);
+      }
+    }
     if ((Value & 0xFFU) == 0x17U && !M.HoldH8Probe) {
       M.UfsProbeValue = (3U << 28) | 1U;
+    }
+    if ((Value & 0xFFU) == 0x17U) M.Reg[Bank][0x020U / 4U] |= M.H8ExtraIs;
+    if ((Value & 0xFFU) == 0x16U && M.LinkStartupExtraIs != 0U) {
+      M.Reg[Bank][0x020U / 4U] |= M.LinkStartupExtraIs;
+      M.Reg[Bank][0x038U / 4U] = M.LinkStartupUecpa;
+      M.Reg[Bank][0x03CU / 4U] = M.LinkStartupUecdl;
     }
   } else if (!Drop && Bank == MtkUfsPowerBankHci && Offset == 0x020U) {
     M.Reg[Bank][Offset / 4U] &= ~Value; /* UCCS is write-one-to-clear. */
@@ -278,7 +316,7 @@ static uint64_t
 ModelNowUs(void *Context)
 {
   CHECK(Context == &M);
-  if (M.AdvanceTime) M.TimeUs += 100U;
+  if (M.AdvanceTime) M.TimeUs += M.StepUs ? M.StepUs : 100U;
   return M.TimeUs;
 }
 
@@ -297,6 +335,11 @@ ResetModel(void)
   M.Reg[MtkUfsPowerBankHci][0x034U / 4U] = 1U;
   M.Reg[MtkUfsPowerBankHci][0x144U / 4U] = 3U;
   M.UfsProbeValue = (2U << 28) | 1U;
+  /* The tablet's link after link startup: two connected lanes each way, host and
+   * device PA_MaxRxHSGear 3 (UFS 2.1). */
+  M.LinkRxLanes = M.LinkTxLanes = 2U;
+  M.HostGear = M.PeerGear = 3U;
+  M.PmcUpmcrs = 1U;
   M.AdvanceTime = 1;
   Io.Context = &M;
   Io.TryLock = ModelTryLock;
@@ -418,10 +461,33 @@ typedef struct {
   uint32_t Arg3;
 } UIC_EXPECTATION;
 
+/* The power mode change after link startup, in the order of
+ * MtkUfsLinkPowerMode.h (Linux ufshcd_change_power_mode; stock LK f_03c1f8):
+ * capabilities, PA_TxHsAdaptType, gear/lanes/termination/series, the nine
+ * UniPro timeouts, PA_PWRMODE = FAST/FAST. */
+static void
+AppendPowerModeSequence(UIC_EXPECTATION *Expected, unsigned *Count)
+{
+  static const UIC_EXPECTATION PowerMode[] = {
+    { 0x01U, 0x15810000U, 0U }, { 0x01U, 0x15610000U, 0U }, { 0x01U, 0x15870000U, 0U },
+    { 0x03U, 0x15870000U, 0U },
+    { 0x02U, 0x15D40000U, 3U },
+    { 0x02U, 0x15830000U, 3U }, { 0x02U, 0x15800000U, 2U }, { 0x02U, 0x15840000U, 1U },
+    { 0x02U, 0x15680000U, 3U }, { 0x02U, 0x15600000U, 2U }, { 0x02U, 0x15690000U, 1U },
+    { 0x02U, 0x156A0000U, 2U },
+    { 0x02U, 0x15B00000U, 8191U }, { 0x02U, 0x15B10000U, 65535U }, { 0x02U, 0x15B20000U, 32767U },
+    { 0x02U, 0x15B30000U, 8191U }, { 0x02U, 0x15B40000U, 65535U }, { 0x02U, 0x15B50000U, 32767U },
+    { 0x02U, 0xD0410000U, 8191U }, { 0x02U, 0xD0420000U, 65535U }, { 0x02U, 0xD0430000U, 32767U },
+    { 0x02U, 0x15710000U, 0x11U }
+  };
+  unsigned I;
+  for (I = 0; I < sizeof(PowerMode) / sizeof(PowerMode[0]); I++) Expected[(*Count)++] = PowerMode[I];
+}
+
 static void
 CheckRestoreUicSequence(unsigned Start)
 {
-  UIC_EXPECTATION Expected[13];
+  UIC_EXPECTATION Expected[13 + 4 + 18];
   uint32_t Arg1 = UINT32_MAX;
   uint32_t Arg3 = UINT32_MAX;
   unsigned I;
@@ -445,6 +511,7 @@ CheckRestoreUicSequence(unsigned Start)
   Expected[ExpectedCount++] = (UIC_EXPECTATION){ 0x02U, 0xD0A60000U, 0xA5A500FDU }; /* set low power bits */
   Expected[ExpectedCount++] = (UIC_EXPECTATION){ 0x01U, 0xD0A10000U, 0x00000000U }; /* DEBUGCLOCK read */
   Expected[ExpectedCount++] = (UIC_EXPECTATION){ 0x02U, 0xD0A10000U, 0xA5A500D0U }; /* clear bit 5 */
+  AppendPowerModeSequence(Expected, &ExpectedCount);
 
   for (I = Start; I < M.TraceCount; I++) {
     if (M.Trace[I].Kind != 'W' || M.Trace[I].Bank != MtkUfsPowerBankHci) continue;
@@ -1162,6 +1229,25 @@ TestFrozenClockBoundsWacsPolling(void)
   CHECK(M.Pmic[VEMC_ENABLE_REG] == 1U);
 }
 
+/* The Windows filter waits between PRM calls; without a high-resolution
+ * timer that wait is a whole clock tick (15.6 ms), longer than the PMIC
+ * (10 ms) and Hibernate8 (15 ms) budgets. A step the hardware had already
+ * finished must still succeed: query (WACS reads of VEMC) and prepare-stop
+ * (Hibernate8) with 15.6 ms passing at every clock read (12-02 audit). */
+static void
+TestOsTickBetweenCalls(void)
+{
+  MTK_UFS_POWER_REQUEST Query;
+  MTK_UFS_POWER_REQUEST Prepare;
+  ResetModel();
+  M.StepUs = 15625U;
+  CHECK(StartQuery(&Query) == MtkUfsPowerSuccess);
+  CHECK(Core.State == MtkUfsPowerActive);
+  InitRequest(&Prepare, MtkUfsPowerPrepareStop, Core.Generation, MTK_UFS_POWER_DEVICE_DOWN_ACKED);
+  CHECK(Drive(&Prepare) == MtkUfsPowerSuccess);
+  CHECK(Core.State == MtkUfsPowerStopPrepared && (M.UfsProbeValue >> 28) == 3U);
+}
+
 static unsigned
 CountWritesToBank(unsigned Start, uint32_t Bank)
 {
@@ -1462,7 +1548,9 @@ TestUicSetOutputDoesNotReplacePendingInput(void)
     }
     CHECK(Core.State == MtkUfsPowerActive && AllGatesOn());
     CHECK(M.UicClearBusyCount == 1U && !M.UicClearBusyAfterEffectOnce);
-    CHECK(M.UicWrites == 13U); /* two prepare commands plus 11 for IP 0x10450000 */
+    /* Two prepare commands, 11 link commands for IP 0x10450000 and 22 for the
+     * power mode change. */
+    CHECK(M.UicWrites == 35U);
     CheckRestoreUicSequence(TraceStart);
   }
 }
@@ -1772,6 +1860,271 @@ TestRestoreWaitBoundaries(void)
   CHECK(FindEvent(TraceStart, 'R', MtkUfsPowerBankHci, 0x034U, 1U) < M.TraceCount);
 }
 
+/* Released host ready for a Restore, with the power mode knobs set after. */
+static void
+PrepareRestore(MTK_UFS_POWER_REQUEST *Restore)
+{
+  MTK_UFS_POWER_REQUEST Query;
+  MTK_UFS_POWER_REQUEST Prepare;
+  MTK_UFS_POWER_REQUEST Release;
+  ResetModel();
+  PrepareAndStopHost(&Query, &Prepare);
+  CHECK(StartRelease(&Release) == MtkUfsPowerSuccess);
+  InitRequest(Restore, MtkUfsPowerRestore, Core.Generation, 0U);
+}
+
+static unsigned
+CountUicCommand(unsigned Start, uint32_t Opcode, uint32_t Arg1)
+{
+  unsigned I, Count = 0U;
+  uint32_t LastArg1 = UINT32_MAX;
+  for (I = Start; I < M.TraceCount; I++) {
+    if (M.Trace[I].Kind != 'W' || M.Trace[I].Bank != MtkUfsPowerBankHci) continue;
+    if (M.Trace[I].Offset == 0x094U) LastArg1 = M.Trace[I].Value;
+    if (M.Trace[I].Offset == 0x090U && M.Trace[I].Value == Opcode && LastArg1 == Arg1) Count++;
+  }
+  return Count;
+}
+
+/* Whatever the power mode change does, the Restore ends Active: the link is
+ * up, in HS on success, otherwise in the link startup mode. */
+#define CheckRestoredActive(Result, Step, Attribute) CheckRestoredActiveAt(__LINE__, Result, Step, Attribute)
+static void
+CheckRestoredActiveAt(int Line, MTK_UFS_POWER_RESULT PowerModeResult, uint32_t Step, uint32_t Attribute)
+{
+  CHECK(Core.State == MtkUfsPowerActive && Core.Operation == UINT32_MAX &&
+        Core.Phase == MtkUfsPowerPhaseIdle && Core.UicPending == 0U && AllGatesOn());
+  if (Core.PowerModeResult != (uint32_t)PowerModeResult || Core.PowerModeStep != Step ||
+      Core.PowerModeAttribute != Attribute) {
+    fprintf(stderr, "line %d power mode: result %u step %u attribute %#x; expected %u %u %#x\n", Line,
+            Core.PowerModeResult, Core.PowerModeStep, Core.PowerModeAttribute,
+            (unsigned)PowerModeResult, Step, Attribute);
+  }
+  CHECK(Core.PowerModeResult == (uint32_t)PowerModeResult && Core.PowerModeStep == Step &&
+        Core.PowerModeAttribute == Attribute);
+}
+
+static void
+TestRestorePowerMode(void)
+{
+  static const uint32_t Staged[] = {
+    0x15830000U, 0x15800000U, 0x15840000U, 0x15680000U, 0x15600000U, 0x15690000U, 0x156A0000U,
+    0x15B00000U, 0x15B10000U, 0x15B20000U, 0x15B30000U, 0x15B40000U, 0x15B50000U,
+    0xD0410000U, 0xD0420000U, 0xD0430000U
+  };
+  static const uint32_t Upmcrs[] = { 0U, 2U, 3U, 4U, 5U };
+  MTK_UFS_POWER_REQUEST Restore;
+  unsigned Start, Clear, Request, I;
+
+  /* Success: FAST HS-G3 series B on two lanes after the restore's link
+   * startup; a stale UPMS is cleared right before PA_PWRMODE. */
+  PrepareRestore(&Restore);
+  Start = M.TraceCount;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerSuccess, MtkUfsPowerModeDone, 0U);
+  CHECK(Core.PowerModeUpmcrs == 1U && Core.PowerModeAdaptResult == MtkUfsPowerSuccess);
+  CHECK(Core.PowerModeRxLanes == 2U && Core.PowerModeTxLanes == 2U &&
+        Core.PowerModeHostGear == 3U && Core.PowerModeDeviceGear == 3U);
+  CHECK(M.PowerModeRequests == 1U && M.PeerGets == 1U);
+  CHECK(((M.Reg[MtkUfsPowerBankHci][0x030U / 4U] >> 8) & 7U) == 1U);
+  CHECK((M.Reg[MtkUfsPowerBankHci][0x020U / 4U] & 0x14U) == 0U);
+  Clear = FindWrite(FindWrite(Start, MtkUfsPowerBankHci, 0x094U, 0xD0430000U), MtkUfsPowerBankHci, 0x020U, 0x10U);
+  Request = FindWrite(Start, MtkUfsPowerBankHci, 0x094U, 0x15710000U);
+  CHECK(Clear < Request && Request < M.TraceCount);
+  CheckRestoreUicSequence(Start);
+
+  /* Gear: the smaller host/device gear, at most G3. Lanes: connected, at
+   * most two. */
+  PrepareRestore(&Restore); M.HostGear = 4U; M.PeerGear = 4U; Start = M.TraceCount;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CHECK(CountUicCommand(Start, 2U, 0x15830000U) == 1U && M.Reg[MtkUfsPowerBankHci][0x094U / 4U] == 0x15710000U);
+  CHECK(FindWrite(Start, MtkUfsPowerBankHci, 0x09CU, 4U) == TRACE_CAPACITY);
+  PrepareRestore(&Restore); M.HostGear = 3U; M.PeerGear = 2U; M.LinkRxLanes = 4U; M.LinkTxLanes = 1U;
+  Start = M.TraceCount;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerSuccess, MtkUfsPowerModeDone, 0U);
+  {
+    unsigned RxGear = FindWrite(Start, MtkUfsPowerBankHci, 0x094U, 0x15830000U);
+    unsigned RxLanes = FindWrite(Start, MtkUfsPowerBankHci, 0x094U, 0x15800000U);
+    unsigned TxLanes = FindWrite(Start, MtkUfsPowerBankHci, 0x094U, 0x15600000U);
+    CHECK(FindWrite(RxGear, MtkUfsPowerBankHci, 0x09CU, 2U) < RxLanes);
+    CHECK(FindWrite(RxLanes, MtkUfsPowerBankHci, 0x09CU, 2U) < FindWrite(RxLanes, MtkUfsPowerBankHci, 0x090U, 2U));
+    CHECK(FindWrite(TxLanes, MtkUfsPowerBankHci, 0x09CU, 1U) < FindWrite(TxLanes, MtkUfsPowerBankHci, 0x090U, 2U));
+  }
+
+  /* Missing capabilities keep the startup mode: nothing is staged. */
+  for (I = 0; I < 4U; I++) {
+    static const uint32_t Attribute[] = { 0x1581U, 0x1561U, 0x1587U, 0x1587U };
+    PrepareRestore(&Restore);
+    if (I == 0U) M.LinkRxLanes = 0U;
+    else if (I == 1U) M.LinkTxLanes = 0U;
+    else if (I == 2U) M.HostGear = 0U;
+    else M.PeerGear = 0U;
+    Start = M.TraceCount;
+    CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+    CheckRestoredActive(MtkUfsPowerUnsupported, MtkUfsPowerModeCapabilities, Attribute[I]);
+    CHECK(CountUicCommand(Start, 2U, 0x15D40000U) == 0U && M.PowerModeRequests == 0U);
+    CHECK(M.PeerGets == (I == 3U ? 1U : 0U));
+    CHECK(((M.Reg[MtkUfsPowerBankHci][0x030U / 4U] >> 8) & 7U) == 0U);
+  }
+
+  /* A refused PA_TxHsAdaptType keeps its default (Linux goes on). */
+  PrepareRestore(&Restore); M.RejectSetArg1 = 0x15D40000U;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerSuccess, MtkUfsPowerModeDone, 0U);
+  CHECK(Core.PowerModeAdaptResult == MtkUfsPowerIoError && M.PowerModeRequests == 1U);
+
+  /* Any other refused attribute stops before PA_PWRMODE without a Fault,
+   * although the refused UIC is a completed command with an error code. */
+  for (I = 0; I < sizeof(Staged) / sizeof(Staged[0]); I++) {
+    PrepareRestore(&Restore); M.RejectSetArg1 = Staged[I];
+    CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+    CheckRestoredActive(MtkUfsPowerIoError, MtkUfsPowerModeAttributes, Staged[I] >> 16);
+    CHECK(M.PowerModeRequests == 0U && Core.LastError == 1U);
+  }
+  PrepareRestore(&Restore); M.RejectSetArg1 = 0x15710000U;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerIoError, MtkUfsPowerModeRequest, 0x1571U);
+  CHECK(M.PowerModeRequests == 0U && Core.PowerModeUpmcrs == 0U);
+
+  /* UPMCRS other than PWR_LOCAL: the request failed; UPMS is acknowledged
+   * and the code kept. */
+  for (I = 0; I < sizeof(Upmcrs) / sizeof(Upmcrs[0]); I++) {
+    PrepareRestore(&Restore); M.PmcUpmcrs = Upmcrs[I];
+    CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+    CheckRestoredActive(MtkUfsPowerIoError, MtkUfsPowerModeCompletion, 0x1571U);
+    CHECK(Core.PowerModeUpmcrs == Upmcrs[I] && (M.Reg[MtkUfsPowerBankHci][0x020U / 4U] & 0x10U) == 0U);
+  }
+
+  /* No UPMS: the 500 ms budget ends the change, never the Restore. A UPMS
+   * left from before the request does not stand in for it. */
+  PrepareRestore(&Restore); M.PmcNoResponse = 1;
+  AdvanceRestoreToPhase(&Restore, MtkUfsPowerPhaseRestorePowerMode);
+  M.Reg[MtkUfsPowerBankHci][0x020U / 4U] |= 0x10U;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerTimeout, MtkUfsPowerModeCompletion, 0x1571U);
+  CHECK(M.PowerModeRequests == 1U && (Core.PowerModeIs & 0x10U) == 0U);
+
+  /* UIC errors with the change (Linux ufshcd_update_uic_error): a PHY lane
+   * error or LINERESET is acknowledged, a DL PA_INIT error and a fatal bit
+   * stay latched for the OS driver. First with the PA_PWRMODE completion
+   * (seen by the UIC step), then raised only while UPMS is awaited. */
+  PrepareRestore(&Restore); M.PmcExtraIs = 4U;
+  M.Reg[MtkUfsPowerBankHci][0x038U / 4U] = 0x80000010U;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerSuccess, MtkUfsPowerModeDone, 0U);
+  CHECK((M.Reg[MtkUfsPowerBankHci][0x020U / 4U] & 0x14U) == 0U && M.Reg[MtkUfsPowerBankHci][0x038U / 4U] == 0U);
+  PrepareRestore(&Restore); M.PmcExtraIs = 4U;
+  M.Reg[MtkUfsPowerBankHci][0x03CU / 4U] = 0x80002000U;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerIoError, MtkUfsPowerModeRequest, 0x1571U);
+  CHECK((M.Reg[MtkUfsPowerBankHci][0x020U / 4U] & 4U) == 4U && Core.UicFatalUecdl == 0x80002000U);
+  for (I = 0; I < 2U; I++) {
+    PrepareRestore(&Restore);
+    AdvanceRestoreToPhase(&Restore, MtkUfsPowerPhaseRestorePowerModeWait);
+    M.Reg[MtkUfsPowerBankHci][0x020U / 4U] |= 4U;
+    M.Reg[MtkUfsPowerBankHci][(I == 0U ? 0x038U : 0x03CU) / 4U] = I == 0U ? 0x80000001U : 0x80002000U;
+    CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+    if (I == 0U) {
+      CheckRestoredActive(MtkUfsPowerSuccess, MtkUfsPowerModeDone, 0U);
+      CHECK((M.Reg[MtkUfsPowerBankHci][0x020U / 4U] & 0x14U) == 0U);
+    } else {
+      CheckRestoredActive(MtkUfsPowerIoError, MtkUfsPowerModeCompletion, 0x1571U);
+      CHECK((M.Reg[MtkUfsPowerBankHci][0x020U / 4U] & 0x14U) == 4U && Core.PowerModeUpmcrs == 1U);
+    }
+  }
+  PrepareRestore(&Restore); M.PmcExtraIs = 0x80U;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerIoError, MtkUfsPowerModeRequest, 0x1571U);
+  CHECK((M.Reg[MtkUfsPowerBankHci][0x020U / 4U] & 0x80U) != 0U);
+
+  /* Single MMIO failures and a busy read in the change. */
+  PrepareRestore(&Restore);
+  AdvanceRestoreToPhase(&Restore, MtkUfsPowerPhaseRestorePowerMode);
+  M.FailedWriteBank = MtkUfsPowerBankHci; M.FailedWriteOffset = 0x020U; M.FailedWriteValue = 0x10U;
+  M.FailWriteOnce = 1;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerIoError, MtkUfsPowerModeRequest, 0x1571U);
+  CHECK(M.FailedWriteCount == 1U && M.PowerModeRequests == 0U);
+  PrepareRestore(&Restore);
+  AdvanceRestoreToPhase(&Restore, MtkUfsPowerPhaseRestorePowerModeWait);
+  M.FailedReadBank = MtkUfsPowerBankHci; M.FailedReadOffset = 0x030U; M.FailReadOnce = 1;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerIoError, MtkUfsPowerModeCompletion, 0x1571U);
+  PrepareRestore(&Restore);
+  AdvanceRestoreToPhase(&Restore, MtkUfsPowerPhaseRestorePowerModeWait);
+  M.BusyReadBank = MtkUfsPowerBankHci; M.BusyReadOffset = 0x020U; M.BusyReadOnce = 1;
+  CHECK(Step(&Restore) == MtkUfsPowerBusy && Core.Phase == MtkUfsPowerPhaseRestorePowerModeWait);
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerSuccess, MtkUfsPowerModeDone, 0U);
+  /* A UIC that never completes: bounded, then the Restore still ends Active. */
+  PrepareRestore(&Restore);
+  AdvanceRestoreToPhase(&Restore, MtkUfsPowerPhaseRestorePowerMode);
+  M.HoldUic = 1;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerTimeout, MtkUfsPowerModeCapabilities, 0x1581U);
+
+  /* The answer first, the budget second: 2 s pass at every clock read, yet
+   * each UIC and UPMS that already completed is accepted. */
+  PrepareRestore(&Restore);
+  AdvanceRestoreToPhase(&Restore, MtkUfsPowerPhaseRestorePowerMode);
+  M.StepUs = 2000000U;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerSuccess, MtkUfsPowerModeDone, 0U);
+  /* The whole Restore with a 15.6 ms OS tick between calls. */
+  PrepareRestore(&Restore); M.StepUs = 15625U;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerSuccess, MtkUfsPowerModeDone, 0U);
+
+  /* A second Restore cycle gears up again with a fresh record. */
+  {
+    MTK_UFS_POWER_REQUEST Query, Prepare, Release;
+    PrepareRestore(&Restore);
+    CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+    CHECK(StartQuery(&Query) == MtkUfsPowerSuccess && StartPrepare(&Prepare) == MtkUfsPowerSuccess);
+    SetRoots(0U);
+    CHECK(StartRelease(&Release) == MtkUfsPowerSuccess);
+    M.PeerGear = 0U;
+    CHECK(StartRestore(&Restore) == MtkUfsPowerSuccess);
+    CheckRestoredActive(MtkUfsPowerUnsupported, MtkUfsPowerModeCapabilities, 0x1587U);
+    CHECK(M.PowerModeRequests == 1U);
+  }
+}
+
+/* IS.UE during the restore's own link startup follows the same Linux rule:
+ * a LINERESET is acknowledged and the Restore goes on; a DL PA_INIT error
+ * fails it, and stays failed although its UECDL report was read-to-clear.
+ * Outside Restore a UE still fails the UIC step. */
+static void
+TestRestoreUicErrorRule(void)
+{
+  MTK_UFS_POWER_REQUEST Restore;
+  MTK_UFS_POWER_REQUEST Query;
+  MTK_UFS_POWER_REQUEST Prepare;
+  unsigned I;
+
+  PrepareRestore(&Restore);
+  M.LinkStartupExtraIs = 4U; M.LinkStartupUecpa = 0x80000010U;
+  CHECK(Drive(&Restore) == MtkUfsPowerSuccess);
+  CheckRestoredActive(MtkUfsPowerSuccess, MtkUfsPowerModeDone, 0U);
+  CHECK((M.Reg[MtkUfsPowerBankHci][0x020U / 4U] & 4U) == 0U && Core.UicFatalUecdl == 0U);
+
+  PrepareRestore(&Restore);
+  M.LinkStartupExtraIs = 4U; M.LinkStartupUecdl = 0x80002000U;
+  CHECK(Drive(&Restore) == MtkUfsPowerIoError);
+  CHECK(Core.Operation == MtkUfsPowerRestore && Core.State != MtkUfsPowerActive &&
+        Core.UicFatalUecdl == 0x80002000U && M.Reg[MtkUfsPowerBankHci][0x03CU / 4U] == 0U);
+  for (I = 0; I < 3U; I++) CHECK(Step(&Restore) == MtkUfsPowerIoError);
+  CHECK(Core.State != MtkUfsPowerActive && M.PowerModeRequests == 0U &&
+        (M.Reg[MtkUfsPowerBankHci][0x020U / 4U] & 4U) != 0U);
+
+  ResetModel();
+  CHECK(StartQuery(&Query) == MtkUfsPowerSuccess);
+  M.H8ExtraIs = 4U;
+  CHECK(StartPrepare(&Prepare) == MtkUfsPowerIoError);
+  CHECK(Core.State != MtkUfsPowerStopPrepared && (M.Reg[MtkUfsPowerBankHci][0x020U / 4U] & 4U) != 0U);
+}
+
 int
 main(void)
 {
@@ -1792,6 +2145,7 @@ main(void)
   TestUicCommandNotResent();
   TestFrozenClockBoundsUicPolling();
   TestFrozenClockBoundsWacsPolling();
+  TestOsTickBetweenCalls();
   TestRestoreRefclockBusyAndSmcCompletion();
   TestRestoreFromStopPreparedSequence();
   TestUicSetOutputDoesNotReplacePendingInput();
@@ -1799,6 +2153,8 @@ main(void)
   TestRestoreWaitBoundaries();
   TestPrepareCheckRetainsOwnedWacsResponse();
   TestUicPreSubmitReadinessJournal();
+  TestRestorePowerMode();
+  TestRestoreUicErrorRule();
   printf("MtkUfsPowerCoreTest: %u checks\n", Checks);
   return 0;
 }

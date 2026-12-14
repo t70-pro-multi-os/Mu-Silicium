@@ -64,7 +64,11 @@ def main():
     assert volumes[0] == (build/'FV/FVMAIN.Fv').read_bytes()
     packaged = files(volumes[0])
     raws = [d for k, d in sections(packaged['dc48e1ab-ed92-4cb3-a12f-8149619187ef']) if k == 0x19]
-    names = {b'FACP':'FADT.acpi', b'APIC':'MADT.acpi', b'GTDT':'GTDT.acpi', b'PPTT':'PPTT.acpi'}
+    # C tables are named by file; every one the host build produced (TPM2
+    # included) is packaged.
+    names = {path.read_bytes()[:4]: path.name for path in sorted(tables.glob("*.acpi"))}
+    assert {b'FACP', b'APIC', b'GTDT', b'PPTT', b'WDAT'} <= names.keys(), names
+    assert len(names) == len(list(tables.glob("*.acpi"))), names
     for path in sorted(tables.glob("*.aml")):
         table = path.read_bytes()
         signature = table[:4]
@@ -74,6 +78,11 @@ def main():
         names[table_id] = path.name
     assert b'DSDT' in names
     assert len(raws) == len(names), (len(raws), names)
+    # AcpiPlatformDxe installs the RAW sections in FV order; verify-acpi.py
+    # checks cross-table references against DSDT-then-file-name order, so the
+    # SSDT sections must appear sorted by their source file name.
+    ssdt_files = [names[data[16:24].rstrip(b"\x00 ")] for data in raws if data[:4] == b'SSDT']
+    assert ssdt_files == sorted(ssdt_files), ssdt_files
     seen, result = set(), []
     for data in raws:
         signature = data[:4]
@@ -106,7 +115,25 @@ def main():
         else:
             assert dependencies[0] == b'\x02'+uuid.UUID('13a3f0f6-264a-3ef0-f2e0-dec512342f34').bytes_le+b'\x08'
         drivers.append(dict(module=name, embedded_pe_matches_build=True, depex=dependencies[0].hex()))
-    print(json.dumps(dict(status='pass', scope='existing FD/FV packaging; no DXE execution or device boot', fd_sha256=hashlib.sha256(fd).hexdigest(), tables=result, drivers=drivers), indent=2))
+    # DevinfoAcpiDxe installs, at EndOfDxe, the SSDT that defines \_SB.DVIF
+    # from LK's /chosen atag,devinfo. Its template is the module's own AML,
+    # built into the image by AmlToC; no static table has its table ID. Its
+    # DEPEX is TRUE and PcdLib's, so the PCD protocol alone.
+    records = list(sections(packaged['9337ab0f-ddc3-4f2e-95e1-686a7cbf8989']))
+    images = [d for k,d in records if k == 0x10]
+    dependencies = [d for k,d in records if k == 0x13]
+    assert len(images) == len(dependencies) == 1
+    assert images[0] == (build/'AARCH64/DevinfoAcpiDxe.efi').read_bytes()
+    assert dependencies[0] == b'\x02'+uuid.UUID('13a3f0f6-264a-3ef0-f2e0-dec512342f34').bytes_le+b'\x08'
+    templates = list(build.glob('AARCH64/**/DevinfoAcpiDxe/OUTPUT/DevinfoSsdt.aml'))
+    assert len(templates) == 1, templates
+    template = templates[0].read_bytes()
+    assert template[:4] == b'SSDT' and template[16:24] == b'T70DVINF' and template[16:24] not in names
+    assert images[0].count(template) == 1
+    assert all(d == template for k,d in records if k == 0x19)
+    drivers.append(dict(module='DevinfoAcpiDxe', embedded_pe_matches_build=True, depex=dependencies[0].hex(),
+                        ssdt_template_bytes=len(template), ssdt_template_in_image=True))
+    print(json.dumps(dict(status='pass', scope='existing FD/FV packaging; no DXE execution or device boot', fd_sha256=hashlib.sha256(fd).hexdigest(), tables=result, ssdt_install_order=ssdt_files, drivers=drivers), indent=2))
 
 
 if __name__ == '__main__':

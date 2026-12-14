@@ -18,6 +18,8 @@ typedef struct {
     qemu_irq irq;
     uint16_t irq_levels;
     bool inherited_quiescent;
+    bool hold_intrusbe;
+    uint32_t mask_attempts;
     bool cold_attach;
     bool vbus_present;
     uint32_t dma_control[8];
@@ -51,7 +53,8 @@ static uint64_t t70_musb_read(void *opaque, hwaddr addr, unsigned size)
     s->reads++;
     if (addr >= 0xf000) {
         const uint32_t stats[] = {s->reads, s->writes, s->fifo_reads,
-                                 s->fifo_writes, s->core->devctl, s->core->intr};
+                                 s->fifo_writes, s->core->devctl, s->core->intr,
+                                 s->mask_attempts};
         unsigned n = (addr - 0xf000) / 4;
         return n < ARRAY_SIZE(stats) ? stats[n] : 0;
     }
@@ -68,7 +71,9 @@ static uint64_t t70_musb_read(void *opaque, hwaddr addr, unsigned size)
         }
         /* Explicit fixture: upstream model owns speed/attach state;
          * the test board supplies powered A-device host/session state. */
-        return (s->core->devctl & 0x60) | 0x1d;
+        /* Disconnect can be masked at the IRQ line. A removed device
+         * cannot continue advertising a USB speed in DEVCTL. */
+        return (s->core->port.dev ? (s->core->devctl & 0x60) : 0) | 0x1d;
     }
     if (addr == 0xa) {
         return s->core->intr; /* MTK INTRUSB is W1C, not read-to-clear. */
@@ -101,6 +106,14 @@ static void t70_musb_write(void *opaque, hwaddr addr, uint64_t value,
     T70Musb *s = opaque;
     unsigned index = size == 1 ? 0 : size == 2 ? 1 : 2;
     s->writes++;
+    /* The active-controller rejection test needs a persistent owner.
+     * The normal driver can reclaim a merely inherited mask on retry. */
+    if (s->hold_intrusbe && addr == MUSB_HDRC_INTRUSBE && size == 1) {
+        if (value == 0) {
+            s->mask_attempts++;
+        }
+        return;
+    }
     if (addr >= 0x20 && addr < 0x60) {
         s->fifo_writes++;
     }
@@ -174,6 +187,7 @@ static void t70_musb_init(Object *obj)
 
 static const Property t70_musb_properties[] = {
     DEFINE_PROP_BOOL("inherited-quiescent", T70Musb, inherited_quiescent, false),
+    DEFINE_PROP_BOOL("hold-intrusbe", T70Musb, hold_intrusbe, false),
     DEFINE_PROP_BOOL("cold-attach", T70Musb, cold_attach, false),
 };
 

@@ -11,7 +11,7 @@
 #define MUSB_HOST_PIO_ENDPOINT 1U
 #define MUSB_HOST_EP0_FIFO_BYTES 64U
 #define MUSB_HOST_DATA_FIFO_BYTES 512U
-#define MUSB_HOST_T70_FIFO_PROFILE 1U
+#define MUSB_HOST_FIFO_PROFILE 1U
 #define MUSB_HOST_CONNECT_DISCONNECT_MASK 0x30U
 #define MUSB_HOST_RESUME_MASK 0x02U
 #define MUSB_HOST_CONTROLLER_MIN_BYTES 0x500U
@@ -261,5 +261,86 @@ MusbHostDataTransferRouted(
   const MUSB_HOST_ROUTE *Route,
   uint32_t *BytesTransferred
   );
+
+/*
+ * IN pipes: one device IN endpoint (interrupt or bulk) owns one hardware
+ * endpoint of 2..8 and its RX FIFO, as Linux musb_schedule gives each
+ * non-control qh its own hw_ep. Once armed (REQPKT), the controller itself
+ * issues the IN tokens, split transactions included: an interrupt endpoint
+ * at its descriptor interval (RXINTERVAL), a bulk endpoint with no NAK limit.
+ * A received packet waits in the FIFO, and no further token is sent, until
+ * MusbHostInPipeReceive reads it. Nothing here waits for a NAKing device.
+ * EP1 stays the shared PIO endpoint of MusbHostDataTransfer. EP8 has a
+ * 64-byte RX FIFO (MUSB_HOST_FIFO_PROFILE), EP2..EP7 512 bytes.
+ */
+#define MUSB_HOST_PIPE_FIRST_ENDPOINT   2U
+#define MUSB_HOST_PIPE_LAST_ENDPOINT    8U
+#define MUSB_HOST_PIPE_SMALL_ENDPOINT   8U
+#define MUSB_HOST_PIPE_SMALL_FIFO_BYTES 64U
+/* Polls of RXCSR a bulk Receive spends on the packet after a full one. */
+#define MUSB_HOST_PIPE_SPIN_POLLS       256U
+
+#define MUSB_PIPE_IDLE  0U  // no IN token pending, FIFO empty
+#define MUSB_PIPE_ARMED 1U  // the controller polls the endpoint
+#define MUSB_PIPE_READY 2U  // a packet waits in the FIFO
+#define MUSB_PIPE_FAULT 3U  // STALL or transaction error; Receive reports it
+
+typedef struct {
+  uint8_t HwEndpoint;        // 2..8
+  uint8_t TransferType;      // MUSB_TRANSFER_INTERRUPT or MUSB_TRANSFER_BULK
+  uint8_t DeviceAddress;
+  uint8_t EndpointAddress;   // 0x81..0x8f
+  uint8_t DeviceSpeed;
+  uint8_t Interval;          // interrupt: descriptor bInterval; bulk: unused
+  uint16_t MaximumPacketLength;
+  MUSB_HOST_ROUTE Route;
+} MUSB_HOST_IN_PIPE;
+
+/* Program the hardware endpoint for Pipe with DataToggle. Leaves it idle. */
+MUSB_STATUS
+MusbHostInPipeOpen(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe, uint8_t DataToggle);
+
+/* One RXCSR read; no waiting, allowed while halted. */
+MUSB_STATUS
+MusbHostInPipeState(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe, uint8_t *State);
+
+/* Request the next packet unless one is pending, armed or faulted. */
+MUSB_STATUS
+MusbHostInPipeArm(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe);
+
+/*
+ * Read the packet waiting in the FIFO into Data. A bulk pipe then asks for
+ * the next one while MaximumPackets and Capacity allow and reads the packets
+ * that follow within MUSB_HOST_PIPE_SPIN_POLLS; when the device pauses it
+ * returns with the pipe left armed. Ended is set by a short packet.
+ * MusbTimeout: nothing was waiting. A fault clears the endpoint, keeps it
+ * programmed and returns MusbStall or MusbProtocolError (MusbBufferOverflow
+ * for a packet larger than the space left).
+ */
+MUSB_STATUS
+MusbHostInPipeReceive(
+  MUSB_HOST *Host,
+  const MUSB_HOST_IN_PIPE *Pipe,
+  void *Data,
+  uint32_t Capacity,
+  uint32_t MaximumPackets,
+  uint32_t *BytesReceived,
+  uint8_t *DataToggle,
+  uint8_t *Ended
+  );
+
+/*
+ * Stop the IN tokens (REQPKT) and give a transaction already on the bus,
+ * or a split still completing through a hub TT, SettleUs to land. A packet
+ * that lands stays in the FIFO (Landed) for the next Receive. Allowed while
+ * halted; reports the hardware data toggle.
+ */
+MUSB_STATUS
+MusbHostInPipeStop(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe, uint32_t SettleUs,
+                   uint8_t *DataToggle, uint8_t *Landed);
+
+/* Flush and clear the endpoint after MusbHostInPipeStop; reports the toggle. */
+MUSB_STATUS
+MusbHostInPipeClose(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe, uint8_t *DataToggle);
 
 #endif

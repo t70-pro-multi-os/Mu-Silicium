@@ -1,0 +1,56 @@
+## @file
+#  Firmware TPM 2.0 engine for boot time and OS runtime (PRM handlers).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = EmuTpmRuntimeDxe
+  FILE_GUID      = 549FC0E7-6E13-4040-87FD-5AFE373F7049
+  MODULE_TYPE    = DXE_RUNTIME_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = EmuTpmRuntimeDxeInitialize
+
+[Sources]
+  EmuTpmRuntimeDxe.c
+  EmuTpmRuntime.h
+  EmuTpmHooks.c
+  # Linked as an object so these definitions are taken before OpenSSL's.
+  ../../Library/TpmRefLib/Support/OsslErrStub.c
+  ../../Library/TpmRefLib/Support/OsslThreadStub.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ArmPkg/ArmPkg.dec
+  PrmPkg/PrmPkg.dec
+  t70proPkg/EmuTpmPkg/EmuTpmPkg.dec
+
+[LibraryClasses]
+  ArmSmcLib
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DxeServicesTableLib
+  EmuTpmNvLib
+  IoLib
+  SynchronizationLib
+  TpmRefLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiRuntimeLib
+
+[Protocols]
+  gPrmConfigProtocolGuid     ## PRODUCES
+  gEmuTpmEngineProtocolGuid  ## PRODUCES
+
+[Guids]
+  gEfiEventVirtualAddressChangeGuid  ## CONSUMES ## Event
+
+[Depex]
+  TRUE
+
+[BuildOptions]
+  GCC:*_*_*_CC_FLAGS = -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/Support
+  CLANGPDB:*_*_*_DLINK_FLAGS = /SUBSYSTEM:CONSOLE /ALIGN:0x10000
+  CLANGPDB:*_*_*_GENFW_FLAGS = --keepoptionalheader --image-version $(VERSION_STRING)
+  GCC:*_*_*_GENFW_FLAGS = --prm --image-version $(VERSION_STRING)

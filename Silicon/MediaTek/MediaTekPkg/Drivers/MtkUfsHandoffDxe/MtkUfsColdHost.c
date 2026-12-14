@@ -94,7 +94,7 @@ static MTK_UFS_PLATFORM_STATUS ColdSmc(void *Context, const uint64_t Args[8], in
   return MtkUfsPlatformOk;
 }
 
-static MTK_UFS_PLATFORM_STATUS ColdDme(void *Context, int Get, uint16_t Attribute, uint32_t *Value)
+static MTK_UFS_PLATFORM_STATUS ColdUicDme(void *Context, UINT32 Opcode, int Get, uint16_t Attribute, uint32_t *Value)
 {
   MTK_UFS_COLD_HOST *Host = Context;
   EDKII_UIC_COMMAND Command;
@@ -104,7 +104,7 @@ static MTK_UFS_PLATFORM_STATUS ColdDme(void *Context, int Get, uint16_t Attribut
   if (!Host->Configured || Host->Interface == NULL ||
       Host->Interface->UfsExecUicCommand == NULL || Value == NULL) return MtkUfsPlatformInvalid;
   ZeroMem(&Command, sizeof(Command));
-  Command.Opcode = Get ? UfsUicDmeGet : UfsUicDmeSet;
+  Command.Opcode = Opcode;
   Command.Arg1 = (UINT32)Attribute << 16;
   Command.Arg3 = Get ? 0 : *Value;
   Status = Host->Interface->UfsExecUicCommand(Host->Interface, &Command);
@@ -113,6 +113,18 @@ static MTK_UFS_PLATFORM_STATUS ColdDme(void *Context, int Get, uint16_t Attribut
   if ((Command.Arg2 & 0xFFU) != 0) return MtkUfsPlatformIoError;
   if (Get) *Value = Command.Arg3;
   return MtkUfsPlatformOk;
+}
+
+static MTK_UFS_PLATFORM_STATUS ColdDme(void *Context, int Get, uint16_t Attribute, uint32_t *Value)
+{
+  return ColdUicDme(Context, Get ? UfsUicDmeGet : UfsUicDmeSet, Get, Attribute, Value);
+}
+
+/* The device side of the link (UFSHCI 2.1 UIC DME_PEER_GET/SET), used for the
+ * device PA_MaxRxHSGear as Linux ufshcd_get_max_pwr_mode does. */
+static MTK_UFS_PLATFORM_STATUS ColdPeerDme(void *Context, int Get, uint16_t Attribute, uint32_t *Value)
+{
+  return ColdUicDme(Context, Get ? UfsUicDmePeerGet : UfsUicDmePeerSet, Get, Attribute, Value);
 }
 
 static MTK_UFS_PLATFORM_STATUS ColdHibernate(void *Context, int Enter)
@@ -721,7 +733,7 @@ static EFI_STATUS PrepareColdHost(CONST VOID *Fdt, MTK_UFS_COLD_HOST *Host)
   }
   ZeroMem(&Io, sizeof(Io));
   Io.Context = Host; Io.Read32 = ColdRead; Io.Write32 = ColdWrite; Io.DelayUs = ColdDelay;
-  Io.Smc = ColdSmc; Io.Dme = ColdDme; Io.Hibernate = ColdHibernate;
+  Io.Smc = ColdSmc; Io.Dme = ColdDme; Io.Hibernate = ColdHibernate; Io.PeerDme = ColdPeerDme;
   Status = ToEfi(MtkUfsPlatformInitialize(&Host->Platform, &Io, &Config));
   if (EFI_ERROR(Status)) return Status;
   if (PreserveStopped) {
@@ -843,7 +855,15 @@ EFI_STATUS MtkUfsColdHostCallback(MTK_UFS_COLD_HOST *Host, EDKII_UFS_HC_PLATFORM
       break;
     case EdkiiUfsHcPostHce: Status = MtkUfsPlatformPostHce(&Host->Platform); break;
     case EdkiiUfsHcPreLinkStartup: Status = MtkUfsPlatformPreLink(&Host->Platform); break;
-    case EdkiiUfsHcPostLinkStartup: Status = MtkUfsPlatformPostLink(&Host->Platform); break;
+    case EdkiiUfsHcPostLinkStartup:
+      Status = MtkUfsPlatformPostLink(&Host->Platform);
+      /* UfsPassThru calls this after NOP OUT and fDeviceInit with nothing in
+       * flight, where Linux ufshcd_device_init gears up
+       * (drivers/ufs/core/ufshcd.c ufshcd_config_pwr_mode). Link startup
+       * left PWM-G1, one lane, SLOWAUTO. A failed change keeps that working
+       * link; its outcome stays in Platform.PowerMode and HCS.UPMCRS. */
+      if (Status == MtkUfsPlatformOk) (VOID)MtkUfsPlatformChangePowerMode(&Host->Platform);
+      break;
     case EdkiiUfsHcPrepareStop:
       if (Host->StopPhase != MtkUfsColdStopNone ||
           Host->Platform.State != MtkUfsPlatformLinkReady ||

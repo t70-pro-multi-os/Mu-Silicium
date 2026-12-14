@@ -1,0 +1,8 @@
+{
+  "ms-tpm-20-ref": {
+    "url": "https://github.com/microsoft/ms-tpm-20-ref.git",
+    "commit": "ee21db0a941decd3cac67925ea3310873af60ab3",
+    "sparse": ["/LICENSE", "/TPMCmd/tpm/", "/TPMCmd/TpmConfiguration/", "/TPMCmd/Simulator/", "/TPMCmd/Platform/"],
+    "sha256": "2d59e9056c711fb8c07044eb40d77daa9ffd1b0633163db9ea9cfe41cc2ab8b8"
+  }
+}

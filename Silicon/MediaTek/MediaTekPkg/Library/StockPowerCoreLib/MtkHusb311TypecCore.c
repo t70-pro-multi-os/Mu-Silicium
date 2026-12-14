@@ -176,6 +176,7 @@ ReadAlert(
 {
   MTK_HUSB311_U8 Bytes[2];
   MTK_HUSB311_U8 VendorAlert;
+  MTK_HUSB311_U8 Clearable;
   MTK_HUSB311_U16 TxResult = 0U;
   MTK_HUSB311_TYPEC_STATUS Status;
   unsigned Pass;
@@ -183,6 +184,9 @@ ReadAlert(
   if (Alert == 0) {
     return MtkHusb311TypecInvalid;
   }
+  Clearable = (MTK_HUSB311_U8)(MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK |
+    (((Core->Options & MTK_HUSB311_TYPEC_OPTION_CC_EVENTS) != 0U) ?
+     MTK_HUSB311_TYPEC_VENDOR_CC_EVENTS : 0U));
   for (Pass = 0U; Pass < 2U; ++Pass) {
     Status = ReadRegister(Core, MTK_HUSB311_TYPEC_REG_ALERT, 2U, Bytes);
     if (Status != MtkHusb311TypecSuccess) {
@@ -194,7 +198,7 @@ ReadAlert(
     if (Status != MtkHusb311TypecSuccess) {
       return Status;
     }
-    if ((VendorAlert & (MTK_HUSB311_U8)~MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK) != 0U) {
+    if ((VendorAlert & (MTK_HUSB311_U8)~Clearable) != 0U) {
       return RejectRegister(Core, MTK_HUSB311_TYPEC_REG_VENDOR_ALERT, 1U, VendorAlert);
     }
     if (((*Alert & (MTK_HUSB311_U16)~(
@@ -210,10 +214,10 @@ ReadAlert(
       return RejectRegister(Core, MTK_HUSB311_TYPEC_REG_VENDOR_ALERT, 1U, VendorAlert);
     }
     TxResult = (MTK_HUSB311_U16)(*Alert & MTK_HUSB311_TYPEC_ALERT_TX_RESULT_MASK);
-    /* A latched VBUS event is not a voltage sample or a source-role token. */
+    /* A latched VBUS or CC event is not a voltage sample or a source-role
+     * token. Without options this is VBUS_80 alone. */
     Status = Core->Io.UpdateRegister(Core->Io.Context,
-      MTK_HUSB311_TYPEC_REG_VENDOR_ALERT,
-      MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK, MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK);
+      MTK_HUSB311_TYPEC_REG_VENDOR_ALERT, VendorAlert, VendorAlert);
     if (Status != MtkHusb311TypecSuccess) {
       return Status;
     }
@@ -244,10 +248,19 @@ ReadProtocolState(
   if (Status != MtkHusb311TypecSuccess) {
     return Status;
   }
-  if ((TcpcControl & MTK_HUSB311_TYPEC_TCPC_BIST_MASK) != 0U) {
+  /* While VCONN is on, the plug orientation decides which pin gets it, so it
+   * must stay what this core set or found, written or not. */
+  if (((TcpcControl & MTK_HUSB311_TYPEC_TCPC_BIST_MASK) != 0U) ||
+      (((Core->OwnedFields & (MTK_HUSB311_TYPEC_TOKEN_FIELD_ORIENT |
+                              MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN)) != 0U) &&
+       (((TcpcControl ^ Core->ExpectedTcpcControl) &
+         MTK_HUSB311_TYPEC_TCPC_ORIENT_MASK) != 0U))) {
     return RejectRegister(Core, MTK_HUSB311_TYPEC_REG_TCPC_CONTROL, 1U, TcpcControl);
   }
-  if ((PowerControl & MTK_HUSB311_TYPEC_POWER_VCONN_MASK) != 0U) {
+  /* VCONN is on only while this core owns it. */
+  if ((PowerControl & MTK_HUSB311_TYPEC_POWER_VCONN_MASK) !=
+      (((Core->OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN) != 0U) ?
+       (Core->ExpectedPowerControl & MTK_HUSB311_TYPEC_POWER_VCONN_MASK) : 0U)) {
     return RejectRegister(Core, MTK_HUSB311_TYPEC_REG_POWER_CONTROL, 1U, PowerControl);
   }
   Status = Read8(Core, MTK_HUSB311_TYPEC_REG_FAULT_STATUS, &Fault);
@@ -473,6 +486,12 @@ RecordChangedField(
     Core->ExpectedRoleControl = After;
   } else if (Field == MTK_HUSB311_TYPEC_TOKEN_FIELD_HEADER) {
     Core->ExpectedMessageHeader = After;
+  } else if (Field == MTK_HUSB311_TYPEC_TOKEN_FIELD_ORIENT) {
+    Core->ExpectedTcpcControl = After;
+  } else if (Field == MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN) {
+    Core->ExpectedPowerControl = After;
+  } else if (Field == MTK_HUSB311_TYPEC_TOKEN_FIELD_IDLE) {
+    Core->ExpectedIdleControl = After;
   }
 }
 
@@ -496,6 +515,15 @@ RecordRestoredField(
   } else if (Field == MTK_HUSB311_TYPEC_TOKEN_FIELD_HEADER) {
     Core->OwnedFields = (MTK_HUSB311_U8)(Core->OwnedFields & ~Field);
     Core->ExpectedMessageHeader = After;
+  } else if (Field == MTK_HUSB311_TYPEC_TOKEN_FIELD_ORIENT) {
+    Core->OwnedFields = (MTK_HUSB311_U8)(Core->OwnedFields & ~Field);
+    Core->ExpectedTcpcControl = After;
+  } else if (Field == MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN) {
+    Core->OwnedFields = (MTK_HUSB311_U8)(Core->OwnedFields & ~Field);
+    Core->ExpectedPowerControl = After;
+  } else if (Field == MTK_HUSB311_TYPEC_TOKEN_FIELD_IDLE) {
+    Core->OwnedFields = (MTK_HUSB311_U8)(Core->OwnedFields & ~Field);
+    Core->ExpectedIdleControl = After;
   }
 }
 
@@ -783,6 +811,102 @@ ClearToIdle(
   Core->ConflictWriteAttempted = 0U;
   Core->ConflictRestoring = 0U;
   Core->ActiveToken = 0U;
+  Core->Partner = MTK_HUSB311_TYPEC_PARTNER_NONE;
+  Core->OriginalTcpcControl = 0U;
+  Core->OriginalPowerControl = 0U;
+  Core->OriginalIdleControl = 0U;
+  Core->ExpectedTcpcControl = 0U;
+  Core->ExpectedPowerControl = 0U;
+  Core->ExpectedIdleControl = 0U;
+}
+
+/* Give one owned VCONN-source field back. An I/O error is accepted only when
+ * the read-back already shows the original value; it is kept in First. */
+static MTK_HUSB311_TYPEC_STATUS
+RestoreVconnField(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_U8 Register,
+  MTK_HUSB311_U8 Mask,
+  MTK_HUSB311_U8 Field,
+  MTK_HUSB311_U8 *Expected,
+  MTK_HUSB311_U8 Original,
+  MTK_HUSB311_TYPEC_STATUS *First
+  )
+{
+  MTK_HUSB311_TYPEC_STATUS Status;
+  int Restoring = 1;
+
+  if ((Core->OwnedFields & Field) == 0U) {
+    return MtkHusb311TypecSuccess;
+  }
+  Status = ApplyUpdate(Core, Register, Mask, *Expected, Original, Field, 0U,
+                       Expected, &Restoring);
+  if (Status == MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  if ((Status != MtkHusb311TypecIoError) || ((Core->OwnedFields & Field) != 0U)) {
+    return Status;
+  }
+  if (*First == MtkHusb311TypecSuccess) {
+    *First = Status;
+  }
+  return MtkHusb311TypecSuccess;
+}
+
+/* VCONN off, auto idle back, then the plug orientation: stock set_vconn
+ * order, and mainline tcpm_reset_port turns VCONN off before it resets the
+ * polarity. Removing power needs no guard. A VCONN over-current fault that
+ * latched while it was on is cleared once it is off. */
+static MTK_HUSB311_TYPEC_STATUS
+RestoreVconnFields(
+  MTK_HUSB311_TYPEC_CORE *Core
+  )
+{
+  MTK_HUSB311_TYPEC_STATUS Status;
+  MTK_HUSB311_TYPEC_STATUS First = MtkHusb311TypecSuccess;
+  MTK_HUSB311_U8 Fault;
+  int HadVconn;
+
+  HadVconn = (Core->OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN) != 0U;
+  Status = RestoreVconnField(Core, MTK_HUSB311_TYPEC_REG_POWER_CONTROL,
+                             MTK_HUSB311_TYPEC_POWER_VCONN_MASK,
+                             MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN,
+                             &Core->ExpectedPowerControl,
+                             Core->OriginalPowerControl, &First);
+  if (Status == MtkHusb311TypecSuccess) {
+    Status = RestoreVconnField(Core, MTK_HUSB311_TYPEC_REG_IDLE_CTRL,
+                               MTK_HUSB311_TYPEC_IDLE_AUTO_MASK,
+                               MTK_HUSB311_TYPEC_TOKEN_FIELD_IDLE,
+                               &Core->ExpectedIdleControl,
+                               Core->OriginalIdleControl, &First);
+  }
+  if (Status == MtkHusb311TypecSuccess) {
+    Status = RestoreVconnField(Core, MTK_HUSB311_TYPEC_REG_TCPC_CONTROL,
+                               MTK_HUSB311_TYPEC_TCPC_ORIENT_MASK,
+                               MTK_HUSB311_TYPEC_TOKEN_FIELD_ORIENT,
+                               &Core->ExpectedTcpcControl,
+                               Core->OriginalTcpcControl, &First);
+  }
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  if (HadVconn) {
+    Status = Read8(Core, MTK_HUSB311_TYPEC_REG_FAULT_STATUS, &Fault);
+    if ((Status == MtkHusb311TypecSuccess) &&
+        ((Fault & MTK_HUSB311_TYPEC_FAULT_VCONN_OC_MASK) != 0U)) {
+      if (Core->VconnFaults != 0xFFU) {
+        ++Core->VconnFaults;
+      }
+      Status = Core->Io.UpdateRegister(Core->Io.Context,
+                 MTK_HUSB311_TYPEC_REG_FAULT_STATUS,
+                 MTK_HUSB311_TYPEC_FAULT_VCONN_OC_MASK,
+                 MTK_HUSB311_TYPEC_FAULT_VCONN_OC_MASK);
+    }
+    if ((Status != MtkHusb311TypecSuccess) && (First == MtkHusb311TypecSuccess)) {
+      First = Status;
+    }
+  }
+  return First;
 }
 
 static MTK_HUSB311_TYPEC_STATUS
@@ -853,6 +977,17 @@ CleanupOwned(MTK_HUSB311_TYPEC_CORE *Core)
   } else {
     Core->State = MtkHusb311TypecStateCleaning;
     Core->CleanupFirstError = MtkHusb311TypecSuccess;
+    /* VCONN goes first: its fault would refuse the quiet check below. */
+    Status = RestoreVconnFields(Core);
+    if (Status != MtkHusb311TypecSuccess) {
+      if ((Status != MtkHusb311TypecIoError) ||
+          ((Core->OwnedFields & (MTK_HUSB311_TYPEC_TOKEN_FIELD_ORIENT |
+                                 MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN |
+                                 MTK_HUSB311_TYPEC_TOKEN_FIELD_IDLE)) != 0U)) {
+        return QuarantineCleanup(Core, Status);
+      }
+      Core->CleanupFirstError = Status;
+    }
     Status = CheckQuietState(Core, 1, 0U, 0, &TxResult);
     if (Status != MtkHusb311TypecSuccess) {
       return QuarantineCleanup(Core, Status);
@@ -950,8 +1085,10 @@ AbortAcquire(
   MTK_HUSB311_TYPEC_STATUS Reason
   )
 {
+  Core->Diagnostic.Status = Reason;
+  /* The cleanup below reads on and replaces Diagnostic. */
+  Core->ProbeAbort = Core->Diagnostic;
   if (Core->FirstFailure.Step == 0U) {
-    Core->Diagnostic.Status = Reason;
     Core->FirstFailure = Core->Diagnostic;
   }
   Core->ProbeFailure = Reason;
@@ -987,6 +1124,164 @@ CheckRoleAndRx(
   return MtkHusb311TypecSuccess;
 }
 
+/* Classify a CC sample taken while Rp is on both pins (SRC.Open/Ra/Rd =
+ * 0/1/2), as the stock typec_handle_cc_changed_entry and mainline
+ * tcpm_src_attach read them. Pin is the Rd pin of a sink, or none. */
+static MTK_HUSB311_U8
+ClassifyPartner(
+  const SP_HUSB311_CC_STATUS *Cc,
+  MTK_HUSB311_U8 *Pin
+  )
+{
+  MTK_HUSB311_U8 Cc1 = Cc->DriverCc1Value;
+  MTK_HUSB311_U8 Cc2 = Cc->DriverCc2Value;
+  unsigned Rd;
+  unsigned Ra;
+
+  *Pin = MTK_HUSB311_TYPEC_CC_PIN_NONE;
+  if (Cc->CcStatusBit5) {
+    return MTK_HUSB311_TYPEC_PARTNER_LOOKING;
+  }
+  if ((Cc1 > MTK_HUSB311_TYPEC_CC_RD) || (Cc2 > MTK_HUSB311_TYPEC_CC_RD)) {
+    return 0xFFU;
+  }
+  Rd = (unsigned)(Cc1 == MTK_HUSB311_TYPEC_CC_RD) + (unsigned)(Cc2 == MTK_HUSB311_TYPEC_CC_RD);
+  Ra = (unsigned)(Cc1 == MTK_HUSB311_TYPEC_CC_RA) + (unsigned)(Cc2 == MTK_HUSB311_TYPEC_CC_RA);
+  if (Rd == 2U) {
+    return MTK_HUSB311_TYPEC_PARTNER_DEBUG;
+  }
+  if (Rd == 1U) {
+    *Pin = (Cc1 == MTK_HUSB311_TYPEC_CC_RD) ? MTK_HUSB311_TYPEC_CC_PIN_1
+                                            : MTK_HUSB311_TYPEC_CC_PIN_2;
+    return (Ra != 0U) ? MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK
+                      : MTK_HUSB311_TYPEC_PARTNER_SINK;
+  }
+  if (Ra == 2U) {
+    return MTK_HUSB311_TYPEC_PARTNER_AUDIO;
+  }
+  return (Ra != 0U) ? MTK_HUSB311_TYPEC_PARTNER_CABLE : MTK_HUSB311_TYPEC_PARTNER_NONE;
+}
+
+/* A VCONN source as stock tcpci_typec checks it once attached: the role this
+ * core wrote, auto idle off, and Rd on the attached pin (the VCONN pin is not
+ * a CC input any more; its state is not checked). */
+static MTK_HUSB311_TYPEC_STATUS
+CheckVconnSource(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_U8 Role,
+  MTK_HUSB311_U8 Pin
+  )
+{
+  SP_HUSB311_CC_STATUS Cc;
+  MTK_HUSB311_TYPEC_STATUS Status;
+  MTK_HUSB311_U8 Idle;
+  MTK_HUSB311_U8 Field;
+
+  if (((Core->OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN) == 0U) ||
+      (Role != Core->ExpectedRoleControl) ||
+      (Role != ((Pin == MTK_HUSB311_TYPEC_CC_PIN_1) ? MTK_HUSB311_TYPEC_ROLE_VCONN_CC1
+                                                    : MTK_HUSB311_TYPEC_ROLE_VCONN_CC2))) {
+    return MtkHusb311TypecConflict;
+  }
+  if ((Core->OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_IDLE) != 0U) {
+    Status = Read8(Core, MTK_HUSB311_TYPEC_REG_IDLE_CTRL, &Idle);
+    if (Status != MtkHusb311TypecSuccess) {
+      return Status;
+    }
+    if (Idle != Core->ExpectedIdleControl) {
+      return MtkHusb311TypecConflict;
+    }
+  }
+  Status = ReadCc(Core, &Cc);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  /* The stock CC getter decodes against CC1's role; this role has Rp on one
+   * pin only, so read the raw field of the attached pin. */
+  Field = (Pin == MTK_HUSB311_TYPEC_CC_PIN_1) ? Cc.Cc1Field : Cc.Cc2Field;
+  if (Cc.CcStatusBit5 || (Field != MTK_HUSB311_TYPEC_CC_RD)) {
+    return RejectRegister(Core, MTK_HUSB311_TYPEC_REG_CC_STATUS, 1U, Cc.CcStatus);
+  }
+  return MtkHusb311TypecSuccess;
+}
+
+/* Turn VCONN on for an Rd+Ra partner (steps 15 to 18): plug orientation
+ * first, then Rp only on the Rd pin with the Ra pin open, then VCONN and auto
+ * idle off, the stock husb311_set_polarity, husb311_set_cc and
+ * husb311_set_vconn writes in typec_source_attached_entry order. VBUS
+ * follows only after this. */
+static MTK_HUSB311_TYPEC_STATUS
+StartVconn(
+  MTK_HUSB311_TYPEC_CORE *Core
+  )
+{
+  MTK_HUSB311_TYPEC_STATUS Status;
+  MTK_HUSB311_U8 Target;
+  MTK_HUSB311_U8 Idle;
+  int Cc2 = Core->ProbeCcPin == MTK_HUSB311_TYPEC_CC_PIN_2;
+  int Restoring = 0;
+
+  Core->Diagnostic.Step = 15U;
+  Target = (MTK_HUSB311_U8)((Core->ExpectedTcpcControl &
+                             (MTK_HUSB311_U8)~MTK_HUSB311_TYPEC_TCPC_ORIENT_MASK) |
+                            (Cc2 ? MTK_HUSB311_TYPEC_TCPC_ORIENT_MASK : 0U));
+  Status = ApplyUpdate(Core, MTK_HUSB311_TYPEC_REG_TCPC_CONTROL,
+                       MTK_HUSB311_TYPEC_TCPC_ORIENT_MASK, Core->ExpectedTcpcControl,
+                       Target, MTK_HUSB311_TYPEC_TOKEN_FIELD_ORIENT, 0U,
+                       &Core->ExpectedTcpcControl, &Restoring);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  Core->Diagnostic.Step = 16U;
+  Target = Cc2 ? MTK_HUSB311_TYPEC_ROLE_VCONN_CC2 : MTK_HUSB311_TYPEC_ROLE_VCONN_CC1;
+  Status = SetRoleControl(Core, MTK_HUSB311_TYPEC_ROLE_CC_MASK,
+                          Core->ExpectedRoleControl, Target, 0);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  if (Core->ExpectedRoleControl != Target) {
+    return MtkHusb311TypecConflict;
+  }
+  Core->Diagnostic.Step = 17U;
+  Status = ApplyUpdate(Core, MTK_HUSB311_TYPEC_REG_POWER_CONTROL,
+                       MTK_HUSB311_TYPEC_POWER_VCONN_MASK, Core->ExpectedPowerControl,
+                       (MTK_HUSB311_U8)(Core->ExpectedPowerControl |
+                                        MTK_HUSB311_TYPEC_POWER_VCONN_MASK),
+                       MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN, 0U,
+                       &Core->ExpectedPowerControl, &Restoring);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  if ((Core->OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN) == 0U) {
+    return MtkHusb311TypecConflict;
+  }
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_IDLE_CTRL, &Idle);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  Core->OriginalIdleControl = Idle;
+  Core->ExpectedIdleControl = Idle;
+  Status = ApplyUpdate(Core, MTK_HUSB311_TYPEC_REG_IDLE_CTRL,
+                       MTK_HUSB311_TYPEC_IDLE_AUTO_MASK, Idle,
+                       (MTK_HUSB311_U8)(Idle & (MTK_HUSB311_U8)~MTK_HUSB311_TYPEC_IDLE_AUTO_MASK),
+                       MTK_HUSB311_TYPEC_TOKEN_FIELD_IDLE, 0U,
+                       &Core->ExpectedIdleControl, &Restoring);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  Core->Diagnostic.Step = 18U;
+  Status = CheckQuietState(Core, 1, Core->TxResultBaseline, 1, 0);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  Status = CheckRoleAndRx(Core, HUSB311_ROLE_WRITABLE_MASK,
+                          Core->ExpectedRoleControl, Core->ExpectedRxDetect);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  return CheckVconnSource(Core, Core->ExpectedRoleControl, Core->ProbeCcPin);
+}
+
 static MTK_HUSB311_TYPEC_STATUS
 SampleSourceAttach(
   MTK_HUSB311_TYPEC_CORE *Core,
@@ -994,6 +1289,8 @@ SampleSourceAttach(
   )
 {
   MTK_HUSB311_U8 CurrentPin;
+  MTK_HUSB311_U8 Partner;
+  MTK_HUSB311_U8 Previous;
   SP_HUSB311_CC_STATUS Cc;
   MTK_HUSB311_TYPEC_STATUS Status;
   int Safe;
@@ -1019,18 +1316,26 @@ SampleSourceAttach(
   if (Status != MtkHusb311TypecSuccess) {
     return Status;
   }
-  if (Cc.CcStatusBit5) {
-    CurrentPin = MTK_HUSB311_TYPEC_CC_PIN_NONE;
-  } else if ((Cc.DriverCc1Value == MTK_HUSB311_TYPEC_CC_RD) &&
-             (Cc.DriverCc2Value == MTK_HUSB311_TYPEC_CC_OPEN)) {
-    CurrentPin = MTK_HUSB311_TYPEC_CC_PIN_1;
-  } else if ((Cc.DriverCc2Value == MTK_HUSB311_TYPEC_CC_RD) &&
-             (Cc.DriverCc1Value == MTK_HUSB311_TYPEC_CC_OPEN)) {
-    CurrentPin = MTK_HUSB311_TYPEC_CC_PIN_2;
-  } else if ((Cc.DriverCc1Value == MTK_HUSB311_TYPEC_CC_OPEN) &&
-             (Cc.DriverCc2Value == MTK_HUSB311_TYPEC_CC_OPEN)) {
-    CurrentPin = MTK_HUSB311_TYPEC_CC_PIN_NONE;
-  } else {
+  Previous = Core->ProbePartner;
+  Partner = ClassifyPartner(&Cc, &CurrentPin);
+  Core->ProbePartner = Partner;
+  Core->ProbeCcStatus = Cc.CcStatus;
+  if ((Partner == MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK) ||
+      (Partner == MTK_HUSB311_TYPEC_PARTNER_CABLE) ||
+      (Partner == MTK_HUSB311_TYPEC_PARTNER_AUDIO) ||
+      (Partner == MTK_HUSB311_TYPEC_PARTNER_DEBUG)) {
+    /* Without the VCONN option anything but one Rd and an open pin is
+     * refused, as before. With it, Ra alone, Ra+Ra and Rd+Rd stay
+     * unattached: no sink to power (stock typec_handle_cc_changed_entry). */
+    if ((Core->Options & MTK_HUSB311_TYPEC_OPTION_VCONN) == 0U) {
+      return RejectRegister(Core, MTK_HUSB311_TYPEC_REG_CC_STATUS, 1U, Cc.CcStatus);
+    }
+    if (Partner != MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK) {
+      CurrentPin = MTK_HUSB311_TYPEC_CC_PIN_NONE;
+    }
+  } else if ((Partner != MTK_HUSB311_TYPEC_PARTNER_NONE) &&
+             (Partner != MTK_HUSB311_TYPEC_PARTNER_LOOKING) &&
+             (Partner != MTK_HUSB311_TYPEC_PARTNER_SINK)) {
     return RejectRegister(Core, MTK_HUSB311_TYPEC_REG_CC_STATUS, 1U, Cc.CcStatus);
   }
   if (CurrentPin == MTK_HUSB311_TYPEC_CC_PIN_NONE) {
@@ -1041,7 +1346,7 @@ SampleSourceAttach(
       return MtkHusb311TypecTimeout;
     }
     Core->ProbeStableMs = 0U;
-  } else if (CurrentPin != Core->ProbeCcPin) {
+  } else if ((CurrentPin != Core->ProbeCcPin) || (Partner != Previous)) {
     Core->ProbeStableMs = 0U;
   } else {
     Core->ProbeStableMs += MTK_HUSB311_TYPEC_SAMPLE_PERIOD_MS;
@@ -1112,6 +1417,157 @@ MtkHusb311TypecInitialize(
   return MtkHusb311TypecSuccess;
 }
 
+static MTK_HUSB311_TYPEC_STATUS
+PowerUpWrite(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_U8 Register,
+  MTK_HUSB311_U8 Mask,
+  MTK_HUSB311_U8 Value
+  )
+{
+  return Core->Io.UpdateRegister(Core->Io.Context, Register, Mask, Value);
+}
+
+/* Write back the set bits of a write-one-to-clear byte, then check it. */
+static MTK_HUSB311_TYPEC_STATUS
+PowerUpClear(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_U8 Register,
+  int MustStayClear
+  )
+{
+  MTK_HUSB311_TYPEC_STATUS Status;
+  MTK_HUSB311_U8 Value;
+
+  Status = Read8(Core, Register, &Value);
+  if ((Status != MtkHusb311TypecSuccess) || (Value == 0U)) {
+    return Status;
+  }
+  Status = PowerUpWrite(Core, Register, 0xFFU, Value);
+  if (Status != MtkHusb311TypecSuccess) {
+    return Status;
+  }
+  Status = Read8(Core, Register, &Value);
+  if ((Status == MtkHusb311TypecSuccess) && MustStayClear && (Value != 0U)) {
+    return RejectRegister(Core, Register, 1U, Value);
+  }
+  return Status;
+}
+
+static MTK_HUSB311_TYPEC_STATUS
+PowerUpEnd(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TYPEC_STATUS Status
+  )
+{
+  Core->PowerUpStatus = Status;
+  return Status;
+}
+
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecPowerUp(
+  MTK_HUSB311_TYPEC_CORE *Core
+  )
+{
+  static const MTK_HUSB311_U8 Run[][2] = {
+    { MTK_HUSB311_TYPEC_REG_BMC_CTRL, MTK_HUSB311_TYPEC_BMC_RUN },
+    { MTK_HUSB311_TYPEC_REG_IDLE_CTRL, MTK_HUSB311_TYPEC_IDLE_RUN },
+    { MTK_HUSB311_TYPEC_REG_TTCPC_FILTER, MTK_HUSB311_TYPEC_TTCPC_FILTER_RUN },
+    { MTK_HUSB311_TYPEC_REG_VCONN_CLIMITEN, MTK_HUSB311_TYPEC_VCONN_CLIMIT_RUN },
+  };
+  MTK_HUSB311_TYPEC_STATUS Status;
+  MTK_HUSB311_U8 Power;
+  MTK_HUSB311_U32 Index;
+
+  if ((Core == 0) || (Core->Signature != HUSB311_TYPEC_SIGNATURE)) {
+    return MtkHusb311TypecInvalid;
+  }
+  if (Core->State == MtkHusb311TypecStateQuarantined) {
+    return MtkHusb311TypecQuarantined;
+  }
+  if (Core->State != MtkHusb311TypecStateIdle) {
+    return MtkHusb311TypecBusy;
+  }
+  Core->PowerUpEntryPower = 0xFFU;
+  Core->PowerUpEntryFault = 0xFFU;
+  Core->PowerUpStep = 1U;
+  Status = ReadIdentity(Core);
+  if (Status != MtkHusb311TypecSuccess) {
+    return PowerUpEnd(Core, Status);
+  }
+  (void)Read8(Core, MTK_HUSB311_TYPEC_REG_POWER_STATUS, &Core->PowerUpEntryPower);
+  (void)Read8(Core, MTK_HUSB311_TYPEC_REG_FAULT_STATUS, &Core->PowerUpEntryFault);
+
+  Core->PowerUpStep = 2U;
+  for (Index = 0U; Index < (MTK_HUSB311_U32)(sizeof(Run) / sizeof(Run[0])); ++Index) {
+    Status = PowerUpWrite(Core, Run[Index][0], 0xFFU, Run[Index][1]);
+    if (Status != MtkHusb311TypecSuccess) {
+      return PowerUpEnd(Core, Status);
+    }
+  }
+  Core->PowerUpStep = 3U;
+  Status = PowerUpWrite(Core, MTK_HUSB311_TYPEC_REG_POWER_CONTROL,
+                        MTK_HUSB311_TYPEC_POWER_VCONN_MASK, 0U);
+  if (Status == MtkHusb311TypecSuccess) {
+    Status = PowerUpWrite(Core, MTK_HUSB311_TYPEC_REG_TCPC_CONTROL,
+                          MTK_HUSB311_TYPEC_TCPC_BIST_MASK, 0U);
+  }
+  if (Status != MtkHusb311TypecSuccess) {
+    return PowerUpEnd(Core, Status);
+  }
+  Core->PowerUpStep = 4U;
+  Status = Read8(Core, MTK_HUSB311_TYPEC_REG_POWER_STATUS, &Power);
+  if ((Status == MtkHusb311TypecSuccess) &&
+      ((Power & MTK_HUSB311_TYPEC_POWER_VBUS_DETECT_MASK) == 0U)) {
+    Status = PowerUpWrite(Core, MTK_HUSB311_TYPEC_REG_COMMAND, 0xFFU,
+                          MTK_HUSB311_TYPEC_CMD_ENABLE_VBUS_DETECT);
+  }
+  if (Status != MtkHusb311TypecSuccess) {
+    return PowerUpEnd(Core, Status);
+  }
+  Core->PowerUpStep = 5U;
+  for (Index = 0U; ; ++Index) {
+    Status = Read8(Core, MTK_HUSB311_TYPEC_REG_POWER_STATUS, &Power);
+    if (Status != MtkHusb311TypecSuccess) {
+      return PowerUpEnd(Core, Status);
+    }
+    if (((Power & MTK_HUSB311_TYPEC_POWER_UNINIT_MASK) == 0U) &&
+        ((Power & MTK_HUSB311_TYPEC_POWER_VBUS_DETECT_MASK) != 0U)) {
+      break;
+    }
+    if (Index >= MTK_HUSB311_TYPEC_POWER_UP_POLLS) {
+      return PowerUpEnd(Core, RejectRegister(
+        Core, MTK_HUSB311_TYPEC_REG_POWER_STATUS, 1U, Power));
+    }
+    Status = Core->Io.DelayMs(Core->Io.Context, MTK_HUSB311_TYPEC_POWER_UP_POLL_MS);
+    if (Status != MtkHusb311TypecSuccess) {
+      return PowerUpEnd(Core, Status);
+    }
+  }
+  Core->PowerUpStep = 6U;
+  Status = PowerUpClear(Core, MTK_HUSB311_TYPEC_REG_FAULT_STATUS, 1);
+  if (Status != MtkHusb311TypecSuccess) {
+    return PowerUpEnd(Core, Status);
+  }
+  /* CC and power-status events may latch again while a partner is plugged
+   * in; the probe accepts those. Anything else must stay clear. */
+  Core->PowerUpStep = 7U;
+  Status = PowerUpClear(Core, MTK_HUSB311_TYPEC_REG_ALERT, 0);
+  if (Status == MtkHusb311TypecSuccess) {
+    Status = PowerUpClear(Core, MTK_HUSB311_TYPEC_REG_ALERT_HIGH, 1);
+  }
+  if (Status != MtkHusb311TypecSuccess) {
+    return PowerUpEnd(Core, Status);
+  }
+  Core->PowerUpStep = 8U;
+  Status = PowerUpClear(Core, MTK_HUSB311_TYPEC_REG_VENDOR_ALERT, 0);
+  if (Status != MtkHusb311TypecSuccess) {
+    return PowerUpEnd(Core, Status);
+  }
+  Core->PowerUpStep = 9U;
+  return PowerUpEnd(Core, MtkHusb311TypecSuccess);
+}
+
 MTK_HUSB311_TYPEC_STATUS
 MtkHusb311TypecBeginSourceProbe(MTK_HUSB311_TYPEC_CORE *Core)
 {
@@ -1135,6 +1591,9 @@ MtkHusb311TypecBeginSourceProbe(MTK_HUSB311_TYPEC_CORE *Core)
     return MtkHusb311TypecBusy;
   }
   ZeroBytes(&Core->Diagnostic, (MTK_HUSB311_U32)sizeof(Core->Diagnostic));
+  ZeroBytes(&Core->ProbeAbort, (MTK_HUSB311_U32)sizeof(Core->ProbeAbort));
+  Core->ProbePartner = MTK_HUSB311_TYPEC_PARTNER_NONE;
+  Core->ProbeCcStatus = 0U;
   Core->State = MtkHusb311TypecStatePreparing;
   Core->LastError = MtkHusb311TypecSuccess;
 
@@ -1216,7 +1675,12 @@ MtkHusb311TypecBeginSourceProbe(MTK_HUSB311_TYPEC_CORE *Core)
   Core->ExpectedRoleControl = Role;
   Core->ExpectedRxDetect = Rx;
   Core->ExpectedMessageHeader = Header;
+  Core->OriginalTcpcControl = TcpcControl;
+  Core->OriginalPowerControl = PowerControl;
+  Core->ExpectedTcpcControl = TcpcControl;
+  Core->ExpectedPowerControl = PowerControl;
   Core->AttachedCcPin = MTK_HUSB311_TYPEC_CC_PIN_NONE;
+  Core->Partner = MTK_HUSB311_TYPEC_PARTNER_NONE;
 
   Core->Diagnostic.Step = 8U;
   if (Rx != 0U) {
@@ -1346,16 +1810,24 @@ FinishSourceProbe(MTK_HUSB311_TYPEC_CORE *Core, MTK_HUSB311_TOKEN *Token)
   }
   {
     SP_HUSB311_CC_STATUS Cc;
+    MTK_HUSB311_U8 Other = (Core->ProbePartner == MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK) ?
+      MTK_HUSB311_TYPEC_CC_RA : MTK_HUSB311_TYPEC_CC_OPEN;
     Status = ReadCc(Core, &Cc);
     if ((Status != MtkHusb311TypecSuccess) || Cc.CcStatusBit5 ||
         ((Core->ProbeCcPin == MTK_HUSB311_TYPEC_CC_PIN_1) &&
          ((Cc.DriverCc1Value != MTK_HUSB311_TYPEC_CC_RD) ||
-          (Cc.DriverCc2Value != MTK_HUSB311_TYPEC_CC_OPEN))) ||
+          (Cc.DriverCc2Value != Other))) ||
         ((Core->ProbeCcPin == MTK_HUSB311_TYPEC_CC_PIN_2) &&
          ((Cc.DriverCc2Value != MTK_HUSB311_TYPEC_CC_RD) ||
-          (Cc.DriverCc1Value != MTK_HUSB311_TYPEC_CC_OPEN)))) {
+          (Cc.DriverCc1Value != Other)))) {
       return AbortAcquire(Core, Status == MtkHusb311TypecSuccess
                                  ? MtkHusb311TypecConflict : Status);
+    }
+  }
+  if (Core->ProbePartner == MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK) {
+    Status = StartVconn(Core);
+    if (Status != MtkHusb311TypecSuccess) {
+      return AbortAcquire(Core, Status);
     }
   }
 
@@ -1368,6 +1840,7 @@ FinishSourceProbe(MTK_HUSB311_TYPEC_CORE *Core, MTK_HUSB311_TOKEN *Token)
   }
   Core->ActiveToken = Core->TokenCounter;
   Core->AttachedCcPin = Core->ProbeCcPin;
+  Core->Partner = Core->ProbePartner;
   Core->State = MtkHusb311TypecStateOwned;
   Core->LastError = MtkHusb311TypecSuccess;
   *Token = Core->ActiveToken;
@@ -1536,6 +2009,14 @@ MtkHusb311TypecValidateSource(
   if (Status != MtkHusb311TypecSuccess) {
     return Status;
   }
+  if (Core->Partner == MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK) {
+    if ((Rx != Core->ExpectedRxDetect) || (Rx != 0U) ||
+        ((Header & MTK_HUSB311_TYPEC_HEADER_ROLE_MASK) !=
+         MTK_HUSB311_TYPEC_HEADER_DFP_SOURCE)) {
+      return MtkHusb311TypecConflict;
+    }
+    return CheckVconnSource(Core, Role, Core->AttachedCcPin);
+  }
   if ((Role != MTK_HUSB311_TYPEC_ROLE_SOURCE_RP_DFT) ||
       ((Role & Core->RoleOwnedMask) !=
        (Core->ExpectedRoleControl & Core->RoleOwnedMask)) ||
@@ -1558,6 +2039,45 @@ MtkHusb311TypecValidateSource(
     return MtkHusb311TypecConflict;
   }
   return MtkHusb311TypecSuccess;
+}
+
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecSetOptions(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_U8 Options
+  )
+{
+  if ((Core == 0) || (Core->Signature != HUSB311_TYPEC_SIGNATURE) ||
+      ((Options & (MTK_HUSB311_U8)~(MTK_HUSB311_TYPEC_OPTION_VCONN |
+                                    MTK_HUSB311_TYPEC_OPTION_CC_EVENTS)) != 0U)) {
+    return MtkHusb311TypecInvalid;
+  }
+  if (Core->State != MtkHusb311TypecStateIdle) {
+    return MtkHusb311TypecBusy;
+  }
+  Core->Options = Options;
+  return MtkHusb311TypecSuccess;
+}
+
+MTK_HUSB311_TYPEC_STATUS
+MtkHusb311TypecStopVconn(
+  MTK_HUSB311_TYPEC_CORE *Core,
+  MTK_HUSB311_TOKEN Token
+  )
+{
+  if ((Core == 0) || (Core->Signature != HUSB311_TYPEC_SIGNATURE)) {
+    return MtkHusb311TypecInvalid;
+  }
+  if (!MtkHusb311TypecTokenActive(Core, Token)) {
+    return MtkHusb311TypecStaleToken;
+  }
+  if ((Core->OwnedFields & (MTK_HUSB311_TYPEC_TOKEN_FIELD_ORIENT |
+                            MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN |
+                            MTK_HUSB311_TYPEC_TOKEN_FIELD_IDLE)) == 0U) {
+    return MtkHusb311TypecSuccess;
+  }
+  Core->Diagnostic.Step = 19U;
+  return RestoreVconnFields(Core);
 }
 
 MTK_HUSB311_TYPEC_STATUS

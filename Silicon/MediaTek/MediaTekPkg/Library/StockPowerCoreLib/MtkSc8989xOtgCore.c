@@ -87,9 +87,11 @@ CheckIdentityAndSource(
   }
 
   if ((RequireSource != 0U) &&
-      !MtkMusbPlatformHusb311SourceAttached(
+      !MtkMusbPlatformHusb311VconnSourceAttached(
          Evidence->Husb311CcStatus,
-         Evidence->Husb311RoleControl)) {
+         Evidence->Husb311RoleControl,
+         Evidence->Husb311TcpcControl,
+         Evidence->Husb311PowerControl)) {
     return MtkSc8989xOtgNotReady;
   }
   return MtkSc8989xOtgSuccess;
@@ -738,6 +740,65 @@ MTK_SC8989X_OTG_STATUS
 MtkSc8989xOtgEnableCold(MTK_SC8989X_OTG_CORE *Core)
 {
   return EnableSource(Core, 1U);
+}
+
+MTK_SC8989X_OTG_STATUS
+MtkSc8989xOtgAdopt(MTK_SC8989X_OTG_CORE *Core)
+{
+  MTK_SC8989X_OTG_EVIDENCE Evidence;
+  MTK_SC8989X_OTG_STATUS Status;
+  uint8_t Owned = 0U;
+
+  if (!CoreValid(Core)) return MtkSc8989xOtgInvalid;
+  if (Core->State == MtkSc8989xOtgStateQuarantined) {
+    return MtkSc8989xOtgQuarantined;
+  }
+  if (Core->State != MtkSc8989xOtgStateIdle) return MtkSc8989xOtgBusy;
+
+  Core->State = MtkSc8989xOtgStateTransition;
+  Status = ReadEvidence(Core, &Evidence);
+  if ((Status == MtkSc8989xOtgSuccess) &&
+      !ScPartSupported(Evidence.ScPartIdRegister)) {
+    Status = MtkSc8989xOtgUnsupported;
+  }
+  if ((Status == MtkSc8989xOtgSuccess) &&
+      (!GpioUsable(&Evidence.Gpio48) || !GpioUsable(&Evidence.Gpio86))) {
+    Status = MtkSc8989xOtgNotReady;
+  }
+  if (Status != MtkSc8989xOtgSuccess) {
+    Core->State = MtkSc8989xOtgStateIdle;
+    Core->LastStatus = Status;
+    return Status;
+  }
+
+  if ((Evidence.ScReg03 & MTK_SC8989X_OTG_REG03_BOOST_MASK) != 0U) {
+    Owned |= OWN_REG03_BIT5;
+  }
+  if (Evidence.Gpio86.PhysicalValue != 0U) Owned |= OWN_GPIO86;
+  if (Evidence.Gpio48.PhysicalValue != 0U) Owned |= OWN_GPIO48;
+  /* Charging is suspended by the enable sequence. Restore it only for a
+   * boost this core takes over, never as a general charger policy. */
+  if (((Owned & (OWN_REG03_BIT5 | OWN_GPIO86)) != 0U) &&
+      ((Evidence.ScReg03 & MTK_SC8989X_OTG_REG03_CLEAR_MASK) == 0U)) {
+    Owned |= OWN_REG03_BIT4;
+  }
+
+  Core->OriginalScReg00 = Evidence.ScReg00;
+  Core->OriginalScReg03 = (uint8_t)(
+    (Evidence.ScReg03 & (uint8_t)~MTK_SC8989X_OTG_REG03_BOOST_MASK) |
+    (((Owned & OWN_REG03_BIT4) != 0U) ? MTK_SC8989X_OTG_REG03_CLEAR_MASK : 0U));
+  Core->OriginalScReg0A = Evidence.ScReg0A;
+  Core->OriginalGpio48 = 0U;
+  Core->OriginalGpio86 = 0U;
+  Core->InitialScPartIdRegister = Evidence.ScPartIdRegister;
+  Core->InitialHusb311CcStatus = Evidence.Husb311CcStatus;
+  Core->InitialHusb311RoleControl = Evidence.Husb311RoleControl;
+  Core->OwnedMask = Owned;
+  Core->RestoredMask = 0U;
+  Core->State = (Owned != 0U) ? MtkSc8989xOtgStateOutputEnabled
+                              : MtkSc8989xOtgStateIdle;
+  Core->LastStatus = MtkSc8989xOtgSuccess;
+  return MtkSc8989xOtgSuccess;
 }
 
 MTK_SC8989X_OTG_STATUS

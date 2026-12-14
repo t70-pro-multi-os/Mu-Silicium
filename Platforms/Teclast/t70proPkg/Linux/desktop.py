@@ -348,7 +348,7 @@ def configure_and_build():
     native = BUILD.parent/'linux-desktop-native.ini'
     runtime_links = link_builder_runtime()
     (BUILD/'builder-runtime-links.json').write_text(json.dumps(runtime_links, indent=2)+'\n')
-    zig = os.environ['T70_MALI_ZIG']
+    zig = os.environ['MTK_MALI_ZIG']
     compiler = ['--target=aarch64-linux-gnu', '--sysroot='+str(SYSROOT), '--gcc-toolchain='+str(SYSROOT/'usr'),
                 '-isystem', str(SYSROOT/'usr/include/aarch64-linux-gnu'), '-I'+str(DEPS/'usr/include'),
                 '-I'+str(DEPS/'usr/include/aarch64-linux-gnu'), '-B'+str(PROJECT/'tools/native-macos')]
@@ -437,7 +437,7 @@ def runtime_catalog():
               ('/usr/bin/fc-cache', DEPS/'usr/bin/fc-cache'),
               ('/usr/bin/udevadm', SYSROOT/'usr/bin/udevadm'),
               ('/usr/lib/systemd/systemd-udevd', SYSROOT/'usr/lib/systemd/systemd-udevd'),
-              ('/usr/lib/aarch64-linux-gnu/libvulkan_panfrost.so', PROJECT/'mesa/build-t70pro-panvk/src/panfrost/vulkan/libvulkan_panfrost.so')]
+              ('/usr/lib/aarch64-linux-gnu/libvulkan_panfrost.so', PROJECT/'mesa/build-woa-panvk/src/panfrost/vulkan/libvulkan_panfrost.so')]
     pending = collections.deque(roots + extras)
     runtime = {}
     while pending:

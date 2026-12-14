@@ -20,6 +20,12 @@ typedef struct {
   int AckOn, AckOff, StuckHce;
   unsigned HibernateCalls, HibernateFailAt;
   int HoldHibernateState;
+  /* Device-side attributes, the PA_PWRMODE completion the controller
+   * reports (HCS.UPMCRS, extra IS bits) and one DME write it refuses. */
+  uint32_t PeerAttr[0x10000];
+  uint32_t PmcUpmcrs, PmcExtraIs, RejectAttr;
+  int PmcNoResponse;
+  unsigned PeerCalls;
 } MODEL;
 static MODEL M;
 static MTK_UFS_PLATFORM P;
@@ -50,6 +56,7 @@ static MTK_UFS_PLATFORM_STATUS Write(void *C, MTK_UFS_MMIO_BANK Bank, uint32_t O
   S = Step(); if (S) return S;
   if (Bank == MtkUfsControllerBank) {
     if (Offset == 0x144) M.Reg[Offset / 4] = Value ? (M.AckOn ? 3 : 1) : (M.AckOff ? 0 : 2);
+    else if (Offset == 0x20) M.Reg[Offset / 4] &= ~Value; /* IS is write-one-to-clear */
     else if (Offset != 0x34 || !M.StuckHce) M.Reg[Offset / 4] = Value;
   }
   return MtkUfsPlatformOk;
@@ -73,7 +80,22 @@ static MTK_UFS_PLATFORM_STATUS Dme(void *C, int Get, uint16_t Attr, uint32_t *Va
   CHECK(C == &M);
   Log(Get ? 'G' : 'D', 0, Attr, Get ? 0 : *Value);
   S = Step(); if (S) return S;
+  /* A refused DME_SET (non-zero ConfigResultCode) changes nothing. */
+  if (!Get && M.RejectAttr != 0 && Attr == M.RejectAttr) return MtkUfsPlatformIoError;
   if (Get) *Value = M.Attr[Attr]; else M.Attr[Attr] = *Value;
+  if (!Get && Attr == 0x1571 && !M.PmcNoResponse) {
+    M.Reg[0x20 / 4] |= 0x10U | M.PmcExtraIs;
+    M.Reg[0x30 / 4] = (M.Reg[0x30 / 4] & ~0x700U) | (M.PmcUpmcrs << 8);
+  }
+  return MtkUfsPlatformOk;
+}
+static MTK_UFS_PLATFORM_STATUS PeerDme(void *C, int Get, uint16_t Attr, uint32_t *Value) {
+  MTK_UFS_PLATFORM_STATUS S;
+  CHECK(C == &M);
+  Log(Get ? 'p' : 'q', 0, Attr, Get ? 0 : *Value);
+  M.PeerCalls++;
+  S = Step(); if (S) return S;
+  if (Get) *Value = M.PeerAttr[Attr]; else M.PeerAttr[Attr] = *Value;
   return MtkUfsPlatformOk;
 }
 static MTK_UFS_PLATFORM_STATUS Hibernate(void *C, int Enter) {
@@ -84,7 +106,7 @@ static MTK_UFS_PLATFORM_STATUS Hibernate(void *C, int Enter) {
   if (!M.HoldHibernateState) M.Reg[0x22C8 / 4] = (Enter ? 3U : 2U) << 28 | 1U;
   return MtkUfsPlatformOk;
 }
-static const MTK_UFS_PLATFORM_IO Io = { &M, Read, Write, Delay, Smc, Dme, Hibernate };
+static const MTK_UFS_PLATFORM_IO Io = { &M, Read, Write, Delay, Smc, Dme, Hibernate, PeerDme };
 static void Reset(uint32_t Version) {
   memset(&M, 0, sizeof(M)); memset(&P, 0, sizeof(P));
   M.Reg[0x2240 / 4] = Version; M.Reg[0x30 / 4] = 9;
@@ -728,8 +750,195 @@ static void TestFullStop(void) {
   CHECK(M.SmcCalls == 4U);
 }
 
+/* The tablet's link after link startup: two connected lanes each way, host and
+ * device PA_MaxRxHSGear 3 (UFS 2.1). */
+static void LinkCapabilities(uint32_t RxLanes, uint32_t TxLanes, uint32_t HostGear, uint32_t DeviceGear) {
+  M.Attr[0x1581] = RxLanes; M.Attr[0x1561] = TxLanes; M.Attr[0x1587] = HostGear;
+  M.PeerAttr[0x1587] = DeviceGear; M.PmcUpmcrs = 1;
+}
+static void PowerModeReady(void) {
+  Reset(0x10450000); Full(); LinkCapabilities(2, 2, 3, 3);
+}
+static unsigned CountKind(unsigned From, char Kind) {
+  unsigned I, N = 0;
+  for (I = From; I < M.TraceCount; I++) if (M.Trace[I].Kind == Kind) N++;
+  return N;
+}
+/* A failure before PA_PWRMODE requests nothing: the link keeps the startup
+ * mode, LinkReady and no recovery error. */
+static void CheckNotRequested(MTK_UFS_PLATFORM_STATUS Status, MTK_UFS_POWER_MODE_STEP Step, uint32_t Attribute) {
+  CHECK(P.PowerMode.Status == Status && P.PowerMode.Step == Step && P.PowerMode.Attribute == Attribute);
+  CHECK(M.Attr[0x1571] == 0 && P.PowerMode.Upmcrs == 0 && ((M.Reg[0x30 / 4] >> 8) & 7U) == 0);
+  CHECK(P.State == MtkUfsPlatformLinkReady && P.RecoveryStatus == MtkUfsPlatformOk);
+}
+static void TestPowerMode(void) {
+  /* Linux ufshcd_change_power_mode order, then the nine UniPro timeouts and
+   * PA_PWRMODE; stock LK f_03c1f8 writes the same values. */
+  static const struct { char Kind; uint32_t Attr, Value; } Expected[] = {
+    { 'G', 0x1581, 0 }, { 'G', 0x1561, 0 }, { 'G', 0x1587, 0 }, { 'p', 0x1587, 0 },
+    { 'D', 0x15D4, 3 },
+    { 'D', 0x1583, 3 }, { 'D', 0x1580, 2 }, { 'D', 0x1584, 1 },
+    { 'D', 0x1568, 3 }, { 'D', 0x1560, 2 }, { 'D', 0x1569, 1 }, { 'D', 0x156A, 2 },
+    { 'D', 0x15B0, 8191 }, { 'D', 0x15B1, 65535 }, { 'D', 0x15B2, 32767 },
+    { 'D', 0x15B3, 8191 }, { 'D', 0x15B4, 65535 }, { 'D', 0x15B5, 32767 },
+    { 'D', 0xD041, 8191 }, { 'D', 0xD042, 65535 }, { 'D', 0xD043, 32767 },
+    { 'W', 0x20, 0x10 }, { 'D', 0x1571, 0x11 }, { 'W', 0x20, 0x10 } };
+  static const uint32_t Gears[][3] = { { 3, 3, 3 }, { 4, 4, 3 }, { 3, 2, 2 }, { 1, 3, 1 }, { 5, 1, 1 } };
+  static const uint32_t Lanes[][4] = { { 2, 2, 2, 2 }, { 1, 1, 1, 1 }, { 4, 3, 2, 2 }, { 2, 1, 2, 1 } };
+  static const uint16_t Staged[] = { 0x1583, 0x1580, 0x1584, 0x1568, 0x1560, 0x1569, 0x156A,
+    0x15B0, 0x15B1, 0x15B2, 0x15B3, 0x15B4, 0x15B5, 0xD041, 0xD042, 0xD043 };
+  static const uint32_t Upmcrs[] = { 0, 2, 3, 4, 5 };
+  unsigned I, Start, Calls;
+  uint64_t Time;
+
+  /* Success: FAST HS-G3 series B on both lanes, UPMS acknowledged. */
+  PowerModeReady(); Start = M.TraceCount; Calls = M.Calls;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformOk);
+  CHECK(M.TraceCount - Start == sizeof(Expected) / sizeof(Expected[0]));
+  for (I = 0; I < sizeof(Expected) / sizeof(Expected[0]); I++) {
+    EVENT *E = &M.Trace[Start + I];
+    CHECK(E->Kind == Expected[I].Kind && E->Offset == Expected[I].Attr && E->Value == Expected[I].Value);
+    if (E->Kind == 'W') CHECK(E->Bank == MtkUfsControllerBank);
+  }
+  CHECK(P.PowerMode.Status == MtkUfsPlatformOk && P.PowerMode.Step == MtkUfsPowerModeDone);
+  CHECK(P.PowerMode.RxGear == 3 && P.PowerMode.TxGear == 3 && P.PowerMode.RxLanes == 2 && P.PowerMode.TxLanes == 2);
+  CHECK(P.PowerMode.HsSeries == 2 && P.PowerMode.PwrMode == 0x11 && P.PowerMode.Upmcrs == 1);
+  CHECK(P.PowerMode.AdaptStatus == MtkUfsPlatformOk && P.PowerMode.Attribute == 0 && P.PowerMode.Is == 0x10);
+  CHECK((M.Reg[0x20 / 4] & 0x14U) == 0 && P.State == MtkUfsPlatformLinkReady);
+  CHECK(P.RefClock == MtkUfsRefClockOn && P.RecoveryStatus == MtkUfsPlatformOk);
+  /* No SMC, reset or Hibern8; only IS is written. */
+  CHECK(CountKind(Start, 'S') == 0 && CountKind(Start, 'H') == 0 && CountKind(Start, 'W') == 2);
+  Calls = M.Calls - Calls;
+  /* A later link startup (restart) can gear up again. */
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformOk && P.PowerMode.Step == MtkUfsPowerModeDone);
+
+  /* Gear: the smaller of host and device, at most G3 (stock LK). Lanes:
+   * connected, at most two (Linux ufshcd_init_host_params). */
+  for (I = 0; I < sizeof(Gears) / sizeof(Gears[0]); I++) {
+    PowerModeReady(); LinkCapabilities(2, 2, Gears[I][0], Gears[I][1]);
+    CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformOk);
+    CHECK(M.Attr[0x1583] == Gears[I][2] && M.Attr[0x1568] == Gears[I][2]);
+    CHECK(P.PowerMode.RxGear == Gears[I][2] && P.PowerMode.TxGear == Gears[I][2]);
+  }
+  for (I = 0; I < sizeof(Lanes) / sizeof(Lanes[0]); I++) {
+    PowerModeReady(); LinkCapabilities(Lanes[I][0], Lanes[I][1], 3, 3);
+    CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformOk);
+    CHECK(M.Attr[0x1580] == Lanes[I][2] && M.Attr[0x1560] == Lanes[I][3]);
+    CHECK(P.PowerMode.RxLanes == Lanes[I][2] && P.PowerMode.TxLanes == Lanes[I][3]);
+  }
+
+  /* Guards: no UIC or MMIO write before the link is ready or without the
+   * peer path; queued requests make it busy. */
+  CHECK(MtkUfsPlatformChangePowerMode(NULL) == MtkUfsPlatformInvalid);
+  Reset(0x10450000); LinkCapabilities(2, 2, 3, 3); Start = M.TraceCount;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformWrongState && M.TraceCount == Start);
+  CHECK(P.PowerMode.Status == MtkUfsPlatformWrongState && P.PowerMode.Step == MtkUfsPowerModeNotRun);
+  CHECK(P.State == MtkUfsPlatformIdle);
+  PowerModeReady(); P.RefClock = MtkUfsRefClockOff; Start = M.TraceCount;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformWrongState && M.TraceCount == Start);
+  PowerModeReady(); P.Io.PeerDme = NULL; Start = M.TraceCount;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformUnsupported && M.TraceCount == Start);
+  CheckNotRequested(MtkUfsPlatformUnsupported, MtkUfsPowerModeNotRun, 0);
+  PowerModeReady(); M.Reg[0x58 / 4] = 1; Start = M.TraceCount;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformBusy && M.TraceCount == Start);
+  M.Reg[0x58 / 4] = 0;
+  PowerModeReady(); M.Reg[0x78 / 4] = 1;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformBusy);
+
+  /* Missing capabilities keep the startup mode; nothing is written. */
+  PowerModeReady(); LinkCapabilities(0, 2, 3, 3); Start = M.TraceCount;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformUnsupported);
+  CheckNotRequested(MtkUfsPlatformUnsupported, MtkUfsPowerModeCapabilities, 0x1581);
+  CHECK(CountKind(Start, 'D') == 0 && CountKind(Start, 'p') == 0 && CountKind(Start, 'W') == 0);
+  PowerModeReady(); LinkCapabilities(2, 0, 3, 3);
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformUnsupported);
+  CheckNotRequested(MtkUfsPlatformUnsupported, MtkUfsPowerModeCapabilities, 0x1561);
+  PowerModeReady(); LinkCapabilities(2, 2, 0, 3); Start = M.TraceCount;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformUnsupported);
+  CheckNotRequested(MtkUfsPlatformUnsupported, MtkUfsPowerModeCapabilities, 0x1587);
+  CHECK(CountKind(Start, 'p') == 0 && CountKind(Start, 'D') == 0);
+  PowerModeReady(); LinkCapabilities(2, 2, 3, 0); Start = M.TraceCount;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformUnsupported);
+  CheckNotRequested(MtkUfsPlatformUnsupported, MtkUfsPowerModeCapabilities, 0x1587);
+  CHECK(CountKind(Start, 'p') == 1 && CountKind(Start, 'D') == 0);
+
+  /* PA_TxHsAdaptType is optional before UniPro 1.8 (Linux goes on). */
+  PowerModeReady(); M.RejectAttr = 0x15D4;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformOk);
+  CHECK(P.PowerMode.AdaptStatus == MtkUfsPlatformIoError && M.Attr[0x1571] == 0x11 && P.PowerMode.Upmcrs == 1);
+
+  /* Any refused mode or timeout attribute stops before PA_PWRMODE. */
+  for (I = 0; I < sizeof(Staged) / sizeof(Staged[0]); I++) {
+    PowerModeReady(); M.RejectAttr = Staged[I]; Start = M.TraceCount;
+    CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformIoError);
+    CheckNotRequested(MtkUfsPlatformIoError, MtkUfsPowerModeAttributes, Staged[I]);
+    CHECK(CountKind(Start, 'W') == 0);
+  }
+  /* A refused PA_PWRMODE changes nothing either. */
+  PowerModeReady(); M.RejectAttr = 0x1571;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformIoError);
+  CHECK(P.PowerMode.Step == MtkUfsPowerModeRequest && P.PowerMode.Attribute == 0x1571 && P.PowerMode.Upmcrs == 0);
+  CHECK(P.State == MtkUfsPlatformLinkReady && (M.Reg[0x20 / 4] & 0x10U) == 0);
+
+  /* No UPMS: bounded 500 ms wait (Linux uic_cmd_timeout), link untouched.
+   * A stale UPMS/UPMCRS from before the request does not count. */
+  PowerModeReady(); M.PmcNoResponse = 1;
+  M.Reg[0x20 / 4] = 0x10U; M.Reg[0x30 / 4] |= 1U << 8; Time = M.Time;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformTimeout);
+  CHECK(M.Time - Time == 500000U && P.PowerMode.Step == MtkUfsPowerModeCompletion);
+  CHECK(P.PowerMode.Attribute == 0x1571 && P.PowerMode.Is == 0 && P.State == MtkUfsPlatformLinkReady);
+  CHECK(P.RecoveryStatus == MtkUfsPlatformOk);
+
+  /* UPMCRS other than PWR_LOCAL: the request failed, UPMS is still
+   * acknowledged and the code is kept for diagnosis. */
+  for (I = 0; I < sizeof(Upmcrs) / sizeof(Upmcrs[0]); I++) {
+    PowerModeReady(); M.PmcUpmcrs = Upmcrs[I];
+    CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformIoError);
+    CHECK(P.PowerMode.Step == MtkUfsPowerModeCompletion && P.PowerMode.Upmcrs == Upmcrs[I]);
+    CHECK(P.PowerMode.Attribute == 0x1571 && (M.Reg[0x20 / 4] & 0x10U) == 0);
+    CHECK(P.State == MtkUfsPlatformLinkReady);
+  }
+
+  /* UIC errors (Linux ufshcd_update_uic_error): PHY lane errors are
+   * acknowledged; a data link PA_INIT error or a fatal bit stays latched. */
+  PowerModeReady(); M.PmcExtraIs = 4; M.Reg[0x38 / 4] = 0x80000002U; M.Reg[0x48 / 4] = 0x80000001U;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformOk);
+  CHECK(P.PowerMode.Uec[0] == 0x80000002U && P.PowerMode.Uec[4] == 0x80000001U && P.PowerMode.Is == 0x14);
+  CHECK((M.Reg[0x20 / 4] & 0x14U) == 0);
+  PowerModeReady(); M.PmcExtraIs = 4; M.Reg[0x3C / 4] = 0x80002000U;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformIoError);
+  CHECK(P.PowerMode.Uec[1] == 0x80002000U && (M.Reg[0x20 / 4] & 0x14U) == 4U);
+  CHECK(P.PowerMode.Step == MtkUfsPowerModeCompletion && P.State == MtkUfsPlatformLinkReady);
+  /* A DL error without PA_INIT is not fatal. */
+  PowerModeReady(); M.PmcExtraIs = 4; M.Reg[0x3C / 4] = 0x80000001U;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformOk && (M.Reg[0x20 / 4] & 4U) == 0);
+  PowerModeReady(); M.PmcExtraIs = 0x80U;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformIoError);
+  CHECK((M.Reg[0x20 / 4] & 0x90U) == 0x80U && P.PowerMode.Is == 0x90U);
+  PowerModeReady(); M.PmcExtraIs = 4; M.Reg[0x40 / 4] = UINT32_MAX;
+  CHECK(MtkUfsPlatformChangePowerMode(&P) == MtkUfsPlatformIoError && (M.Reg[0x20 / 4] & 4U) == 4U);
+
+  /* Every single MMIO/UIC failure: never Fault, never a reset, Hibern8 or
+   * SMC; nothing requested when it fails before PA_PWRMODE. */
+  for (I = 1; I <= Calls; I++) {
+    MTK_UFS_PLATFORM_STATUS S;
+    PowerModeReady(); Start = M.TraceCount; M.FailAt = M.Calls + I;
+    S = MtkUfsPlatformChangePowerMode(&P);
+    CHECK(P.State == MtkUfsPlatformLinkReady && P.RecoveryStatus == MtkUfsPlatformOk);
+    CHECK(CountKind(Start, 'S') == 0 && CountKind(Start, 'H') == 0);
+    if (S == MtkUfsPlatformOk) {
+      /* Only the optional PA_TxHsAdaptType write may fail. */
+      CHECK(P.PowerMode.AdaptStatus == MtkUfsPlatformIoError && P.PowerMode.Step == MtkUfsPowerModeDone);
+    } else {
+      CHECK(S == P.PowerMode.Status && P.PowerMode.Step != MtkUfsPowerModeDone);
+      if (P.PowerMode.Step <= MtkUfsPowerModeAttributes) CHECK(M.Attr[0x1571] == 0);
+    }
+  }
+}
+
 int main(void) {
   TestTraceAndVersions(); TestFailures(); TestSmcReturnContracts(); TestTimeoutsAndGuards(); TestRecoveryFailures(); TestSuspendResume(); TestRetainedSram(); TestStoppedRestart(); TestFullStop();
+  TestPowerMode();
   printf("UFS platform sequence: %u checks passed (fake MMIO/SMC/UIC; no device)\n", Checks);
   return 0;
 }

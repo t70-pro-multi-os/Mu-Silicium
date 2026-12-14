@@ -534,6 +534,28 @@ TestFreshSourceEvidence(void)
   CHECK(MtkSc8989xOtgDisable(&Hardware.Core) == MtkSc8989xOtgSuccess);
   CheckOriginalState(&Hardware);
 
+  /* A VCONN source: Rp only on the Rd pin, VCONN on the other one. */
+  for (unsigned Pin = 1U; Pin <= 2U; ++Pin) {
+    ResetHardware(&Hardware);
+    Hardware.Evidence.Husb311RoleControl = Pin == 1U ? 0x0DU : 0x07U;
+    Hardware.Evidence.Husb311CcStatus = (uint8_t)(Pin == 1U ? 0x06U : 0x09U);
+    Hardware.Evidence.Husb311TcpcControl = (uint8_t)(Pin == 1U ? 0U : 1U);
+    Hardware.Evidence.Husb311PowerControl = 1U;
+    CHECK(MtkSc8989xOtgEnable(&Hardware.Core) == MtkSc8989xOtgSuccess);
+    CHECK(MtkSc8989xOtgDisable(&Hardware.Core) == MtkSc8989xOtgSuccess);
+    CheckOriginalState(&Hardware);
+    /* The same role without VCONN evidence, or with VCONN on the Rd pin. */
+    for (unsigned Kind = 0U; Kind < 2U; ++Kind) {
+      ResetHardware(&Hardware);
+      Hardware.Evidence.Husb311RoleControl = Pin == 1U ? 0x0DU : 0x07U;
+      Hardware.Evidence.Husb311CcStatus = (uint8_t)(Pin == 1U ? 0x06U : 0x09U);
+      Hardware.Evidence.Husb311TcpcControl = (uint8_t)((Pin == 1U ? 0U : 1U) ^ Kind);
+      Hardware.Evidence.Husb311PowerControl = (uint8_t)Kind;
+      CHECK(MtkSc8989xOtgEnable(&Hardware.Core) != MtkSc8989xOtgSuccess);
+      CHECK(Hardware.WriteCalls == 0U && Hardware.Core.State == MtkSc8989xOtgStateIdle);
+    }
+  }
+
   ResetHardware(&Hardware);
   Hardware.MutationReadAt = 4U;
   Hardware.Mutation = MutateDetach;
@@ -717,6 +739,84 @@ TestColdBoostProfile(void)
   return 1;
 }
 
+static int
+TestAdoptInheritedSource(void)
+{
+  FAKE_HARDWARE Hardware;
+
+  // A source left running by an earlier stage: boost, pins and charge-off.
+  ResetHardware(&Hardware);
+  Hardware.Evidence.ScReg00 = 0x25U;
+  Hardware.Evidence.ScReg03 = 0x65U;
+  Hardware.Evidence.Gpio48.PhysicalValue = 1U;
+  Hardware.Evidence.Gpio86.PhysicalValue = 1U;
+  CHECK(MtkSc8989xOtgAdopt(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CHECK(Hardware.WriteCalls == 0U);
+  CHECK(MtkSc8989xOtgIsOutputEnabled(&Hardware.Core));
+  CHECK(MtkSc8989xOtgAdopt(&Hardware.Core) == MtkSc8989xOtgBusy);
+  // The sink may already be gone; release does not depend on it.
+  Hardware.Evidence.Husb311CcStatus = 0U;
+  CHECK(MtkSc8989xOtgDisable(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CHECK(Hardware.WriteCalls == 4U);
+  ExpectEvent(&Hardware, 0U, EventRegister, 0x03U, 0x20U, 0U);
+  ExpectEvent(&Hardware, 1U, EventGpio, 86U, 0U, 0U);
+  ExpectEvent(&Hardware, 2U, EventRegister, 0x03U, 0x10U, 0x10U);
+  ExpectEvent(&Hardware, 3U, EventGpio, 48U, 0U, 0U);
+  CHECK(Hardware.Evidence.ScReg00 == 0x25U && Hardware.Evidence.ScReg03 == 0x55U);
+  CHECK(Hardware.Evidence.ScReg0A == 0xC3U);
+  CHECK(!MtkSc8989xOtgIsOutputEnabled(&Hardware.Core));
+  // The core is idle again and can start a fresh source.
+  Hardware.Evidence.Husb311CcStatus = MTK_MUSB_PLATFORM_HUSB311_SRC_RD;
+  Hardware.Evidence.ScReg00 = 0xA5U;
+  CHECK(MtkSc8989xOtgEnableCold(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CHECK(MtkSc8989xOtgDisable(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CheckOriginalState(&Hardware);
+
+  // A stale OTG_CONFIG without the OTG pin owns only that bit.
+  ResetHardware(&Hardware);
+  Hardware.Evidence.ScReg03 = 0x75U;
+  CHECK(MtkSc8989xOtgAdopt(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CHECK(MtkSc8989xOtgDisable(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CHECK(Hardware.WriteCalls == 1U);
+  ExpectEvent(&Hardware, 0U, EventRegister, 0x03U, 0x20U, 0U);
+  CheckOriginalState(&Hardware);
+
+  // CHG_CONFIG clear without any boost field is charger policy, not ours.
+  ResetHardware(&Hardware);
+  Hardware.Evidence.ScReg03 = 0x45U;
+  CHECK(MtkSc8989xOtgAdopt(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CHECK(!MtkSc8989xOtgIsOutputEnabled(&Hardware.Core));
+  CHECK(MtkSc8989xOtgDisable(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CHECK(Hardware.WriteCalls == 0U && Hardware.Evidence.ScReg03 == 0x45U);
+
+  // Nothing to take over leaves the core idle and writes nothing.
+  ResetHardware(&Hardware);
+  CHECK(MtkSc8989xOtgAdopt(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CHECK(!MtkSc8989xOtgIsOutputEnabled(&Hardware.Core));
+  CHECK(MtkSc8989xOtgDisable(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CHECK(Hardware.WriteCalls == 0U);
+  CheckOriginalState(&Hardware);
+
+  // Pins that are not GPIO outputs cannot be judged; nothing is owned.
+  ResetHardware(&Hardware);
+  Hardware.Evidence.Gpio86.Direction = 0U;
+  Hardware.Evidence.ScReg03 = 0x75U;
+  CHECK(MtkSc8989xOtgAdopt(&Hardware.Core) == MtkSc8989xOtgNotReady);
+  CHECK(Hardware.Core.OwnedMask == 0U && Hardware.WriteCalls == 0U);
+  ResetHardware(&Hardware);
+  Hardware.FailReadAt = 1U;
+  CHECK(MtkSc8989xOtgAdopt(&Hardware.Core) == MtkSc8989xOtgIoError);
+  CHECK(Hardware.Core.State == MtkSc8989xOtgStateIdle);
+
+  // A core that owns its own source is not overwritten.
+  ResetHardware(&Hardware);
+  CHECK(MtkSc8989xOtgEnable(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CHECK(MtkSc8989xOtgAdopt(&Hardware.Core) == MtkSc8989xOtgBusy);
+  CHECK(MtkSc8989xOtgDisable(&Hardware.Core) == MtkSc8989xOtgSuccess);
+  CheckOriginalState(&Hardware);
+  return 1;
+}
+
 int
 main(void)
 {
@@ -726,10 +826,11 @@ main(void)
       !TestFreshSourceEvidence() || !TestEnabledStateReentry() ||
       !TestExternalChangeQuarantine() ||
       !TestCleanupRestoredVectorReassertion() ||
-      !TestCleanupRetryAfterSideEffectFailure()) {
+      !TestCleanupRetryAfterSideEffectFailure() ||
+      !TestAdoptInheritedSource()) {
     return 1;
   }
-  printf("SC8989x OTG core: %u checks passed (guarded writes, raw T70 limits, per-step source evidence, side-effect errors, reverse ownership cleanup and final-vector quarantine)\n",
+  printf("SC8989x OTG core: %u checks passed (guarded writes, raw T70 limits, per-step source evidence, side-effect errors, reverse ownership cleanup, adopted source release and final-vector quarantine, VCONN source evidence)\n",
          Checks);
   return 0;
 }

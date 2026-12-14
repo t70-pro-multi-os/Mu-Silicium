@@ -1,0 +1,20 @@
+## @file
+#  NV image format and the crash-safe two-slot store. Shared byte for byte
+#  with the host tests and the Windows helper.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = EmuTpmNvLib
+  FILE_GUID      = 415A16AA-8540-42B1-9838-9DB6B8AD109F
+  MODULE_TYPE    = BASE
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = EmuTpmNvLib
+
+[Sources]
+  NvImage.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  t70proPkg/EmuTpmPkg/EmuTpmPkg.dec

@@ -1,0 +1,677 @@
+# T70 Pro Windows 하드웨어 기능 대조표
+
+목표: 순정 Android 펌웨어가 쓰는 하드웨어 기능을 Windows에서도 빠짐없이 쓰게 한다.
+이 문서는 순정 펌웨어에서 기능을 전부 뽑아 적고, 기능마다 Windows 포트의 현재 상태와 빠진 것을 적는다.
+기능 단위는 사용자가 알아차리는 단위다(카메라 하나, 센서 하나, 키 하나).
+
+## 0. 기준과 표기
+
+### 기준
+
+| 대상 | 기준 |
+|---|---|
+| 펌웨어·드라이버 | Mu-Silicium `woa/integration` `281ed05` |
+| ACPI | Silicium-ACPI `woa/integration` `379a06c`, `Platforms/Teclast/t70pro/*.asl` |
+| 기기 상태 | 위 기준으로 설치한 기기의 드라이버 연결·시작 상태 |
+| GPU | GPU 가속(H13)은 GPU 세션 담당이라 적기만 하고 개수에서 뺀다. 화면·영상 코덱 항목은 담당만 GPU 세션이고 개수에 넣는다 |
+
+### 근거 약어
+
+| 약어 | 원본 | 줄 번호 기준 |
+|---|---|---|
+| DT | 순정 유효 장치 트리 `effective.dtb`, SHA-256 `a3dd45e28ee284f1995374091eca9634f68c88dfddc5ecd27a37cdcc877dd391` | `dtc 1.7.2 -I dtb -O dts` 출력의 줄 |
+| V | 순정 `vendor.img`, SHA-256 `366bdb07a485ce2b4fa07e43d8f5539c6275580a380943988e1ebe0db306d065` (V1.08 패키지에서 `device/teclast/t70pro/extract-files.py`가 만든 것) | `/vendor` 아래 경로:줄 |
+| VD | 순정 `vendor_dlkm.img`, SHA-256 `fc45c47a8f3cc5337979e22f602421ee69595c535b37d5df4b95abb11f7a32eb` | `lib/modules/modules.load:줄` |
+| VB | 순정 `vendor_boot_a` 1단계 램디스크의 모듈 161개 | 모듈 이름 |
+| SCP | 순정 V1.08 패키지 `Firmware/scp.img`, SHA-256 `2b8987e9a523494e9705fd899e4f99e3b25416657aa070367df5ae62b4534058` | 문자열 |
+| K | `kernel-reference` (MT6789 6.12 커널, `a71515dba`) | 경로 |
+| ACPI | Silicium-ACPI `379a06c` `Platforms/Teclast/t70pro/<파일>.asl` | 파일:줄 |
+| W | Mu-Silicium `Windows/<드라이버>` (판은 저장소 INF의 `DriverVer`) | 경로 |
+
+### 상태 기호
+
+- ● 동작: 기기에서 기능이 동작한다.
+- ◐ 일부: 드라이버가 실행되지만 기능 일부만 되거나, 기능 확인 기록이 없다.
+- ○ 안 됨: 드라이버가 없거나, 설치되지 않았거나, 설치됐지만 기능이 동작하지 않는다.
+- — 해당 없음: 순정에도 사용자 기능으로 없다. 5절에 따로 적고 개수에서 뺀다.
+
+### 담당 표기
+
+- 가지 이름(`woa/...`)이나 GPU 세션: 그 묶음이 맡는다.
+- 다음 묶음: 아직 담당이 정해지지 않았다.
+- 제외(사용자 결정): 만들지 않기로 정했다. 6.3절에 대체 동작을 적는다.
+
+### 규모
+
+한 사람 기준 대략치다. S는 1주 이하, M은 1~3주, L은 1~2달, XL은 2달 넘거나 순정 바이너리의 통신 규약을 풀어야 하는 일이다.
+
+## 1. 요약
+
+| 구분 | 개수 |
+|---|---:|
+| 순정 기능 (GPU 제외) | 66 |
+| ● 동작 | 5 |
+| ◐ 일부 | 12 |
+| ○ 안 됨 | 49 |
+| ○ 중 제외(사용자 결정) | 1 |
+| 5절 해당 없음·실장 확인 필요 | 15 |
+
+- 동작하는 것: 화면 주사율(펌웨어가 켠 60 Hz 화면), 충전기 연결 표시, 꺼진 상태 충전 화면(UEFI), 내장 UFS, microSD.
+- 담당이 정해진 것(6.1절):
+  - GPU 세션: 화면 드라이버, 밝기, 색 보정·야간 모드, 화면 끄기, 화면 쪽 회전, 영상 디코딩·인코딩.
+  - woa/pen: 펜, 커버 터치패드 확인.
+  - woa/power: 냉각 장치, CPU 깊은 유휴, 대기, 깨우기, RTC, 워치독.
+  - woa/tpm: 펌웨어에서 흉내 내는 TPM 2.0.
+  - 그 밖의 묶음: 터치, 덮개, 키, 마이크, 스피커 보정, USB-C 호스트, Wi-Fi·Bluetooth·GNSS·FM, 셀룰러(음성 통화 포함), 센서, 카메라(플래시 포함).
+- 다음 묶음(6.2절): USB 장치 모드, Type-C 역할·PD, 충전 제어·고속 충전, 배터리 정확도, USB-C 아날로그 헤드셋, USB 오디오, 음성 호출 깨우기.
+- 제외(6.3절): 하드웨어 보호 콘텐츠(SL3000).
+- 진동기와 충전·알림 LED는 이 기기에 없어 5절로 옮겼다.
+
+## 2. 한눈 표
+
+| ID | 기능 | 상태 | ACPI | Windows 드라이버 (기기 설치) | 담당 |
+|---|---|:-:|---|---|---|
+| A1 | 내장 화면 표시 | ◐ | DISP `HANA678C` | MtkDisplay 0.1.4.0 (설치, Code 43) | GPU 세션 |
+| A2 | 화면 밝기 | ○ | 없음 | 없음 (MtkDisplay 안 PWM 코어만) | GPU 세션 |
+| A3 | 화면 주사율 60 Hz | ● | DISP | 펌웨어 인계 화면 | — |
+| A4 | 색 보정·야간 모드 | ○ | DISP | 없음 | GPU 세션 |
+| A5 | 화면 끄기(대기·덮개) | ○ | DISP | 없음 | GPU 세션 |
+| A6 | 자동 회전 | ○ | 없음 | 없음 | woa/sensors, GPU 세션 |
+| A7 | 터치스크린 | ○ | HXT0 `HANA8313` | HimaxTouch 0.1.10.0 (설치, 고장) | woa/input-fix |
+| A8 | 펜(능동 스타일러스) | ○ | HXT0 | 없음 | woa/pen |
+| A9 | 전원 키 | ○ | KPD0 `HANA6790`, BTN0 `PNP0C40` | MtkButtons 0.1.4.0 + msgpiowin32 (설치, 반응 없음) | woa/buttons |
+| A10 | 음량 +/− 키 | ○ | KPD0, BTN0 | 같음 | woa/buttons |
+| A11 | 덮개(Hall) | ◐ | LID0 `PNP0C0D` | 기본 ACPI 덮개 (설치, 동작 없음) | woa/input-fix |
+| A12 | 키보드 커버 키 | ◐ | USB0 | MtkUsb + 기본 HID (열거됨) | woa/usb-fix |
+| A13 | 키보드 커버 터치패드 | ◐ | USB0 | 같음 | woa/pen (확인) |
+| B1 | 가속도 센서 | ○ | 없음 | MtkSensors 코어만 (INF 없음, 미설치) | woa/sensors |
+| B2 | 자이로 | ○ | 없음 | 같음 | woa/sensors |
+| B3 | 지자기(나침반) | ○ | 없음 | 같음 | woa/sensors |
+| B4 | 조도·자동 밝기 | ○ | 없음 | 같음 | woa/sensors |
+| B5 | 근접 | ○ | 없음 | 같음 | woa/sensors |
+| B6 | 걸음 수·걸음 감지 | ○ | 없음 | 같음 | woa/sensors |
+| B7 | 방향·회전 벡터·중력(융합) | ○ | 없음 | 같음 | woa/sensors |
+| B8 | 움직임·기울기 감지(깨우기 센서) | ○ | 없음 | 같음 | woa/sensors |
+| C1 | 후면 주 카메라 | ○ | CAMS `HANA67AB`, CAM0 `HANA67A9` | MtkCameraHub 0.1.0.0 + MtkCamera 0.1.0.0 (빌드만, 미설치) | woa/camera |
+| C2 | 후면 보조 카메라 | ○ | 없음 | 없음 (`cam2` 후보만, 순정 HAL 메타데이터에 없음) | woa/camera |
+| C3 | 전면 카메라 | ○ | CAMS, CAM1 `HANA67AA` | C1과 같음 | woa/camera |
+| C4 | 후면 자동 초점 | ○ | 없음 | 없음 | woa/camera |
+| C5 | 플래시·손전등 | ○ | CAMS (GPIO154) | C1과 같음 (손전등·사진 플래시) | woa/camera |
+| C6 | 카메라 하드웨어 처리(ISP·JPEG·얼굴 검출) | ○ | 없음 | 없음 (MtkCamera 소프트웨어 ISP로 대신) | woa/camera |
+| D1 | 스피커 좌우 | ◐ | AFE0 `HANA6793` | MtkAudio 0.3.0.5 (설치, 재생됨) | woa/audio-diag |
+| D2 | 내장 마이크 | ○ | AFE0 | MtkAudio (녹음 끝점 없음) | woa/mic |
+| D3 | USB-C 아날로그 헤드셋 | ○ | 없음 | 없음 | 다음 묶음 |
+| D4 | USB 디지털 오디오 | ○ | USB0 | 없음 (등시 전송 없음) | 다음 묶음 |
+| D5 | Bluetooth 오디오 | ○ | WCN0, BTI0 | 없음 | woa/radios |
+| D6 | 음성 호출 깨우기 | ○ | 없음 | 없음 | 다음 묶음 |
+| E1 | Wi-Fi 2.4 GHz | ○ | WCN0 `HANA6796` | MtkConn 0.1.5.1 (설치, Code 37) | woa/radios, woa/conn-fix |
+| E2 | Wi-Fi 5 GHz | ○ | WCN0 | 같음 | woa/radios |
+| E3 | Wi-Fi Direct·핫스팟 | ○ | WCN0 | 같음 | woa/radios |
+| E4 | Bluetooth | ○ | BTI0 `HANA6795` | MtkBtif 1.0.3.1 (장치 열거 안 됨) | woa/radios |
+| E5 | GNSS | ○ | 없음 (WCN0 자식 예정) | MtkGnss 0.1.0.1 (자식 장치 없음) | woa/radios |
+| E6 | FM 라디오 | ○ | 없음 | 없음 | woa/radios |
+| F1 | LTE 데이터 | ○ | DPM0 `HANA6797`, CCF0 `HANA6798` | MtkWwan 0.1.3.0 (꾸러미에 없음, 드라이버 없음) | woa/wwan |
+| F2 | SIM 2개·SIM 감지 | ○ | 없음 | 없음 | woa/wwan |
+| F3 | SMS | ○ | DPM0 | 없음 | woa/wwan |
+| F4 | 음성 통화·VoLTE·VoWiFi | ○ | DPM0 | 없음 | woa/wwan |
+| G1 | USB-C 호스트(USB 2.0) | ◐ | USB0 `HANA678D` | MtkUsb 0.3.9.0 (설치, 실행) | woa/usb-fix |
+| G2 | OTG 전원 공급 | ◐ | USB0 | MtkUsb `TypecSource` | woa/usb-fix |
+| G3 | USB 장치 모드(PC 연결) | ○ | 없음 | 없음 | 다음 묶음 |
+| G4 | Type-C 역할 전환·PD 협상 | ○ | USB0 | 없음 | 다음 묶음 |
+| G5 | 배터리 잔량·상태 | ◐ | BAT0 `HANA679B` | MtkBattery 0.1.4.1 (설치, 실행) | 다음 묶음 |
+| G6 | 충전기 연결 표시 | ● | ACAD `ACPI0003` | 기본 CmBatt (설치, 실행) | — |
+| G7 | 충전 제어·온도 보호 | ○ | ACAD | 없음 | 다음 묶음 |
+| G8 | 고속 충전(PD 9 V) | ○ | 없음 | 없음 | 다음 묶음 |
+| G9 | 꺼진 상태 충전 화면 | ● | — | UEFI 충전 모드 (펌웨어) | — |
+| H1 | 내장 UFS | ● | UFS0 `HANA678B` | MtkUfs 0.3.4.1 (설치, 실행) | — |
+| H2 | microSD | ● | SDC1 `HANA6792` | MtkSd 0.2.14.1 (설치, 실행) | — |
+| H3 | 온도 관리·냉각 | ◐ | NTC0 `HANA6794`, TSKN `HANA679C` | MtkThermal 0.1.2.0 (설치, 실행) | woa/power |
+| H4 | CPU 주파수 조절 | ◐ | CPFM `HANA6799` | MtkCpu 0.1.3.1 (설치, 실행) | woa/power (확인) |
+| H5 | CPU 유휴 상태 | ◐ | CPU0–7 `_LPI` | 기본 (WFI만) | woa/power |
+| H6 | 절전·대기 | ○ | SPM0 `HANA679A` | MtkSpm 0.1.0.0 (설치, 실행) | woa/power |
+| H7 | 깨우기 원인 | ○ | GPO0 `_AEI` | 덮개만 선언 | woa/power |
+| H8 | RTC 시계 | ◐ | 없음 | UEFI 런타임 서비스 | woa/power (확인) |
+| H9 | RTC 알람·예약 켜짐 | ○ | 없음 | 없음 | woa/power |
+| H10 | 하드웨어 워치독 | ○ | 없음 | 없음 | woa/power |
+| H11 | 진동 | — | 없음 | 없음 | 해당 없음(부품 없음, 5절) |
+| H12 | 충전·알림 LED | — | 없음 | 없음 | 해당 없음(부품 없음, 5절) |
+| H13 | GPU 가속 | (별도) | MFG0 `HANA678F`, GPU0 `HANA678E` | MtkMali* (GPU 세션) | GPU 세션 |
+| H14 | 하드웨어 영상 디코딩 | ○ | 없음 (GPU0 가지에 넣을 예정) | 없음 | GPU 세션 |
+| H15 | 하드웨어 영상 인코딩 | ○ | 없음 (GPU0 가지에 넣을 예정) | 없음 | GPU 세션 |
+| H16 | 보호 콘텐츠 재생 | ○ | 없음 | 없음 | 제외(사용자 결정) |
+| H17 | 하드웨어 키 저장소·TPM | ○ | 없음 (TPM2 표·`MSFT0101` 예정) | 없음 | woa/tpm |
+
+## 3. 항목별 상세
+
+### A. 화면·입력
+
+#### A1 내장 화면 표시 ◐
+- 순정: DSI 패널 `dsi@14013000/panel1@0` `cyx,cv101wu_lh1038b` (DT:6350), DSI→eDP 다리 `i2c@11017000/it6151_edp@58` (DT:4788). 패널 모듈 `panel_along_cyx_cv101wu_lh1038b`·`lcm_it6151_i2c` (VB). 2240×1400, 60 Hz (`chosen` `atag,videolfb-fps = 0x1770`, DT:35). 밀도 280 (V `build.prop:90`), 패널 장착 방향 270° (V `build.prop:182`).
+- ACPI: DISP `HANA678C` (`DSDT.asl:694`). 펌웨어 인계 화면 기록(`0x43F7F0C0`)만 자원으로 준다.
+- Windows: W `MtkDisplay` 0.1.4.0, 설치됨, Code 43. 화면은 펌웨어가 넘긴 프레임버퍼로 나온다.
+- 빠진 것: 펌웨어 인계 없이 패널·DSI를 켜는 냉간 시작이 없다(W `MtkDisplay/README.md:50`). 그래서 펌웨어가 켠 화면만 쓴다. 수직 동기 알림이 없다. IT6151이 있는 `i2c@11017000`이 ACPI에 없다.
+- 담당: GPU 세션(maliwddm). GPU0에서 MtkDisplay를 대신하는 디스플레이 드라이버가 화면 경로까지 맡는다.
+- 모델: WDDM 디스플레이 미니포트. 지금 MtkDisplay는 [KMDOD][kmdod]다.
+- 규모·의존: 냉간 시작은 L. GPO0, PMIC 중개(PRM), IT6151 I²C 버스.
+
+#### A2 화면 밝기 ○
+- 순정: `mtk-leds/backlight` PWM `lcd-backlight`, 단계 255, 하드웨어 2047 (DT:2036). `disp_pwm0@1100e000` (DT:6099). `leds_mtk_pwm`·`rt4831a_drv` (VB). 밝기 HAL `lights-mtk-default` (V `etc/vintf/manifest/lights-mtk-default.xml`).
+- ACPI: DISP에 PWM 자원이 없다.
+- Windows: W `MtkDisplay/BacklightPwm.c`에 읽기·쓰기 코어만 있다. DOD 밝기 인터페이스에 연결되지 않았다(W `MtkDisplay/README.md:50`).
+- 빠진 것: 밝기 인터페이스, GPU0 `_CRS`의 `disp_pwm0` MMIO, 순정 0–255→0–2047 대응, 백라이트 냉각(H3)이 쓰는 밝기 상한 항목.
+- 담당: GPU 세션.
+- 모델: [밝기 제어][brightness].
+- 규모·의존: S~M. A1.
+
+#### A3 화면 주사율 ●
+- 순정: 60 Hz 하나뿐이다 (DT:35 `atag,videolfb-fps`). 다른 주사율 모드가 없다.
+- Windows: 펌웨어가 켠 화면을 하드웨어가 60 Hz로 계속 내보낸다. 순정과 같다.
+- 빠진 것: 없음. 수직 동기 알림은 A1.
+
+#### A4 색 보정·야간 모드 ○
+- 순정: 화면 경로의 `disp_color0`(DT:6205)·`disp_ccorr0`(6219)·`disp_aal0`(6233)·`disp_gamma0`(6245)·`disp_dither0`(6271). `ro.vendor.mtk_pq_support=2` (V `build.prop:502`), `ro.vendor.pq.mtk_disp_gamma_support=1` (539), 블루라이트 `ro.vendor.mtk_blulight_def_support=1` (137), `vendor.mediatek.hardware.pq_aidl` HAL.
+- Windows: 없음. 야간 모드에 쓰는 감마 램프를 받을 드라이버가 없다.
+- 담당: GPU 세션. 감마와 3×4 색 행렬을 받는다.
+- 모델: [경로 갱신·감마 램프][vidpnpath].
+- 규모·의존: M. A1.
+
+#### A5 화면 끄기(대기·덮개) ○
+- 순정: `panel1@0`의 `edp_en`·`bl_power`·`avdd`·`avee`·`vdd12/18/33` GPIO (DT:6350). 대기 때 패널 전원을 끈다.
+- Windows: 펌웨어 인계 화면은 끌 수 없다. 대기·덮개 닫힘에서도 패널과 백라이트가 켜져 있다.
+- 담당: GPU 세션. 패널 GPIO는 GPU0 `_CRS`로 받는다.
+- 모델: [디스플레이 전원 상태][setpower].
+- 규모·의존: M. A1, A2, GPO0, H6.
+
+#### A6 자동 회전 ○
+- 순정: 가속도 센서(B1)와 SCP 가상 센서 `dev_ori` (SCP 문자열 `%s.dev_ori`).
+- Windows: 없음.
+- 빠진 것: 가속도 센서(B1), 화면 드라이버의 경로 회전(A1), 센서 장착 방향.
+- 담당: 센서 쪽은 woa/sensors, 화면 쪽 경로 회전은 GPU 세션.
+- 모델: [동작·방향 센서 통합][motion], [경로 회전][vidpnpath].
+- 규모·의존: S (B1·A1 뒤).
+
+#### A7 터치스크린 ○
+- 순정: `i2c@11e00000/himax_ts@48` `himax,hxcommon` (DT:4664), IRQ GPIO9, 리셋 GPIO152. `hxchipset_i2c.ko` (VD:104), `Himax_firmware.bin` (V `firmware/`). 다중 터치 기능 선언 (V `etc/permissions/android.hardware.touchscreen.multitouch.jazzhand.prebuilt.xml`).
+- ACPI: HXT0 `HANA8313` (`DSDT.asl:1132`), I2T0 위.
+- Windows: W `HimaxTouch` 0.1.10.0 (VHF), 설치됨, 입력 없음.
+- 모델: [VHF][vhf], [터치스크린][touch].
+- 담당: woa/input-fix.
+
+#### A8 펜(능동 스타일러스) ○
+- 순정: `ro.vendor.mtk_support_stylus=1` (V `build.prop:507`). 순정 `hxchipset_i2c.ko`에 펜 경로(근접·접촉·압력·기울기·옆 버튼, 따로 등록하는 `himax-stylus` 입력 장치)가 있다. 이 경로는 DT의 `himax,stylus-func` 값이 0이 아닐 때만 켜진다. 순정 DT 노드에는 이 값이 없다. 곧 순정 기본값에서는 스위치가 꺼져 있다. 패널의 펜 하드웨어와 펜 규격은 아직 확인되지 않았다(W `HimaxTouch/PEN-HANDOFF.md`).
+- Windows: W `HimaxTouch/Driver.c:12`는 손가락 56바이트와 펜 꼬리 12바이트를 함께 읽는다. 펜 꼬리는 해석하지 않고 손가락 컬렉션만 낸다.
+- 빠진 것: 스위치를 켠 상태(`himax,stylus-func = <1>`)에서 실제 펜 패킷 확인, 펜 꼬리 해석, HID 펜 컬렉션(접촉·근접·압력·기울기·버튼).
+- 모델: [Windows 펜][pen], [VHF][vhf].
+- 규모·의존: M. A7.
+- 담당: woa/pen. 펜 하드웨어는 확인되지 않았지만, 펜을 쓰면 동작하도록 드라이버를 만든다.
+
+#### A9 전원 키 ○
+- 순정: PMIC `mt6366keys/power` `KEY_POWER(116)`, `wakeup-source` (DT:3441). `mtk_pmic_keys` (VB).
+- ACPI: KPD0 `HANA6790` (`DSDT.asl:265`), BTN0 `HANA6791`/`PNP0C40` (`DSDT.asl:257`).
+- Windows: W `MtkButtons` 0.1.4.0 실행, BTN0에 기본 msgpiowin32 실행. 키에 반응이 없다.
+- 모델: [하드웨어 버튼][gpiobtn], [ACPI 버튼 장치][buttons].
+- 담당: woa/buttons.
+
+#### A10 음량 +/− 키 ○
+- 순정: `kp@10010000` `mediatek,hw-init-map = <0x73 0x72 …>` = `KEY_VOLUMEUP`·`KEY_VOLUMEDOWN` (DT:4070). `mtk_kpd` (VB, K `mindone/modules/mtk_kpd`).
+- ACPI·Windows: A9과 같다.
+- 담당: woa/buttons.
+
+#### A11 덮개(Hall) ◐
+- 순정: `odm/hall_para` `MH248`, GPIO0, `wakeup-source` (DT:7276). `hall_sensor_p.ko` (VD:167). 덮개를 닫으면 화면을 끈다.
+- ACPI: LID0 `PNP0C0D` (`DSDT.asl:1288`), GPO0 `_AEI` GPIO0 `ExclusiveAndWake` (`DSDT.asl:1243`, `1251`).
+- Windows: 기본 ACPI 덮개 드라이버 실행. 덮개 동작이 아직 없다.
+- 빠진 것: GPIO0 사건→`Notify(LID0)`→덮개 닫힘 동작, 덮개로 깨우기. 화면 끄기는 A5.
+- 모델: [ACPI 정의 장치(덮개)][acpidev].
+- 담당: woa/input-fix.
+
+#### A12 키보드 커버 키 ◐
+- 순정: 포고핀 키보드는 USB HID로 열거된다(`CHECKLIST.md` K01). 순정 DT에 별도 포고·도크 노드는 없다. ID 핀 `otg_iddig` (DT:7339).
+- ACPI: USB0 `HANA678D` (`DSDT.asl:367`).
+- Windows: MtkUsb와 기본 HID. `VID_1A86&PID_1305`가 열거된다.
+- 빠진 것: 키 전체·분리와 재장착·대기 복귀 확인 기록.
+- 모델: [UCX][ucx] + 기본 HID.
+- 담당: woa/usb-fix(전송 경로).
+
+#### A13 키보드 커버 터치패드 ◐
+- 순정: 같은 USB 장치. 다중 손가락 지원(`CHECKLIST.md` K07).
+- Windows: 같은 장치로 열거된다. 보고 형식과 정밀 터치패드 여부를 확인하지 않았다.
+- 모델: [정밀 터치패드][ptp].
+- 규모: S~M (보고 형식에 따라).
+- 담당: woa/pen (보고 형식 확인과 정밀 터치패드 연결).
+- 참고: 순정 Android는 키보드가 붙으면 화면 키보드를 숨긴다. Windows도 하드웨어 키보드 유무로 같은 일을 한다. 커버 분리를 태블릿 자세로 알리려면 [노트북·슬레이트 모드][slate] 표시기가 따로 필요하다(선택).
+
+### B. 센서
+
+공통 근거:
+- 순정 센서는 SCP(센서 허브)가 돌린다. `scp@10500000` (DT:5304), `scp.ko`(VD:125), `hf_manager.ko`(VD:135), `sensorhub.ko`(VD:136), K `mindone/modules/hf_manager`·`mindone/modules/include/drivers/misc/mediatek/sensor/2.0/sensorhub`.
+- HAL: `android.hardware.sensors` multihal (V `etc/vintf/manifest/android.hardware.sensors-multihal.xml`), 하위 HAL `sensors.mt6789.so`, `ro.vendor.mtk.sensor.support=yes` (V `build.prop:756`).
+- SCP 펌웨어의 부품 드라이버: `icm4n607` (`detect ICM42607-P id`, 가속·자이로), `qmi8658` (가속·자이로, 다른 부품 후보), `qmc6308` (지자기), `stk3x1x` (`[ALS/PS]`, 조도·근접). 가상 센서: `STEP_RECOGNITION`, `tilt_detector`, `motion`(any/no motion), `dev_ori`, `fusion`, `uncali`, `wakeup`. 실제 실장 부품은 SCP 탐지 결과로 정한다.
+- ACPI: SCP 장치가 없다. Windows: W `MtkSensors` (`ScpSensors.c` 전송 코어, INF 없음, 미설치). README가 SCP 메일박스·공유 메모리 소유자를 앞으로 할 일로 적고 있다.
+- 모델: [센서 드라이버(SensorsCx)][sensors]. 규모: SCP 소유자 L, 센서마다 S. 담당: woa/sensors.
+
+| ID | 기능 | 순정 근거 | 빠진 것 |
+|---|---|---|---|
+| B1 | 가속도 | `android.hardware.sensor.accelerometer.prebuilt.xml`, `icm4n607`/`qmi8658`, `Cal#\|Accel` | SCP 소유자, 가속도 센서 클래스, 장착 방향 |
+| B2 | 자이로 | `android.hardware.sensor.gyroscope.prebuilt.xml`, `GYRO_CAL` 온라인 보정 | 자이로 클래스, 보정값 유지 |
+| B3 | 지자기(나침반) | `android.hardware.sensor.compass.prebuilt.xml`, `qmc6308`, `Cal#\|Mag` | 자력계 클래스, 보정 |
+| B4 | 조도·자동 밝기 | `android.hardware.sensor.light.prebuilt.xml`, `stk3x1x` `als report data` | 조도 클래스, A2와 묶어 [자동 밝기][als] |
+| B5 | 근접 | `android.hardware.sensor.proximity.prebuilt.xml`, `stk3x1x` `prox_raw_data` | 근접 클래스 |
+| B6 | 걸음 수·걸음 감지 | `android.hardware.sensor.stepcounter/stepdetector.prebuilt.xml`, `STEP_RECOGNITION` | 보행계 클래스 |
+| B7 | 방향·회전 벡터·중력 | SCP `fusion`, `dev_ori`, `uncali` | 방향 센서(SCP 융합 출력 또는 Windows 융합) |
+| B8 | 움직임·기울기 감지 | SCP `motion`, `tilt_detector`, `wakeup` | 활동·움직임 감지(선택), 깨우기 연결(H7) |
+
+### C. 카메라
+
+공통 근거:
+- `kd-camera-hw1` (DT:1556)의 후보: `cam0` `ov13855`·`ov13b10main`, `cam1` `ov08d10`·`ov8856`, `cam2` `gc6153`·`gc030a`.
+- 튜닝 라이브러리 (V `lib64/*_mipi_raw_tuning.so`): `ov13855`, `ov13b10main`, `ov08d10`, `ov8856`, `gc6153`, `gc030a`, `gc05a2f`.
+- 모듈: `imgsensor_isp6s`(VD:126), `camera_isp`(130), `mainaf`(107), `subaf`(110), `flashlights-cp2155`(106), `camera_fdvt_isp51`(155), `mtk_jpeg`(76). HAL `camera.provider` (V `etc/vintf/manifest/manifest_cameraprovider.xml`).
+- 기능 선언 (V `etc/permissions/android.hardware.camera.xml`): `camera.autofocus`, `camera.flash`, `camera.front`, `capability.raw`, `manual_sensor`.
+- ACPI: `Camera.asl`(T70CAM 표). I²C4 `0x11eb1000`(전면)·I²C8 `0x11eb2000`(후면), CAMS `HANA67AB`(카메라 블록·CAMSV2 인터럽트·센서 주소·전원·리셋·플래시 GPIO·MCLK 핀), CAM0 `HANA67A9`·CAM1 `HANA67AA`(각자 `_PLD`). `0x11eb0000`(`cam2`), ISP, JPEG는 없다.
+- Windows: W `MtkCameraHub`(KMDF, 카메라 하드웨어 전부·원시 프레임 고리) + `MtkCamera`(AVStream, 카메라마다, 소프트웨어 ISP로 NV12·YUY2, 자동 노출·화이트 밸런스, 손전등·사진 플래시). 호스트 시험과 빌드만, 미설치. 기록 `MtkCameraHubDiag`, 해독 `Tools/decode-camera-diag.py`.
+- 모델: [AVStream][avstream]. 규모: XL (ISP와 3A 튜닝이 순정 바이너리). 담당: woa/camera.
+
+| ID | 기능 | 순정 근거 | 빠진 것 |
+|---|---|---|---|
+| C1 | 후면 주 카메라 | `i2c@11eb2000/camera_main@1a` (DT:5093), EEPROM `@50` (5101) | 센서 ID 확정, CSI·ISP 수신, AVStream 끝점 |
+| C2 | 후면 보조 카메라 | `i2c@11eb0000/camera_main_two@10` (DT:4726), `cam2` 후보 | 같은 것, HAL이 어떻게 쓰는지 확인 |
+| C3 | 전면 카메라 | `i2c@11eb1000/camera_sub@1a` (DT:4761), EEPROM `@51` (4769) | 같은 것 |
+| C4 | 후면 자동 초점 | `camera_main_af@72` (DT:5086), `camera_af_hw_node` (DT:1639), `mainaf` | [초점 모드][focus] |
+| C5 | 플래시·손전등 | `flashlights_cp2155` (DT:1519), 켜기 핀 `hwen` = GPIO154 (pinmux `0x9a00`), `flashlights-cp2155.ko` (VD:106, GPIO 방식) | GPIO154 제어, [플래시][flash]·[손전등][torch] 속성 |
+| C6 | ISP·JPEG·얼굴 검출 | `camisp_legacy@1a000000`(DT:6796), `aie@1b001000`(6764), `jpgenc@17030000`(6718) | ISP 처리, JPEG 가속, 얼굴 검출 |
+
+플래시는 이 기기에 있다. `i2c@1101a000/lm3643@63` (DT:4915)도 켜진 채 선언돼 있지만, 순정 `vendor_dlkm`의 플래시 모듈은 `flashlight.ko`(VD:105)와 `flashlights-cp2155.ko`(VD:106)뿐이다. 순정이 구동하는 플래시는 GPIO154로 켜는 CP2155다.
+
+### D. 소리
+
+#### D1 스피커 좌우 ◐
+- 순정: `i2c@11e01000/aw882xx@34`(채널 0, DT:4700)·`@35`(채널 1, DT:4689), AFE `mt6789-afe-pcm@11210000` (DT:5366). `snd-soc-aw882xx`(VD:57), `snd-soc-mt6789-afe`(VD:66), `aw882xx_acf.bin`.
+- ACPI: AFE0 `HANA6793` (`Audio.asl:10`), I²C `0x34`·`0x35`.
+- Windows: W `MtkAudio` 0.3.0.5, 설치됨, 스피커 재생된다.
+- 빠진 것: 재생 보정.
+- 모델: PortCls WaveRT 또는 [ACX][acx].
+- 담당: woa/audio-diag.
+
+#### D2 내장 마이크 ○
+- 순정: 오디오 정책 `Built-In Mic` (V `etc/audio_policy_configuration.xml:207`), `Built-In Back Mic` (212). `mt6358codec` `mediatek,mic-type = 1` (DT:3916). 경로 `builtin_Mic_Mic1/Mic2/DualMic` (V `etc/audio_device.xml:85-163`). 기능 선언 `android.hardware.microphone.xml`.
+- Windows: MtkAudio에 녹음 끝점이 없다.
+- 담당: woa/mic.
+
+#### D3 USB-C 아날로그 헤드셋 ○
+- 순정: `accdet` (DT:3338)에 `tcpc = "type_c_port0"`, `headset-mic-sw-gpio` GPIO47, `headset-lr-en-gpio` GPIO46, 3키·4키 버튼 임계값. `mt6358-accdet.ko` (VD:54). 오디오 정책 `Wired Headset`(147), `Wired Headset Mic`(217). USB-C 오디오 액세서리 방식으로 헤드셋을 받는다.
+- ACPI·Windows: 없음.
+- 빠진 것: HUSB311의 오디오 액세서리 감지, 두 스위치 GPIO, MT6366 헤드폰 출력·헤드셋 마이크 경로, 꽂음 감지와 헤드셋 버튼.
+- 모델: [잭 설명·감지][jack], PortCls/[ACX][acx].
+- 규모·의존: M. D2(MT6366 입력), G4(Type-C).
+- 담당: 다음 묶음.
+
+#### D4 USB 디지털 오디오 ○
+- 순정: 오디오 정책 `USB Device Out`(203), `USB Headset Out`(205)과 입력. `android.hardware.usb.host`.
+- Windows: 기본 USB 오디오 드라이버는 등시 전송이 필요하다. MtkUsb에는 등시 전송이 없다(W `README.md:241`). 같은 이유로 USB 웹캠도 안 된다.
+- 모델: [UCX][ucx], [USB Audio 2.0][usbaudio].
+- 규모·의존: L (등시 전송과 DMA). G1.
+- 담당: 다음 묶음.
+
+#### D5 Bluetooth 오디오 ○
+- 순정: A2DP 오프로드 `sbc-aac` (V `build.prop:332`), `bluetooth_audio` HAL, `le_audio_codec_capabilities.xml`, SCO `mtk-btcvsd-snd@18050000` (DT:7499), `mtk-btcvsd.ko` (VD:63).
+- Windows: 없음. BTHX가 `ScoSupportNone`이라 스택이 올라오지 않는다. MtkConn SCO 코어는 링크되지 않았다(`../WORKLIST.md:54`).
+- 모델: [BTHX][bthx], [HFP 우회 오디오][hfp].
+- 담당: woa/radios (+ MtkAudio HFP 끝점).
+
+#### D6 음성 호출 깨우기 ○
+- 순정: `com.mediatek.hardware.vow`·`vow_dsp` 기능 (V `etc/permissions/com.mediatek.hardware.vow*.xml`), `android.hardware.soundtrigger3` (V `etc/vintf/manifest.xml:89`), `vow_pmic_efuse` (DT:5296), `mtk-scp-vow.ko` (VD:123), SCP 문자열 `vow MTK detect! keyword`.
+- Windows: 없음.
+- 모델: [음성 활성화][vow] (하드웨어 키워드 탐지).
+- 규모·의존: L. SCP 소유자(woa/sensors), D2.
+- 담당: 다음 묶음.
+
+### E. 무선
+
+공통 근거: `consys@18002000` (DT:6741), `wifi@18000000` (DT:7479), V `firmware/connfem.cfg`·`firmware/WMT_SOC.cfg`, `wmt_drv.ko` (V `etc/init/init.wmt_drv.rc:2`). 연결 칩 펌웨어 `soc2_2_ram_{mcu,wifi,bt}_*`, `WIFI_RAM_CODE_soc2_2_*`. Windows 공통 바탕은 WCN0 `HANA6796` (`Connectivity.asl:12`)의 W `MtkConn` 0.1.5.1이다. 지금 Code 37이다(woa/conn-fix).
+
+| ID | 기능 | 순정 근거 | Windows·빠진 것 | 모델 | 규모 |
+|---|---|---|---|---|---|
+| E1 | Wi-Fi 2.4 GHz | `wlan_drv_gen4m_6789.ko` (`etc/init/init.wlan_drv.rc:5`, `ro.vendor.wlan.gen` `build.prop:570`), `android.hardware.wifi.xml` | MtkConn 위의 WLAN 클라이언트가 없다 | [WiFiCx][wificx] | XL |
+| E2 | Wi-Fi 5 GHz | WLAN 모듈 문자열 `2G_5G`, `5GBAND1`~`4`, `VHT` | E1과 같다 | [WiFiCx][wificx] | E1에 포함 |
+| E3 | Wi-Fi Direct·핫스팟 | `android.hardware.wifi.direct.xml`, `hostapd` HAL, `ro.vendor.wifi.sap.interface=ap0` (`build.prop:131`) | E1 뒤 | [WiFiCx][wificx] | M |
+| E4 | Bluetooth | `btif@1100c000` (DT:4567), `bt_drv_connac1x` (`etc/init/init.bt_drv.rc:3`), `android.hardware.bluetooth_le.prebuilt.xml` | BTI0 `HANA6795` (`Btif.asl:11`)·W `MtkBtif` 1.0.3.1. BTI0이 열거되지 않는다. BTHX SCO 조건 미충족 | [BTHX][bthx] | L |
+| E5 | GNSS | `gps@18c00000` (DT:7966), `gps_drv_stp` (`build.prop:566`), MNL, GPS·GLONASS·BeiDou·Galileo (V `etc/gnss/agps_profiles_conf2.xml:579-581`), L5 (`MNL_Config.xml:21`) | W `MtkGnss` 0.1.0.1 UMDF는 `MTK\MT6789_GNSS` 자식을 기다리는데 MtkConn이 만들지 않는다. 수신기 공급자·위치 엔진이 없다(W `MtkGnss/ASSISTANCE-HANDOFF.md`) | [GNSS][gnss] | XL |
+| E6 | FM 라디오 | `fmradio_drv_mt6631_6635.ko` (VD:102), `ro.vendor.fm.platform` (`build.prop:568`), `/dev/fm` (V `etc/init/hw/init.mt6789.rc:486-487`), `mt6631_fm_v1_*`, 오디오 정책 `FM Tuner In` (231) | 없음. Windows에 기본 FM 앱도 없어 앱이 함께 필요하다 | [FM 수신 속성][fmrx] | L |
+
+담당: 모두 woa/radios. E1은 woa/conn-fix도 걸린다.
+
+### F. 셀룰러
+
+공통 근거: `dpmaif@10014000` (DT:4227), `ccifdriver@10209000` (DT:4240), `mddriver` (DT:4256), `ccci_md_all`(VD:17), `ccci_dpmaif`(19), `ccmni`(21), 순정 패키지의 모뎀 이미지 `Firmware/md1img.img`. ACPI: DPM0 `HANA6797` (`Cellular.asl:8`), CCF0 `HANA6798` (`Cellular.asl:30`). Windows: W `MtkWwan` 0.1.3.0 (NDIS 무선 WAN 미니포트, `OID_GEN_*`만 있고 `OID_WWAN_*`은 없다. LK가 모뎀을 올렸다는 인계 기록이 있을 때만 DPMAIF에 손댄다). 설치 꾸러미에 들어간 적이 없고 두 장치에 드라이버가 없다. 담당: woa/wwan. 음성 통화·VoLTE(F4)도 범위 안이다.
+
+| ID | 기능 | 순정 근거 | 빠진 것 | 모델 | 규모 |
+|---|---|---|---|---|---|
+| F1 | LTE 데이터 | `android.hardware.radio.data` (V `etc/vintf/manifest.xml:25`), `ro.vendor.mtk_lte_support=1` (`build.prop:736`), `Lf/Lt/W/G` (735) | 모뎀 기동, CCCI 제어, 데이터 경로, WWAN 표준 인터페이스 | [MBBCx][mbbcx] 또는 [MB][mb] | XL |
+| F2 | SIM 2개·SIM 감지 | `MD1-SIM1/SIM2-HOT-PLUG-EINT` (DT:4309, 4320), `gpio_usage_mapping` SIM 핀 (DT:4295), `ro.telephony.sim.count=2` (`build.prop:123`), `dsds` (120), `radio.sim` (manifest.xml:66), `se.omapi.uicc` | SIM 상태·PIN, 두 슬롯 선택 | [MB][mb] | F1에 포함 |
+| F3 | SMS | `radio.messaging` (manifest.xml:37), `telephony.messaging` | 문자 송수신 | [MB SMS][mbsms] | M |
+| F4 | 음성 통화·VoLTE·VoWiFi | `radio.voice` (manifest.xml:76), `radio.ims`, `persist.vendor.volte_support=1` (147), `ims_support` (144), `viwifi_support` (150), `init.volte_*.rc` | 모뎀 쪽 IMS·음성 경로, 통화 오디오, 통화용 드라이버 전용 인터페이스, 전화 앱. Windows 문서의 모바일 광대역은 데이터·SMS·USSD만 다룬다 | 표준 Windows 모델 없음 (드라이버 전용 인터페이스 + 전화 앱) | XL |
+
+모뎀 송신 전력 제한(`md-cooler`, DT:528)은 H3 냉각 장치에서 다룬다.
+
+### G. USB·충전
+
+#### G1 USB-C 호스트(USB 2.0) ◐
+- 순정: `usb0@11200000` `mediatek,mt6789-usb20` (DT:7369), `usb-phy@11f40000` (DT:7397), `musb_hdrc`(VB), `android.hardware.usb.host`. USB 3은 없다(5절).
+- ACPI: USB0 `HANA678D` (`DSDT.asl:367`).
+- Windows: W `MtkUsb` 0.3.9.0 실행, 커버 키보드가 열거된다.
+- 빠진 것: 전송이 IRQ를 가린 PIO 폴링이다. DMA(QMU)가 없다. 등시 전송이 없다(W `README.md:241`). USB 이더넷 등은 woa/usb-fix.
+- 모델: [UCX][ucx].
+- 담당: woa/usb-fix.
+
+#### G2 OTG 전원 공급 ◐
+- 순정: HUSB311 공급 PDO 5 V/0.5 A (`pd-data`, DT:5004), `sc8989x@6A` 승압 (DT:4953).
+- Windows: W `MtkUsb/TypecSource.c`가 커버 키보드에 전원을 준다. 다른 OTG 기기, 과전류 처리는 확인 기록이 없다.
+- 담당: woa/usb-fix.
+
+#### G3 USB 장치 모드(PC 연결) ○
+- 순정: USB 가젯 HAL (V `etc/vintf/manifest/android.hardware.usb.gadget-aidl-service.mediatek.xml`), 가젯 기능 `ffs.adb`·`ffs.mtp`·`accessory.gs2`·`mtk_rndis.gs4`·`midi.gs5` (V `etc/init/hw/init.mt6789.usb.rc:19-26`), `mtk_usb_f_rndis.ko` (VD:28), 기능 선언 `android.hardware.usb.accessory`·`android.software.midi`.
+- Windows: 없음.
+- 빠진 것: MUSB 장치 역할, 역할 전환, Windows가 PC 쪽에 무엇을 내보일지(파일·네트워크) 결정.
+- 모델: [UFX][ufx], [URS][urs].
+- 규모·의존: L. G4.
+- 담당: 다음 묶음.
+
+#### G4 Type-C 역할 전환·PD 협상 ○
+- 순정: `husb311@4e` `dpm_caps` `local_dr_power`·`local_dr_data` (DT:5027), `tcpc_husb311`·`rt_pd_manager`·`tcpci_late_sync` (VB), USB HAL (V `etc/vintf/manifest/android.hardware.usb-aidl-service.mediatek.xml`).
+- Windows: MtkUsb는 공급 쪽만 한다. PD 공급·수전 협상과 장치 역할 전환을 하지 않는다(`../WORKLIST.md:41`).
+- 모델: [UcmTcpciCx][ucmtcpci] 또는 [UcmCx][ucm].
+- 규모·의존: L. I2C6, GPO0.
+- 담당: 다음 묶음.
+
+#### G5 배터리 잔량·상태 ◐
+- 순정: `mtk-gauge` (DT:3952)에 온도별 배터리 곡선, `mt6358_battery`(VB), 사용자 공간 게이지 `fuelgauged` (V `etc/init/fuelgauged_init.rc`), health HAL.
+- ACPI: BAT0 `HANA679B` (`DSDT.asl:1382`).
+- Windows: W `MtkBattery` 0.1.4.1 실행. 정적 곡선으로 시작해 소프트웨어로 적산한다. 순정 게이지 알고리즘과 다르다(`../WORKLIST.md:49`).
+- 빠진 것: 순정 수준 잔량 정확도, 장기 보정, 배터리 부재 판별.
+- 모델: [배터리 미니포트][battery].
+- 규모: M.
+- 담당: 다음 묶음.
+
+#### G6 충전기 연결 표시 ●
+- 순정: `sc8989x@6A` 상태.
+- ACPI: ACAD `ACPI0003` (`DSDT.asl:1393`), I2C6 `0x6A`의 `PG_STAT`. GPIO12 알림(`DSDT.asl:1248`).
+- Windows: 기본 CmBatt 실행.
+
+#### G7 충전 제어·온도 보호 ○
+- 순정: `charger` (DT:7889), `mtk_charger_framework`·`sc8989x_charger` (VB), 충전 냉각 `charger-cooler` (DT:542). 온도별 충전 전류 제한과 완충 처리를 소프트웨어가 한다.
+- Windows: 충전 드라이버가 없다. SC89890H는 기본 설정으로만 충전한다.
+- 빠진 것: 충전 전류·전압 설정, 온도 구간 제한, 열 제한, 완충 처리.
+- 모델: [UcmCx][ucm] 충전 보고 + [배터리 미니포트][battery] 충전 상태.
+- 규모·의존: L. G4, H3.
+- 담당: 다음 묶음.
+
+#### G8 고속 충전(PD 9 V) ○
+- 순정: 수전 PDO 5 V/2 A·9 V/2 A (`pd-data` `0x190c8 0x2d0c8`, DT:5004), `pdc` (DT:7780), `pe5` (DT:7835) 켜짐. `pe`·`pe2`·`pe45`는 꺼짐. `ro.vendor.mtk_fast_charging_support=1` (`build.prop:755`), `mtk_pd_charging` (VB).
+- Windows: 없음.
+- 규모·의존: M. G4, G7.
+- 담당: 다음 묶음.
+
+#### G9 꺼진 상태 충전 화면 ●
+- 순정: `lk-charger` (DT:7717).
+- Windows와 무관하다. UEFI 충전 모드가 같은 일을 한다(`Library/DeviceBootManagerLib/ChargerMode.c`).
+
+### H. 플랫폼
+
+#### H1 내장 UFS ●
+- 순정: `ufshci@11270000` (DT:5444), `ufs_mediatek_mod`·`phy_mtk_ufs` (VB).
+- ACPI: UFS0 `HANA678B` (`DSDT.asl:758`).
+- Windows: W `MtkUfs` 0.3.4.1 실행. 전원 필터 W `MtkUfsPower` 0.2.5.1은 설치하지 않았다. 그래서 실행 중 전원 관리가 없다.
+- 모델: [Storport][storport].
+
+#### H2 microSD ●
+- 순정: `mmc@11240000` (DT:5490), 카드 감지 GPIO7, `mtk_mmc` (VB).
+- ACPI: SDC1 `HANA6792` (`DSDT.asl:787`). SD 부팅이 MtkGpio에 기대지 않도록 `GpioInt`를 뺐다(`DSDT.asl:1045`).
+- Windows: W `MtkSd` 0.2.14.1 실행. 지금 부팅 매체다.
+- 빠진 것: 카드 꽂음·뺌 알림(부팅 매체가 UFS로 옮겨 가면 필요).
+- 모델: [SD][sd].
+
+#### H3 온도 관리·냉각 ◐
+- 순정: `lvts@1100B000` (DT:5431), `thermal-ntc1/2` (DT:500, 509), `mt6366_temp` (DT:518). 냉각 장치 `md-cooler`(528), `charger-cooler`(542), `backlight-cooler`(548). HAL `thermal-mediatek`.
+- ACPI: NTC0 `HANA6794`, TSKN `HANA679C`, 열 구역 `SOC0` (`DSDT.asl:1700`)·`SKN0` (`DSDT.asl:1741`).
+- Windows: W `MtkThermal` 0.1.2.0 실행. 냉각은 CPU 성능 제한(PEP)뿐이다.
+- 빠진 것: GPU·충전·모뎀·백라이트 냉각 장치. 백라이트 냉각은 GPU 세션이 내는 밝기 상한 항목(A2)을 쓴다.
+- 모델: [Windows 열 관리][thermal].
+- 담당: woa/power.
+
+#### H4 CPU 주파수 조절 ◐
+- 순정: `cpuhvfs@00114400` (DT:1227), `performance-controller@0011bc00` `mediatek,cpufreq-hw` (DT:1991), `mediatek_cpufreq_hw` (VB).
+- ACPI: CPFM `HANA6799` (`DSDT.asl:1502`).
+- Windows: W `MtkCpu` 0.1.3.1 실행(PEP).
+- 빠진 것: 실제 주파수 전환 측정 기록, 순정 전압·지속 성능 한계 근거.
+- 모델: [PEP][pep].
+- 담당: woa/power (측정 확인).
+
+#### H5 CPU 유휴 상태 ◐
+- 순정: `idle-states` `cpuoff_l/b`, `clusteroff_l/b`, `mcusysoff`, `system_mem/pll/bus`, `s2idle` (DT:183-263), `mtk_lpm` (DT:7547).
+- ACPI: `_LPI`에 WFI만 있다(`DSDT.asl:1516`). 항상 켜진 깨우기 타이머가 GTDT에 없어 코어 끄기 상태를 내면 버그체크가 난다. GTDT에 플랫폼 타이머가 없다(Silicium-ACPI `Silicon/MediaTek/MT6789/GTDT.aslc`).
+- 빠진 것: 항상 켜진 타이머, 코어·클러스터 끄기 `_LPI`.
+- 모델: [PEP][pep], [Modern Standby][standby].
+- 규모: M.
+- 담당: woa/power.
+
+#### H6 절전·대기 ○
+- 순정: `s2idle` (DT:263), `sleep@10006000` (DT:3163), 순정 패키지의 SPM 펌웨어 `Firmware/spmfw.img`, `mtk_lpm` (DT:7547).
+- ACPI: SPM0 `HANA679A` (`DSDT.asl:290`). FADT는 `HW_REDUCED_ACPI`뿐이고 저전력 S0 유휴를 알리지 않는다(Silicium-ACPI `Silicon/MediaTek/MT6789/FADT.aslc:17-18`).
+- Windows: W `MtkSpm` 0.1.0.0 실행(전원 영역 소유자). 대기 진입·복귀 경로가 없다.
+- 빠진 것: Modern Standby 선언, SoC 저전력 상태 진입, 장치별 D3 복귀.
+- 모델: [Modern Standby][standby], [PEP][pep].
+- 규모·의존: XL. H5, H7, A5.
+- 담당: woa/power.
+
+#### H7 깨우기 원인 ○
+- 순정: 전원 키 `wakeup-source` (DT:3441), 덮개 `wakeup-source` (DT:7276), RTC 알람, 충전기, 모뎀·Wi-Fi.
+- ACPI: 덮개 GPIO0 `ExclusiveAndWake`만 있다(`DSDT.asl:1243`). KPD0에는 일부러 `_PRW`를 두지 않았다(`DSDT.asl:280`).
+- 빠진 것: 전원 키, 충전기 꽂음, RTC 알람, 무선 깨우기.
+- 규모·의존: M. H6.
+- 담당: woa/power.
+
+#### H8 RTC 시계 ◐
+- 순정: `mt6358rtc` (DT:3928), `rtc_mt6397` (VB, K `drivers/rtc/rtc-mt6397.c`).
+- Windows: UEFI 런타임 `GetTime`/`SetTime`을 펌웨어가 구현했다(`../WORKLIST.md:45`). Windows에서 확인한 기록이 없다.
+- 담당: woa/power (확인).
+
+#### H9 RTC 알람·예약 켜짐 ○
+- 순정: `rtc_mt6397` 알람. 예약 깨우기와 꺼진 상태 알람에 쓴다.
+- Windows: 펌웨어 RTC가 알람을 지원하지 않는다(`../WORKLIST.md:45`). ACPI 시간·알람 장치가 없다.
+- 모델: [ACPI 시간·알람 장치][acpidev].
+- 규모: M.
+- 담당: woa/power.
+
+#### H10 하드웨어 워치독 ○
+- 순정: `watchdog@10007000` (DT:3169), `reboot-mode` (DT:3174), `mtk_wdt` (VB, K `mindone/modules/mtk_wdt`).
+- Windows: 없음. GTDT에 감시 타이머가 없다.
+- 모델: WDAT 표(Microsoft 하드웨어 감시 타이머 규격. Learn 문서는 없다).
+- 규모: S~M.
+- 담당: woa/power.
+
+#### H11 진동 —
+- 순정 소프트웨어 경로(`regulator-vibrator` DT:2058, `ldo-vibr` DT:3555, 진동 HAL)는 켜져 있지만 이 기기에는 진동기가 없다. 5절 참고.
+
+#### H12 충전·알림 LED —
+- 순정 소프트웨어 경로(`odm/gpio-leds` DT:7248, 밝기 HAL의 배터리·알림 경로)는 켜져 있지만 이 기기에는 LED가 없다. 5절 참고.
+
+#### H13 GPU 가속 (별도)
+- 순정: `mali@13000000` `arm,mali-valhall` (DT:5521), Vulkan 1.3·OpenGL ES AEP 기능 선언.
+- ACPI: MFG0 `HANA678F` (없앨 예정), GPU0 `HANA678E`. Windows: MtkMali*.
+- GPU 세션 담당이다. 개수에서 뺐다.
+
+#### H14 하드웨어 영상 디코딩 ○
+- 순정: `vdec@16000000` (DT:6978), `vcu@16000000` (6958), `vdec-fmt@16080000` (6689), `mtk-vcodec-dec` (VD:80). 코덱: H.264 (V `etc/media_codecs_c2.xml:138`), HEVC (171), VP9 (224), VP8 (210), MPEG-2 (256), MPEG-4 (117), H.263 (131), HEIF (203).
+- Windows: 없음. 영상은 CPU로만 푼다.
+- 담당: GPU 세션. maliwddm과 사용자 모드 드라이버가 D3D11 영상 디코딩 DDI(DXVA)를 낸다. `vdec`·`vcu` 자원은 GPU0 ACPI 가지에 넣는다.
+- 모델: [D3D11 영상 디코더 DDI][d3d11vd].
+- 규모·의존: XL. GPU0 ACPI 자원.
+
+#### H15 하드웨어 영상 인코딩 ○
+- 순정: `venc@17000000` (DT:7013), `mtk-vcodec-enc` (VD:81), H.264 (`media_codecs_c2.xml:401`), HEVC (428).
+- Windows: 없음.
+- 담당: GPU 세션. 하드웨어 인코더 MFT로 낸다. `venc` 자원은 GPU0 ACPI 가지에 넣는다.
+- 모델: [하드웨어 MFT][mft].
+- 규모·의존: L. H14와 같은 VCU 기반.
+
+#### H16 보호 콘텐츠 재생 ○
+- 순정: `drm_wv` (DT:7458), `mtee_svp`·`SecureVideoPath` (DT:7464), `ro.vendor.mtk_sec_video_path_support=1` (`build.prop:156`), 보안 디코더 `c2.mtk.*.decoder.secure`, TEE `tkcore` (DT:4393).
+- Windows: 없음. 하드웨어 DRM(SL3000)은 TEE 기반 구현이 필요하다.
+- 제외(사용자 결정): TEE를 고치지 않으므로 SL3000은 만들지 않는다. 보호 콘텐츠는 Windows 소프트웨어 DRM(SL2000)으로 재생된다.
+- 모델: [PlayReady 보안 등급][playready].
+
+#### H17 하드웨어 키 저장소·TPM ○
+- 순정: KeyMint 4.0·Gatekeeper·SecureClock (V `etc/vintf/manifest/android.hardware.security.keymint@4.0-service.trustkernel.xml` 등), `android.hardware.hardware_keystore` 400, `tkcore`.
+- Windows: TPM 2.0이 없다.
+- 담당: woa/tpm. TEE는 고치지 않고, 보안 세계 밖의 펌웨어가 TPM 2.0을 흉내 낸다. Windows 기본 `tpm.sys`가 TPM2 ACPI 표와 `MSFT0101` 장치로 찾는다.
+- 빠진 것: 흉내 낸 TPM 2.0, TPM2 표와 `MSFT0101`, 측정 부팅, 꺼져도 남는 NV 저장.
+- 범위: Windows 11 설치 검사, Hello PIN, BitLocker가 동작하는 기능 수준이다. OS와 격리되지 않으므로 하드웨어 보안 경계는 주지 않는다.
+- 모델: [TPM][tpm].
+
+## 4. 기반 장치
+
+사용자 기능 아래에 있는 버스·전원 장치다. 위 기능의 의존 관계를 읽을 때 쓴다.
+
+| 기반 | ACPI | Windows 드라이버 | 기기 상태 | 이 위의 기능 |
+|---|---|---|---|---|
+| I²C | I2T0·I2T1·I2C6 `HANA6789` (`DSDT.asl:1307`, `1464`, `1343`) | MtkI2c 0.1.4.1 | 실행 | A7, D1, G6, G7 |
+| ACPI에 없는 I²C | `i2c@11eb0000`·`i2c@11eb1000`·`i2c@11eb2000`(카메라·EEPROM·초점), `i2c@11017000`(IT6151, `rt5133@18`) | 없음 | — | C, A1 |
+| GPIO·EINT | GPO0 `HANA678A` (`DSDT.asl:1189`) | MtkGpio 0.1.5.0 | 실행 | A11, G6, D3, C5 |
+| SoC 전원 | SPM0 `HANA679A` | MtkSpm 0.1.0.0 | 실행 | E, H6, GPU |
+| PMIC 중개 | 펌웨어 PRM | 펌웨어 | — | A9, G5, GPU |
+| 연결 칩(CONN) | WCN0 `HANA6796` | MtkConn 0.1.5.1 | Code 37 (woa/conn-fix) | E1–E6, D5 |
+| BTIF | BTI0 `HANA6795` | MtkBtif 1.0.3.1 | 열거 안 됨 | E4, D5 |
+| SCP | 없음 | 없음 | — | B, D6 |
+| 모뎀 | DPM0·CCF0 | 없음 | 드라이버 없음 | F |
+| AFE | AFE0 `HANA6793` | MtkAudio 0.3.0.5 | 실행 | D1–D4 |
+
+지금 ACPI에는 CPU 8개를 빼고 25개 장치가 있다. 순정 DT에서 ACPI 장치가 없는 사용자 기능 부품: SCP, 카메라 경로 전체, 영상 코덱(VDEC·VENC·VCU, GPU0 가지에 넣을 예정)과 JPEG, HUSB311·SC8989x 전용 장치(USB0·ACAD 자원에만 있음), accdet, 플래시, RTC, 워치독, GNSS 자식, FM.
+
+## 5. 순정에도 사용자 기능이 없는 것
+
+"없다"고 적기 전에 스위치(속성·HAL·DT 값·모듈)를 함께 봤다. 스위치가 켜져 있는데 쓰임을 못 찾은 것은 "확인 필요"로 둔다.
+
+| 기능 | 순정 근거 | 판정 |
+|---|---|---|
+| 지문 | `fingerprint` 노드(DT:4626)에 호환 문자열만 있고 자원이 없다. VINTF에 생체 HAL이 없고 기능 선언도 없다 | 해당 없음 |
+| 얼굴 인식 하드웨어 | 생체 얼굴 HAL이 없고 IR 카메라 후보도 없다 | 해당 없음 |
+| NFC | NFC HAL·기능 선언·컨트롤러 노드가 없다. 클록 버퍼 `XO-NFC`(DT:3881)와 공장 스크립트의 import(V `etc/init/hw/factory_init.rc:24-25`)만 있고, 가져오는 `init.stnfc.rc`는 vendor에 없다 | 해당 없음 |
+| 적외선 송신 | `irtx_pwm`(DT:4448)과 `mtk_irtx_pwm.ko`(VD:114)는 켜져 있다. `android.hardware.ir` HAL과 `consumerir` 기능 선언이 없다 | 사용자 기능 없음. 실장 확인 필요 |
+| 기압·SAR·심박 | 기능 선언이 없고 SCP에 해당 부품 드라이버가 없다 | 해당 없음 |
+| 외부 화면(DP 대체 모드·HDMI) | `husb311` `attempt_enter_dp_mode`·`displayport`(DT:5027, 5040)는 공용 TCPC 설정이다. SoC DT에 DSI0 말고 DP·HDMI 송신기가 없다 | 해당 없음 |
+| USB 3 | `usb-phy` `mediatek,fpga-u3phy`가 꺼져 있다(DT:7425). 컨트롤러는 `mt6789-usb20` | 해당 없음 |
+| eSIM | eUICC 기능 선언이 없다 | 해당 없음 |
+| NPU(APU) | `ro.vendor.mtk_nn.option`은 있지만 NN HAL과 APU 노드가 없다 | 해당 없음 |
+| 수화부 | 오디오 정책에 `Earpiece`가 있다(공용 틀). DT의 스피커 앰프는 `aw882xx` 둘뿐이다 | 실장 확인 필요 |
+| 초음파 근접 | `snd-scp-ultra`(DT:7509)와 `mtk-scp-ultra.ko`(VD:67)가 켜져 있다. 근접은 `stk3x1x`가 맡는다 | 쓰임 확인 필요 |
+| SPI 터치·TD4330 패널 | `spi0_ts@0` focaltech(DT:4555), `panel2@0` `truly,td4330,cmd`(DT:6334). 순정 `vendor_dlkm`에 해당 모듈이 없다 | 다른 부품 후보. 해당 없음 |
+| LM3643 플래시 칩 | `lm3643@63`(DT:4915). 순정 `vendor_dlkm`에 모듈이 없다 | 순정이 구동하지 않는 다른 부품 후보. 플래시 기능은 CP2155로 있다(C5, woa/camera) |
+| 진동 | `regulator-vibrator`(DT:2058), `ldo-vibr`(DT:3555), 진동 HAL이 켜져 있다 | 이 기기에는 진동기가 없다. 해당 없음 |
+| 충전·알림 LED | `odm/gpio-leds` GPIO45·44·42(DT:7248), 밝기 HAL의 배터리·알림 경로가 켜져 있다 | 이 기기에는 LED가 없다. 해당 없음 |
+
+진동(H11)과 LED(H12)는 순정 소프트웨어 경로가 켜져 있지만 부품이 없다. 2절 표에는 ID만 남겼다.
+
+## 6. 빠진 것과 작업 묶음
+
+### 6.1 담당이 정해진 묶음
+
+| 묶음 | 맡은 항목 |
+|---|---|
+| GPU 세션 (maliwddm) | A1 디스플레이 드라이버(GPU0에서 MtkDisplay 대체), A2 밝기(`disp_pwm0`, 백라이트 냉각용 밝기 상한 항목 포함), A4 감마·3×4 색 행렬, A5 대기·덮개 화면 끄기(패널 GPIO는 GPU0 `_CRS`), A6 화면 쪽 경로 회전, H14 영상 디코딩(D3D11 영상 디코딩 DDI), H15 영상 인코딩(하드웨어 인코더 MFT), H13 GPU 가속 |
+| woa/pen | A8 펜, A13 커버 터치패드 확인 |
+| woa/power | H3 냉각 장치, H4 주파수 확인, H5 깊은 유휴, H6 Modern Standby, H7 깨우기, H8 RTC 확인, H9 RTC 알람, H10 워치독 |
+| woa/tpm | H17 펌웨어 TPM 2.0 흉내(TPM2 표·`MSFT0101`, 측정 부팅, 꺼져도 남는 NV) |
+| woa/mic | D2 |
+| woa/buttons | A9, A10 |
+| woa/usb-fix | G1, G2, A12(전송 경로), USB 이더넷 |
+| woa/conn-fix | MtkConn Code 37 (E1–E6, D5의 바탕) |
+| woa/audio-diag | D1 재생 보정 |
+| woa/input-fix | A7, A11 |
+| woa/sensors | B1–B8, A6의 센서 쪽, B4의 조도 쪽 |
+| woa/camera | C1–C6 (C5 플래시 포함) |
+| woa/wwan | F1–F4 (F4 음성 통화·VoLTE 포함) |
+| woa/radios | E1–E6, D5 |
+
+### 6.2 다음 묶음
+
+아직 담당이 없는 항목이다.
+
+| 항목 | 순정 근거 | 모델 | 규모 | 의존 |
+|---|---|---|---|---|
+| G3 USB 장치 모드 | 가젯 HAL, `init.mt6789.usb.rc:19-26`, VD:28 | [UFX][ufx], [URS][urs] | L | G4 |
+| G4 Type-C 역할 전환·PD 협상 | DT:4990–5040 | [UcmTcpciCx][ucmtcpci], [UcmCx][ucm] | L | I2C6, woa/usb-fix와 경계 조율 |
+| G7 충전 제어·온도 보호 | DT:7889, 542 | [UcmCx][ucm], [배터리][battery] | L | G4, H3 |
+| G8 고속 충전(PD 9 V) | DT:5004, 7780, 7835 | [UcmTcpciCx][ucmtcpci] | M | G4, G7 |
+| G5 배터리 잔량 정확도 | DT:3952, `fuelgauged` | [배터리][battery] | M | — |
+| D3 USB-C 아날로그 헤드셋 | DT:3338, VD:54 | [잭 설명][jack], [ACX][acx] | M | woa/mic, G4 |
+| D4 USB 오디오 클래스 | 오디오 정책 203·205 | [UCX][ucx], [USB Audio 2.0][usbaudio] | L | 등시 전송·DMA(woa/usb-fix) |
+| D6 음성 호출 깨우기 | VD:123, SCP `vow` | [음성 활성화][vow] | L | SCP 소유자(woa/sensors), woa/mic |
+| H1 UFS 전원 필터 설치, H2 카드 꽂음 감지 | 각 항목 | — | S | — |
+
+### 6.3 제외 (사용자 결정)
+
+| 항목 | 까닭 | 대신 |
+|---|---|---|
+| H16 하드웨어 보호 콘텐츠(SL3000) | TEE 기반 구현이 필요하고, TEE는 고치지 않는다 | Windows 소프트웨어 DRM(SL2000)으로 재생 |
+
+## 7. 근거 다시 만들기
+
+빌더에서 아래처럼 뽑았다. 결과물은 지운다.
+
+```sh
+dtc -I dtb -O dts -o effective.dts ~/teclast-t70pro/analysis/stock-fdt/effective.dtb
+fsck.erofs --extract=vendor --no-preserve <halium>/vendor/teclast/t70pro/images/vendor.img
+fsck.erofs --extract=vendor_dlkm --no-preserve <halium>/vendor/teclast/t70pro/images/vendor_dlkm.img
+bsdtar -xf '<V1.08 패키지>.rar' Firmware/scp.img
+strings -n 4 Firmware/scp.img | grep -E 'icm4n607|qmi8658|qmc6308|stk3x1x|vow'
+grep -ho '<feature name="[^"]*"' vendor/etc/permissions/*.xml | sort -u
+grep -ho '<name>[^<]*</name>' vendor/etc/vintf/manifest.xml vendor/etc/vintf/manifest/*.xml | sort -u
+```
+
+[kmdod]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_presentdisplayonly
+[brightness]: https://learn.microsoft.com/en-us/windows-hardware/drivers/display/supporting-brightness-controls-on-integrated-display-panels
+[vidpnpath]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_updateactivevidpnpresentpath
+[setpower]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dispmprt/nc-dispmprt-dxgkddi_set_power_state
+[vhf]: https://learn.microsoft.com/en-us/windows-hardware/drivers/hid/virtual-hid-framework--vhf-
+[touch]: https://learn.microsoft.com/en-us/windows-hardware/design/component-guidelines/touchscreen-devices
+[pen]: https://learn.microsoft.com/en-us/windows-hardware/design/component-guidelines/windows-pen-designs
+[ptp]: https://learn.microsoft.com/en-us/windows-hardware/design/component-guidelines/touchpad-devices
+[slate]: https://learn.microsoft.com/en-us/windows-hardware/drivers/gpiobtn/laptop-slate-mode-toggling-between-states
+[gpiobtn]: https://learn.microsoft.com/en-us/windows-hardware/drivers/gpiobtn/
+[buttons]: https://learn.microsoft.com/en-us/windows-hardware/drivers/hid/acpi-button-device
+[acpidev]: https://learn.microsoft.com/en-us/windows-hardware/drivers/bringup/acpi-defined-devices
+[sensors]: https://learn.microsoft.com/en-us/windows-hardware/drivers/sensors/
+[motion]: https://learn.microsoft.com/en-us/windows-hardware/design/whitepapers/integrating-motion-and-orientation-sensors
+[als]: https://learn.microsoft.com/en-us/windows-hardware/design/whitepapers/integrating-ambient-light-sensors-with-computers-running-windows-10-creators-update
+[avstream]: https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/avstream-overview
+[flash]: https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/ksproperty-cameracontrol-extended-flashmode
+[torch]: https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/ksproperty-cameracontrol-extended-torchmode
+[focus]: https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/ksproperty-cameracontrol-extended-focusmode
+[acx]: https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/acx-audio-class-extensions-overview
+[jack]: https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/jack-description-property
+[usbaudio]: https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/usb-2-0-audio-drivers
+[hfp]: https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/bluetooth-hfp-bypass-audio-streaming
+[vow]: https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/voice-activation
+[fmrx]: https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/kspropsetid-fmrxtopology
+[wificx]: https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/wifi-wdf-class-extension-wificx
+[bthx]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthxddi/ni-bthxddi-ioctl_bthx_query_capabilities
+[gnss]: https://learn.microsoft.com/en-us/windows-hardware/drivers/gnss/
+[mbbcx]: https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/mobile-broadband-mbb-wdf-class-extension-mbbcx
+[mb]: https://learn.microsoft.com/en-us/windows-hardware/drivers/network/mb-interface-overview
+[mbsms]: https://learn.microsoft.com/en-us/windows-hardware/drivers/network/mb-sms-operations
+[ucx]: https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/developing-windows-drivers-for-usb-host-controllers
+[ufx]: https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/developing-windows-drivers-for-usb-function-controllers
+[urs]: https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/usb-dual-role-driver-stack-architecture
+[ucmtcpci]: https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/write-a-usb-type-c-port-controller-driver
+[ucm]: https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/bring-up-a-usb-type-c-connector-on-a-windows-system
+[battery]: https://learn.microsoft.com/en-us/windows-hardware/drivers/battery/
+[storport]: https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/storport-miniport-drivers
+[sd]: https://learn.microsoft.com/en-us/windows-hardware/drivers/sd/
+[thermal]: https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/thermal-management-in-windows
+[pep]: https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/using-peps-for-acpi-services
+[standby]: https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/modern-standby
+[mft]: https://learn.microsoft.com/en-us/windows/win32/medfound/hardware-mfts
+[d3d11vd]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3d10umddi/nc-d3d10umddi-pfnd3d11_1ddi_createvideodecoder
+[playready]: https://learn.microsoft.com/en-us/playready/overview/security-level
+[tpm]: https://learn.microsoft.com/en-us/windows/security/hardware-security/tpm/trusted-platform-module-overview

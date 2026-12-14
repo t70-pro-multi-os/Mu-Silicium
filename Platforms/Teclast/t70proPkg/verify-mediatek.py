@@ -4,6 +4,7 @@
 from pathlib import Path
 import json
 import hashlib
+import os
 import subprocess
 import tempfile
 import sys
@@ -38,7 +39,7 @@ usb_keyboard_support = [usb_keyboard_dir / name for name in ("KeyBoard.c", "EfiK
     repo / "Mu_Basecore/MdePkg/Library/BaseLib/LinkedList.c"]
 usb_storage_dir = repo / "Mu_Basecore/MdeModulePkg/Bus/Usb/UsbMassStorageDxe"
 usb_storage_support = [usb_storage_dir / name for name in ("UsbMassBot.c", "UsbMassBoot.c")]
-tests = ("WatchdogModePreservationTest", "UnavailableRtcTest", "DeviceBootManagerTest", "ChargerCoreTest", "KeypadDeviceTest", "KeypadDxeTest", "GpioTest", "Gpio6768Test", "PmicWrapperTest", "PmicTest", "ClockTest", "MsdcPlatformTest", "MsdcPlatform6768Test", "MsdcTest", "SdDxeMediaTest", "RuntimeMemoryTest", "I2cCoreTest", "I2cDxeTest", "I2cTransportTest", "HimaxCoreTest", "HimaxDxeTest", "MtkStpCoreTest", "MtkBtifCoreTest", "MtkVcn28CoreTest", "MtkGnssCoreTest", "StockPowerCoreTest", "MtkGaugeCoreTest", "MtkThermalCoreTest", "MtkSc8989xOtgCoreTest", "MtkHusb311TypecCoreTest", "StockPowerReadOnlyDxeTest", "BootStatusDxeTest", "LinuxBootTest", "LinuxLidTest", "I2cPlatformTest", "GpioPlatformTest", "MusbHostCoreTest", "MusbHostDxeTest", "MusbKeyboardPathTest", "MusbStoragePathTest", "MtkMusbPlatformCoreTest", "MusbHandoffDxeTest", "AudioPowerDxeTest", "GpuPowerDxeTest", "MtkUsbHubCoreTest", "MtkUsbPhyCoreTest", "MtkUsbPhyPlatformTest", "MtkUfsCoreTest", "MtkUfsTransportTest", "MtkUfsPlatformTest", "MtkUfsPowerCoreTest", "MtkPmicBrokerTest", "DisplayCoreTest", "MtkPanelCoreTest", "MtkDsiCoreTest", "MtkDsiDxeTest", "FramebufferGopDxeTest", "MtkUfsDxeTest", "MtkUfsHandoffDxeTest", "UfsPassThruTest")
+tests = ("WatchdogModePreservationTest", "UnavailableRtcTest", "DeviceBootManagerTest", "ChargerCoreTest", "KeypadDeviceTest", "KeypadDxeTest", "GpioTest", "Gpio6768Test", "PmicWrapperTest", "PmicTest", "ClockTest", "MsdcPlatformTest", "MsdcPlatform6768Test", "MsdcTest", "SdDxeMediaTest", "RuntimeMemoryTest", "I2cCoreTest", "I2cDxeTest", "I2cTransportTest", "HimaxCoreTest", "HimaxDxeTest", "MtkStpCoreTest", "MtkBtifCoreTest", "MtkVcn28CoreTest", "MtkGnssCoreTest", "StockPowerCoreTest", "MtkGaugeCoreTest", "MtkThermalCoreTest", "MtkSc8989xOtgCoreTest", "MtkHusb311TypecCoreTest", "StockPowerReadOnlyDxeTest", "BootStatusDxeTest", "LinuxBootTest", "LinuxLidTest", "I2cPlatformTest", "GpioPlatformTest", "MusbHostCoreTest", "MusbHostDxeTest", "MusbKeyboardPathTest", "MusbStoragePathTest", "MtkMusbPlatformCoreTest", "MusbHandoffDxeTest", "AudioPowerDxeTest", "GpuPowerDxeTest", "DevinfoAcpiDxeTest", "ScpBootDxeTest", "MtkUsbHubCoreTest", "MtkUsbPhyCoreTest", "MtkUsbPhyPlatformTest", "MtkUfsCoreTest", "MtkUfsTransportTest", "MtkUfsPlatformTest", "MtkUfsPowerCoreTest", "MtkPmicBrokerTest", "DisplayCoreTest", "MtkPanelCoreTest", "MtkDsiCoreTest", "MtkDsiDxeTest", "FramebufferGopDxeTest", "MtkUfsDxeTest", "MtkUfsHandoffDxeTest", "UfsPassThruTest")
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--tests", nargs="+", choices=tests, help="run only selected programs; do not replace the full-suite report")
 parser.add_argument("--output", type=Path, help="write this selected run to its purpose-specific analysis report")
@@ -74,6 +75,7 @@ def source_hashes():
          repo / "Silicon/Silicium/SiliciumPkg/Include/Configuration/BootDevices.h"]
       + list((package / "Library/MtkUsbPhyPlatformLib").glob("*.c"))
       + list((package / "Drivers").rglob("*.c"))
+      + list((package / "Drivers").rglob("*.asl"))
       + list((package / "Applications/LinuxBoot").glob("*.c"))
       + list((package / "Applications/LinuxBoot").glob("*.h"))
       + list((repo / "Silicon/MediaTek/MT6789Pkg/Library/GpioImplLib").glob("*.c"))
@@ -242,7 +244,21 @@ try:
                 cmd += ["-Wall", "-Wextra", "-Werror", str(repo/"Silicon/MediaTek/MediaTekPkg/Library/FramebufferCoreLib/MtkPanelCore.c")]
             if name in ("DisplayCoreTest", "FramebufferGopDxeTest", "RuntimeMemoryTest"):
                 cmd += [str(repo/"Silicon/MediaTek/MediaTekPkg/Library/FramebufferCoreLib/MtkDisplayCore.c")]
-            if name in ("UnavailableRtcTest", "MtkDsiDxeTest", "RuntimeMemoryTest", "BootStatusDxeTest", "LinuxLidTest", "I2cPlatformTest", "GpioPlatformTest", "DisplayCoreTest", "FramebufferGopDxeTest", "MtkUfsHandoffDxeTest", "MtkUsbPhyPlatformTest", "MusbHandoffDxeTest"):
+            if name == "DevinfoAcpiDxeTest":
+                # The SSDT template as the firmware build makes it: iasl
+                # (build.sh's), then the AmlToC of the DXE_DRIVER build rule.
+                template = Path(temp) / "DevinfoSsdt"
+                iasl = str(repo.parent / "tools/acpica/generate/unix/bin/iasl") if Darwin else "iasl"
+                subprocess.run([iasl, "-p", str(template),
+                                str(package / "Drivers/DevinfoAcpiDxe/DevinfoSsdt.asl")],
+                               check=True, capture_output=True, text=True)
+                basetools = repo / "Mu_Basecore/BaseTools/Source/Python"
+                subprocess.run([sys.executable, str(basetools / "AmlToC/AmlToC.py"),
+                                str(template) + ".aml", "-o", temp],
+                               check=True, capture_output=True, text=True,
+                               env=dict(os.environ, PYTHONPATH=str(basetools)))
+                cmd += ["-Wall", "-Wextra", "-Werror", str(template) + ".c"]
+            if name in ("UnavailableRtcTest", "MtkDsiDxeTest", "RuntimeMemoryTest", "BootStatusDxeTest", "DevinfoAcpiDxeTest", "LinuxLidTest", "I2cPlatformTest", "GpioPlatformTest", "DisplayCoreTest", "FramebufferGopDxeTest", "MtkUfsHandoffDxeTest", "MtkUsbPhyPlatformTest", "MusbHandoffDxeTest"):
                 # Host LP64 uint64_t is unsigned long; UEFI UINT64 is unsigned
                 # long long. Both are 64 bits; match firmware no-strict-aliasing.
                 cmd += ["-fno-strict-aliasing"]
@@ -252,9 +268,9 @@ try:
                 libfdt = fdt / "libfdt/libfdt"
                 cmd += ["-idirafter", str(fdt), "-I" + str(libfdt), str(fdt / "FdtLib.c")]
                 cmd += [str(libfdt / n) for n in ("fdt.c", "fdt_ro.c", "fdt_check.c", "fdt_addresses.c")]
-                if name in ("DisplayCoreTest", "FramebufferGopDxeTest", "RuntimeMemoryTest", "GpioPlatformTest", "LinuxLidTest", "MtkUfsHandoffDxeTest", "MtkUsbPhyPlatformTest", "MusbHandoffDxeTest"):
+                if name in ("DisplayCoreTest", "FramebufferGopDxeTest", "RuntimeMemoryTest", "GpioPlatformTest", "LinuxLidTest", "MtkUfsHandoffDxeTest", "MtkUsbPhyPlatformTest", "MusbHandoffDxeTest", "DevinfoAcpiDxeTest"):
                     cmd += [str(libfdt/n) for n in ("fdt_empty_tree.c", "fdt_rw.c", "fdt_sw.c")]
-                if name in ("LinuxLidTest", "DisplayCoreTest"):
+                if name in ("LinuxLidTest", "DisplayCoreTest", "DevinfoAcpiDxeTest"):
                     cmd += [str(libfdt / "fdt_wip.c")]
                 if name == "BootStatusDxeTest":
                     cmd += [str(package / "Drivers/BootStatusDxe/BootStatusDxe.c")]
@@ -273,7 +289,7 @@ try:
                 if name == "BootStatusDxeTest":
                     subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", str(fixture)],
                                    input=dts, check=True, capture_output=True)
-                arguments = [str(repo.parent/"analysis/stock-fdt/effective.dtb") if name in ("MtkDsiDxeTest","I2cPlatformTest","LinuxLidTest","GpioPlatformTest","DisplayCoreTest", "MtkUfsHandoffDxeTest", "MtkUsbPhyPlatformTest", "MusbHandoffDxeTest") else str(fixture)]
+                arguments = [str(repo.parent/"analysis/stock-fdt/effective.dtb") if name in ("MtkDsiDxeTest","I2cPlatformTest","LinuxLidTest","GpioPlatformTest","DisplayCoreTest", "MtkUfsHandoffDxeTest", "MtkUsbPhyPlatformTest", "MusbHandoffDxeTest", "DevinfoAcpiDxeTest") else str(fixture)]
                 if name in ("UnavailableRtcTest", "FramebufferGopDxeTest", "RuntimeMemoryTest"): arguments = []
             if name == "MtkThermalCoreTest":
                 arguments = [str(repo.parent/"analysis/stock-fdt/effective.dtb")]

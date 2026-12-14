@@ -211,6 +211,14 @@ typedef struct {
   BOOLEAN ColdBound;
   BOOLEAN ColdTypecBound;
   BOOLEAN ColdTypecBusy;
+  // The TCPC was brought to its running state this boot (PowerUpColdTypec);
+  // TypecPowerUpWrites opens the power-up registers for that call only.
+  BOOLEAN TypecPoweredUp;
+  BOOLEAN TypecPowerUpWrites;
+  // SC8989x REG03 found by PowerUpColdTypec (EE: not read) and whether its
+  // stale OTG_CONFIG bit was put back to the stock OTG-off state.
+  UINT8 ChargerOtgEntry;
+  BOOLEAN ChargerOtgIdled;
   BOOLEAN AllowColdWrites;
   UINT32 ColdPhyUsbMode;
   UINT64 ColdOwnerToken;
@@ -1097,7 +1105,23 @@ STATIC EFI_STATUS ReadPowerRegister (UINTN Address,UINT8 Register,UINT8 *Out,UIN
 }
 
 // Only this boot-services producer writes these TCPCI fields. No PD transmit,
-// reset, discharge or command register is exposed by this adapter.
+// reset, discharge or VBUS command is exposed by this adapter. During
+// PowerUpColdTypec only, the stock start-up registers are open too (exact
+// values: see PowerUpTcpcWrite).
+STATIC BOOLEAN PowerUpTcpcRegister (UINT8 Register) {
+  return mHandoff.TypecPowerUpWrites &&
+    (Register == MTK_HUSB311_TYPEC_REG_BMC_CTRL ||
+     Register == MTK_HUSB311_TYPEC_REG_IDLE_CTRL ||
+     Register == MTK_HUSB311_TYPEC_REG_TTCPC_FILTER ||
+     Register == MTK_HUSB311_TYPEC_REG_VCONN_CLIMITEN ||
+     Register == MTK_HUSB311_TYPEC_REG_POWER_CONTROL ||
+     Register == MTK_HUSB311_TYPEC_REG_TCPC_CONTROL ||
+     Register == MTK_HUSB311_TYPEC_REG_COMMAND ||
+     Register == MTK_HUSB311_TYPEC_REG_FAULT_STATUS ||
+     Register == MTK_HUSB311_TYPEC_REG_ALERT ||
+     Register == MTK_HUSB311_TYPEC_REG_ALERT_HIGH ||
+     Register == MTK_HUSB311_TYPEC_REG_VENDOR_ALERT);
+}
 STATIC MTK_HUSB311_TYPEC_STATUS ColdTypecRead (
   VOID *Context, UINT8 Register, UINT8 Length, UINT8 *Out) {
   if (Context != &mHandoff || !mHandoff.ColdTypecBusy || !mHandoff.I2cToken ||
@@ -1114,16 +1138,64 @@ STATIC MTK_HUSB311_TYPEC_STATUS ColdTypecWrite (
       !mHandoff.DeviceSettled || mHandoff.ExitingBootServices ||
       !((Register == MTK_HUSB311_TYPEC_REG_VENDOR_ALERT &&
          Value == MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK) ||
-        Register == 0x1aU || Register == 0x2eU || Register == 0x2fU))
+        Register == 0x1aU || Register == 0x2eU || Register == 0x2fU ||
+        PowerUpTcpcRegister(Register)))
     return MtkHusb311TypecNotReady;
   Request.OperationCount = 1U;
   Request.Operation[0] = (EFI_I2C_OPERATION){0U, 2U, Pair};
   return EFI_ERROR(PowerTransfer(TCPC_ADDRESS, &Request)) ?
     MtkHusb311TypecIoError : MtkHusb311TypecSuccess;
 }
+// The stock start-up writes (MtkHusb311TypecPowerUp): plain run values,
+// write-one-to-clear event bytes, VCONN and BIST off, VBUS detection on.
+STATIC MTK_HUSB311_TYPEC_STATUS PowerUpTcpcWrite (
+  VOID *Context,UINT8 Register,UINT8 Mask,UINT8 Value) {
+  UINT8 Old;
+  switch (Register) {
+  case MTK_HUSB311_TYPEC_REG_BMC_CTRL:
+    if (Mask != 0xffU || Value != MTK_HUSB311_TYPEC_BMC_RUN) return MtkHusb311TypecInvalid;
+    break;
+  case MTK_HUSB311_TYPEC_REG_IDLE_CTRL:
+    if (Mask != 0xffU || Value != MTK_HUSB311_TYPEC_IDLE_RUN) return MtkHusb311TypecInvalid;
+    break;
+  case MTK_HUSB311_TYPEC_REG_TTCPC_FILTER:
+    if (Mask != 0xffU || Value != MTK_HUSB311_TYPEC_TTCPC_FILTER_RUN) return MtkHusb311TypecInvalid;
+    break;
+  case MTK_HUSB311_TYPEC_REG_VCONN_CLIMITEN:
+    if (Mask != 0xffU || Value != MTK_HUSB311_TYPEC_VCONN_CLIMIT_RUN) return MtkHusb311TypecInvalid;
+    break;
+  case MTK_HUSB311_TYPEC_REG_COMMAND:
+    if (Mask != 0xffU || Value != MTK_HUSB311_TYPEC_CMD_ENABLE_VBUS_DETECT)
+      return MtkHusb311TypecInvalid;
+    break;
+  case MTK_HUSB311_TYPEC_REG_FAULT_STATUS:
+  case MTK_HUSB311_TYPEC_REG_ALERT:
+  case MTK_HUSB311_TYPEC_REG_ALERT_HIGH:
+  case MTK_HUSB311_TYPEC_REG_VENDOR_ALERT:
+    // Write one to clear: send exactly the bits read, never a read/modify/write.
+    if (Mask != 0xffU || Value == 0U) return MtkHusb311TypecInvalid;
+    break;
+  case MTK_HUSB311_TYPEC_REG_POWER_CONTROL:
+  case MTK_HUSB311_TYPEC_REG_TCPC_CONTROL:
+    if (Value != 0U || Mask != (Register == MTK_HUSB311_TYPEC_REG_POWER_CONTROL ?
+        MTK_HUSB311_TYPEC_POWER_VCONN_MASK : MTK_HUSB311_TYPEC_TCPC_BIST_MASK))
+      return MtkHusb311TypecInvalid;
+    if (ColdTypecRead(Context, Register, 1U, &Old) != MtkHusb311TypecSuccess)
+      return MtkHusb311TypecIoError;
+    if ((Old & Mask) == 0U) return MtkHusb311TypecSuccess;
+    Value = (UINT8)(Old & ~Mask);
+    break;
+  default:
+    return MtkHusb311TypecInvalid;
+  }
+  return ColdTypecWrite(Context, Register, Value);
+}
 STATIC MTK_HUSB311_TYPEC_STATUS ColdTypecUpdate (
   VOID *Context,UINT8 Register,UINT8 Mask,UINT8 Value) {
   UINT8 Old;
+  if (PowerUpTcpcRegister(Register) && (Register != MTK_HUSB311_TYPEC_REG_VENDOR_ALERT ||
+      Mask == 0xffU))
+    return PowerUpTcpcWrite(Context, Register, Mask, Value);
   if(Register==MTK_HUSB311_TYPEC_REG_VENDOR_ALERT) {
     if(Mask!=MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK||Value!=Mask)
       return MtkHusb311TypecInvalid;
@@ -1182,6 +1254,72 @@ STATIC BOOLEAN ValidateColdTypecOnLease (VOID) {
   Ts=MtkHusb311TypecValidateSource(&mHandoff.ColdTypecCore,mHandoff.ColdTypecToken);
   mHandoff.ColdTypecBusy=FALSE;
   return Ts==MtkHusb311TypecSuccess;
+}
+// sc8989x_init_device resets the charger (REG_RST), which brings REG03
+// OTG_CONFIG back as 1; only sc8989x_set_otg_enable(false) clears it. The
+// boost runs only while the OTG pin (DT otg-gpio, GPIO86) is high as well, so
+// with that pin not driven high and VBUS at 0 V the bit is configuration left
+// behind, not a source, yet every "boost off" check here reads it as one.
+// Put the charger in the stock OTG-off state. With the pin high or VBUS
+// present nothing is written: something may really be sourcing.
+STATIC EFI_STATUS IdleChargerOtgOnLease (VOID) {
+  COLD_USB_PIN Pin;
+  OTG_I2C_REQUEST Request;
+  UINT8 Sc, Power, Vendor, Pair[2];
+
+  mHandoff.ChargerOtgEntry = 0xeeU;
+  if (mHandoff.OtgBound || mHandoff.OtgBusy || !mHandoff.I2cToken ||
+      mHandoff.ExitingBootServices || !mHandoff.ColdPinBound)
+    return EFI_NOT_READY;
+  if (EFI_ERROR(ReadPowerRegister(SC_ADDRESS, 3U, &Sc, 1U))) return EFI_DEVICE_ERROR;
+  mHandoff.ChargerOtgEntry = Sc;
+  if ((Sc & 0x20U) == 0U) return EFI_SUCCESS;
+  if (EFI_ERROR(ReadColdPin(&mHandoff.ColdPins[5], &Pin)) ||
+      EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, 0x1eU, &Power, 1U)) ||
+      EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, 0x97U, &Vendor, 1U)))
+    return EFI_DEVICE_ERROR;
+  if ((Pin.Mode == 0U && Pin.Direction != 0U && Pin.Output != 0U) ||
+      !SpHusb311VbusSafe0V(Power, Vendor))
+    return EFI_SUCCESS;
+  Pair[0] = 3U;
+  Pair[1] = (UINT8)(Sc & ~0x20U);
+  Request.OperationCount = 1U;
+  Request.Operation[0] = (EFI_I2C_OPERATION){0U, 2U, Pair};
+  if (EFI_ERROR(PowerTransfer(SC_ADDRESS, &Request)) ||
+      EFI_ERROR(ReadPowerRegister(SC_ADDRESS, 3U, &Sc, 1U)) || (Sc & 0x20U) != 0U)
+    return EFI_DEVICE_ERROR;
+  mHandoff.ChargerOtgIdled = TRUE;
+  return EFI_SUCCESS;
+}
+
+// Bring the TCPC to the state the stock driver runs it in, once per boot and
+// before any probe: on shutdown and reboot the stock driver parks it (front
+// end and VBUS detection off, events latched), which the probe guards reject.
+// The charger's stale OTG_CONFIG bit is settled on the same lease.
+STATIC EFI_STATUS PowerUpColdTypec (VOID) {
+  MTK_HUSB311_TYPEC_CORE *Core = &mHandoff.ColdTypecCore;
+  MTK_HUSB311_TYPEC_IO Io = {&mHandoff, ColdTypecRead, ColdTypecUpdate,
+                            ColdTypecDelay, ColdTypecGuards};
+  MTK_HUSB311_TYPEC_STATUS State;
+  EFI_STATUS Status;
+
+  if (!mHandoff.DeviceSettled || mHandoff.ExitingBootServices || mHandoff.ColdTypecBound ||
+      mHandoff.OtgBound || mHandoff.SenseOwnedMask != 0U)
+    return EFI_NOT_READY;
+  Status = AcquirePowerBus();
+  if (EFI_ERROR(Status)) return Status;
+  mHandoff.ColdTypecBusy = TRUE;
+  mHandoff.TypecPowerUpWrites = TRUE;
+  State = Core->Signature ? MtkHusb311TypecSuccess : MtkHusb311TypecInitialize(Core, &Io);
+  if (State == MtkHusb311TypecSuccess) State = MtkHusb311TypecPowerUp(Core);
+  if (State == MtkHusb311TypecSuccess && EFI_ERROR(IdleChargerOtgOnLease()))
+    State = MtkHusb311TypecNotReady;
+  mHandoff.TypecPowerUpWrites = FALSE;
+  mHandoff.ColdTypecBusy = FALSE;
+  Status = ReleasePowerBus();
+  if (State == MtkHusb311TypecSuccess) mHandoff.TypecPoweredUp = TRUE;
+  if (EFI_ERROR(Status)) return Status;
+  return State == MtkHusb311TypecSuccess ? EFI_SUCCESS : EFI_NOT_READY;
 }
 STATIC EFI_STATUS PrepareColdTypec (VOID) {
   MTK_HUSB311_TYPEC_CORE *Core = &mHandoff.ColdTypecCore;
@@ -2565,7 +2703,8 @@ STATIC VOID TypecDiagWrite (UINT8 Exit, UINT8 Role, UINT8 Cc, UINT8 Power, BOOLE
     (mHandoff.ColdProbePending ? 0x04U : 0U) | (mHandoff.TypecVbus ? 0x08U : 0U) |
     (mHandoff.TypecReleasing ? 0x10U : 0U) | (mHandoff.RetainedTypecSource ? 0x20U : 0U) |
     (mHandoff.HostBusConnected ? 0x40U : 0U) | (mHandoff.PogoEnabled ? 0x80U : 0U) |
-    ((UINT32)mHandoff.SenseOwnedMask << 8) | ((UINT32)mHandoff.DiagnosticId << 16) |
+    ((UINT32)(mHandoff.SenseOwnedMask & 0x7fU) << 8) | (mHandoff.ChargerOtgIdled ? 0x8000U : 0U) |
+    ((UINT32)mHandoff.DiagnosticId << 16) |
     ((UINT32)Exit << 24);
   MmioWrite32(B + 0x00U, 0x43303754U);
   MmioWrite32(B + 0x04U, mDiagTicks);
@@ -2630,6 +2769,11 @@ STATIC VOID TypecDiagWrite (UINT8 Exit, UINT8 Role, UINT8 Cc, UINT8 Power, BOOLE
     MmioWrite8(B + 0xb6U, Dir);
     MmioWrite8(B + 0xb7U, Out);
   }
+  MmioWrite8(B + 0xbbU, mHandoff.ChargerOtgEntry);
+  MmioWrite8(B + 0xbcU, C->PowerUpStep);
+  MmioWrite8(B + 0xbdU, (UINT8)C->PowerUpStatus);
+  MmioWrite8(B + 0xbeU, C->PowerUpEntryPower);
+  MmioWrite8(B + 0xbfU, C->PowerUpEntryFault);
   // The record above stays in memory only; nothing is drawn on the console.
 }
 
@@ -2845,6 +2989,13 @@ STATIC VOID StepTypec (BOOLEAN CanEnableSource) {
       mHandoff.TypecStatus = Status;
       TYPEC_EXIT(15);
     }
+  }
+  if (!mHandoff.TypecPoweredUp && !mHandoff.ColdTypecBound && !mHandoff.OtgBound &&
+      mHandoff.SenseOwnedMask == 0U) {
+    Status = PowerUpColdTypec();
+    mHandoff.TypecStatus = EFI_ERROR(Status) ? Status : EFI_NOT_READY;
+    if (EFI_ERROR(Status)) mHandoff.TypecRetryTicks = USB_RETRY_TICKS;
+    TYPEC_EXIT(19);
   }
   if (!mHandoff.ColdTypecBound && ((Sample.Power & 0x4eU) == 0U ||
       TypecHasOpenVconn(Sample.Power, Sample.Cc, Sample.Role))) {

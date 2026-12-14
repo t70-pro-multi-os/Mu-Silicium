@@ -15,7 +15,7 @@ def exercise(r, m, b, o, mode, report):
     r.resume_for(2); p.idle()
     p.call('DxeCore', 'CoreConnectController', int(report['usb_fixture']['handle'], 16), 0, 0, 1)
     r.resume_for(2); p.idle()
-    for _ in range(6): p.key('down')
+    f.select_device_check(p)
     p.framebuffer('selected'); selected = p.ui_hash
     p.key('ret'); p.refresh()
     assert 'T70DeviceCheck' in p.images, 'embedded EFI diagnostic did not launch'
@@ -54,9 +54,14 @@ def exercise(r, m, b, o, mode, report):
     m.command('blockdev-insert-medium', id='sd', **{'node-name': 'sdmedium'}); r.resume_for(4)
     restored = log('sd-device-check-reinserted.txt')
     assert 'SD SUMMARY blocks=1 filesystems=1' in restored, restored
-    assert 'BOOTAA64.EFI open: Success' in restored, restored
-    p.key('r'); assert 'SD SUMMARY blocks=1 filesystems=1' in log('sd-device-check-refresh.txt')
-    p.key('c'); assert 'SD SUMMARY blocks=1 filesystems=1' in log('sd-device-check-reconnect.txt')
+    # Topology notifications enumerate SD handles. Reading the boot file
+    # is reserved for an explicit full inspection (R) or reconnect (C).
+    assert 'R: run the full SD/UFS inspection.' in restored and 'BOOTAA64.EFI open:' not in restored, restored
+    for key, name in (('r', 'refresh'), ('c', 'reconnect')):
+        p.key(key)
+        full = log('sd-device-check-' + name + '.txt')
+        assert 'SD SUMMARY blocks=1 filesystems=1' in full, full
+        assert re.search(r'^FS H.*bus=SD root=Success\r?\n BOOTAA64.EFI open: Success\r?$', full, re.M), full
     p.key('esc'); p.framebuffer('returned')
     assert p.ui_hash == selected, 'ESC failed to restore the menu'
     report['device_check_sd'] = dict(embedded_menu_launch=True, sd_host_slot=True,

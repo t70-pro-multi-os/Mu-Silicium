@@ -100,7 +100,7 @@ static void t70_hx_cleanup_work(void *data)
  */
 static bool t70_hx_accept_report(struct t70_hx *hx)
 {
-	u8 report[HM_T70_REPORT_BYTES];
+	u8 report[HM_REPORT_BYTES];
 	HM_FRAME frame;
 
 	if (HmBusRead(&hx->io, HM_EVENT_COMMAND, report, sizeof(report)) != HmOk ||

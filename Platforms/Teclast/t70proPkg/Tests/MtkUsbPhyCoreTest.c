@@ -440,7 +440,7 @@ TestSupportedLifecycleAndRegisterOrder(void)
   CHECK(!MtkUsbPhyCoreIsPowered(&Core));
   CHECK(Bus.NvmemCalls == 1U);
   CHECK(strcmp(Bus.NvmemName, MTK_USB_TPHY_T70_NVMEM_CELL) == 0);
-  CHECK(Bus.NvmemMask == MTK_USB_TPHY_T70_NVMEM_MASK);
+  CHECK(Bus.NvmemMask == MTK_USB_TPHY_NVMEM_MASK);
   CHECK(Bus.PreparedMask == (1U << MtkUsbPhyClockRef));
   CHECK(Bus.EnabledMask == (1U << MtkUsbPhyClockRef));
   CHECK((Core.ClockPresentMask & (1U << MtkUsbPhyClockDaRef)) == 0U);

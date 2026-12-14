@@ -9,7 +9,9 @@
 // mtk_clk_mux_enable_setclr/set_parent_setclr, clk-gate.c mtk_cg_enable,
 // mtk-scpsys-common.c scpsys_power_on, mt6789-afe-clk.c init_clock,
 // enable_clock and apll2_mux_setting, mt6789-afe-pcm.c runtime resume and
-// probe SMC, pinctrl-paris.c with mt6789-pinctrl.dtsi aud_gpio_i2s3_on.
+// probe SMC, pinctrl-paris.c with mt6789-pinctrl.dtsi aud_gpio_i2s3_on, and
+// the AFE node's aud_clk_mosi_on, aud_clk_miso_on, aud_dat_miso0_on and
+// aud_dat_miso1_on states (stock FDT; pinctrl-mt6789.c register rows).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +46,8 @@ typedef struct {
   UINT32 Con3, Tuner, C0, C1, C2, C4;           // APMIXEDSYS
   UINT32 Mode6, Dir1;                           // GPIO
   UINT32 Pd, Pu, Smt;                           // IOCFG_BM
+  UINT32 Mode21, Mode22, Dir5;                  // GPIO pins 168-183, DIR 160-191
+  UINT32 LmPd, LmPu, LmSmt;                     // IOCFG_LM
 } MODEL;
 static MODEL M;
 static UINT32 Rec[REC_WORDS];
@@ -52,6 +56,9 @@ static int FaultSram;       // SRAM_PDN_ACK never clears
 static int FaultMode;       // GPIO MWR writes ignored
 static int FaultPllEn;      // APLL2 CON0 enable bit never sets
 static int FaultPcw;        // APLL2 CON2 writes ignored
+static int FaultMtkaifMode; // GPIO MODE21/22 MWR writes ignored
+static int FaultLmSmt;      // IOCFG_LM SMT SET ignored
+static int FaultLmPd;       // IOCFG_LM PD CLR ignored
 
 typedef struct { char K; UINT64 A; UINT64 V; } EV;
 #define W(a, v) { 'W', (a), (v) }
@@ -93,6 +100,8 @@ static UINT32 Peek(UINTN A) {
     case 0x1000C334: return M.C2; case 0x1000C33C: return M.C4;
     case 0x10005360: return M.Mode6; case 0x10005010: return M.Dir1;
     case 0x11D10030: return M.Pd; case 0x11D10040: return M.Pu; case 0x11D10060: return M.Smt;
+    case 0x10005450: return M.Mode21; case 0x10005460: return M.Mode22; case 0x10005050: return M.Dir5;
+    case 0x11E200F0: return M.LmPd; case 0x11E20130: return M.LmPu; case 0x11E201E0: return M.LmSmt;
   }
   fprintf(stderr, "unexpected read 0x%llx\n", (unsigned long long)A);
   MUST(0);
@@ -151,6 +160,21 @@ UINT32 EFIAPI MmioWrite32(UINTN A, UINT32 V) {
     case 0x11D10048: M.Pu &= ~V; return V;
     case 0x11D10064: M.Smt |= V; return V;
     case 0x11D10068: M.Smt &= ~V; return V;
+    case 0x1000545C: case 0x1000546C: {
+      UINT32 *Mode = A == 0x1000545C ? &M.Mode21 : &M.Mode22;
+      if (!FaultMtkaifMode)
+        for (unsigned N = 0; N < 8U; N++)
+          if ((V >> (4U * N)) & 8U) *Mode = (*Mode & ~(0xFU << (4U * N))) | (((V >> (4U * N)) & 7U) << (4U * N));
+      return V;
+    }
+    case 0x10005054: M.Dir5 |= V; return V;
+    case 0x10005058: M.Dir5 &= ~V; return V;
+    case 0x11E200F4: M.LmPd |= V; return V;
+    case 0x11E200F8: if (!FaultLmPd) M.LmPd &= ~V; return V;
+    case 0x11E20134: M.LmPu |= V; return V;
+    case 0x11E20138: M.LmPu &= ~V; return V;
+    case 0x11E201E4: if (!FaultLmSmt) M.LmSmt |= V; return V;
+    case 0x11E201E8: M.LmSmt &= ~V; return V;
   }
   fprintf(stderr, "unexpected write 0x%llx = 0x%x\n", (unsigned long long)A, V);
   MUST(0);
@@ -203,11 +227,15 @@ static void Cold(void) {
   M.Cfg100 = 0x00008180;
   M.Con3 = 0x11; M.Tuner = 0; M.C0 = 0; M.C1 = 0x04000000; M.C2 = 0x12345678; M.C4 = 0x2;
   M.Mode6 = 0x71000011; M.Dir1 = 0xFFFFFFFF; M.Pd = 0xF; M.Pu = 0; M.Smt = 0;
+  // MTKAIF pins in their "off" states (GPIO, input, pull-down); neighbours set.
+  M.Mode21 = 0x05050505; M.Mode22 = 0x00000070; M.Dir5 = 0xFFFFFFFF;
+  M.LmPd = 0x1F; M.LmPu = 0x20; M.LmSmt = 0x00000001;
 }
 
 static void Reset(void) {
   for (unsigned I = 0; I < REC_WORDS; I++) Rec[I] = 0xA5A5A5A5U;
   FaultPower = FaultSram = FaultMode = FaultPllEn = FaultPcw = 0;
+  FaultMtkaifMode = FaultLmSmt = FaultLmPd = 0;
   TraceCount = TraceLost = Writes = Flushes = SmcCalls = Reads170 = Reads358 = Creates = 0;
   TimeUs = 0; SmcResult[0] = SmcResult[1] = 0; Notify = NULL; CreateStatus = EFI_SUCCESS;
   Services.CreateEventEx = FakeCreate;
@@ -220,15 +248,15 @@ static void Entry(void) {
   Notify((EFI_EVENT)(UINTN)0x1234, NULL);
 }
 
-static int32_t WinRead(void *Context, T70_AUDIO_REGION Region, uint32_t Offset, uint32_t *Value) {
+static int32_t WinRead(void *Context, MTK_AUDIO_REGION Region, uint32_t Offset, uint32_t *Value) {
   (void)Context;
-  *Value = Peek((UINTN)T70_AUDIO_REGION_BASE(Region) + Offset);
+  *Value = Peek((UINTN)MTK_AUDIO_REGION_BASE(Region) + Offset);
   return 0;
 }
 
-static T70_AUDIO_PLATFORM_CODE Windows(void) {
-  T70_AUDIO_PLATFORM_IO Io = { NULL, WinRead };
-  return T70AudioPlatformCheck(&Io).Code;
+static MTK_AUDIO_PLATFORM_CODE Windows(void) {
+  MTK_AUDIO_PLATFORM_IO Io = { NULL, WinRead };
+  return MtkAudioPlatformCheck(&Io).Code;
 }
 
 static void Expect(const EV *E, unsigned N) {
@@ -269,6 +297,16 @@ static void CheckRecord(UINT32 Result, UINT32 Steps, UINT32 Detail, UINT32 PreSt
   W(0x11D10048, 0x1), W(0x11D10038, 0x1), W(0x10005018, 0x80000), W(0x11D10064, 0x1), \
   W(0x11D10048, 0x4), W(0x11D10038, 0x4), W(0x10005018, 0x100000), W(0x11D10064, 0x1)
 
+// One "on" state per pin (mux MWR 0x9 = enable|func 1, PU clr, PD clr,
+// DIR clr, SMT set bit 23): GPIO169/173/175/176 = AUD_CLK_MOSI, AUD_CLK_MISO,
+// AUD_DAT_MISO0, AUD_DAT_MISO1; IOCFG_LM PU/PD bits 2, 1, 3, 4.
+#define MTKAIF_PIN(mwr, nib, bit, dir) \
+  W((mwr), 0x9U << (4U * (nib))), W(0x11E20138, (bit)), W(0x11E200F8, (bit)), \
+  W(0x10005058, (dir)), W(0x11E201E4, 0x800000)
+#define PINCTRL_MTKAIF_ON \
+  MTKAIF_PIN(0x1000545C, 1, 0x4, 0x200), MTKAIF_PIN(0x1000545C, 5, 0x2, 0x2000), \
+  MTKAIF_PIN(0x1000545C, 7, 0x8, 0x8000), MTKAIF_PIN(0x1000546C, 0, 0x10, 0x10000)
+
 static const EV ColdTrace[] = {
   // 1: init_clock: clk_set_rate(apll2, 196608001) then 196608000.
   SET_RATE(0x03000000, 0x3C7EA937),
@@ -303,6 +341,8 @@ static const EV ColdTrace[] = {
   W(0x100000D8, 0x300), W(0x100000D4, 0x300), W(0x10000008, 0x40000),
   // 10: aud_gpio_i2s3_on.
   PINCTRL_I2S3_ON,
+  // 12: the four MTKAIF "on" states (11 only reads).
+  PINCTRL_MTKAIF_ON,
 };
 
 // The same driver over hardware already in the target state: parents
@@ -322,6 +362,7 @@ static const EV WarmTrace[] = {
   W(0x100000E8, 0x8000), W(0x10000008, 0x400000),
   W(0x100000D8, 0x8000), W(0x10000008, 0x40000),
   PINCTRL_I2S3_ON,
+  PINCTRL_MTKAIF_ON,
 };
 
 static void TestLayoutAndConstants(void) {
@@ -340,7 +381,7 @@ static void TestLayoutAndConstants(void) {
   UINT32 Code = 9;
   CHECK(AudApll2Pcw(196608000U, &Code) == 0x3C7EA932U && Code == 3U);
   CHECK(AudApll2Pcw(196608001U, &Code) == 0x3C7EA937U && Code == 3U);
-  CHECK(T70AudioApllRate(3U << 24, 0x3C7EA932U) == 196608000U);
+  CHECK(MtkAudioApllRate(3U << 24, 0x3C7EA932U) == 196608000U);
   CHECK(AudApll2RateOk(3U << 24, 0x3C7EA932U) && !AudApll2RateOk(4U << 24, 0x3C7EA932U));
   // MTK_SIP_SMC_CMD(0x517) = fast call | SMC64 | SiP owner | 0x517.
   CHECK(AUD_SIP_AUDIO_CONTROL == ((1UL << 31) | (1UL << 30) | (2UL << 24) | 0x517UL));
@@ -362,9 +403,9 @@ static void TestColdSuccess(void) {
   SmcResult[0] = (UINTN)-1; SmcResult[1] = 0;   // stock ignores x0
   Entry();
   Expect(ColdTrace, ARRAY_SIZE(ColdTrace));
-  CheckRecord(1U, 0xFFEU, 0, 0x1E, 0x00201112, TRUE);
+  CheckRecord(1U, 0x1FFEU, 0, 0x1E, 0x00201112, TRUE);
   CHECK(Rec[5] == 0xFFFFFFFFU && Rec[6] == 0 && SmcCalls == 2);
-  CHECK(Windows() == T70AudioPlatformReady);
+  CHECK(Windows() == MtkAudioPlatformReady);
   // Unrelated fields survive; stock end values.
   CHECK(M.Con == 0x0020000D && M.I094 == 0xFDFFFFFF && M.I0AC == 0xFFFFFFEF && M.I710 == 0xEF);
   CHECK(M.Cfg080 == 0x00000001 && M.Cfg090 == 0x00010100 && M.Cfg0D0 == 0x00000381 &&
@@ -372,6 +413,8 @@ static void TestColdSuccess(void) {
   CHECK(M.C0 == 1 && M.C4 == 1 && M.C1 == 0x83000000 && M.C2 == 0x3C7EA932 && M.Tuner == 0x3C7EA933 &&
         M.Con3 == 0x31);
   CHECK(M.Mode6 == 0x71022211 && M.Dir1 == 0xFFE3FFFF && M.Pd == 0x8 && M.Pu == 0 && M.Smt == 1);
+  CHECK(M.Mode21 == 0x15150515 && M.Mode22 == 0x71 && M.Dir5 == 0xFFFE5DFF &&
+        M.LmPd == 0x01 && M.LmPu == 0x20 && M.LmSmt == 0x00800001);
   CHECK(TimeUs == 20 + 20 + 100 + 1 + 1 + 20);   // no poll had to wait
   // ReadyToBoot again (another boot option): nothing more.
   unsigned Before = Writes, F = Flushes;
@@ -386,8 +429,8 @@ static void TestWarmSuccess(void) {
   Reset(); M = Done;
   Entry();
   Expect(WarmTrace, ARRAY_SIZE(WarmTrace));
-  CheckRecord(1U, 0xFFEU, 0, 0x1E | BIT22, 0x0020000D, TRUE);
-  CHECK(memcmp(&M, &Done, sizeof(M)) == 0 && Windows() == T70AudioPlatformReady);
+  CheckRecord(1U, 0x1FFEU, 0, 0x1E | BIT22, 0x0020000D, TRUE);
+  CHECK(memcmp(&M, &Done, sizeof(M)) == 0 && Windows() == MtkAudioPlatformReady);
 }
 
 // The first N events are the stock sequence; everything after is the 10 us
@@ -410,7 +453,7 @@ static void TestPowerAckTimeout(int Fault) {
   CHECK(TimeUs == 20 + 20 + 100000U * 10U);
   CheckRecord(0x82U, 0x2U, 0x1EU | (Fault == 2 ? BIT22 : 0), 0x1E, 0x00201112, FALSE);
   CHECK(Rec[5] == 0 && Rec[6] == 0);
-  CHECK(M.Con == 0x0020011E && (M.I710 & BIT4) && Windows() == T70AudioPlatformDomainOff);
+  CHECK(M.Con == 0x0020011E && (M.I710 & BIT4) && Windows() == MtkAudioPlatformDomainOff);
 }
 
 static void TestSramAckTimeout(void) {
@@ -422,16 +465,27 @@ static void TestSramAckTimeout(void) {
   CHECK(TimeUs == 20 + 20 + 100 + 100000U * 10U);
   CheckRecord(0x83U, 0x6U, 0x0020100DU, 0x1E, 0x00201112, FALSE);
   // Stock err_sram leaves the bus protected: Windows refuses before any AFE access.
-  CHECK((M.I710 & BIT4) && Windows() == T70AudioPlatformDomainControl);
+  CHECK((M.I710 & BIT4) && Windows() == MtkAudioPlatformDomainControl);
 }
 
 // Final read-only check: a register that did not take the stock value.
-static void TestVerifyFailure(int *Fault, UINT32 Rule, T70_AUDIO_PLATFORM_CODE Code) {
+static void TestVerifyFailure(int *Fault, UINT32 Rule, MTK_AUDIO_PLATFORM_CODE Code) {
   Reset(); Cold(); *Fault = 1;
   Entry();
   CHECK(SmcCalls == 2 && TraceLost == 0);
   CheckRecord(0x8BU, 0x7FEU, Rule, 0x1E, 0x00201112, TRUE);
   CHECK(Windows() == Code);
+}
+
+// Step 12 runs after every playback prerequisite and fails on its own: the
+// playback rules still hold and the record names the readback rule.
+static void TestMtkaifFailure(int *Fault, UINT32 Rule) {
+  Reset(); Cold(); *Fault = 1;
+  Entry();
+  CHECK(SmcCalls == 2 && TraceLost == 0);
+  Expect(ColdTrace, ARRAY_SIZE(ColdTrace));     // same writes, no retry
+  CheckRecord(0x8CU, 0xFFEU, Rule, 0x1E, 0x00201112, TRUE);
+  CHECK(Windows() == MtkAudioPlatformReady);
 }
 
 int main(void) {
@@ -442,10 +496,13 @@ int main(void) {
   TestPowerAckTimeout(1);
   TestPowerAckTimeout(2);
   TestSramAckTimeout();
-  TestVerifyFailure(&FaultPllEn, 9, T70AudioPlatformApll2Off);
-  TestVerifyFailure(&FaultPcw, 11, T70AudioPlatformApll2Rate);
-  TestVerifyFailure(&FaultMode, 14, T70AudioPlatformPinmux);
+  TestVerifyFailure(&FaultPllEn, 9, MtkAudioPlatformApll2Off);
+  TestVerifyFailure(&FaultPcw, 11, MtkAudioPlatformApll2Rate);
+  TestVerifyFailure(&FaultMode, 14, MtkAudioPlatformPinmux);
+  TestMtkaifFailure(&FaultMtkaifMode, 1);
+  TestMtkaifFailure(&FaultLmPd, 7);
+  TestMtkaifFailure(&FaultLmSmt, 8);
   printf("AudioPowerDxe: %u checks: stock write order and values (cold and warm), "
-         "power-ack and SRAM-ack 1 s bounds, record slot 0x200-0x25F, Windows rules met\n", Checks);
+         "power-ack and SRAM-ack 1 s bounds, MTKAIF pin states, record slot 0x200-0x25F, Windows rules met\n", Checks);
   return 0;
 }

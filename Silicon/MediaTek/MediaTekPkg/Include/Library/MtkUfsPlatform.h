@@ -3,6 +3,7 @@
 #define MTK_UFS_PLATFORM_H_
 #include <stddef.h>
 #include <stdint.h>
+#include <Library/MtkUfsLinkPowerMode.h>
 
 /* Platform sequencing recovered from the shipped T70Pro UFS module. The caller
  * must own the controller and supply powered, clocked, uncached MMIO. These
@@ -51,6 +52,9 @@ typedef struct {
   MTK_UFS_PLATFORM_STATUS (*Dme)(void *, int Get, uint16_t Attribute, uint32_t *Value);
   /* Execute a synchronous UIC Hibern8 enter (Enter=1) or exit (Enter=0). */
   MTK_UFS_PLATFORM_STATUS (*Hibernate)(void *, int Enter);
+  /* Optional bounded UIC DME_PEER_GET/DME_PEER_SET, selector zero. Without it
+   * the link stays in the mode link startup left (PWM-G1, one lane). */
+  MTK_UFS_PLATFORM_STATUS (*PeerDme)(void *, int Get, uint16_t Attribute, uint32_t *Value);
 } MTK_UFS_PLATFORM_IO;
 
 typedef struct {
@@ -72,6 +76,25 @@ typedef struct {
   uint32_t AllowSramRetention;
 } MTK_UFS_PLATFORM_CONFIG;
 
+/* Outcome of the last power mode change, kept for diagnosis. A failure
+ * leaves the link in the mode link startup established. HCS.UPMCRS also
+ * stays in the controller for the operating system driver to read. */
+typedef struct {
+  MTK_UFS_PLATFORM_STATUS Status;
+  MTK_UFS_POWER_MODE_STEP Step;
+  /* UniPro attribute of the failed DME command, zero otherwise. */
+  uint32_t Attribute;
+  /* Requested PA_RxGear/PA_TxGear, PA_Active{Rx,Tx}DataLanes, PA_HSSeries
+   * and PA_PWRMODE. */
+  uint32_t RxGear, TxGear, RxLanes, TxLanes, HsSeries, PwrMode;
+  /* Status of the PA_TxHsAdaptType write, which is not required (Linux). */
+  MTK_UFS_PLATFORM_STATUS AdaptStatus;
+  uint32_t Is;
+  uint32_t Upmcrs;
+  /* UECPA, UECDL, UECN, UECT, UECDME; read only when IS.UE was set. */
+  uint32_t Uec[5];
+} MTK_UFS_POWER_MODE;
+
 typedef struct {
   MTK_UFS_PLATFORM_IO Io;
   MTK_UFS_PLATFORM_CONFIG Config;
@@ -81,6 +104,7 @@ typedef struct {
   MTK_UFS_PLATFORM_STATUS RecoveryStatus;
   int64_t LastSmcResult;
   uint32_t IpVersion;
+  MTK_UFS_POWER_MODE PowerMode;
   uint32_t Signature;
 } MTK_UFS_PLATFORM;
 
@@ -105,6 +129,12 @@ MTK_UFS_PLATFORM_STATUS MtkUfsPlatformHostStopped(MTK_UFS_PLATFORM *);
 MTK_UFS_PLATFORM_STATUS MtkUfsPlatformPostHce(MTK_UFS_PLATFORM *);
 MTK_UFS_PLATFORM_STATUS MtkUfsPlatformPreLink(MTK_UFS_PLATFORM *);
 MTK_UFS_PLATFORM_STATUS MtkUfsPlatformPostLink(MTK_UFS_PLATFORM *);
+/* After PostLink, with no UTP or UIC command in flight: move the link from
+ * the link startup mode to FAST HS (Linux ufshcd_config_pwr_mode). Gear is
+ * the smaller host and device PA_MaxRxHSGear, at most G3; lanes are the
+ * connected lanes, at most two; series B. The state stays LinkReady whatever
+ * the outcome; the result is in P->PowerMode. */
+MTK_UFS_PLATFORM_STATUS MtkUfsPlatformChangePowerMode(MTK_UFS_PLATFORM *);
 /* Caller must quiesce UFS commands before suspending the active link. */
 MTK_UFS_PLATFORM_STATUS MtkUfsPlatformSuspend(MTK_UFS_PLATFORM *);
 MTK_UFS_PLATFORM_STATUS MtkUfsPlatformResume(MTK_UFS_PLATFORM *);

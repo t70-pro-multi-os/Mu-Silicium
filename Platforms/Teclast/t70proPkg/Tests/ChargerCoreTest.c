@@ -29,8 +29,18 @@ static void Start(UINT8 Level, BOOLEAN Online)
   T70ChargerInit(&State, 0);
   memset(&In, 0, sizeof(In));
   In.Level = Level;
-  In.ChargerOnline = Online;
+  In.Supply = Online ? T70ChargerSupplyOnline : T70ChargerSupplyOffline;
   Draws = Blanks = 0;
+}
+
+static void SupplyStatus(void)
+{
+  CHECK(T70ChargerSupplyFromStatus(FALSE, 0) == T70ChargerSupplyOffline);
+  CHECK(T70ChargerSupplyFromStatus(FALSE, 7) == T70ChargerSupplyOffline);
+  CHECK(T70ChargerSupplyFromStatus(TRUE, 3) == T70ChargerSupplyOnline);
+  CHECK(T70ChargerSupplyFromStatus(FALSE, 3) == T70ChargerSupplyUnknown);
+  CHECK(T70ChargerSupplyFromStatus(TRUE, 0) == T70ChargerSupplyUnknown);
+  CHECK(T70ChargerSupplyFromStatus(TRUE, 7) == T70ChargerSupplyUnknown);
 }
 
 static void Levels(void)
@@ -102,7 +112,7 @@ static void Unplug(void)
   Start(50, TRUE);
   Run(0, 20000);
   CHECK(!Out.ScreenOn);
-  In.ChargerOnline = FALSE;
+  In.Supply = T70ChargerSupplyOffline;
   Run(20000, 20010);
   CHECK(Out.Draw && Out.ScreenOn && Out.NextWake <= 20000 + 1000);   // shown at once
   Run(20010, 29990);
@@ -114,12 +124,38 @@ static void Unplug(void)
   // Plugged back within 10 s: shutdown cancelled, full animation again.
   Start(50, TRUE);
   Run(0, 20000);
-  In.ChargerOnline = FALSE; Run(20000, 25000);
+  In.Supply = T70ChargerSupplyOffline; Run(20000, 25000);
   unsigned before = Draws;
-  In.ChargerOnline = TRUE; Run(25000, 25010);
+  In.Supply = T70ChargerSupplyOnline; Run(25000, 25010);
   CHECK(Draws == before + 1 && Frames[before] == 2);
   Run(25010, 40000);
   CHECK(State.NextPowerCheck == T70_CHARGER_NEVER);
+}
+
+static void UnreadableSupply(void)
+{
+  Start(50, TRUE);
+  Run(0, 20000);
+  In.Supply = T70ChargerSupplyOffline;
+  Run(20000, 25000);
+  CHECK(State.NextPowerCheck == 30000);
+  In.Supply = T70ChargerSupplyUnknown;
+  Run(25000, 31000);
+  CHECK(State.NextPowerCheck == T70_CHARGER_NEVER);
+
+  // The first new offline sample starts a full delay.
+  In.Supply = T70ChargerSupplyOffline;
+  Run(31000, 41000);
+  CHECK(State.NextPowerCheck == 41000);
+  In.Supply = T70ChargerSupplyUnknown;
+  Run(41000, 41500);
+  CHECK(State.NextPowerCheck == T70_CHARGER_NEVER);
+
+  // A confirmed reconnection restarts the animation after the failed sample.
+  In.Supply = T70ChargerSupplyOnline;
+  unsigned Before = Draws;
+  Run(41500, 41510);
+  CHECK(Draws == Before + 1 && Frames[Before] == 2);
 }
 
 static void Unknown(void)
@@ -136,13 +172,38 @@ static void Unknown(void)
   CHECK(Frames[Draws - 1] == 4);
 }
 
+static void DisplayBecomesReady(void)
+{
+  Start(50, TRUE);
+  Run(0, 20000); // Animation was consumed while GOP/power was unavailable.
+  CHECK(!Out.ScreenOn && Draws == 9 && Blanks == 1);
+  T70ChargerRequestAnimation(&State, 20000);
+  In.Now = 20000;
+  T70ChargerStep(&State, &In, &Out);
+  CHECK(Out.Draw && Out.Frame == 2 && Out.ScreenOn);
+  T70ChargerRequestAnimation(&State, 20010); // The input/UI gate dropped and recovered.
+  In.Now = 20010;
+  T70ChargerStep(&State, &In, &Out);
+  CHECK(Out.Draw && Out.Frame == 2);
+  T70ChargerRequestAnimation(&State, 21000); // Delayed retry after Blt failure.
+  In.Now = 20020;
+  T70ChargerStep(&State, &In, &Out);
+  CHECK(!Out.Draw);
+  In.Now = 21000;
+  T70ChargerStep(&State, &In, &Out);
+  CHECK(Out.Draw && Out.Frame == 2);
+}
+
 int main(void)
 {
+  SupplyStatus();
   Levels();
   Charging();
   PowerKey();
   Unplug();
+  UnreadableSupply();
   Unknown();
+  DisplayBecomesReady();
   printf("ChargerCoreTest: %u checks passed\n", Checks);
   return 0;
 }

@@ -31,7 +31,7 @@
 - **위치**:
   - `Windows/MtkWwan/Driver.c:803-820` (`WwSendNetBufferLists`): `NdisMSendNetBufferListsComplete`에 `Adapter->NdisHandle` 대신 `MiniportAdapterContext` 전달(즉시 BSOD) + `SendFlags`를 `SendCompleteFlags`로 변환 없이 그대로 전달(`NDIS_TEST_SEND_AT_DISPATCH_LEVEL(SendFlags) ? NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0` 필요).
   - `Windows/MtkWwan/Driver.c:914-922, 520-523`: `/DNDIS630_MINIPORT=1` 빌드인데 `NDIS_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_1` 및 `GENERAL_ATTRIBUTES_REVISION_1` 사용 → `NDIS_STATUS_BAD_VERSION`으로 로드 실패 (`REVISION_2` 및 `SIZEOF_..._REVISION_2` 필요).
-  - `Windows/MtkWwan/Driver.c:86-175, 552-560`: `InitParameters->AllocatedResources`(번역 리소스)를 `Raw`로 넘겨 `T70DpmaifMapResources`의 GSI `273` 검증 실패 (`NdisMGetDeviceProperty` 5번째 인자 `AllocatedResources` raw 리스트 사용 필요).
+  - `Windows/MtkWwan/Driver.c:86-175, 552-560`: `InitParameters->AllocatedResources`(번역 리소스)를 `Raw`로 넘겨 `MtkDpmaifMapResources`의 GSI `273` 검증 실패 (`NdisMGetDeviceProperty` 5번째 인자 `AllocatedResources` raw 리스트 사용 필요).
   - `Windows/MtkWwan/Driver.c:225-232, 354-396`, `DpmaifBatCore.c:91`, `DpmaifWdmDma.c:457`, `Cellular.asl:8-28`: `DPM0`에 `Name (_CCA, Zero)` 누락; `MmNonCached`(ARM64 Device-nGnRnE)에 `RtlCopyMemory`/`NdisZeroMemory`/`memset` 사용 → `DC ZVA`/비정렬 접근 Alignment Fault 위험 (`RtlCopyDeviceMemory`/`RtlZeroDeviceMemory` 또는 비캐시 일반 메모리 `MmWriteCombined` + `AllocateCommonBufferEx` 사용).
 - **검증 요구**: `Driver.c`와 `DpmaifWdmDma.c`를 문자열 검사가 아닌 실제 컴파일/호출되는 NDIS/WDM 콜백 단위 테스트로 검증.
 
@@ -87,7 +87,7 @@
 - `Windows/MtkWwan/DpmaifHwCore.c:286-339`: MD1 메모리 512 MiB 미만 거부(64~256 MiB에서 실패), `RemapValue` 32 MiB 정렬 및 `[35:34]` 상위 비트 절단 미검사, 8레지스터(768 MiB) 초과 루프.
 - `Windows/MtkWwan/DpmaifHwCore.c:209-211, 229-255, 535-579`: PIT/BAT init 쓰기 전 `NOT_READY` 폴링 누락, BAT 크레딧 0·큐 비활성 상태로 `InitDone` 발행.
 - `Windows/MtkWwan/DpmaifDescriptor.c:282-298`: `PacketComplete == 1`일 때 `Next.HaveMessage = 0`이 `Result.HaveMessage` 복사 전에 실행되어 완료 패킷에서 항상 0, 이전 `ChannelId`/`Checksum`/`DataPath` 미초기화.
-- `Windows/MtkWwan/DpmaifWdmDma.c:96-141, 249-257, 344`: `T70DpmaifWdmDmaRelease` 동시 `PutDmaAdapter` double-free, `PutScatterGatherList` IRQL(`DISPATCH_LEVEL`) 미보장, `DmaListComplete`에서 `ScatterGather == NULL` 시 콜백 누락.
+- `Windows/MtkWwan/DpmaifWdmDma.c:96-141, 249-257, 344`: `MtkDpmaifWdmDmaRelease` 동시 `PutDmaAdapter` double-free, `PutScatterGatherList` IRQL(`DISPATCH_LEVEL`) 미보장, `DmaListComplete`에서 `ScatterGather == NULL` 시 콜백 누락.
 - `Windows/MtkWwan/Driver.c:414-466`: `WwReleaseAdapter` 조기 반환 시 잔여 리소스·MMIO·어댑터 누수.
 - `Silicium-ACPI/Platforms/Teclast/t70pro/Cellular.asl:14, 34`: `_STA = 0x07`(bit 3 미설정).
 
@@ -106,6 +106,6 @@
 - `Windows/MtkSd/Driver.c:702-713` (`Quiesce` DMA 대기 100 µs로 단축되어 활성 DMA 정리 시 누수).
 - `Windows/MtkConn/Driver.c:472-562` (`ReportPowerRelations` 할당 실패 시 IRP 미실패 처리, 재시작 시 구 인터페이스 잔존).
 - `Windows/MtkMali/PmicPrm.c:1426-1429` (`ReadBatteryTemperatureDeciC` 락 전 `Owned` 선검사).
-- `Windows/Setup/StartT70Setup.cmd`: `wpeinit`을 먼저 호출한 뒤 removable-storage 검색 완료를 기다리도록 순서를 맞췄다. 재시도는 설치 매체 검색만 반복하며 중복 매체는 거부한다. `Windows/Setup/test-start-t70-setup.py` 구조 검사가 통과했다. WinPE 실행·설치는 미실행.
+- `Windows/Setup/StartWoaSetup.cmd`: `wpeinit`을 먼저 호출한 뒤 removable-storage 검색 완료를 기다리도록 순서를 맞췄다. 재시도는 설치 매체 검색만 반복하며 중복 매체는 거부한다. `Windows/Setup/test-start-t70-setup.py` 구조 검사가 통과했다. WinPE 실행·설치는 미실행.
 - `Platforms/Teclast/t70proPkg/Library/MemoryMapLib/MemoryMapLib.c:361-380, 628-671` (CCCI 페이지 반올림 전 경계 검사 및 중복 `ccci,modem_info*` 노드 미거부).
 - `Platforms/Teclast/t70proPkg/Drivers/MusbHandoffDxe/MusbHandoffDxe.c:2925-2926` (`ReadyInstalled` 상태에서 `SetHostPowerPath` 호출 시 프로토콜/내부상태 괴리).

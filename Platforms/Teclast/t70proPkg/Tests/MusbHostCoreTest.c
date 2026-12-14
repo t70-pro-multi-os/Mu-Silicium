@@ -666,7 +666,7 @@ GetConfig(MUSB_HOST_CONFIG *Config)
   Config->InterruptVector = MUSB_HOST_GSIV;
   Config->EndpointCount = MUSB_HOST_MAX_ENDPOINTS;
   Config->PortCount = MUSB_HOST_PORT_COUNT;
-  Config->FifoProfile = MUSB_HOST_T70_FIFO_PROFILE;
+  Config->FifoProfile = MUSB_HOST_FIFO_PROFILE;
   Config->InterruptMask = MUSB_HOST_CONNECT_DISCONNECT_MASK;
 }
 

@@ -37,7 +37,49 @@ T70_ROOT=/home/builder/teclast-t70pro
 
 prepare-qemu.py는 sources.json의 다운로드 해시, musb-v8.2.0.patch를 확인하고 프로젝트 안의 QEMU를 빌드한다. 시스템 패키지를 설치하지 않는다. 최초 다운로드/설정이 필요하면 해당 스크립트의 --help 옵션을 따른다. 일반 빌드 명령은 전용 프로젝트 잠금과 builder 사용자로 실행한다.
 
+## 구성표 대조와 빈 UFS 시험
+
+가상 보드 코드를 바꾼 뒤에는 같은 작업 폴더에서 `prepare-qemu.py`를 다시 실행한다.
+`--build-dir`은 그 폴더의 구성표 소스와 짝이 맞는 시험판의 `RELEASE_CLANGPDB` 경로다.
+실행기는 소스 `AcpiTables.inf`와 EDK II가 만든 `T70ProAcpiTables.inf`의 파일 목록을
+하위 폴더까지 대조한다. 실제 파일의 길이, 체크섬, 서명과 부팅 후 설치된 표 전체를 비교한다.
+부팅 중 생성되는 PRMT는 저장 장치 및 TPM 모듈의 식별자와 실제 함수 주소를 검사한다.
+
+다음 예에서 `B`는 시험판 빌드 경로, `O`는 새 결과 경로다. 두 번째 명령은 첫 실행의
+메모리 기록을 읽어 누락, 중복, 추가, 체크섬 및 내용 변경이 거부되는지 확인한다.
+
+```sh
+Q="$T70_PKG/Tests/Qemu"
+"$T70_ROOT/.venv/bin/python" "$Q/verify-qemu.py" --build-dir "$B" --output "$O" --ufs-no-lu --usb keyboard
+"$T70_ROOT/.venv/bin/python" "$Q/test-acpi-probe.py" --build-dir "$B" --run "$O"
+```
+
+기본 시험판은 빈 UFS에서 디스크가 나타나지 않는지, 키보드를 분리했다가 다시 연결할 수 있는지 검사한다.
+`Tests/Ufs/test-app-ufs-unbound.py` 등 진단 앱 시험에는 별도의 가상 시험판이 필요하다.
+기본 펌웨어에 메뉴 항목이 있어도 앱 자체는 빠질 수 있다.
+
+진단판을 만들 때는 전용 작업 폴더에서만 `t70pro.fdf`를 바탕으로 임시 시험용 FDF를 생성한다.
+`UiApp.inf` 행 다음에 `INF t70proPkg/Applications/DeviceCheck/T70DeviceCheck.inf` 한 행만 추가한다.
+기본 `firmware-trial`과 같은 빌드 환경에서 다음처럼 EDK II에 시험용 FDF를 지정한다.
+
+```sh
+build -p Platforms/Teclast/t70proPkg/t70pro.dsc -f Build/acpi-probe-test.fdf \
+    -a AARCH64 -t CLANGPDB -b RELEASE -n 6 -D T70_DEVICE_CHECK=TRUE \
+    -D T70_BUILD_OUTPUT_DIRECTORY=Build/acpi-probe-diag all
+```
+
+`build.sh`의 구성표 길이·체크섬 마무리와 시험판 조립(`T70_RAM_TRIAL=1`)을 해당 출력 경로에 적용한다.
+`AARCH64/T70DeviceCheck.efi`가 생성되고 구성표 파일들이 기본 시험판과 같은지 확인한다.
+진단 앱 실행은 `--ufs-no-lu --usb keyboard`를 그대로 사용하고 별도 결과 경로를 지정한다.
+진단판은 가상 시험 전용이다.
+
 ## 대체 응답과 한계
+
+가상 보드는 SMC를 QEMU의 PSCI에 전달한다. 칩 전용 난수 호출에는 미지원 응답이 돌아오고,
+펌웨어가 자체 대체 경로를 사용한다. 실제 칩 난수의 안전성이나 품질은 검사하지 않는다.
+`--usb-board-active`는 USB 인터럽트 허용 비트가 계속 유지되는 상황을 모의한다.
+펌웨어가 실제로 해제를 시도했는지, 허용 비트가 남아 있을 때 호스트 시작을 거부했는지 확인한다.
+일반 모드에서는 인터럽트 설정을 정상적으로 변경할 수 있다.
 
 전원·클록·PWRAP/PMIC·DTB는 명시된 대체 응답이다. CPU/MMU/GIC/타이머는 QEMU 구현이며 USB HID/SCSI와 SDState는 독립 원본 장치 모델이다. MSDC 어댑터는 PIO와 표준 응답을 구현하며 전기적 지연·CRC/튜닝·DMA·물리 접점은 재현하지 않는다.
 

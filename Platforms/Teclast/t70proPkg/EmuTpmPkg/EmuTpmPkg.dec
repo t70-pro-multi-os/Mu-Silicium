@@ -1,0 +1,29 @@
+## @file
+#  Firmware TPM 2.0 emulated in non-secure firmware: the TPM reference engine
+#  runs in a runtime driver, Windows reaches it through the ACPI start method
+#  and PRM handlers, and its NV image is kept by a Windows helper on the ESP.
+#  Functional, not isolated: see Platforms/Teclast/t70proPkg/Docs/emulated-tpm.md.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  DEC_SPECIFICATION = 0x00010005
+  PACKAGE_NAME      = EmuTpmPkg
+  PACKAGE_GUID      = D05BEBD2-3231-424B-86DF-04AE268DC281
+  PACKAGE_VERSION   = 0.1
+
+[Includes]
+  Include
+
+[LibraryClasses]
+  ##  @libraryclass  The TPM 2.0 reference engine with its platform layer.
+  TpmRefLib|Include/EmuTpm/Engine.h
+  ##  @libraryclass  NV image format and two-slot store shared with the helper.
+  EmuTpmNvLib|Include/EmuTpm/NvImage.h
+
+[Protocols]
+  ## Boot-time access to the engine (EmuTpmRuntimeDxe).
+  gEmuTpmEngineProtocolGuid = { 0xbe010661, 0x2962, 0x4dcf, { 0x8b, 0x8f, 0x6e, 0x51, 0x34, 0x4d, 0xad, 0xb9 } }
+  ## NULL interface; installed once the engine has started from the stored
+  ## image (or failed to). Tpm2DeviceLibEmu holds Tcg2Dxe back until then.
+  gEmuTpmReadyProtocolGuid  = { 0xbb4bdbc9, 0xa2de, 0x4594, { 0x90, 0x41, 0x4b, 0xd2, 0x94, 0x31, 0x47, 0xcb } }

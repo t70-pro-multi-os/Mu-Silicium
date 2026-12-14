@@ -17,14 +17,14 @@
  * WCN0 as Memory32Fixed (ReadOnly, 0x43F7F1C0, 0x40). Neighbours: USB
  * 0x100-0x13F, CCCI map state 0x150, CCCI MD1 0x180-0x1BF, Type-C 0x400.
  */
-#define T70_CONN_EMI_HANDOFF_ADDRESS UINT64_C(0x43f7f1c0)
-#define T70_CONN_EMI_HANDOFF_BYTES 0x40U
-#define T70_CONN_EMI_HANDOFF_VERSION 1U
-#define T70_CONN_EMI_HANDOFF_SIGNATURE UINT64_C(0x494d454e4f433754) /* "T7CONEMI" */
+#define MTK_CONN_EMI_HANDOFF_ADDRESS UINT64_C(0x43f7f1c0)
+#define MTK_CONN_EMI_HANDOFF_BYTES 0x40U
+#define MTK_CONN_EMI_HANDOFF_VERSION 1U
+#define MTK_CONN_EMI_HANDOFF_SIGNATURE UINT64_C(0x494d454e4f433754) /* "T7CONEMI" */
 /* Stock /soc/consys: emi-size 0x500000, emi-alignment 16 MiB, emi-max-addr 2 GiB. */
-#define T70_CONN_EMI_HANDOFF_EMI_BYTES UINT64_C(0x500000)
-#define T70_CONN_EMI_HANDOFF_ALIGNMENT UINT64_C(0x1000000)
-#define T70_CONN_EMI_HANDOFF_LIMIT UINT64_C(0x80000000)
+#define MTK_CONN_EMI_HANDOFF_EMI_BYTES UINT64_C(0x500000)
+#define MTK_CONN_EMI_HANDOFF_ALIGNMENT UINT64_C(0x1000000)
+#define MTK_CONN_EMI_HANDOFF_LIMIT UINT64_C(0x80000000)
 
 typedef struct {
   uint64_t Signature;
@@ -35,23 +35,23 @@ typedef struct {
   uint64_t ReservedBase;   /* covering LK /reserved-memory no-map range */
   uint64_t ReservedBytes;
   uint64_t Reserved[2];
-} T70_CONN_EMI_HANDOFF;
+} MTK_CONN_EMI_HANDOFF;
 
 typedef char T70_CONN_EMI_HANDOFF_SIZE_CHECK[
-    sizeof(T70_CONN_EMI_HANDOFF) == T70_CONN_EMI_HANDOFF_BYTES ? 1 : -1];
+    sizeof(MTK_CONN_EMI_HANDOFF) == MTK_CONN_EMI_HANDOFF_BYTES ? 1 : -1];
 
 static inline int
-T70ConnEmiHandoffIsValid(const T70_CONN_EMI_HANDOFF *Handoff)
+MtkConnEmiHandoffIsValid(const MTK_CONN_EMI_HANDOFF *Handoff)
 {
   return Handoff != 0 &&
-      Handoff->Signature == T70_CONN_EMI_HANDOFF_SIGNATURE &&
-      Handoff->Version == T70_CONN_EMI_HANDOFF_VERSION &&
+      Handoff->Signature == MTK_CONN_EMI_HANDOFF_SIGNATURE &&
+      Handoff->Version == MTK_CONN_EMI_HANDOFF_VERSION &&
       Handoff->Bytes == sizeof(*Handoff) &&
-      Handoff->EmiBytes == T70_CONN_EMI_HANDOFF_EMI_BYTES &&
+      Handoff->EmiBytes == MTK_CONN_EMI_HANDOFF_EMI_BYTES &&
       Handoff->EmiBase != 0U &&
-      (Handoff->EmiBase & (T70_CONN_EMI_HANDOFF_ALIGNMENT - 1U)) == 0U &&
-      Handoff->EmiBase < T70_CONN_EMI_HANDOFF_LIMIT &&
-      Handoff->EmiBytes <= T70_CONN_EMI_HANDOFF_LIMIT - Handoff->EmiBase &&
+      (Handoff->EmiBase & (MTK_CONN_EMI_HANDOFF_ALIGNMENT - 1U)) == 0U &&
+      Handoff->EmiBase < MTK_CONN_EMI_HANDOFF_LIMIT &&
+      Handoff->EmiBytes <= MTK_CONN_EMI_HANDOFF_LIMIT - Handoff->EmiBase &&
       Handoff->ReservedBytes != 0U &&
       Handoff->ReservedBase <= Handoff->EmiBase &&
       Handoff->ReservedBytes <= UINT64_MAX - Handoff->ReservedBase &&

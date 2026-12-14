@@ -69,7 +69,12 @@ typedef enum {
   MtkUfsPowerPhaseRestoreRefOffWrite,
   MtkUfsPowerPhaseRestoreRefOffAck,
   MtkUfsPowerPhaseRestoreRefOffSmcPost,
-  MtkUfsPowerPhaseRestoreRefOnCheck
+  MtkUfsPowerPhaseRestoreRefOnCheck,
+  /* After PostLink: link capabilities, then the ordered DME_SET plan of
+   * MtkUfsLinkPowerMode.h up to PA_PWRMODE. */
+  MtkUfsPowerPhaseRestorePowerMode,
+  /* PA_PWRMODE accepted: IS.UPMS, then HCS.UPMCRS and the UIC error codes. */
+  MtkUfsPowerPhaseRestorePowerModeWait
 } MTK_UFS_POWER_PHASE;
 
 typedef struct {
@@ -123,6 +128,23 @@ typedef struct {
   uint64_t UicStartedUs;
   uint64_t PhaseStartedUs;
   uint64_t NextPollUs;
+  /* Link power mode change at the end of Restore. Its outcome never fails the
+   * Restore: the link stays in HS on success, otherwise in the link startup
+   * mode. Step is an MTK_UFS_POWER_MODE_STEP; Result an MTK_UFS_POWER_RESULT;
+   * Attribute the UniPro attribute of a failed, refused or missing step. */
+  uint32_t PowerModeStep;
+  uint32_t PowerModeResult;
+  uint32_t PowerModeAttribute;
+  uint32_t PowerModeAdaptResult;
+  uint32_t PowerModeRxLanes;
+  uint32_t PowerModeTxLanes;
+  uint32_t PowerModeHostGear;
+  uint32_t PowerModeDeviceGear;
+  uint32_t PowerModeIs;
+  uint32_t PowerModeUpmcrs;
+  /* UECDL of a data link PA_INIT error seen during this Restore. Its report is
+   * read-to-clear, so it stays here and fails every later UIC step. */
+  uint32_t UicFatalUecdl;
 } MTK_UFS_POWER_CORE;
 
 void MtkUfsPowerCoreInitialize(MTK_UFS_POWER_CORE *Core);

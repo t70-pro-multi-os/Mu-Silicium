@@ -50,6 +50,11 @@ typedef struct {
  */
 MTK_CONN_POWER_STATUS MtkConnPowerInit(MTK_CONN_POWER *Power, const MTK_CONN_POWER_IO *Io);
 
+/* Reconcile bus protection for an already powered-off CONN domain. The
+ * SoC owner serializes this with its leases. No domain power, reset or EMI
+ * writes are performed. A failed attempt leaves asserted protection in place. */
+MTK_CONN_POWER_STATUS MtkConnPowerPrepareOff(const MTK_CONN_POWER_IO *Io);
+
 // Validate the exact EMI reservation and confirm the hardware domain is isolated.
 MTK_CONN_POWER_STATUS MtkConnPowerCanStart(const MTK_CONN_POWER *Power,
                                          unsigned long long EmiBase, unsigned EmiSize);

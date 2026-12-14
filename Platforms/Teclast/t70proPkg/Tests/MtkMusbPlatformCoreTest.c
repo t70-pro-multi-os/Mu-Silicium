@@ -1121,6 +1121,61 @@ TestIdLowReadyEvidence(void)
 }
 
 static int
+TestHusb311VconnSourceAttach(void)
+{
+  const uint8_t Cc1Rp = (uint8_t)(MTK_MUSB_PLATFORM_HUSB311_ROLE_RP |
+    (MTK_MUSB_PLATFORM_HUSB311_ROLE_OPEN << MTK_MUSB_PLATFORM_HUSB311_ROLE_CC2_SHIFT));
+  const uint8_t Cc2Rp = (uint8_t)(MTK_MUSB_PLATFORM_HUSB311_ROLE_OPEN |
+    (MTK_MUSB_PLATFORM_HUSB311_ROLE_RP << MTK_MUSB_PLATFORM_HUSB311_ROLE_CC2_SHIFT));
+  const uint8_t RpRp = (uint8_t)(MTK_MUSB_PLATFORM_HUSB311_ROLE_RP |
+    (MTK_MUSB_PLATFORM_HUSB311_ROLE_RP << MTK_MUSB_PLATFORM_HUSB311_ROLE_CC2_SHIFT));
+  const uint8_t Rd1 = MTK_MUSB_PLATFORM_HUSB311_SRC_RD;
+  const uint8_t Rd2 = (uint8_t)(MTK_MUSB_PLATFORM_HUSB311_SRC_RD << MTK_MUSB_PLATFORM_HUSB311_CC2_SHIFT);
+  const uint8_t Ra1 = MTK_MUSB_PLATFORM_HUSB311_SRC_RA;
+  const uint8_t Ra2 = (uint8_t)(MTK_MUSB_PLATFORM_HUSB311_SRC_RA << MTK_MUSB_PLATFORM_HUSB311_CC2_SHIFT);
+  const uint8_t On = MTK_MUSB_PLATFORM_HUSB311_POWER_VCONN;
+  const uint8_t Orient = MTK_MUSB_PLATFORM_HUSB311_TCPC_ORIENT;
+  uint8_t Cc;
+  uint8_t Role;
+
+  /* VCONN off: the two-register check, whatever TCPC_CONTROL says. */
+  for (Cc = 0U; Cc < 0x40U; ++Cc) {
+    for (Role = 0U; Role < 0x80U; ++Role) {
+      CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Cc, Role, 0U, 0U) ==
+            MtkMusbPlatformHusb311SourceAttached(Cc, Role));
+      CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Cc, Role, 0x03U, 0xFEU) ==
+            MtkMusbPlatformHusb311SourceAttached(Cc, Role));
+    }
+  }
+  /* VCONN on the open pin, Rd on the Rp pin; the VCONN pin may read open
+   * or Ra. Orientation bit set means VCONN on CC1. */
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Rd1, Cc1Rp, 0U, On) == 1);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached((uint8_t)(Rd1 | Ra2), Cc1Rp, 0U, On) == 1);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Rd2, Cc2Rp, Orient, On) == 1);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached((uint8_t)(Rd2 | Ra1), Cc2Rp, Orient, On) == 1);
+  /* Rp level 1.5 A and 3.0 A are fine; the reserved one is not. */
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Rd1, (uint8_t)(Cc1Rp | 0x20U), 0U, On) == 1);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Rd1, (uint8_t)(Cc1Rp | 0x30U), 0U, On) == 0);
+  /* VCONN on the Rd pin, wrong orientation, BIST, DRP, Rp on both pins. */
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Rd1, Cc1Rp, Orient, On) == 0);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Rd2, Cc2Rp, 0U, On) == 0);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Rd1, Cc1Rp, 0x02U, On) == 0);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Rd1, (uint8_t)(Cc1Rp | MTK_MUSB_PLATFORM_HUSB311_ROLE_DRP), 0U, On) == 0);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Rd1, RpRp, 0U, On) == 0);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Rd1, (uint8_t)(Cc1Rp | 0x80U), 0U, On) == 0);
+  /* The partner left, or the TCPC is looking, or the VCONN pin is reserved. */
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(0U, Cc1Rp, 0U, On) == 0);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Ra1, Cc1Rp, 0U, On) == 0);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(Rd2, Cc1Rp, 0U, On) == 0);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(
+          (uint8_t)(Rd1 | MTK_MUSB_PLATFORM_HUSB311_CC_LOOKING_FOR_CONNECTION), Cc1Rp, 0U, On) == 0);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached(
+          (uint8_t)(Rd1 | MTK_MUSB_PLATFORM_HUSB311_CC_CONNECT_RESULT), Cc1Rp, 0U, On) == 0);
+  CHECK(MtkMusbPlatformHusb311VconnSourceAttached((uint8_t)(Rd1 | (3U << 2)), Cc1Rp, 0U, On) == 0);
+  return 1;
+}
+
+static int
 TestHusb311SourceAttach(void)
 {
   /* DRP currently presenting Rp, with the sink Rd on CC1. */
@@ -2904,7 +2959,7 @@ main(void)
 {
   if (!TestFifoProfile() || !TestQuiescenceGates() || !TestQmuQuiesce() ||
       !TestFailureRestoresIndex() || !TestReadyEvidence() || !TestIdLowReadyEvidence() ||
-      !TestHusb311SourceAttach() ||
+      !TestHusb311SourceAttach() || !TestHusb311VconnSourceAttach() ||
       !TestInvalidAndBusyInputs() || !TestIdleDiagnostic() ||
       !TestIdleDeviceInterruptRetirement() || !TestIdleDeviceDmaRequestRetirement() ||
       !TestPendingDeviceStatusDisconnect() ||

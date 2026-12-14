@@ -396,6 +396,25 @@ def verify_prm_module(pe, module_guid):
             "scope":"actual PE runtime/ARM64/two-handler MEDT descriptors and embedded image identity; no OS or hardware execution"}
 
 
+def verify_smbios_identity(dsc, pe, output):
+    """The board's SMBIOS identity PCDs are the values built into the FV module."""
+    values = dict(re.findall(r"^\s*gSiliciumPkgTokenSpaceGuid\.(PcdSmbios\w+)\|(\S.*?)\s*$", dsc, re.M))
+    strings = {name: value[1:-1] for name, value in values.items() if value.startswith('"')}
+    numbers = {name: int(value, 0) for name, value in values.items() if not value.startswith('"')}
+    assert {"PcdSmbiosProcessorManufacturer", "PcdSmbiosProcessorModel", "PcdSmbiosSystemManufacturer",
+            "PcdSmbiosSystemModel"} <= strings.keys(), values
+    assert {"PcdSmbiosProcessorMaxSpeed", "PcdSmbiosProcessorCurrentSpeed",
+            "PcdSmbiosProcessorExternalClock"} <= numbers.keys(), values
+    for name, value in strings.items():
+        assert value.isprintable() and value.encode("ascii") + b"\0" in pe, (name, value)
+    # FixedAtBuild integers are compiled in; AutoGen.h records the values used.
+    autogen = (output/"SiliciumPkg/Drivers/SmBiosTableDxe/SmBiosTableDxe/DEBUG/AutoGen.h").read_text()
+    for name, value in numbers.items():
+        found = re.findall(r"^#define _PCD_VALUE_" + name + r"\s+(\w+)", autogen, re.M)
+        assert len(found) == 1 and int(found[0].rstrip("UL"), 0) == value, (name, found)
+    return {"strings": strings, "numbers": numbers, "hardware_tested": False}
+
+
 def packaged_content(fd, build):
     # Follow the FDF's LZMA-guided FV image inside the actual FD.
     start = fd.index(uuid.UUID("8642F9E8-2005-4199-89F2-0552C6810876").bytes_le) + 24
@@ -454,6 +473,10 @@ def packaged_content(fd, build):
     components = re.findall(r"^\s*((?:MediaTekPkg|t70proPkg|SiliciumPkg)/Drivers/[^\s{]+\.inf)", dsc, re.M)
     fdf = (roots["t70proPkg"]/"t70pro.fdf").read_text()
     dispatched = set(re.findall(r"^\s*INF\s+((?:MediaTekPkg|t70proPkg|SiliciumPkg)/Drivers/[^\s{]+\.inf)", fdf, re.M))
+    # Shared Silicium drivers are built by SiliciumPkg.dsc.inc; check those the FV dispatches.
+    shared = (roots["SiliciumPkg"]/"SiliciumPkg.dsc.inc").read_text()
+    components += [component for component in re.findall(r"^\s*(SiliciumPkg/Drivers/[^\s{]+\.inf)", shared, re.M)
+                   if component in dispatched and component not in components]
     assert dispatched <= set(components), "FDF driver missing from platform components"
     assert len(components) == len(set(components))
     component_guids = set()
@@ -474,7 +497,8 @@ def packaged_content(fd, build):
         assert pe[offset:offset+4] == b"PE\0\0"
         assert struct.unpack_from("<H",pe,offset+4)[0] == 0xAA64
         assert struct.unpack_from("<H",pe,offset+24)[0] == 0x20B
-        expected_subsystem = 12 if re.search(r"MODULE_TYPE\s*=\s*DXE_RUNTIME_DRIVER\b", inf) else 11
+        expected_subsystem = (12 if re.search(r"MODULE_TYPE\s*=\s*DXE_RUNTIME_DRIVER\b", inf) else
+                              10 if re.search(r"MODULE_TYPE\s*=\s*UEFI_APPLICATION\b", inf) else 11)
         assert struct.unpack_from("<H",pe,offset+24+68)[0] == expected_subsystem
         in_fv = component in dispatched
         if in_fv:
@@ -492,6 +516,9 @@ def packaged_content(fd, build):
             depex = [data for kind,data in sections(files[guid]) if kind == 0x13]
             assert in_fv and len(depex)==1
             drivers[name]["direct_APDMA_dispatch_dependency"] = verify_direct_i2c_dependency(depex[0])
+        if name == "SmBiosTableDxe":
+            assert in_fv
+            drivers[name]["identity"] = verify_smbios_identity(dsc, pe, path.parent)
     # Compare every required standard driver against the actual decompressed
     # FV: a compiled driver outside the image cannot provide console or files.
     standard_drivers = {}
@@ -533,6 +560,7 @@ def packaged_content(fd, build):
         "MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf",
         "PrmPkg/PrmConfigDxe/PrmConfigDxe.inf",
         "PrmPkg/PrmLoaderDxe/PrmLoaderDxe.inf",
+        "MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf",
     ]
     assert "ScsiDiskDxe/ScsiDiskDxe.inf" not in fdf, "writable internal disk driver must not be dispatched"
     for component in required:
@@ -868,7 +896,7 @@ def packaged_content(fd, build):
             "MsdcImplLib": "MT6789Pkg/Library/MsdcImplLib/MsdcImplLib/OUTPUT/MsdcImplLib.obj"},
             ("MsdcDxe/MsdcPassThru", "MsdcDxe/MsdcPollMedia",
              "MsdcDxe/MsdcExitBootServices", "MsdcDxe/InitMsdc")),
-        ("T70I2cPlatformDxe", "t70proPkg/Drivers/I2cPlatformDxe/I2cPlatformDxe", {
+        ("MtkI2cPlatformDxe", "t70proPkg/Drivers/I2cPlatformDxe/I2cPlatformDxe", {
             "I2cPlatformDxe": "t70proPkg/Drivers/I2cPlatformDxe/I2cPlatformDxe/OUTPUT/I2cPlatformDxe.obj"},
             ("I2cPlatformDxe/T70I2cPlatformEntry",)),
         ("SdDxe", "MdeModulePkg/Bus/Sd/SdDxe/SdDxe", {
@@ -915,7 +943,7 @@ def packaged_content(fd, build):
              "MtkDsiCore/MtkDsiCoreInitialize", "MtkDsiCore/MtkDsiCoreRunAlongCyxOp7",
              "MtkDsiCore/MtkDsiCoreStartVideo", "MtkDsiCore/MtkDsiCoreSuspend",
              "MtkDsiCore/MtkDsiCoreResume")),
-        ("T70GpioPlatformDxe", "t70proPkg/Drivers/GpioPlatformDxe/GpioPlatformDxe", {
+        ("MtkGpioPlatformDxe", "t70proPkg/Drivers/GpioPlatformDxe/GpioPlatformDxe", {
             "GpioPlatformDxe": "t70proPkg/Drivers/GpioPlatformDxe/GpioPlatformDxe/OUTPUT/GpioPlatformDxe.obj",
             "MtkPanelCore": "MediaTekPkg/Library/FramebufferCoreLib/FramebufferCoreLib/OUTPUT/MtkPanelCore.obj"},
             ("GpioPlatformDxe/T70GpioPlatformEntry", "GpioPlatformDxe/ObserveTouch",
@@ -962,9 +990,9 @@ def packaged_content(fd, build):
             platform_linkage[name]["DSI_host_protocol"]={
                 "revision":1,"callback_RVAs":callbacks,"table_bytes":len(table),
                 "table_file_offset":pe.index(table),"table_sha256":hashlib.sha256(table).hexdigest()}
-        if name=="T70GpioPlatformDxe":
+        if name=="MtkGpioPlatformDxe":
             platform_linkage[name]["panel_board_protocol"]=verify_panel_board_protocol(
-                (build/"AARCH64/T70GpioPlatformDxe.efi").read_bytes(),platform_linkage[name])
+                (build/"AARCH64/MtkGpioPlatformDxe.efi").read_bytes(),platform_linkage[name])
     return {"acpi_ffs_payloads_match":found,"compiled_arm64_drivers":drivers,
             "packaged_usb_hid_drivers":hid_drivers,
             "packaged_standard_boot_drivers":standard_drivers,
@@ -1001,14 +1029,19 @@ def reset_system_cases(build):
     assert all(name in symbols for name in ("ResetCold", "ResetWarm", "ResetShutdown", "ResetPlatformSpecific", "ArmMonitorCall"))
     stack, sentinel = 0x70000000, 0x6000f000
     results = []
-    configurations = [("cold", "ResetCold", 0, [0x84000009]),
-                      ("shutdown", "ResetShutdown", 0, [0x84000008]),
-                      ("platform-specific", "ResetPlatformSpecific", 0, [0x84000009]),
-                      ("warm-supported", "ResetWarm", 0, [0x8400000a,0xc4000012]),
-                      ("warm-unsupported", "ResetWarm", -1, [0x8400000a,0x84000009]),
-                      ("warm-denied", "ResetWarm", -3, [0x8400000a,0x84000009]),
-                      ("warm-unexpected-feature-result", "ResetWarm", 1, [0x8400000a,0x84000009])]
-    for name, entry, feature_result, expected in configurations:
+    configurations = [
+        ("cold", "ResetCold", 0, None, [0x84000009]),
+        ("shutdown", "ResetShutdown", 0, None, [0x84000008]),
+        ("platform-specific", "ResetPlatformSpecific", 0, None, [0x84000009]),
+        ("warm-supported-resets", "ResetWarm", 0, None, [0x8400000a, 0xc4000012]),
+        ("warm-reset2-not-supported", "ResetWarm", 0, -1, [0x8400000a, 0xc4000012, 0x84000009]),
+        ("warm-reset2-returns-success", "ResetWarm", 0, 0, [0x8400000a, 0xc4000012, 0x84000009]),
+        ("warm-unsupported", "ResetWarm", -1, None, [0x8400000a, 0x84000009]),
+        ("warm-denied", "ResetWarm", -3, None, [0x8400000a, 0x84000009]),
+        ("warm-unexpected-feature-result", "ResetWarm", 1, None, [0x8400000a, 0x84000009]),
+    ]
+    monitor_rva = symbols.get("ArmCallSmc", symbols["ArmMonitorCall"])
+    for name, entry, feature_result, reset2_result, expected in configurations:
         engine = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         engine.mem_map(base, (size+4095)&~4095)
         engine.mem_write(base, raw[:headers])
@@ -1029,10 +1062,14 @@ def reset_system_cases(build):
             if fid == 0x8400000a: assert values[1] == 0xc4000012
             if fid == 0xc4000012: assert values[1] == 0
             calls.append(hex(fid))
-            value = feature_result if fid == 0x8400000a else 0
+            if fid == 0xc4000012 and reset2_result is None:
+                # A successful warm reset never resumes the calling firmware.
+                uc.reg_write(UC_ARM64_REG_PC, sentinel)
+                return
+            value = feature_result if fid == 0x8400000a else reset2_result if fid == 0xc4000012 else 0
             uc.mem_write(args,struct.pack("<Q",value&0xffffffffffffffff))
             uc.reg_write(UC_ARM64_REG_PC,uc.reg_read(UC_ARM64_REG_X30))
-        engine.hook_add(UC_HOOK_CODE,monitor,begin=base+symbols["ArmMonitorCall"],end=base+symbols["ArmMonitorCall"])
+        engine.hook_add(UC_HOOK_CODE, monitor, begin=base+monitor_rva, end=base+monitor_rva)
         engine.reg_write(UC_ARM64_REG_SP,stack+0x20000-16)
         engine.reg_write(UC_ARM64_REG_X30,sentinel)
         engine.emu_start(base+symbols[entry],sentinel,timeout=1000000,count=100000)
@@ -1040,7 +1077,7 @@ def reset_system_cases(build):
         results.append({"case":name,"PSCI_calls":calls,"returned_to_sentinel":True})
     return {"status":"passed", "binary_sha256":hashlib.sha256(raw).hexdigest(),
             "map_sha256":hashlib.sha256(link_map.read_bytes()).hexdigest(), "cases":results,
-            "scope":"Linked ARM64 PSCI reset functions in the exact packaged runtime PE; ArmMonitorCall replaced by a bounded argument/return fixture; full runtime-service callback dispatch, SMC/EL3 and physical reset/off not executed"}
+            "scope":"Linked ARM64 PSCI reset functions in the exact packaged runtime PE; the SMC conduit is replaced by a bounded argument/return fixture; full runtime-service callback dispatch, SMC/EL3 and physical reset/off not executed"}
 
 
 def prm_runtime_cases(build):
@@ -1135,6 +1172,17 @@ def prm_runtime_cases(build):
                     pmic_hw["registers"][0x1724] |= pmic_hw["write_data"]
                 elif pmic_hw["active_address"] == 0x1728:
                     pmic_hw["registers"][0x1724] &= ~pmic_hw["write_data"]
+                elif pmic_hw["active_address"] == 0x012c:
+                    pmic_hw["registers"][0x012a] = pmic_hw["registers"].get(0x012a,0) | pmic_hw["write_data"]
+                elif pmic_hw["active_address"] == 0x012e:
+                    pmic_hw["registers"][0x012a] = pmic_hw["registers"].get(0x012a,0) & ~pmic_hw["write_data"]
+                elif pmic_hw["active_address"] == 0x010e:
+                    pmic_hw["registers"][0x010c] = pmic_hw["registers"].get(0x010c,0) | pmic_hw["write_data"]
+                elif pmic_hw["active_address"] == 0x0110:
+                    pmic_hw["registers"][0x010c] = pmic_hw["registers"].get(0x010c,0) & ~pmic_hw["write_data"]
+                elif pmic_hw["active_address"] == 0x1108:
+                    # MT6358/MT6366 AUXADC_RQST0 is a self-clearing W1T trigger.
+                    pmic_hw["registers"][0x1108] = 0
                 else:
                     pmic_hw["registers"][pmic_hw["active_address"]] = pmic_hw["write_data"]
                 pmic_hw["fsm"] = 1 if pmic_hw["hold_write"] else 0
@@ -1195,9 +1243,13 @@ def prm_runtime_cases(build):
                      ("SdBaseline",ctypes.c_uint32*5)]
         _fields_ += [("ConnLeaseToken",ctypes.c_uint64),("ConnReleasedToken",ctypes.c_uint64),
                      ("ConnCaptured",ctypes.c_uint32),("ConnDirty",ctypes.c_uint32),
+                     ("GaugeLeaseToken",ctypes.c_uint64),("GaugeReleasedToken",ctypes.c_uint64),
+                     ("GaugeWriteData",ctypes.c_uint32),
+                     ("AudioLeaseToken",ctypes.c_uint64),("AudioReleasedToken",ctypes.c_uint64),
+                     ("AudioWriteData",ctypes.c_uint32),
                      ("ConnBaseline",ctypes.c_uint16*12)]
     broker_journal_size=ctypes.sizeof(_PmicBrokerLayout)
-    assert broker_journal_size==296
+    assert broker_journal_size==344
     empty_broker_journal=struct.pack("<I",0x504D4231)+bytes(broker_journal_size-4)
     pmic_broker_pointer = base + symbols["mPmicBroker"]
     power_core_pointer = base + symbols["mPowerCore"]
@@ -1876,6 +1928,37 @@ def prm_runtime_cases(build):
         assert status==0 and response==release and not mmio and not journal().ConnLeaseToken
     pmic_cases.append("v4-voltage-and-voter-readback-preserve-other-bits-release-on-restoration")
 
+    # v5 gauge lease: verify MtkPmicPrmHandler + RuntimePmicWrite32 allow real
+    # trim/OTP/clock-alias/AUXADC/gauge registers and handle self-clearing 0x1108.
+    query_capabilities_preserves_journal(5, (1 << 3) | (1 << 4))
+    reset_pmic_channel({0x11ce: 0x0128, 0x012a: 0x0004, 0x1088: 0xde10, 0x0d0a: 0x0000, 0x0d8a: 0x0123})
+    status, response = call_pmic(broker_request(15, 0, version=5))
+    fields = broker_fields(response)
+    assert status == 0 and fields[4] == 2 and fields[6] == 0 and not mmio
+    gauge_lease = fields[5]
+    assert gauge_lease and journal().GaugeLeaseToken == gauge_lease
+    metadata_ack(gauge_lease, version=5)
+    _, trim_fields = finish_job(17, gauge_lease, version=5, address=0x11ce)
+    assert trim_fields[8] == 0x0128
+    # Clock gate clear/set via SET/CLR alias verifies base register 0x012a.
+    finish_job(18, gauge_lease, version=5, address=0x012e, value=0x0004)
+    assert pmic_hw["registers"][0x012a] == 0
+    finish_job(18, gauge_lease, version=5, address=0x012c, value=0x0004)
+    assert pmic_hw["registers"][0x012a] == 0x0004
+    # Self-clearing AUXADC_RQST0 trigger (0x1108) succeeds without readback failure.
+    commands = len(pmic_hw["commands"])
+    finish_job(18, gauge_lease, version=5, address=0x1108, value=0x0001)
+    assert pmic_hw["commands"][commands:] == [0x1108, 0x20001108]
+    assert pmic_hw["data_writes"][-1] == 0x0001
+    _, vbat_fields = finish_job(17, gauge_lease, version=5, address=0x1088)
+    assert vbat_fields[8] == 0xde10
+    _, cur_fields = finish_job(17, gauge_lease, version=5, address=0x0d8a)
+    assert cur_fields[8] == 0x0123
+    status, response = call_pmic(broker_request(16, gauge_lease, version=5))
+    fields = broker_fields(response)
+    assert status == 0 and fields[4] == 0 and fields[6] == 0 and not journal().GaugeLeaseToken
+    pmic_cases.append("v5-gauge-trim-clock-alias-self-clearing-auxadc-and-release")
+
     # Bind every emitted procedure in both owning objects to this exact PE.
     complete={}
     objects={
@@ -1908,7 +1991,7 @@ def prm_runtime_cases(build):
         "pmic_broker_runtime_cases":pmic_cases,
         "pmic_broker_runtime_case_count":len(pmic_cases),
         "pmic_broker_journal_bytes":broker_journal_size,
-        "pmic_broker_wire_versions_executed":[1,2,3,4],
+        "pmic_broker_wire_versions_executed":[1,2,3,4,5],
         "pmic_broker_sd_power_v3_coverage":"capability query only",
         "captured_key_W1C_and_enable_lease_model":True,
         "converted_virtual_bank_addresses":virtual,
@@ -3351,7 +3434,7 @@ def continuous_boot_cases(image, fd, build, stock, ram_trial=False):
                                 cpu.reg_write(UC_ARM64_REG_X30,0x3fff0100)
                                 cpu.reg_write(UC_ARM64_REG_PC,base+dxe_symbols["CoreInstallMultipleProtocolInterfaces"])
                         add_driver_hook(bds_entry,begin=imagebase+symbols["BdsEntry"],end=imagebase+symbols["BdsEntry"])
-                    if module in ("T70I2cPlatformDxe","T70GpioPlatformDxe","MusbHandoffDxe","T70DsiPlatformDxe"):
+                    if module in ("MtkI2cPlatformDxe","MtkGpioPlatformDxe","MusbHandoffDxe","T70DsiPlatformDxe"):
                         def handoff_notify(cpu,pc,ln,label):
                             if loaded.get("OS_handoff_probe"):
                                 loaded.setdefault("EBS_notifications",[]).append(label)
@@ -3698,7 +3781,7 @@ def continuous_boot_cases(image, fd, build, stock, ram_trial=False):
             crc=struct.unpack_from("<I",st_header,16)[0]
             struct.pack_into("<I",st_header,16,0)
             assert zlib.crc32(st_header)==crc,"system-table CRC stale after EBS"
-            required={"T70I2cPlatformDxe.ExportToAcpi","T70GpioPlatformDxe.ExportToAcpi",
+            required={"MtkI2cPlatformDxe.ExportToAcpi","MtkGpioPlatformDxe.ExportToAcpi",
                       "MusbHandoffDxe.EbsPowerNotify","MusbHandoffDxe.EbsPublishNotify","T70DsiPlatformDxe.Exit"}
             observed=loaded.get("EBS_notifications",[])
             assert required<=set(observed),("handoff notification missing",observed)
@@ -3892,6 +3975,8 @@ def main():
         uc.mem_write(HANDOFF+0x80, bytes([0xff])*112)
         uc.mem_write(HANDOFF+0xf0, bytes([0xa5])*16)
         uc.mem_write(HANDOFF+0x100, bytes([0xff])*72)
+        uc.mem_write(HANDOFF+0x150, bytes([0xa5])*112)
+        uc.mem_write(HANDOFF+0x1C0, bytes([0xa5])*64)
         uc.mem_write(HANDOFF+0xFE0, bytes([0xff])*32)
         if DTB_BASE <= pointer and pointer+40 <= DTB_END:
             payload = bytearray(dtb)
@@ -3910,6 +3995,8 @@ def main():
                 HANDOFF+0x60 <= address and address+length <= HANDOFF+0x80) or (
                 HANDOFF+0x80 <= address and address+length <= HANDOFF+0x100) or (
                 HANDOFF+0x100 <= address and address+length <= HANDOFF+0x148) or (
+                # CCCI map state (+0x150) and CCCI MD1 handoff (+0x180..+0x1BF).
+                HANDOFF+0x150 <= address and address+length <= HANDOFF+0x1C0) or (
                 HANDOFF+0x800 <= address and address+length <= HANDOFF+0x808) or (
                 HANDOFF+0xFE0 <= address and address+length <= HANDOFF+0x1000), hex(address)
             writes[0] += length
@@ -3940,10 +4027,13 @@ def main():
             assert bytes(uc.mem_read(HANDOFF+0x80,112)) == bytes(112)
             assert bytes(uc.mem_read(HANDOFF+0xf0,16)) == bytes(16)
             assert bytes(uc.mem_read(HANDOFF+0x100,72)) == bytes(72)
+            assert bytes(uc.mem_read(HANDOFF+0x150,112)) == bytes(112)
             assert bytes(uc.mem_read(HANDOFF+0xFE0,32)) == bytes(32)
-            assert writes[0] == len(fd)+344  # CPU record, stage, readiness and stale trial/GOP records
+            assert writes[0] == len(fd)+456  # CPU record, stage, readiness, CCCI and stale trial/GOP records
         else:
             assert writes[0] == 0, (name, writes[0])
+        # The UEFI-owned CONN EMI record (+0x1C0..+0x1FF) is never touched by the shim.
+        assert bytes(uc.mem_read(HANDOFF+0x1C0,64)) == bytes([0xa5])*64
         cases.append({"case": name, "result": "pass", "bytes_written": writes[0]})
 
     if args.ram_trial:

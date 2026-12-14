@@ -46,8 +46,7 @@ def exercise(r, m, b, o, mode, report):
 
     # Select the embedded app. No DeviceCheck C/reconnect key is sent before
     # this first scan; its SD host and FAT partition must connect on entry.
-    for _ in range(6):
-        p.key("down")
+    f.select_device_check(p)
     p.framebuffer("sd-menu-selected")
     selected = p.ui_hash
     p.key("ret")

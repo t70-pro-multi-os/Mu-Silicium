@@ -1,12 +1,7 @@
 from pathlib import Path
-import sys,runpy,json,subprocess,os
+import sys,runpy,os
 empty=os.environ.get("EMPTY_READER")=="1"
-popen=subprocess.Popen
-def launch(args,*a,**kw):
- args=[x+",removable=on" if isinstance(x,str) and x.startswith("usb-storage,id=") else x for x in args]
- return popen(args,*a,**kw)
-subprocess.Popen=launch
-q=Path('/home/builder/teclast-t70pro/Mu-Silicium/Platforms/Teclast/t70proPkg/Tests/Qemu')
+q=Path(__file__).resolve().parents[1]/'Qemu'
 sys.path.insert(0,str(q))
 import firmware_probe as f
 import media_fixture,hashlib
@@ -25,16 +20,25 @@ original=f.exercise
 def exercise(r,m,b,o,mode,report):
  original(r,m,b,o,'none',report)
  p=f.Probe(r,m,b,o);p.refresh();p.idle()
- if empty:
-  blocks=m.command('query-block');report['qemu_block_devices']=blocks
-  m.command('eject',id=blocks[0]['qdev'],force=True)
+ assert mode in ('keyboard','hub') and (mode=='hub' or not (empty or no_fs))
+ assert not (empty and no_fs)
  report['usb_fixture']=p.prepare_usb(report['usb_power_path_fixture'])
  r.resume_for(2);p.idle()
  p.call('DxeCore','CoreConnectController',int(report['usb_fixture']['handle'],16),0,0,1)
  r.resume_for(2);p.idle()
+ if mode=='hub':
+  # The common hub starts with only the keyboard. Attach the removable
+  # reader explicitly, as the normal hub probe does after enumeration.
+  m.command('device_add',driver='usb-storage',id='storage',drive='stick',
+            bus='usb-bus.0',port='1.1',removable=True)
+  r.resume_for(2);p.idle()
+  if empty:
+   blocks=m.command('query-block');report['qemu_block_devices']=blocks
+   assert len(blocks)==1,blocks
+   m.command('eject',id=blocks[0]['qdev'],force=True)
+   r.resume_for(2);p.idle()
  p.framebuffer('menu')
- # Device Check follows the stock Reset action.
- for _ in range(12):p.key('down')
+ f.select_device_check(p)
  p.framebuffer('selected')
  p.key('ret',wait_for_idle=False);r.resume_for(2);p.refresh();p.framebuffer('app')
  assert 'T70DeviceCheck' in p.images, 'EFI app did not launch from menu'

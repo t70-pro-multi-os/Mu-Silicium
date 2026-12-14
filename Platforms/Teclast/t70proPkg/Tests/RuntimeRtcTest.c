@@ -269,7 +269,8 @@ static VOID CheckPeers(BOOLEAN Busy) {
 static VOID ReadCalendar(VOID) {
   EFI_TIME Time={.TimeZone=-60,.Daylight=EFI_TIME_IN_DAYLIGHT};
   CHECK(LibGetTime(&Time,NULL)==EFI_SUCCESS);
-  CHECK(Time.Year==2024 && Time.Month==2 && Time.Day==29 && Time.Hour==23);
+  // UTC 23:58 in zone -60 (UTC+1; Localtime = UTC - TimeZone) is 00:58 local.
+  CHECK(Time.Year==2024 && Time.Month==3 && Time.Day==1 && Time.Hour==0);
   CHECK(Time.Minute==58 && Time.Second==Calendar[0] && Time.Nanosecond==0);
   CHECK(Time.TimeZone==-60 && Time.Daylight==EFI_TIME_IN_DAYLIGHT);
 }

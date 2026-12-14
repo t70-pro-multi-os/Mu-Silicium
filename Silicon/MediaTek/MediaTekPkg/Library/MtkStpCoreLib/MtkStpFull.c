@@ -51,9 +51,22 @@ MTK_STP_STATUS MtkStpFullInit(MTK_STP_FULL_LINK *Link,void *Context,
   Link->TxNext=Link->TxLength=0;
   Link->RxNext=Link->AckPending=Link->Faulted=0;
   Link->HeaderUsed=Link->BodyUsed=Link->Resync=Link->SyncUsed=0;
-  Link->OfferedLength=0;
+  Link->OfferedLength=Link->GpsL5=0;
   for (I=0;I<MTK_STP_FULL_SYNC_BYTES;I++) Link->Tx[I]=SYNC_BYTE;
   return MtkStpOk;
+}
+
+MTK_STP_STATUS MtkStpFullEnableGpsL5(MTK_STP_FULL_LINK *Link) {
+  if (!Link || !Link->Write) return MtkStpInvalid;
+  if (Link->Faulted) return MtkStpFaulted;
+  if (Link->GpsL5) return MtkStpOk;
+  if (Link->HeaderUsed || Link->OfferedLength || Link->Resync) return MtkStpFull;
+  Link->GpsL5=1;
+  return MtkStpOk;
+}
+
+static int UnsupportedChannel(const MTK_STP_FULL_LINK *Link,unsigned Channel) {
+  return Channel>7U || Channel==5U || (Channel==6U && !Link->GpsL5);
 }
 
 MTK_STP_STATUS MtkStpFullTransmit(MTK_STP_FULL_LINK *Link,unsigned Channel,
@@ -62,7 +75,7 @@ MTK_STP_STATUS MtkStpFullTransmit(MTK_STP_FULL_LINK *Link,unsigned Channel,
   unsigned I,Crc;
   MTK_STP_STATUS Status;
   if (!Link || !Link->Write || !Data || !Length || Length>MTK_STP_TX_MAX ||
-      Channel>7 || Channel==5 || Channel==6) return MtkStpInvalid;
+      UnsupportedChannel(Link,Channel)) return MtkStpInvalid;
   if (Link->Faulted) return MtkStpFaulted;
   if (Link->TxLength) return MtkStpFull;
   Wire=Link->Tx+MTK_STP_FULL_SYNC_BYTES;
@@ -150,8 +163,8 @@ MTK_STP_STATUS MtkStpFullReceive(MTK_STP_FULL_LINK *Link,
         continue;
       }
       Channel=(Link->Header[1]>>4)&7U;
-      /* Channels 5/6 carry firmware management and assertion data. */
-      if (Channel==5 || Channel==6 || (!Size && Channel)) {
+      /* Task 6 carries diagnostic data until GPS L5 has been enabled. */
+      if (UnsupportedChannel(Link,Channel) || (!Size && Channel)) {
         *Consumed=Position+1U;
         Link->Faulted=1;
         return MtkStpFaulted;

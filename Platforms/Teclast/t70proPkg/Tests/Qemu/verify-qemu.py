@@ -75,12 +75,21 @@ def file_sha256(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f,"sha256").hexdigest()
 
+def probe_mode(args):
+    if args.ufs:
+        return "ufs"
+    if args.sd:
+        return "sd"
+    if args.ufs_no_lu:
+        return "ufs-no-lu"
+    return args.usb
+
 def main():
     ap=argparse.ArgumentParser();ap.add_argument("--output",type=Path,required=True);ap.add_argument("--seconds",type=int,default=12);ap.add_argument("--el",type=int,choices=[1,2],default=2)
     ap.add_argument("--build-dir",type=Path,help="firmware build directory containing T70Pro-UEFI-Trial.Image")
     ap.add_argument("--usb",choices=["none","keyboard","storage","hub"],default="none")
     ap.add_argument("--usb-power-path",choices=["typec-source","id-low-hub","typec-only","board-retained-source"],default="board-retained-source",help="default: actual readiness producer over retained-register fixtures; other paths explicitly inject readiness")
-    ap.add_argument("--usb-board-active",action="store_true",help="negative case: retain enabled USB interrupts and require host rejection")
+    ap.add_argument("--usb-board-active",action="store_true",help="negative case: hold USB interrupt enables set across takeover attempts and require host rejection")
     ap.add_argument("--usb-board-cold-attach",action="store_true",help="explicit HUSB311/SC8989x cold-attach register fixture; guest must clear the TCPC event and establish source power")
     ap.add_argument("--usb-exit",choices=["ready","id-changed"],
                     help="exit Boot Services after USB boot and verify the OS handoff record")
@@ -90,6 +99,8 @@ def main():
     ap.add_argument("--ufs-boot-lus",action="store_true",help="add two synthetic read-only 4 MiB boot LUs at 0/1 alongside the main LU2")
     ap.add_argument("--ufs-no-lu",action="store_true",help="expose an empty UFS host and verify it publishes no disk")
     ap.add_argument("--sdhc",action="store_true",help="use a sparse 4 GiB SDHC card with a last-sector fixture")
+    ap.add_argument("--devinfo-fixture",choices=["absent","valid","malformed"],default="absent",
+                    help="test DevinfoAcpiDxe with a synthetic LK property or no property")
     args=ap.parse_args()
     board_usb=args.usb!="none" and args.usb_power_path=="board-retained-source"
     if args.usb_board_active:
@@ -126,6 +137,10 @@ def main():
     hdr[1]+=16;hdr[2]+=16;hdr[3]+=16
     tree=struct.pack(">10I",*hdr)+tree[40:]
     dtb=out/"explicit-runtime-fixture.dtb";dtb.write_bytes(tree)
+    if args.devinfo_fixture != "absent":
+        from firmware_probe import synthetic_devinfo
+        tag=synthetic_devinfo(args.devinfo_fixture == "malformed")
+        subprocess.run(["fdtput","-t","bx",str(dtb),"/chosen","atag,devinfo",*[f"{x:02x}" for x in tag]],check=True)
     if args.lk_boot_mode is not None:
         # Stock G100 LK: { size 16, tag 0x41000802, mode, 2 }, little-endian words.
         tag=struct.pack("<4I",16,0x41000802,args.lk_boot_mode,2)
@@ -183,7 +198,11 @@ def main():
               "-device","sd-card,id=sd,drive=sdmedium,bus=sd-bus",
               "-trace",f"enable=sdcard_normal_command,file={out}/sd-command.trace"]
     report=dict(status="running",engine="QEMU TCG full-system",cpu="cortex-a76",el=args.el,command=cmd,artifact=dict(path=str(image),sha256=hashlib.sha256(image.read_bytes()).hexdigest()),boundaries=["CPU, privileged instructions, MMU, GICv3 and timers are QEMU implementations","PWRAP/MMIO responses and runtime DTB are synthetic fixtures","No physical tablet, Android, modem or user storage accessed"],milestones=[],snapshots=[])
+    report["devinfo_fixture"]=args.devinfo_fixture
+    report["probe_mode"]=probe_mode(args)
+    report["usb_mode"]=args.usb
     report["validation_scope"]="firmware execution against explicit virtual hardware fixtures"
+    report["boundaries"].append("QEMU PSCI handles SMCs. Platform-specific secure RNG calls are unsupported.")
     report["physical_hardware_validated"]=False
     if args.ufs_boot_lus:report["ufs_boot_lus"]=dict(logical_units=[0,1],bytes_each=4*1024*1024,synthetic_zero_filled=True,readonly=True)
     report["physical_upload_eligible"]=False
@@ -245,7 +264,7 @@ def main():
             (out/"probe.json").write_text(json.dumps(report,indent=2)+"\n")
             return
         from firmware_probe import exercise
-        exercise(remote,monitor,b,out,"ufs" if args.ufs else "sd" if args.sd else args.usb,report)
+        exercise(remote,monitor,b,out,report["probe_mode"],report)
         report["cpu_state"]=monitor.hmp("info registers")
         monitor.hmp(f'pmemsave 0x49000000 0xc08000 "{out}/framebuffer.raw"')
         fb=(out/"framebuffer.raw").read_bytes()

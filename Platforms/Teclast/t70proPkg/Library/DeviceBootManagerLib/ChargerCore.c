@@ -23,6 +23,25 @@ STATIC CONST UINT16 mOcvMv[21] = {
   3884, 3929, 3967, 4006, 4050, 4097, 4149, 4203, 4263, 4342
 };
 
+T70_CHARGER_SUPPLY
+T70ChargerSupplyFromStatus (
+  IN BOOLEAN PowerGood,
+  IN UINT8   VbusStateCode
+  )
+{
+  if (PowerGood &&
+      (VbusStateCode != T70_CHARGER_SC_VBUS_NONE) &&
+      (VbusStateCode != T70_CHARGER_SC_VBUS_OTG)) {
+    return T70ChargerSupplyOnline;
+  }
+  if (!PowerGood &&
+      ((VbusStateCode == T70_CHARGER_SC_VBUS_NONE) ||
+       (VbusStateCode == T70_CHARGER_SC_VBUS_OTG))) {
+    return T70ChargerSupplyOffline;
+  }
+  return T70ChargerSupplyUnknown;
+}
+
 UINT8
 T70ChargerLevelFromMillivolts (
   IN UINT32 Millivolts
@@ -75,9 +94,22 @@ T70ChargerInit (
   State->Level = T70_CHARGER_LEVEL_UNKNOWN;
   // The screen starts blank and the first frame turns it on.
   State->ScreenOn = FALSE;
+  State->ChargerOnline = TRUE;
   State->NextTransition = Now - 1;
   State->NextPowerCheck = T70_CHARGER_NEVER;
   State->KeyDownAt = T70_CHARGER_NEVER;
+  State->Run = TRUE;
+}
+
+VOID
+T70ChargerRequestAnimation (
+  IN OUT T70_CHARGER_STATE *State,
+  IN     INT64             Now
+  )
+{
+  ResetAnimation (State);
+  State->ScreenOn = FALSE;
+  State->NextTransition = Now;
   State->Run = TRUE;
 }
 
@@ -117,24 +149,26 @@ T70ChargerStep (
     State->Run = TRUE;
   }
 
-  // HandlePowerSupplyState.
-  if (!Input->ChargerOnline) {
-    if (State->NextPowerCheck == T70_CHARGER_NEVER) {
-      State->NextTransition = Now - 1;
-      ResetAnimation (State);
-      State->Run = TRUE;
-      State->NextPowerCheck = Now + T70_CHARGER_UNPLUGGED_OFF_MS;
-    } else if (Now >= State->NextPowerCheck) {
-      Output->Action = T70ChargerPowerOff;
-      goto Done;
-    }
-  } else {
-    if (State->NextPowerCheck != T70_CHARGER_NEVER) {
+  // Keep the animation on the last known state across failed reads.
+  if (Input->Supply != T70ChargerSupplyUnknown) {
+    BOOLEAN Online = Input->Supply == T70ChargerSupplyOnline;
+
+    if (Online != State->ChargerOnline) {
+      State->ChargerOnline = Online;
       State->NextTransition = Now - 1;
       ResetAnimation (State);
       State->Run = TRUE;
     }
+  }
+
+  // Only a run of confirmed offline samples can arm and expire shutdown.
+  if (Input->Supply != T70ChargerSupplyOffline) {
     State->NextPowerCheck = T70_CHARGER_NEVER;
+  } else if (State->NextPowerCheck == T70_CHARGER_NEVER) {
+    State->NextPowerCheck = Now + T70_CHARGER_UNPLUGGED_OFF_MS;
+  } else if (Now >= State->NextPowerCheck) {
+    Output->Action = T70ChargerPowerOff;
+    goto Done;
   }
 
   // UpdateScreenState.
@@ -156,7 +190,7 @@ T70ChargerStep (
             break;
           }
         }
-        DisplayMs = Input->ChargerOnline ?
+        DisplayMs = State->ChargerOnline ?
           T70_CHARGER_FRAME_MS * T70_CHARGER_FIRST_REPEATS :
           T70_CHARGER_UNPLUGGED_SHOW_MS / T70_CHARGER_CYCLES;
       }
@@ -172,7 +206,7 @@ T70ChargerStep (
     }
     Output->Frame = State->CurFrame;
     State->NextTransition = Now + DisplayMs;
-    if (Input->ChargerOnline) {
+    if (State->ChargerOnline) {
       State->CurFrame++;
       while (State->CurFrame < T70_CHARGER_FRAMES &&
              !LevelInFrame (State->CurLevel, State->CurFrame)) {

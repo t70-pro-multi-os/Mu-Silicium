@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compare production HimaxCore C with the shipped ARM64 driver in isolated Unicorn.
 
-Report, startup, sense-off, firmware parser/AP CRC, page program and HW CRC
-bodies execute with stock ELF relocations and mocked bus/OS edges. No kernel,
+Report (fingers, and fingers with the stylus pen block), startup, sense-off,
+firmware parser/AP CRC, page program and HW CRC bodies execute with stock ELF
+relocations and mocked bus/OS edges. No kernel,
 physical device bus, USB, network, or tablet is accessed.
 """
 from pathlib import Path
@@ -27,6 +28,10 @@ class Contact(C.Structure):
     _fields_=[('X',C.c_ushort),('Y',C.c_ushort),('Pressure',C.c_ubyte),('Active',C.c_ubyte)]
 class Frame(C.Structure):
     _fields_=[('Contacts',Contact*10),('Count',C.c_ubyte),('DeclaredCount',C.c_ubyte),('State',C.c_ubyte*2)]
+class Pen(C.Structure):
+    _fields_=[('X',C.c_ushort),('Y',C.c_ushort),('Pressure',C.c_ushort),('TiltX',C.c_byte),('TiltY',C.c_byte),
+              ('Present',C.c_ubyte),('Hover',C.c_ubyte),('Barrel',C.c_ubyte),('Barrel2',C.c_ubyte),
+              ('IdFrame',C.c_ubyte),('IdPart',C.c_ubyte),('Data',C.c_ubyte*2)]
 class Descriptor(C.Structure):
     _fields_=[('Tag',C.c_uint),('Value',C.c_uint),('Offset',C.c_uint)]
 class FirmwareInfo(C.Structure):
@@ -714,15 +719,15 @@ def compare_flash_update(core, raw, sections, content, symbol_tables, symbols, b
         io=Io(None,native_transfer,native_delay)
         profile=UpdateProfile(1,C.sizeof(UpdateProfile),facts,0x1ff)
         progress=Progress()
-        if api_name=="HmProgramT70Firmware":
-            fn=core.HmProgramT70Firmware
+        if api_name=="HmProgramFirmware":
+            fn=core.HmProgramFirmware
             fn.argtypes=[C.POINTER(Io),C.c_void_p,C.c_uint,
                          C.POINTER(UpdateProfile),C.POINTER(Progress)]
             fn.restype=C.c_int
             status=fn(C.byref(io),firmware_buffer,len(firmware),
                       C.byref(profile),C.byref(progress))
         else:
-            fn=core.HmVerifyT70FirmwareFlash
+            fn=core.HmVerifyFirmwareFlash
             fn.argtypes=[C.POINTER(Io),C.c_void_p,C.c_uint,
                          C.POINTER(UpdateProfile),C.POINTER(Progress)]
             fn.restype=C.c_int
@@ -734,7 +739,7 @@ def compare_flash_update(core, raw, sections, content, symbol_tables, symbols, b
 
     stock_return,stock_program_trace,program_relocations=run_stock(
         "himax_mcu_flash_programming",(fw,len(firmware)))
-    port_program_trace,program_progress=run_core("HmProgramT70Firmware",0xff)
+    port_program_trace,program_progress=run_core("HmProgramFirmware",0xff)
     if stock_return!=1 or program_progress.PagesCompleted!=len(firmware)//256:
         raise AssertionError("Stock/core page programming did not complete")
     program=compare_traces("Page-program",stock_program_trace,port_program_trace,
@@ -743,7 +748,7 @@ def compare_flash_update(core, raw, sections, content, symbol_tables, symbols, b
     start_pointer=data+0x4000
     stock_crc_return,stock_crc_trace,crc_relocations=run_stock(
         "himax_mcu_calc_crc_by_hw",(start_pointer,len(firmware)))
-    port_crc_trace,crc_progress=run_core("HmVerifyT70FirmwareFlash",0x1bf)
+    port_crc_trace,crc_progress=run_core("HmVerifyFirmwareFlash",0x1bf)
     if stock_crc_return!=expected_crc.value or crc_progress.ObservedCrc32c!=expected_crc.value:
         raise AssertionError("Stock/core hardware CRC result mismatch")
     crc=compare_traces("Hardware-CRC",stock_crc_trace,port_crc_trace,
@@ -752,7 +757,7 @@ def compare_flash_update(core, raw, sections, content, symbol_tables, symbols, b
     for count in (2,101):
         stock_result,stock_trace,relocations=run_stock(
             "himax_mcu_flash_programming",(fw,len(firmware)),program_busy=count)
-        port_trace,progress=run_core("HmProgramT70Firmware",0xff,
+        port_trace,progress=run_core("HmProgramFirmware",0xff,
             program_busy=count,expected_status=6 if count==101 else 0)
         if stock_result!=(0 if count==101 else 1):
             raise AssertionError("Unexpected stock page busy outcome")
@@ -765,7 +770,7 @@ def compare_flash_update(core, raw, sections, content, symbol_tables, symbols, b
     for count in (2,101):
         stock_result,stock_trace,relocations=run_stock(
             "himax_mcu_calc_crc_by_hw",(start_pointer,len(firmware)),crc_busy=count)
-        port_trace,progress=run_core("HmVerifyT70FirmwareFlash",0x1bf,
+        port_trace,progress=run_core("HmVerifyFirmwareFlash",0x1bf,
             crc_busy=count,expected_status=6 if count==101 else 0)
         if count==101:
             stock_start=marker_index(stock_trace,0x80050020,S.pack("<I",0))
@@ -790,6 +795,104 @@ def compare_flash_update(core, raw, sections, content, symbol_tables, symbols, b
             "comparison":"Exact bus write bytes, read lengths/results and delay ranges from the first stock program/CRC command; stock routines executed in ARM64 Unicorn with bus/OS edges mocked",
             "limitations":["No device I2C, erase, flash-unlock, reset, or restart is executed or inferred",
                            "Stock CRC-timeout diagnostic FW-status callback is mocked at the verified function-table edge (hx_s_core_fp+0x138)"]}
+
+def stock_pen_hash(p_id):
+    """wgp_pen_id_crc, used only to generate matching IDs; the binary decides."""
+    value=int.from_bytes(bytes(p_id[:7]),'little');data=value<<6;dividend=(data>>50)&0xff
+    for bit in range(49,-1,-1):
+        if dividend&0x40:dividend^=0x43
+        dividend=((dividend<<1)|((data>>bit)&1))&0xff
+    if dividend&0x40:dividend^=0x43
+    return dividend
+
+def compare_pen(uc, core, base, fn, symbols, address, a):
+    """Stylus on, pen format 2, ratio 10: himax_parse_report_points against
+    HmDecodeEvent and HmPenIdCheck for the same 68-byte events."""
+    IC,TOUCH,TS,TARGET,POINTS,PACKET,STYLUS=(a[k] for k in ('IC','TOUCH','TS','TARGET','POINTS','PACKET','STYLUS'))
+    uc.mem_write(IC+0x61,b'\x01');uc.mem_write(IC+0x62,b'\x01');uc.mem_write(IC+0x63,b'\x0a')
+    uc.mem_write(TOUCH+0x14,S.pack('<I',68));uc.mem_write(TARGET+16,S.pack('<Q',STYLUS))
+    decode=core.HmDecodeEvent
+    decode.argtypes=[C.c_void_p,C.c_uint,C.c_uint,C.c_uint,C.c_uint,C.POINTER(Frame),C.POINTER(Pen),C.POINTER(C.c_int)]
+    decode.restype=C.c_int
+    check=core.HmPenIdCheck;check.argtypes=[C.c_void_p,C.POINTER(C.c_ulonglong)];check.restype=C.c_int
+    rnd=random.Random(0x5791);p_id=[0]*8;counts=dict(events=0,in_range=0,out_of_range=0,id_frames=0,
+        id_checks=0,id_matches=0,battery_frames=0,whole_event_checksum=0,block_checksum=0)
+    BATTERY,ID=0xa5,0xa5a5a5a5a5a5a5a5
+    def event(case):
+        packet=bytearray(b'\xff'*40+b'\0'*28);active=rnd.sample(range(10),rnd.randrange(11))
+        for slot in active:
+            packet[4*slot:4*slot+4]=S.pack('>HH',rnd.randrange(1401),rnd.randrange(2241));packet[40+slot]=rnd.randrange(256)
+        packet[52]=len(active);packet[53]=rnd.randrange(256);packet[54]=rnd.randrange(256)
+        kind=rnd.randrange(8)
+        x=rnd.randrange(14010) if kind<6 else rnd.choice((14010,22410,0xffff,rnd.randrange(65536)))
+        y=rnd.randrange(22410) if kind<6 else rnd.choice((22409,22410,0xffff,rnd.randrange(65536)))
+        if case%97==0:x,y=14009,22409
+        flags=rnd.randrange(256);d9=rnd.randrange(256);d10=rnd.randrange(256)
+        if case%5<4 and flags&8:
+            part=case%4;flags=(flags&0x0f)|(part<<4)
+            if part==3:
+                p_id[6]=d9
+                d10=stock_pen_hash(p_id) if rnd.randrange(2) else rnd.randrange(256)
+        tail=S.pack('>HHHbbBBB',x,y,rnd.randrange(65536),rnd.randrange(-128,128),rnd.randrange(-128,128),flags,d9,d10)
+        packet[56:67]=tail
+        if case%2:
+            packet[67]=(-sum(packet[56:67]))&255;packet[55]=(-sum(packet[:55]))&255;counts['block_checksum']+=1
+        else:
+            packet[67]=rnd.randrange(256);packet[55]=0;packet[55]=(-sum(packet))&255;counts['whole_event_checksum']+=1
+        return bytes(packet),len(active)
+    for case in range(4096):
+        packet,fingers=event(case)
+        frame=Frame();pen=Pen();pen_status=C.c_int(-1);buf=C.create_string_buffer(packet)
+        status=decode(buf,68,10,1400,2240,C.byref(frame),C.byref(pen),C.byref(pen_status))
+        assert status==0 and pen_status.value==0,(case,status,pen_status.value)
+        uc.mem_write(PACKET,packet);uc.mem_write(POINTS,b'\0'*160);uc.mem_write(TS+0x70,S.pack('<I',fingers))
+        uc.mem_write(STYLUS,b'\0'*44+bytes([BATTERY])+b'\0'*3+S.pack('<Q',ID))
+        uc.reg_write(UC_ARM64_REG_X0,TS);uc.reg_write(UC_ARM64_REG_X1,TOUCH);uc.reg_write(UC_ARM64_REG_X2,0)
+        uc.reg_write(UC_ARM64_REG_SP,0x4000ff00);uc.reg_write(UC_ARM64_REG_LR,0x11000010)
+        uc.emu_start(base[fn[1]]+fn[2],0x11000010,timeout=100000,count=20000)
+        if uc.reg_read(UC_ARM64_REG_PC)!=0x11000010:raise RuntimeError('Stock parser failed to return')
+        for slot in range(10):
+            x,y,pressure,on=S.unpack('<4I',uc.mem_read(POINTS+slot*16,16));c=frame.Contacts[slot]
+            assert bool(on)==bool(c.Active),(case,slot,'active')
+            if c.Active:assert (x,y,pressure)==(c.X,c.Y,c.Pressure),(case,slot,'coordinates')
+        x,y,w,hover,tilt_x,btn,btn2,tilt_y,on=S.unpack('<iiiIiIIiI',uc.mem_read(STYLUS,36))
+        battery=uc.mem_read(STYLUS+44,1)[0];pen_id=S.unpack('<Q',uc.mem_read(STYLUS+48,8))[0]
+        assert bool(on)==bool(pen.Present),(case,'pen in range')
+        if on:
+            assert (x,y,w,hover,tilt_x,tilt_y)==(pen.X,pen.Y,pen.Pressure,pen.Hover,pen.TiltX,pen.TiltY),(case,'pen fields')
+            assert (bool(btn),bool(btn2))==(bool(pen.Barrel),bool(pen.Barrel2)),(case,'pen buttons')
+            counts['in_range']+=1
+        else:
+            assert (x,y,w,hover,tilt_x,btn,btn2,tilt_y)==(0,)*8,(case,'stock clears an absent pen')
+            counts['out_of_range']+=1
+        flags=packet[64]
+        assert pen.IdFrame==bool(flags&8) and pen.IdPart==flags>>4 and bytes(pen.Data)==packet[65:67],(case,'pen data')
+        if not flags&8:
+            assert battery==packet[65] and pen_id==ID,(case,'battery');counts['battery_frames']+=1
+            continue
+        counts['id_frames']+=1;assert battery==BATTERY,(case,'battery kept')
+        part=flags>>4
+        if part<4:p_id[part*2]=packet[65];p_id[part*2+1]=packet[66]
+        if part!=3:
+            assert pen_id==ID,(case,'id untouched');continue
+        value=C.c_ulonglong(0xdead);ok=check(bytes(p_id),C.byref(value))
+        assert pen_id==(value.value if ok else 0) and (ok or value.value==0),(case,'pen id',hex(pen_id),ok,hex(value.value))
+        counts['id_checks']+=1;counts['id_matches']+=bool(ok)
+    counts['events']=4096
+    assert counts['id_matches'] and counts['id_checks']>counts['id_matches'] and counts['out_of_range'] and counts['in_range']
+    # Deliberate difference: stock takes an all-zero pen block as a pen at
+    # (0,0); HmDecodeEvent reports it as no pen block.
+    packet=bytearray(b'\xff'*40+b'\0'*28);packet[55]=(-sum(packet))&255;packet=bytes(packet)
+    frame=Frame();pen=Pen();pen_status=C.c_int(-1)
+    decode(C.create_string_buffer(packet),68,10,1400,2240,C.byref(frame),C.byref(pen),C.byref(pen_status))
+    uc.mem_write(PACKET,packet);uc.mem_write(TS+0x70,S.pack('<I',0));uc.mem_write(STYLUS,b'\0'*56)
+    uc.reg_write(UC_ARM64_REG_X0,TS);uc.reg_write(UC_ARM64_REG_X1,TOUCH);uc.reg_write(UC_ARM64_REG_X2,0)
+    uc.reg_write(UC_ARM64_REG_SP,0x4000ff00);uc.reg_write(UC_ARM64_REG_LR,0x11000010)
+    uc.emu_start(base[fn[1]]+fn[2],0x11000010,timeout=100000,count=20000)
+    assert S.unpack('<I',uc.mem_read(STYLUS+32,4))[0]==1 and pen_status.value==3
+    counts['zero_block']='stock: pen at (0,0); HmDecodeEvent: HmEmpty (no pen)'
+    uc.mem_write(IC+0x61,b'\0');uc.mem_write(IC+0x62,b'\0');uc.mem_write(TOUCH+0x14,S.pack('<I',56))
+    return counts
 
 def main():
     raw=BINARY.read_bytes()
@@ -889,6 +992,8 @@ def main():
                 assert bool(on)==bool(c.Active),(case,slot,'active',on,c.Active)
                 if c.Active:assert (x,y,pressure)==(c.X,c.Y,c.Pressure),(case,slot,'coordinates')
             passed+=1
+        pen=compare_pen(uc,core,base,fn,symbols,address,
+                        dict(IC=IC,TOUCH=TOUCH,TS=TS,TARGET=TARGET,POINTS=POINTS,PACKET=PACKET,STYLUS=DATA+7*0x1000))
         startup=compare_startup(core,raw,sections,content,symbol_tables,symbols,base)
         recovery=compare_crc_and_firmware(core,raw,sections,content,symbol_tables,symbols,base)
         flash_update=compare_flash_update(core,raw,sections,content,symbol_tables,symbols,base)
@@ -896,6 +1001,7 @@ def main():
             'binary':str(BINARY),'binary_sha256':SHA,'firmware':str(FIRMWARE),'firmware_sha256':FIRMWARE_SHA,
             'stock_text_offset':hex(fn[2]),'stock_function_bytes':fn[3],
             'elf_relocations_applied':relocations,'valid_normal_frames_compared':passed,
+            'pen_comparison':pen,
             'startup_comparison':startup,'recovery_firmware_comparison':recovery,
             'firmware_update_comparison':flash_update,
             'contacts_per_frame':'0..10; independent slots, inclusive coordinate limits, pressure',

@@ -18,6 +18,10 @@
   DEFINE FD_BASE = 0x44000000
   DEFINE FD_SIZE = 0x00400000
   DEFINE FD_BLOCKS = 0x400
+  # Measure boot images through the emulated TPM (SiliciumPkg.dsc.inc).
+  DEFINE TPM_MEASURE_BOOT = TRUE
+
+  DEFINE SILICIUM_RESET_MONITOR_LIB = t70proPkg/Library/T70ResetMonitorLib/T70ResetMonitorLib.inf
 
 !include SiliciumPkg/SiliciumPkg.dsc.inc
 
@@ -55,6 +59,29 @@
   gMediaTekPkgTokenSpaceGuid.PcdSdDetectActiveLow|FALSE
   gMediaTekPkgTokenSpaceGuid.PcdSdVmchEint|1
   gMediaTekPkgTokenSpaceGuid.PcdMt6358GaugeSnapshot|TRUE
+
+  # SMBIOS identity (SmbiosDxe and SmBiosTableDxe come from SiliciumPkg.dsc.inc).
+  # MT6789: two Cortex-A76 at 2.2 GHz and six Cortex-A55, 26 MHz reference clock.
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorManufacturer|"MediaTek"
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorModel|"MediaTek Helio G100 (MT6789)"
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorPartNumber|"MT6789"
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorMaxSpeed|2200
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorCurrentSpeed|2200
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorExternalClock|26
+  # Manufacturer, retail model and SKU are the stock ro.product.manufacturer,
+  # ro.product.device and ro.product.name.
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemManufacturer|"Teclast"
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemModel|"T70 Pro"
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailModel|"T70Pro"
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailSku|"T70Pro_ROW"
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemBoardModel|"T70 Pro"
+
+  # Emulated TPM 2.0 (t70proPkg/EmuTpmPkg), reported to Tcg2Dxe as TPM 2.0.
+  gEfiSecurityPkgTokenSpaceGuid.PcdTpmInstanceGuid|{GUID("286bf25a-c2c3-408c-b3b4-25e6758b7317")}
+
+[PcdsDynamicDefault]
+  # The SHA-1 and SHA-256 banks the emulated TPM's engine starts with.
+  gEfiSecurityPkgTokenSpaceGuid.PcdTpm2HashMask|0x00000003
 
 [LibraryClasses]
   # No qualified MT6358 RTC provider: never report uptime as wall-clock time.
@@ -103,12 +130,17 @@
   ShellPkg/Application/Shell/Shell.inf {
     <PcdsFixedAtBuild>
       gEfiShellPkgTokenSpaceGuid.PcdShellLibAutoInitialize|FALSE
-      gEfiShellPkgTokenSpaceGuid.PcdShellProfileMask|0
+      # Drivers1 (drivers, devices, dh, connect) and Debug1 (dmem, mm, ...):
+      # the firmware's on-device records are read with dmem, e.g. the USB-C
+      # decision record "dmem 43F7F400 C0" (Tools/decode-usb-diag.py).
+      gEfiShellPkgTokenSpaceGuid.PcdShellProfileMask|0x03
     <LibraryClasses>
+      BcfgCommandLib|ShellPkg/Library/UefiShellBcfgCommandLib/UefiShellBcfgCommandLib.inf
       NULL|ShellPkg/Library/UefiShellLevel1CommandsLib/UefiShellLevel1CommandsLib.inf
       NULL|ShellPkg/Library/UefiShellLevel2CommandsLib/UefiShellLevel2CommandsLib.inf
       NULL|ShellPkg/Library/UefiShellLevel3CommandsLib/UefiShellLevel3CommandsLib.inf
       NULL|ShellPkg/Library/UefiShellDriver1CommandsLib/UefiShellDriver1CommandsLib.inf
+      NULL|ShellPkg/Library/UefiShellDebug1CommandsLib/UefiShellDebug1CommandsLib.inf
   }
 !ifdef T70_XNU_BOOT
   # Standalone modules only; no firmware auto-boot or persistent boot entry.
@@ -122,6 +154,42 @@
   PrmPkg/PrmConfigDxe/PrmConfigDxe.inf
   PrmPkg/PrmLoaderDxe/PrmLoaderDxe.inf
   MediaTekPkg/Drivers/MtkUfsPrm/MtkUfsPrm.inf
+  MediaTekPkg/Drivers/MtkMdPrm/MtkMdPrm.inf
+  # Emulated TPM 2.0 in non-secure firmware (not isolated from the OS):
+  # engine and PRM handlers, stored-image loader, and the TCG2 protocol.
+  t70proPkg/EmuTpmPkg/Drivers/EmuTpmRuntimeDxe/EmuTpmRuntimeDxe.inf {
+    <LibraryClasses>
+      TpmRefLib|t70proPkg/EmuTpmPkg/Library/TpmRefLib/TpmRefLib.inf
+      EmuTpmNvLib|t70proPkg/EmuTpmPkg/Library/EmuTpmNvLib/EmuTpmNvLib.inf
+      OpensslLib|OpensslPkg/Library/OpensslLib/OpensslLibCrypto.inf
+      IntrinsicLib|CryptoPkg/Library/IntrinsicLib/IntrinsicLib.inf
+      RngLib|MdePkg/Library/BaseRngLibNull/BaseRngLibNull.inf
+  }
+  t70proPkg/EmuTpmPkg/Drivers/EmuTpmStoreDxe/EmuTpmStoreDxe.inf {
+    <LibraryClasses>
+      EmuTpmNvLib|t70proPkg/EmuTpmPkg/Library/EmuTpmNvLib/EmuTpmNvLib.inf
+      Tpm2CommandLib|SecurityPkg/Library/Tpm2CommandLib/Tpm2CommandLib.inf
+      Tpm2DeviceLib|t70proPkg/EmuTpmPkg/Library/Tpm2DeviceLibEmu/Tpm2DeviceLibEmuNoDepex.inf
+      Tpm2HelpLib|SecurityPkg/Library/Tpm2HelpLib/Tpm2HelpLib.inf
+  }
+  SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.inf {
+    <LibraryClasses>
+      Tpm2DeviceLib|t70proPkg/EmuTpmPkg/Library/Tpm2DeviceLibEmu/Tpm2DeviceLibEmu.inf
+      Tpm2CommandLib|SecurityPkg/Library/Tpm2CommandLib/Tpm2CommandLib.inf
+      Tpm2HelpLib|SecurityPkg/Library/Tpm2HelpLib/Tpm2HelpLib.inf
+      OemTpm2InitLib|SecurityPkg/Library/OemTpm2InitLibNull/OemTpm2InitLib.inf
+      Tcg2PhysicalPresenceLib|SecurityPkg/Library/DxeTcg2PhysicalPresenceMinimumLib/DxeTcg2PhysicalPresenceMinimumLib.inf
+      PanicLib|MdePkg/Library/BasePanicLibNull/BasePanicLibNull.inf
+      HashLib|SecurityPkg/Library/HashLibBaseCryptoRouter/HashLibBaseCryptoRouterDxe.inf
+      NULL|SecurityPkg/Library/HashInstanceLibSha1/HashInstanceLibSha1.inf
+      NULL|SecurityPkg/Library/HashInstanceLibSha256/HashInstanceLibSha256.inf
+      # BaseCryptLib only hashes here; its X.509 clock is never consulted.
+      BaseCryptLib|OpensslPkg/Library/BaseCryptLib/BaseCryptLib.inf
+      OpensslLib|OpensslPkg/Library/OpensslLib/OpensslLibCrypto.inf
+      IntrinsicLib|CryptoPkg/Library/IntrinsicLib/IntrinsicLib.inf
+      RngLib|MdePkg/Library/BaseRngLibNull/BaseRngLibNull.inf
+      RealTimeClockLib|SiliciumNullPkg/Library/RealTimeClockLibNull/RealTimeClockLibNull.inf
+  }
   # UFS transport and SCSI bus feed only the board read-only BlockIo adapter.
   MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruDxe.inf
   MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
@@ -142,6 +210,8 @@
   }
   # Audio MTCMOS, clocks, APLL2 and I2S3 pins at ReadyToBoot (stock sequence).
   t70proPkg/Drivers/AudioPowerDxe/AudioPowerDxe.inf
+  # SCP sensor hub start-up (stock scp.ko AP sequence); record for ACPI SNS0.
+  t70proPkg/Drivers/ScpBootDxe/ScpBootDxe.inf
   t70proPkg/Drivers/I2cPlatformDxe/I2cPlatformDxe.inf
   t70proPkg/Drivers/GpioPlatformDxe/GpioPlatformDxe.inf
   t70proPkg/Drivers/DsiPlatformDxe/DsiPlatformDxe.inf
@@ -156,6 +226,10 @@
   }
   t70pro/AcpiTables.inf
   t70proPkg/Drivers/BootStatusDxe/BootStatusDxe.inf
+  t70proPkg/Drivers/IdleRecordDxe/IdleRecordDxe.inf
+  t70proPkg/Drivers/DriverDiskDxe/DriverDiskDxe.inf
+  # LK's /chosen atag,devinfo as \_SB.DVIF (VCU0 and GPU0 DVIN) at EndOfDxe.
+  t70proPkg/Drivers/DevinfoAcpiDxe/DevinfoAcpiDxe.inf
   MediaTekPkg/Drivers/HimaxTouchDxe/HimaxTouchDxe.inf
   MediaTekPkg/Drivers/StockPowerReadOnlyDxe/StockPowerReadOnlyDxe.inf
   # Board dependencies below are dispatched; internal storage stays read-only.

@@ -9,13 +9,18 @@
 #include <Library/CacheMaintenanceLib.h>
 #include <Library/MtkDisplayCore.h>
 #include <Library/MtkCcciMemoryHandoff.h>
+#include <Library/MtkCcciRuntimeHandoff.h>
 #include <Library/MtkConnEmiHandoff.h>
 
 // The bootstrap map uses only the stock preloader's mb_kernel reservation.
 // No EMI-based RAM discovery or other board's reserved ranges are used.
 STATIC CONST EFI_MEMORY_REGION_DESCRIPTOR mBootstrap[] = {
   {"Kernel payload", 0x40000000, 0x00800000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK},
-  {"Bootstrap RAM",  0x40800000, 0x0377F000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},
+  {"Bootstrap RAM",  0x40800000, 0x0375E000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},
+  // Deep idle record: timer status, boot header and idle session (MtkIdleRecord.h).
+  {"Deep idle record", 0x43F5E000, 0x00001000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+  // Emulated TPM: control area, buffers, mailbox and NV slots (EmuTpm/Layout.h).
+  {"Emulated TPM",   0x43F5F000, 0x00020000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
   {"Boot handoff",   0x43F7F000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK},
   {"UEFI Stack",     0x43F80000, 0x00080000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
   {"UEFI FD",        0x44000000, 0x00400000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
@@ -68,13 +73,14 @@ typedef struct {
   UINT32 BootStatus1;
   BOOLEAN ImageLoadReportedOk;
   BOOLEAN BootStatusMatched;
+  MTK_CCCI_RUNTIME_HANDOFF Runtime;
 } CCCI_MD_MEMORY;
 STATIC CCCI_MD_MEMORY mCcciMemory;
 STATIC UINT32 mCcciExpectedBootStatus;
 STATIC BOOLEAN mCcciHandoffReused;
 STATIC BOOLEAN mCcciTagReadAllowed = TRUE;
 STATIC BOOLEAN mConnEmiValid;
-STATIC T70_CONN_EMI_HANDOFF mConnEmi;
+STATIC MTK_CONN_EMI_HANDOFF mConnEmi;
 STATIC UINT32 mRuntimePhase;
 STATIC EFI_STATUS mDisplayAdoptionStatus;
 STATIC UINT32 mRuntimeLastAddress, mRuntimeLastValue, mRuntimeLastOperation;
@@ -212,9 +218,15 @@ STATIC EFI_STATUS ReadReserved (CONST VOID *Fdt, INT32 Node, INT32 AddressCells,
       ((NoMap != NULL) && (Reusable != NULL))) { return EFI_COMPROMISED_DATA; }
   Value = FdtGetProp (Fdt, Node, "reg", &RegLength);
   // reg takes precedence, including when LK left the original size request.
+  // DTSpec 3.5.4: a fixed region stays reserved whether or not the OS maps
+  // it; only "reusable" lets the OS allocate from it. Linux maps such pools
+  // but never allocates them (memblock_reserve), and LK's mblock pools in use
+  // by other processors (GenieZone log, SCP, SSPM, MCUPM, connsys) are of this
+  // kind. Windows has no owner for them, so a pool handed over as boot
+  // services data would become free memory for Windows after EBS.
   if (Value != NULL) {
     return ReadReg (Fdt, Node, AddressCells, SizeCells, Ranges, Count,
-                    NoMap != NULL ? EfiReservedMemoryType : EfiBootServicesData);
+                    Reusable != NULL ? EfiBootServicesData : EfiReservedMemoryType);
   }
   Value = FdtGetProp (Fdt, Node, "size", &Length);
   if ((Value == NULL) || (Length != SizeCells * 4)) { return EFI_COMPROMISED_DATA; }
@@ -409,6 +421,30 @@ STATIC BOOLEAN OverlapsFixedReservation(
   return FALSE;
 }
 
+STATIC EFI_STATUS
+ReserveCcciRuntimeRange (
+  RAM_RANGE *Reserved,
+  UINTN *Count,
+  UINT64 Base,
+  UINT64 Bytes
+  )
+{
+  // Preserve the owner in overlap checks when LK already reserved this range.
+  for (UINTN Index = 0; Index < *Count; ++Index) {
+    if (Reserved[Index].Start == Base && Reserved[Index].End == Base + Bytes &&
+        Reserved[Index].Type == EfiReservedMemoryType) {
+      Reserved[Index].Owner = RANGE_OWNER_MODEM_MEMORY;
+      return EFI_SUCCESS;
+    }
+  }
+
+  EFI_STATUS Status = AddRange (Reserved, Count, Base, Bytes, EfiReservedMemoryType);
+  if (!EFI_ERROR (Status)) {
+    Reserved[*Count - 1U].Owner = RANGE_OWNER_MODEM_MEMORY;
+  }
+  return Status;
+}
+
 STATIC BOOLEAN CcciTagNameMatches(
   CONST UINT8 *Name, UINTN NameBytes, CONST CHAR8 *Expected)
 {
@@ -422,8 +458,8 @@ STATIC BOOLEAN CcciTagNameMatches(
   return FALSE;
 }
 
-/* Read only hdr_count/hdr_tbl_inf from the LK CCCI tag block. Firmware
- * image headers, MPU policy, calibration and payload tags are never copied. */
+/* Read the required MD1 reservation and the optional runtime layout.
+ * The FDT and required MD1 tag remain authoritative for boot reservations. */
 STATIC EFI_STATUS ParseCcciMdMemory(
   CONST UINT8 *Property,
   UINTN PropertyBytes,
@@ -436,6 +472,10 @@ STATIC EFI_STATUS ParseCcciMdMemory(
   UINTN NameBytes, HeaderBytes, Cursor = 0U;
   UINT32 HeaderCount = 0U, HeaderTableOffset = 0U, HeaderTableBytes = 0U;
   BOOLEAN HaveHeaderCount = FALSE, HaveHeaderTable = FALSE;
+  BOOLEAN HaveShared = FALSE, HaveCached = FALSE, HaveCcb = FALSE;
+  BOOLEAN RuntimeTagsValid = TRUE;
+  UINT64 SharedBase = 0U, CachedBase = 0U, CcbBase = 0U;
+  UINT32 SharedBytes = 0U, CachedBytes = 0U, CcbBytes = 0U;
   UINT64 MdBase = 0U;
   UINT32 MdSize = 0U;
   UINT8 MdError = 0xffU;
@@ -499,6 +539,37 @@ STATIC EFI_STATUS ParseCcciMdMemory(
       HeaderTableOffset = DataOffset;
       HeaderTableBytes = DataSize;
       HaveHeaderTable = TRUE;
+    } else if (CcciTagNameMatches (Tag, NameBytes, "smem_layout")) {
+      if (HaveShared || DataSize != 40U) {
+        RuntimeTagsValid = FALSE;
+      } else {
+        CONST UINT8 *Layout = TagBlock + DataOffset;
+        UINT64 Address = ReadLe (Layout, 8U);
+        UINT32 Offset = (UINT32)ReadLe (Layout + 8U, 4U);
+        if (Address > MAX_UINT64 - Offset) {
+          RuntimeTagsValid = FALSE;
+        } else {
+          SharedBase = Address + Offset;
+          SharedBytes = (UINT32)ReadLe (Layout + 12U, 4U);
+          HaveShared = TRUE;
+        }
+      }
+    } else if (CcciTagNameMatches (Tag, NameBytes, "md1_bank4_cache_info")) {
+      if (HaveCached || DataSize != 24U) {
+        RuntimeTagsValid = FALSE;
+      } else {
+        CachedBase = ReadLe (TagBlock + DataOffset, 8U);
+        CachedBytes = (UINT32)ReadLe (TagBlock + DataOffset + 12U, 4U);
+        HaveCached = TRUE;
+      }
+    } else if (CcciTagNameMatches (Tag, NameBytes, "ccb_info")) {
+      if (HaveCcb || DataSize != 16U) {
+        RuntimeTagsValid = FALSE;
+      } else {
+        CcbBase = ReadLe (TagBlock + DataOffset, 8U);
+        CcbBytes = (UINT32)ReadLe (TagBlock + DataOffset + 8U, 4U);
+        HaveCcb = TRUE;
+      }
     }
     if (Index + 1U < TagCount) {
       if (NextOffset < Cursor + HeaderBytes || NextOffset >= InfoBytes) {
@@ -529,6 +600,20 @@ STATIC EFI_STATUS ParseCcciMdMemory(
   Memory->Base = MdBase;
   Memory->Size = MdSize;
   Memory->ImageLoadReportedOk = (BOOLEAN)(GlobalError == 0U && MdError == 0U);
+  if (RuntimeTagsValid && HaveShared && TagVersion >= 1U && TagVersion <= 3U && TagCount <= MAX_UINT16) {
+    Memory->Runtime.Signature = MTK_CCCI_RUNTIME_SIGNATURE;
+    Memory->Runtime.Version = MTK_CCCI_RUNTIME_VERSION;
+    Memory->Runtime.Bytes = sizeof (Memory->Runtime);
+    Memory->Runtime.TagsBase = ReadLe (Property, 8U);
+    Memory->Runtime.TagsBytes = InfoBytes;
+    Memory->Runtime.TagVersion = (UINT16)TagVersion;
+    Memory->Runtime.TagCount = (UINT16)TagCount;
+    Memory->Runtime.SharedBase = SharedBase;
+    Memory->Runtime.SharedBytes = SharedBytes;
+    Memory->Runtime.CachedBase = HaveCached ? CachedBase : CcbBase;
+    Memory->Runtime.CachedBytes = HaveCached ? CachedBytes : CcbBytes;
+    Memory->Runtime.ModemBase = MdBase;
+  }
   return EFI_SUCCESS;
 }
 
@@ -596,7 +681,7 @@ STATIC UINT32 ReadCcciBootStatusExpected (CONST VOID *Fdt,
 }
 
 STATIC BOOLEAN LoadExistingCcciHandoff (VOID) {
-  T70_CCCI_MEMORY_HANDOFF Handoff;
+  MTK_CCCI_MEMORY_HANDOFF Handoff;
   UINT64 State = MmioRead64 ((UINTN)T70_CCCI_MEMORY_MAP_STATE_ADDRESS);
   if (State == T70_CCCI_MEMORY_MAP_STATE_FAILED) {
     mCcciTagReadAllowed = FALSE;
@@ -607,14 +692,20 @@ STATIC BOOLEAN LoadExistingCcciHandoff (VOID) {
     return FALSE;
   }
   for (UINTN Offset = 0U; Offset < sizeof (Handoff); Offset += sizeof (UINT64)) {
-    UINT64 Word = MmioRead64 ((UINTN)T70_CCCI_MEMORY_HANDOFF_ADDRESS + Offset);
+    UINT64 Word = MmioRead64 ((UINTN)MTK_CCCI_MEMORY_HANDOFF_ADDRESS + Offset);
     CopyMem ((UINT8 *)&Handoff + Offset, &Word, sizeof (Word));
   }
-  if (!T70CcciMemoryHandoffIsValid (&Handoff)) {
+  if (!MtkCcciMemoryHandoffIsValid (&Handoff)) {
     mCcciTagReadAllowed = FALSE;
     return FALSE;
   }
   ZeroMem (&mCcciMemory, sizeof (mCcciMemory));
+  for (UINTN Offset = 0; Offset < sizeof (mCcciMemory.Runtime); Offset += sizeof (UINT64)) {
+    UINT64 Word = MmioRead64 ((UINTN)MTK_CCCI_RUNTIME_ADDRESS + Offset);
+    CopyMem ((UINT8 *)&mCcciMemory.Runtime + Offset, &Word, sizeof (Word));
+  }
+  if (!MtkCcciRuntimeHandoffIsValid (&mCcciMemory.Runtime, &Handoff))
+    ZeroMem (&mCcciMemory.Runtime, sizeof (mCcciMemory.Runtime));
   mCcciMemory.Base = Handoff.ModemBase;
   mCcciMemory.Size = (UINT32)Handoff.ModemBytes;
   mCcciMemory.MdGeneration = Handoff.MdGeneration;
@@ -624,9 +715,9 @@ STATIC BOOLEAN LoadExistingCcciHandoff (VOID) {
   mCcciMemory.BootStatus0 = Handoff.BootStatus0;
   mCcciMemory.BootStatus1 = Handoff.BootStatus1;
   mCcciMemory.ImageLoadReportedOk = (BOOLEAN)(
-      (Handoff.Flags & T70_CCCI_MEMORY_FLAG_MD1_IMAGE_LOAD_OK) != 0U);
+      (Handoff.Flags & MTK_CCCI_MEMORY_FLAG_MD1_IMAGE_LOAD_OK) != 0U);
   mCcciMemory.BootStatusMatched = (BOOLEAN)(
-      (Handoff.Flags & T70_CCCI_MEMORY_FLAG_MD1_BOOT_STATUS_MATCHED) != 0U);
+      (Handoff.Flags & MTK_CCCI_MEMORY_FLAG_MD1_BOOT_STATUS_MATCHED) != 0U);
   mCcciMemoryValid = TRUE;
   mCcciHandoffReused = TRUE;
   mCcciTagReadAllowed = FALSE;
@@ -650,7 +741,7 @@ STATIC VOID QueryCcciBootStatus (CCCI_MD_MEMORY *Memory) {
   if (!Memory->ImageLoadReportedOk ||
       (Memory->ExpectedBootStatus == 0U)) return;
   ZeroMem (&Args, sizeof (Args));
-  Args.Arg0 = T70_CCCI_SMC_BOOT_STATUS_FID;
+  Args.Arg0 = MTK_CCCI_SMC_BOOT_STATUS_FID;
   Args.Arg1 = T70_CCCI_SMC_POWER_CONFIG;
   Args.Arg2 = T70_CCCI_SMC_MD_BOOT_STATUS;
   ArmCallSmc (&Args);
@@ -686,10 +777,10 @@ STATIC VOID FindConnEmi (CONST VOID *Fdt, CONST RAM_RANGE *Ram, UINTN RamCount,
   if ((Node < 0) || (Root < 0) || !NodeEnabled (Fdt, Node) ||
       !ReadConnEmiCell (Fdt, Node, "emi-addr", &Base) ||
       !ReadConnEmiCell (Fdt, Node, "emi-size", &Bytes)) return;
-  if ((Base == 0U) || (Bytes != T70_CONN_EMI_HANDOFF_EMI_BYTES) ||
-      ((Base & (T70_CONN_EMI_HANDOFF_ALIGNMENT - 1U)) != 0U) ||
-      (Base >= T70_CONN_EMI_HANDOFF_LIMIT) ||
-      (Bytes > T70_CONN_EMI_HANDOFF_LIMIT - Base) ||
+  if ((Base == 0U) || (Bytes != MTK_CONN_EMI_HANDOFF_EMI_BYTES) ||
+      ((Base & (MTK_CONN_EMI_HANDOFF_ALIGNMENT - 1U)) != 0U) ||
+      (Base >= MTK_CONN_EMI_HANDOFF_LIMIT) ||
+      (Bytes > MTK_CONN_EMI_HANDOFF_LIMIT - Base) ||
       (Base < DTB_END + 0x10000U) ||
       !RangeInRam (Ram, RamCount, Base, Bytes)) return;
   End = Base + Bytes;
@@ -732,8 +823,9 @@ STATIC BOOLEAN ConnEmiReservedInMap (CONST EFI_MEMORY_REGION_DESCRIPTOR *Regions
 }
 
 // Publish both usable RAM and fixed reservations above the bootstrap map.
-// No-map and external LK data get HOBs without an MMU mapping. Other fixed
-// pools remain boot-services data until the OS owns memory after EBS.
+// Fixed pools (no-map or not) and external LK data get HOBs without an MMU
+// mapping. Only reusable pools remain boot-services data, which the OS owns
+// after EBS.
 
 EFI_STATUS BuildRuntimeMemoryMap (CONST VOID *Fdt, UINTN Size,
                                   EFI_MEMORY_REGION_DESCRIPTOR *Regions, UINT8 *Count) {
@@ -882,6 +974,32 @@ EFI_STATUS BuildRuntimeMemoryMap (CONST VOID *Fdt, UINTN Size,
                          ModemMemory.Size, EfiReservedMemoryType);
       if (EFI_ERROR (Status)) { return Status; }
       Reserved[ReservedCount - 1U].Owner = RANGE_OWNER_MODEM_MEMORY;
+      MTK_CCCI_RUNTIME_HANDOFF *Runtime = &ModemMemory.Runtime;
+      if (Runtime->Signature == MTK_CCCI_RUNTIME_SIGNATURE) {
+        MTK_CCCI_MEMORY_HANDOFF Legacy = {0};
+        Legacy.Signature = MTK_CCCI_MEMORY_HANDOFF_SIGNATURE;
+        Legacy.Version = MTK_CCCI_MEMORY_HANDOFF_VERSION;
+        Legacy.Bytes = sizeof (Legacy);
+        Legacy.ModemBase = ModemMemory.Base;
+        Legacy.ModemBytes = ModemMemory.Size;
+        if (Runtime->TagsBase != Base || Runtime->TagsBytes != InfoBytes ||
+            !MtkCcciRuntimeHandoffIsValid (Runtime, &Legacy) ||
+            !RangeInRamPageAligned (Ram, RamCount, Runtime->SharedBase, Runtime->SharedBytes) ||
+            OverlapsFixedReservation (Reserved, ReservedCount, Runtime->SharedBase, Runtime->SharedBytes) ||
+            (Runtime->CachedBytes && (!RangeInRamPageAligned (Ram, RamCount, Runtime->CachedBase, Runtime->CachedBytes) ||
+             OverlapsFixedReservation (Reserved, ReservedCount, Runtime->CachedBase, Runtime->CachedBytes)))) {
+          ZeroMem (Runtime, sizeof (*Runtime));
+        } else {
+          Status = ReserveCcciRuntimeRange (Reserved, &ReservedCount,
+                                            Runtime->SharedBase, Runtime->SharedBytes);
+          if (EFI_ERROR (Status)) return Status;
+          if (Runtime->CachedBytes) {
+            Status = ReserveCcciRuntimeRange (Reserved, &ReservedCount,
+                                              Runtime->CachedBase, Runtime->CachedBytes);
+            if (EFI_ERROR (Status)) return Status;
+          }
+        }
+      }
       mCcciMemory = ModemMemory;
       mCcciMemoryValid = TRUE;
     }
@@ -1005,7 +1123,7 @@ EFI_STATUS BuildRuntimeMemoryMap (CONST VOID *Fdt, UINTN Size,
 // Publish nothing unless every check passed. The signature is written last and
 // cleared first, so a reader never sees a partly written or stale record.
 STATIC VOID PublishConnEmiHandoff (BOOLEAN Valid) {
-  CONST UINTN Address = (UINTN)T70_CONN_EMI_HANDOFF_ADDRESS;
+  CONST UINTN Address = (UINTN)MTK_CONN_EMI_HANDOFF_ADDRESS;
   // Unlike the CCCI record this is never reused across images or boots: it is
   // a pure function of the current LK DTB and is re-derived on every build.
   MmioWrite64 (Address, 0U);
@@ -1015,8 +1133,8 @@ STATIC VOID PublishConnEmiHandoff (BOOLEAN Valid) {
     MemoryFence ();
     return;
   }
-  MmioWrite64 (Address + 8U, ((UINT64)sizeof (T70_CONN_EMI_HANDOFF) << 32) |
-                                 T70_CONN_EMI_HANDOFF_VERSION);
+  MmioWrite64 (Address + 8U, ((UINT64)sizeof (MTK_CONN_EMI_HANDOFF) << 32) |
+                                 MTK_CONN_EMI_HANDOFF_VERSION);
   MmioWrite64 (Address + 16U, mConnEmi.EmiBase);
   MmioWrite64 (Address + 24U, mConnEmi.EmiBytes);
   MmioWrite64 (Address + 32U, mConnEmi.ReservedBase);
@@ -1025,19 +1143,41 @@ STATIC VOID PublishConnEmiHandoff (BOOLEAN Valid) {
   MmioWrite64 (Address + 56U, 0U);
   MemoryFence ();
   WriteBackDataCacheRange ((VOID *)(Address + sizeof (UINT64)),
-                           sizeof (T70_CONN_EMI_HANDOFF) - sizeof (UINT64));
+                           sizeof (MTK_CONN_EMI_HANDOFF) - sizeof (UINT64));
   MemoryFence ();
-  MmioWrite64 (Address, T70_CONN_EMI_HANDOFF_SIGNATURE);
+  MmioWrite64 (Address, MTK_CONN_EMI_HANDOFF_SIGNATURE);
   MemoryFence ();
   WriteBackDataCacheRange ((VOID *)Address, sizeof (UINT64));
   MemoryFence ();
 }
 
+STATIC VOID PublishCcciRuntime (BOOLEAN Valid) {
+  const UINTN Address = (UINTN)MTK_CCCI_RUNTIME_ADDRESS;
+  const MTK_CCCI_RUNTIME_HANDOFF *Runtime = &mCcciMemory.Runtime;
+  MmioWrite64 (Address, 0U);
+  MemoryFence ();
+  WriteBackDataCacheRange ((VOID *)Address, sizeof (UINT64));
+  if (!Valid || !mCcciMemoryValid || Runtime->Signature != MTK_CCCI_RUNTIME_SIGNATURE)
+    return;
+  for (UINTN Offset = sizeof (UINT64); Offset < sizeof (*Runtime); Offset += sizeof (UINT64)) {
+    UINT64 Word;
+    CopyMem (&Word, (CONST UINT8 *)Runtime + Offset, sizeof (Word));
+    MmioWrite64 (Address + Offset, Word);
+  }
+  MemoryFence ();
+  WriteBackDataCacheRange ((VOID *)(Address + sizeof (UINT64)), sizeof (*Runtime) - sizeof (UINT64));
+  MemoryFence ();
+  MmioWrite64 (Address, Runtime->Signature);
+  MemoryFence ();
+  WriteBackDataCacheRange ((VOID *)Address, sizeof (UINT64));
+}
+
 STATIC VOID PublishCcciMemoryHandoff (BOOLEAN Valid) {
-  const UINTN Address = (UINTN)T70_CCCI_MEMORY_HANDOFF_ADDRESS;
+  const UINTN Address = (UINTN)MTK_CCCI_MEMORY_HANDOFF_ADDRESS;
   UINT32 Flags = 0U;
 
   if (mCcciHandoffReused) return;
+  PublishCcciRuntime (Valid);
   MmioWrite64 (Address, 0U);
   MemoryFence ();
   WriteBackDataCacheRange ((VOID *)(UINTN)Address, sizeof (UINT64));
@@ -1047,14 +1187,14 @@ STATIC VOID PublishCcciMemoryHandoff (BOOLEAN Valid) {
   }
 
   if (mCcciMemory.ImageLoadReportedOk) {
-    Flags |= T70_CCCI_MEMORY_FLAG_MD1_IMAGE_LOAD_OK;
+    Flags |= MTK_CCCI_MEMORY_FLAG_MD1_IMAGE_LOAD_OK;
     QueryCcciBootStatus (&mCcciMemory);
   }
   if (mCcciMemory.BootStatusMatched) {
-    Flags |= T70_CCCI_MEMORY_FLAG_MD1_BOOT_STATUS_MATCHED;
+    Flags |= MTK_CCCI_MEMORY_FLAG_MD1_BOOT_STATUS_MATCHED;
   }
-  MmioWrite32 (Address + 8U, T70_CCCI_MEMORY_HANDOFF_VERSION);
-  MmioWrite32 (Address + 12U, sizeof (T70_CCCI_MEMORY_HANDOFF));
+  MmioWrite32 (Address + 8U, MTK_CCCI_MEMORY_HANDOFF_VERSION);
+  MmioWrite32 (Address + 12U, sizeof (MTK_CCCI_MEMORY_HANDOFF));
   MmioWrite64 (Address + 16U, mCcciMemory.Base);
   MmioWrite64 (Address + 24U, mCcciMemory.Size);
   MmioWrite32 (Address + 32U, Flags);
@@ -1066,9 +1206,9 @@ STATIC VOID PublishCcciMemoryHandoff (BOOLEAN Valid) {
   MmioWrite64 (Address + 56U, 0U);
   MemoryFence ();
   WriteBackDataCacheRange ((VOID *)(UINTN)(Address + sizeof (UINT64)),
-                           sizeof (T70_CCCI_MEMORY_HANDOFF) - sizeof (UINT64));
+                           sizeof (MTK_CCCI_MEMORY_HANDOFF) - sizeof (UINT64));
   MemoryFence ();
-  MmioWrite64 (Address, T70_CCCI_MEMORY_HANDOFF_SIGNATURE);
+  MmioWrite64 (Address, MTK_CCCI_MEMORY_HANDOFF_SIGNATURE);
   MemoryFence ();
   WriteBackDataCacheRange ((VOID *)(UINTN)Address, sizeof (UINT64));
   MemoryFence ();
@@ -1091,9 +1231,9 @@ GetMemoryMap (
   mCcciTagReadAllowed = TRUE;
   if (!LoadExistingCcciHandoff ()) {
     if (mCcciTagReadAllowed) {
-      MmioWrite64 ((UINTN)T70_CCCI_MEMORY_HANDOFF_ADDRESS, 0U);
+      MmioWrite64 ((UINTN)MTK_CCCI_MEMORY_HANDOFF_ADDRESS, 0U);
       MemoryFence ();
-      WriteBackDataCacheRange ((VOID *)(UINTN)T70_CCCI_MEMORY_HANDOFF_ADDRESS,
+      WriteBackDataCacheRange ((VOID *)(UINTN)MTK_CCCI_MEMORY_HANDOFF_ADDRESS,
                                sizeof (UINT64));
       mCcciMemoryValid = FALSE;
       ZeroMem (&mCcciMemory, sizeof (mCcciMemory));

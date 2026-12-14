@@ -134,6 +134,10 @@ typedef struct {
   uint32_t Husb311CcStatusReadValid;
   uint32_t Husb311CcStatus;
   uint32_t Husb311RoleControl;
+  /* TCPC_CONTROL and POWER_CONTROL of the same sample; zero for a source
+   * without VCONN (MtkMusbPlatformHusb311VconnSourceAttached). */
+  uint32_t Husb311TcpcControl;
+  uint32_t Husb311PowerControl;
   /* Zero is the legacy Type-C source path. The ID-low token is board-owned. */
   uint32_t HostPowerPath;
   uint64_t IdLowRoleToken;
@@ -194,6 +198,11 @@ typedef struct {
 #define MTK_MUSB_PLATFORM_HUSB311_SRC_OPEN 0x00U
 #define MTK_MUSB_PLATFORM_HUSB311_SRC_RA 0x01U
 #define MTK_MUSB_PLATFORM_HUSB311_SRC_RD 0x02U
+#define MTK_MUSB_PLATFORM_HUSB311_REG_TCPC_CONTROL 0x19U
+#define MTK_MUSB_PLATFORM_HUSB311_REG_POWER_CONTROL 0x1CU
+#define MTK_MUSB_PLATFORM_HUSB311_TCPC_ORIENT (1U << 0)
+#define MTK_MUSB_PLATFORM_HUSB311_TCPC_BIST (1U << 1)
+#define MTK_MUSB_PLATFORM_HUSB311_POWER_VCONN (1U << 0)
 
 MTK_MUSB_PLATFORM_STATUS
 MtkMusbPlatformCheckQuiescent(
@@ -357,6 +366,20 @@ int
 MtkMusbPlatformHusb311SourceAttached(
   uint8_t CcStatus,
   uint8_t RoleControl
+  );
+
+/* The same with TCPC_CONTROL and POWER_CONTROL. With VCONN off this is
+ * MtkMusbPlatformHusb311SourceAttached. With VCONN on it accepts only the
+ * stock attached-source presentation for an Rd+Ra partner: a fixed role with
+ * Rp on one pin and the other pin open, the plug orientation putting VCONN
+ * on the open pin, BIST off, and Rd on the Rp pin. The VCONN pin is not a CC
+ * input then; only a reserved state there is refused. */
+int
+MtkMusbPlatformHusb311VconnSourceAttached(
+  uint8_t CcStatus,
+  uint8_t RoleControl,
+  uint8_t TcpcControl,
+  uint8_t PowerControl
   );
 
 #define MTK_MUSB_PLATFORM_USB_DATA_ROLE_UNKNOWN 0U

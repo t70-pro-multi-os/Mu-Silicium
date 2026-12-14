@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <Library/HimaxCore.h>
 #include <stddef.h>
-HM_STATUS HmDecode(const unsigned char *D,unsigned Length,unsigned Slots,
-                   unsigned XMax,unsigned YMax,HM_FRAME *Frame) {
-  HM_FRAME F={0}; unsigned I,Sum=0,Nonzero=0,Info,CountIndex,Declared,Mode;
-  if (!D || !Frame || !Slots || Slots>HM_MAX_CONTACTS || !XMax || XMax>65534 ||
-      !YMax || YMax>65534) return HmInvalid;
-  /* Stock allocates coordinates, a four-byte-aligned pressure array, then
-   * count/state/checksum. Stylus adds 12 bytes and has a separate format. */
-  Info=Slots*4+((Slots+3)&~3U)+4;
-  if (Length!=Info) return HmUnsupported;
-  for (I=0;I<Length;I++) { Sum+=D[I]; Nonzero|=D[I]; }
-  if (!Nonzero) return HmEmpty;
-  if (Sum&255) return HmChecksum;
+/* Stock allocates coordinates, a four-byte-aligned pressure array, then
+ * count/state/checksum. Stylus adds 12 bytes and has a separate format. */
+static unsigned HmReportBytes(unsigned Slots) {
+  return Slots*4+((Slots+3)&~3U)+4;
+}
+static int HmDecodeArgumentsValid(const unsigned char *D,unsigned Slots,
+                                  unsigned XMax,unsigned YMax,const HM_FRAME *Frame) {
+  return D && Frame && Slots && Slots<=HM_MAX_CONTACTS && XMax && XMax<=65534 &&
+         YMax && YMax<=65534;
+}
+/* Fields of a report that passed its checksum; Frame changes only on HmOk. */
+static HM_STATUS HmDecodeFields(const unsigned char *D,unsigned Slots,
+                                unsigned XMax,unsigned YMax,HM_FRAME *Frame) {
+  HM_FRAME F={0}; unsigned I,Info=HmReportBytes(Slots),CountIndex,Declared,Mode;
   CountIndex=Info-4; Mode=D[CountIndex]>>4;
   if (Mode!=0 && Mode!=15) return HmUnsupported;
   Declared=D[CountIndex]==255?0:(D[CountIndex]&15);
@@ -31,6 +33,77 @@ HM_STATUS HmDecode(const unsigned char *D,unsigned Length,unsigned Slots,
    * Stock counts in-range slots too but does not reject this inconsistency. */
   if (F.Count!=Declared) return HmInvalid;
   *Frame=F; return HmOk;
+}
+HM_STATUS HmDecode(const unsigned char *D,unsigned Length,unsigned Slots,
+                   unsigned XMax,unsigned YMax,HM_FRAME *Frame) {
+  unsigned I,Sum=0,Nonzero=0;
+  if (!HmDecodeArgumentsValid(D,Slots,XMax,YMax,Frame)) return HmInvalid;
+  if (Length!=HmReportBytes(Slots)) return HmUnsupported;
+  for (I=0;I<Length;I++) { Sum+=D[I]; Nonzero|=D[I]; }
+  if (!Nonzero) return HmEmpty;
+  if (Sum&255) return HmChecksum;
+  return HmDecodeFields(D,Slots,XMax,YMax,Frame);
+}
+
+/* himax_parse_report_points, pen format 2. */
+HM_STATUS HmDecodeEvent(const unsigned char *D,unsigned Length,unsigned Slots,
+                        unsigned XMax,unsigned YMax,HM_FRAME *Frame,
+                        HM_PEN *Pen,HM_STATUS *PenStatus) {
+  unsigned I,Info,Sum=0,PenSum=0,Nonzero=0,PenNonzero=0;
+  const unsigned char *T;
+  HM_STATUS S;
+  if (!PenStatus) return HmInvalid;
+  if (!HmDecodeArgumentsValid(D,Slots,XMax,YMax,Frame) || !Pen ||
+      XMax>(65535U/HM_PEN_RATIO)-1U || YMax>(65535U/HM_PEN_RATIO)-1U) {
+    *PenStatus=HmInvalid; return HmInvalid;
+  }
+  Info=HmReportBytes(Slots);
+  if (Length!=Info+HM_PEN_BYTES) { *PenStatus=HmUnsupported; return HmUnsupported; }
+  T=D+Info;
+  for (I=0;I<Info;I++) { Sum+=D[I]; Nonzero|=D[I]; }
+  for (I=0;I<HM_PEN_BYTES;I++) { PenSum+=T[I]; PenNonzero|=T[I]; }
+  if (!PenNonzero) *PenStatus=HmEmpty;
+  else if ((Sum+PenSum)&255) *PenStatus=HmChecksum;
+  else {
+    HM_PEN P;
+    P.X=(unsigned short)((T[0]<<8)|T[1]);
+    P.Y=(unsigned short)((T[2]<<8)|T[3]);
+    P.Pressure=(unsigned short)((T[4]<<8)|T[5]);
+    P.TiltX=(signed char)T[6]; P.TiltY=(signed char)T[7];
+    P.Hover=(unsigned char)(T[8]&1U);
+    P.Barrel=(unsigned char)((T[8]>>1)&1U);
+    P.Barrel2=(unsigned char)((T[8]>>2)&1U);
+    P.IdFrame=(unsigned char)((T[8]>>3)&1U);
+    P.IdPart=(unsigned char)(T[8]>>4);
+    P.Data[0]=T[9]; P.Data[1]=T[10];
+    P.Present=(unsigned char)(P.X<=(XMax+1)*HM_PEN_RATIO-1 &&
+                              P.Y<=(YMax+1)*HM_PEN_RATIO-1);
+    *Pen=P; *PenStatus=HmOk;
+  }
+  /* Stock rejects only an all-zero event. A zero finger report inside a pen
+   * event that passes the 68-byte sum is a report without fingers. */
+  if (!Nonzero && (!PenNonzero || ((Sum+PenSum)&255))) return HmEmpty;
+  if ((Sum&255) && ((Sum+PenSum)&255)) return HmChecksum;
+  S=HmDecodeFields(D,Slots,XMax,YMax,Frame);
+  return S;
+}
+
+/* wgp_pen_id_crc: the 64-bit shift and the 8-bit dividend truncate as stock. */
+int HmPenIdCheck(const unsigned char Id[8],unsigned long long *PenId) {
+  unsigned long long Value=0,Input;
+  unsigned char Dividend;
+  int I;
+  if (!Id || !PenId) return 0;
+  for (I=0;I<7;I++) Value|=(unsigned long long)Id[I]<<(8*I);
+  Input=Value<<6;
+  Dividend=(unsigned char)(Input>>50);
+  for (I=49;I>=0;I--) {
+    if (Dividend&0x40U) Dividend^=0x43U;
+    Dividend=(unsigned char)((Dividend<<1)|(unsigned char)((Input>>I)&1U));
+  }
+  if (Dividend&0x40U) Dividend^=0x43U;
+  if (Dividend!=Id[7]) { *PenId=0; return 0; }
+  *PenId=Value; return 1;
 }
 static unsigned HmLoadLe32(const unsigned char *P) {
   return (unsigned)P[0] | ((unsigned)P[1]<<8) |
@@ -363,7 +436,7 @@ static void HmStoreFirmwareProgress(HM_FIRMWARE_PROGRESS *Output,
   *Output=*Progress;
 }
 
-HM_STATUS HmProgramT70Firmware(const HM_IO *Io,const unsigned char *Image,
+HM_STATUS HmProgramFirmware(const HM_IO *Io,const unsigned char *Image,
   unsigned Length,const HM_FIRMWARE_UPDATE_PROFILE *Profile,
   HM_FIRMWARE_PROGRESS *Progress) {
   HM_FIRMWARE_INFO Firmware;
@@ -432,7 +505,7 @@ Done:
   return Status;
 }
 
-HM_STATUS HmVerifyT70FirmwareFlash(const HM_IO *Io,const unsigned char *Image,
+HM_STATUS HmVerifyFirmwareFlash(const HM_IO *Io,const unsigned char *Image,
   unsigned Length,const HM_FIRMWARE_UPDATE_PROFILE *Profile,
   HM_FIRMWARE_PROGRESS *Progress) {
   HM_FIRMWARE_INFO Firmware;

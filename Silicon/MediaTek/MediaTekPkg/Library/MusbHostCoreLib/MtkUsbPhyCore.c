@@ -338,14 +338,14 @@ ApplyT70Efuse(MTK_USB_PHY_CORE *Core)
   Status = Core->Io.ReadNvmemCell(
                        Core->Io.Context,
                        MTK_USB_TPHY_T70_NVMEM_CELL,
-                       MTK_USB_TPHY_T70_NVMEM_MASK,
+                       MTK_USB_TPHY_NVMEM_MASK,
                        &RawValue
                        );
   if (Status != MtkUsbPhySuccess) {
     return Status;
   }
 
-  FieldValue = RawValue & MTK_USB_TPHY_T70_NVMEM_MASK;
+  FieldValue = RawValue & MTK_USB_TPHY_NVMEM_MASK;
   if (FieldValue == 0U) {
     return MtkUsbPhySuccess;
   }

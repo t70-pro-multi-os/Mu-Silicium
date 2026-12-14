@@ -1147,6 +1147,59 @@ MtkMusbPlatformHusb311SourceAttached(
   return (RdCount == 1U) ? 1 : 0;
 }
 
+int
+MtkMusbPlatformHusb311VconnSourceAttached(
+  uint8_t CcStatus,
+  uint8_t RoleControl,
+  uint8_t TcpcControl,
+  uint8_t PowerControl
+  )
+{
+  uint8_t Cc1Role;
+  uint8_t Cc2Role;
+  uint8_t SinkState;
+  uint8_t VconnState;
+  uint8_t Orientation;
+
+  if ((PowerControl & MTK_MUSB_PLATFORM_HUSB311_POWER_VCONN) == 0U) {
+    return MtkMusbPlatformHusb311SourceAttached(CcStatus, RoleControl);
+  }
+  if (((CcStatus & (MTK_MUSB_PLATFORM_HUSB311_CC_RESERVED_MASK |
+                    MTK_MUSB_PLATFORM_HUSB311_CC_LOOKING_FOR_CONNECTION |
+                    MTK_MUSB_PLATFORM_HUSB311_CC_CONNECT_RESULT)) != 0U) ||
+      ((RoleControl & (MTK_MUSB_PLATFORM_HUSB311_ROLE_RESERVED_MASK |
+                       MTK_MUSB_PLATFORM_HUSB311_ROLE_DRP)) != 0U) ||
+      (((RoleControl & MTK_MUSB_PLATFORM_HUSB311_ROLE_RP_VALUE_MASK) >>
+        MTK_MUSB_PLATFORM_HUSB311_ROLE_RP_VALUE_SHIFT) ==
+       MTK_MUSB_PLATFORM_HUSB311_ROLE_RP_VALUE_RESERVED) ||
+      ((TcpcControl & MTK_MUSB_PLATFORM_HUSB311_TCPC_BIST) != 0U)) {
+    return 0;
+  }
+  Cc1Role = (uint8_t)(RoleControl & MTK_MUSB_PLATFORM_HUSB311_ROLE_CC1_MASK);
+  Cc2Role = (uint8_t)((RoleControl & MTK_MUSB_PLATFORM_HUSB311_ROLE_CC2_MASK) >>
+                      MTK_MUSB_PLATFORM_HUSB311_ROLE_CC2_SHIFT);
+  if ((Cc1Role == MTK_MUSB_PLATFORM_HUSB311_ROLE_RP) &&
+      (Cc2Role == MTK_MUSB_PLATFORM_HUSB311_ROLE_OPEN)) {
+    SinkState = (uint8_t)((CcStatus >> MTK_MUSB_PLATFORM_HUSB311_CC1_SHIFT) &
+                          MTK_MUSB_PLATFORM_HUSB311_CC_STATE_MASK);
+    VconnState = (uint8_t)((CcStatus >> MTK_MUSB_PLATFORM_HUSB311_CC2_SHIFT) &
+                           MTK_MUSB_PLATFORM_HUSB311_CC_STATE_MASK);
+    Orientation = 0U;
+  } else if ((Cc1Role == MTK_MUSB_PLATFORM_HUSB311_ROLE_OPEN) &&
+             (Cc2Role == MTK_MUSB_PLATFORM_HUSB311_ROLE_RP)) {
+    SinkState = (uint8_t)((CcStatus >> MTK_MUSB_PLATFORM_HUSB311_CC2_SHIFT) &
+                          MTK_MUSB_PLATFORM_HUSB311_CC_STATE_MASK);
+    VconnState = (uint8_t)((CcStatus >> MTK_MUSB_PLATFORM_HUSB311_CC1_SHIFT) &
+                           MTK_MUSB_PLATFORM_HUSB311_CC_STATE_MASK);
+    Orientation = MTK_MUSB_PLATFORM_HUSB311_TCPC_ORIENT;
+  } else {
+    return 0;
+  }
+  return ((TcpcControl & MTK_MUSB_PLATFORM_HUSB311_TCPC_ORIENT) == Orientation) &&
+         (SinkState == MTK_MUSB_PLATFORM_HUSB311_SRC_RD) &&
+         (VconnState <= MTK_MUSB_PLATFORM_HUSB311_SRC_RD);
+}
+
 MTK_MUSB_PLATFORM_STATUS
 MtkMusbPlatformEvaluateReady(
   const MTK_MUSB_PLATFORM_IO *Io,
@@ -1297,9 +1350,13 @@ MtkMusbPlatformEvaluateReady(
       (Evidence->Husb311CcStatusReadValid == 1U) &&
       (Evidence->Husb311CcStatus <= 0xFFU) &&
       (Evidence->Husb311RoleControl <= 0xFFU) &&
-      MtkMusbPlatformHusb311SourceAttached(
+      (Evidence->Husb311TcpcControl <= 0xFFU) &&
+      (Evidence->Husb311PowerControl <= 0xFFU) &&
+      MtkMusbPlatformHusb311VconnSourceAttached(
         (uint8_t)Evidence->Husb311CcStatus,
-        (uint8_t)Evidence->Husb311RoleControl) &&
+        (uint8_t)Evidence->Husb311RoleControl,
+        (uint8_t)Evidence->Husb311TcpcControl,
+        (uint8_t)Evidence->Husb311PowerControl) &&
       ((Evidence->Husb311PowerStatus &
         (MTK_MUSB_PLATFORM_HUSB311_TCPC_INITIALIZING |
          MTK_MUSB_PLATFORM_HUSB311_VBUS_DETECTION_ENABLED |
@@ -1535,9 +1592,13 @@ ColdSourceEvidenceValid(
       (Evidence->Husb311CcStatusReadValid == 1U) &&
       (Evidence->Husb311CcStatus <= 0xFFU) &&
       (Evidence->Husb311RoleControl <= 0xFFU) &&
-      MtkMusbPlatformHusb311SourceAttached(
+      (Evidence->Husb311TcpcControl <= 0xFFU) &&
+      (Evidence->Husb311PowerControl <= 0xFFU) &&
+      MtkMusbPlatformHusb311VconnSourceAttached(
         (uint8_t)Evidence->Husb311CcStatus,
-        (uint8_t)Evidence->Husb311RoleControl) &&
+        (uint8_t)Evidence->Husb311RoleControl,
+        (uint8_t)Evidence->Husb311TcpcControl,
+        (uint8_t)Evidence->Husb311PowerControl) &&
       ((Evidence->Husb311PowerStatus &
         (MTK_MUSB_PLATFORM_HUSB311_TCPC_INITIALIZING |
          MTK_MUSB_PLATFORM_HUSB311_VBUS_DETECTION_ENABLED |

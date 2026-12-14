@@ -84,6 +84,7 @@ def shim_case(image,fd,name,*,trial=True,el=1,pointer=DTB,magic=0xD00DFEED,
                 (HANDOFF<=at and at+n<=HANDOFF+64) or
                 (HANDOFF+0x60<=at and at+n<=HANDOFF+0x80) or
                 (HANDOFF+0x80<=at and at+n<=HANDOFF+0x148) or
+                (HANDOFF+0x150<=at and at+n<=HANDOFF+0x1C0) or
                 (HANDOFF+0x800<=at and at+n<=HANDOFF+0x808) or
                 (RECORD<=at and at+n<=RECORD+32) or
                 (WDT<=at and at+n<=WDT+12) or

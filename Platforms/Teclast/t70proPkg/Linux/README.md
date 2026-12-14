@@ -330,7 +330,7 @@ DRM 완료 신호, 색상 관리의 7종 프로토콜을 실제 Wayland 코드�
 
 최종 Linux ELF에서 실제 Wayland 화면 생성·초기화·보조 함수, 7종 프로토콜 데이터,
 `libwayland-client.so.0` 연결과 실제 공개 함수 호출을 확인했다. 기존 DRM 출력 코드도
-유지한다. 결과물은 `mesa/build-t70pro-panvk/src/panfrost/vulkan/libvulkan_panfrost.so`의
+유지한다. 결과물은 `mesa/build-woa-panvk/src/panfrost/vulkan/libvulkan_panfrost.so`의
 23,962,048바이트 한 벌이며, SHA-256은
 `8861883092b41b57132dbbda25afe08ff9c361d1f9f2c5c82aa6fcfc03a98c3f`다.
 원래 native Meson 구성과 이번 교차 빌드의 실제 Wayland 설정을 구분해 기록했다.

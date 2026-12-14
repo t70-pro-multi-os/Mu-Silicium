@@ -88,14 +88,18 @@ def verify_hash(data, meta):
     return h
 
 
-def package(stock_path, kernel_path, raw_path, avbtool, output):
+def package(stock_path, kernel_path, raw_path, avbtool, output, *, boot_b=False):
     stock = stock_path.read_bytes()
-    if digest(stock) != STOCK_SHA or stock[:8] != b"ANDROID!":
-        raise ValueError("Stock boot_a differs from the verified original")
+    if stock[:8] != b"ANDROID!" or (not boot_b and digest(stock) != STOCK_SHA):
+        raise ValueError("Invalid Android header or stock boot_a differs from the verified original")
+    if boot_b and len(stock) != PARTITION_SIZE:
+        raise ValueError("The previous boot_b image must cover the 64 MiB partition")
     if struct.unpack_from("<I", stock, 40)[0] != 4 or struct.unpack_from("<I", stock, 12)[0]:
         raise ValueError("Expected a v4 kernel-only stock image")
     old = metadata(stock)
     old_hash = verify_hash(stock, old)
+    if boot_b and old["algorithm"] != 0:
+        raise ValueError("Use the previous developer boot_b image as the template")
     if old["flags"]:
         raise ValueError("Unexpected original AVB flags")
     spec = importlib.util.spec_from_file_location("slotless_image", HERE/"build-slotless-boot.py")
@@ -141,8 +145,9 @@ def package(stock_path, kernel_path, raw_path, avbtool, output):
         # Atomic publication never overwrites a previously prepared image.
         with output.open("xb") as stream:
             stream.write(data)
-    report = {"schema": 1, "device_access": False, "partition": "boot_a",
-              "bytes": len(data), "sha256": digest(data), "stock_boot_sha256": digest(stock),
+    report = {"schema": 1, "device_access": False, "partition": "boot_b" if boot_b else "boot_a",
+              "bytes": len(data), "sha256": digest(data),
+              ("template_boot_sha256" if boot_b else "stock_boot_sha256"): digest(stock),
               "kernel_image_sha256": digest(raw), "compressed_kernel_sha256": digest(kernel),
               "avb_footer_verified": True, "oem_signed": False, "requires_unlocked_bootloader": True,
               "root_vbmeta_modified": False, "init_boot_modified": False,
@@ -154,13 +159,16 @@ def package(stock_path, kernel_path, raw_path, avbtool, output):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--stock-boot", type=Path, required=True)
+    template = p.add_mutually_exclusive_group(required=True)
+    template.add_argument("--stock-boot", type=Path, help="verified stock boot_a for the selector image")
+    template.add_argument("--boot-b-template", type=Path, help="previous developer boot_b for the UEFI image")
     p.add_argument("--kernel", type=Path, required=True)
     p.add_argument("--raw-image", type=Path, required=True)
     p.add_argument("--avbtool", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
-    report = package(a.stock_boot, a.kernel, a.raw_image, a.avbtool, a.out)
+    report = package(a.boot_b_template or a.stock_boot, a.kernel, a.raw_image, a.avbtool,
+                     a.out, boot_b=a.boot_b_template is not None)
     a.out.with_suffix(".json").write_text(json.dumps(report, indent=2)+"\n")
     print(json.dumps({k: report[k] for k in ("bytes", "sha256", "avb_footer_verified", "oem_signed")}))
 

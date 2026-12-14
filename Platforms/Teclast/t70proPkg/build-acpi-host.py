@@ -35,9 +35,13 @@ def main():
     names = [line.partition("#")[0].strip() for line in sources.splitlines()]
     asl_sources = [board/name for name in names if name.endswith(".asl")]
     assert board/"DSDT.asl" in asl_sources and len({p.stem for p in asl_sources}) == len(asl_sources)
-    c_sources = [repo/f"Silicium-ACPI/Silicon/MediaTek/MT6789/{n}.aslc"
-                 for n in ("MADT", "GTDT", "FADT", "PPTT")]
-    inputs = asl_sources + c_sources + [manifest, autogen, dtb, Path(__file__).resolve(), package/"verify-acpi.py"]
+    # Like EDK2: a source beside the INF (TPM2) first, then the SoC package path.
+    c_sources = [board/name if (board/name).is_file() else repo/"Silicium-ACPI/Silicon/MediaTek"/name
+                 for name in names if name.endswith(".aslc")]
+    assert {"MADT", "GTDT", "FADT", "PPTT", "WDAT"} <= {p.stem for p in c_sources} and all(p.is_file() for p in c_sources), c_sources
+    assert len({p.stem for p in c_sources}) == len(c_sources), c_sources
+    inputs = asl_sources + c_sources + [manifest, autogen, dtb, Path(__file__).resolve(), package/"verify-acpi.py",
+              package/"Drivers/DevinfoAcpiDxe/DevinfoSsdt.asl"]
     def hashes():
         return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     before = hashes()

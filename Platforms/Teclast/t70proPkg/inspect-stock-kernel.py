@@ -32,6 +32,12 @@ def bounded(raw, offset, size):
     return raw[offset:offset + size]
 
 def read_kernel():
+    verified = WORK / 'analysis' / 'stock-kernel-image'
+    if verified.exists():
+        raw = verified.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != EXPECTED or raw[56:60] != b'ARM\x64':
+            raise ValueError('Verified stock Image copy mismatch')
+        return raw
     layout = json.loads((BACKUP / 'partition-layout.json').read_text())
     if not layout['primary_header_crc_valid'] or not layout['partition_entries_crc_valid']:
         raise ValueError('Original GPT verification missing')

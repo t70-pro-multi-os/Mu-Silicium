@@ -31,6 +31,134 @@ def identify(memory, build):
         except struct.error:continue
     return found
 
+def inf_section(path, section):
+    """Read one EDK II list without treating '#' comments as declarations."""
+    active = found = False
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.partition("#")[0].strip()
+        if line.startswith("["):
+            active = line.lower() == "[" + section.lower() + "]"
+            if active:
+                assert not found, ("duplicate INF section", path, section)
+                found = True
+        elif active and line:
+            yield line
+    assert found, ("missing INF section", path, section)
+
+
+def table_key(data):
+    signature = data[:4].decode("ascii")
+    if signature == "SSDT":
+        table_id = data[16:24].decode("ascii").rstrip("\x00 ")
+        assert re.fullmatch(r"[\w -]+", table_id, re.ASCII), ("invalid SSDT ID", table_id)
+        return "SSDT-" + table_id
+    return signature
+
+
+def compiled_tables(output, manifest):
+    """Cross-check the source INF, EDK II as-built INF and final on-disk tables."""
+    sources = {}
+    for entry in inf_section(manifest, "Sources"):
+        path = Path(entry.replace("\\", "/"))
+        assert path.suffix in (".asl", ".aslc"), ("unexpected ACPI source", entry)
+        name = path.with_suffix(".aml" if path.suffix == ".asl" else ".acpi").as_posix()
+        assert name not in sources, ("duplicate ACPI source", name)
+        sources[name] = "ASL" if path.suffix == ".asl" else "ACPI"
+
+    binaries = {}
+    for entry in inf_section(output / "T70ProAcpiTables.inf", "Binaries.AARCH64"):
+        kind, sep, name = entry.partition("|")
+        name = name.strip().replace("\\", "/")
+        assert sep and name not in binaries, ("invalid or duplicate ACPI binary", entry)
+        binaries[name] = kind.strip()
+    assert binaries == sources, ("ACPI INF mismatch",
+        "missing", sorted(sources.items() - binaries.items()),
+        "unexpected", sorted(binaries.items() - sources.items()))
+
+    paths = {p.relative_to(output).as_posix(): p for p in output.rglob("*")
+             if p.is_file() and p.suffix.lower() in (".aml", ".acpi")}
+    assert paths.keys() == sources.keys(), ("ACPI build output mismatch",
+        "missing", sorted(sources.keys() - paths.keys()),
+        "unexpected", sorted(paths.keys() - sources.keys()))
+    expected = {}
+    for name, path in sorted(paths.items()):
+        data = path.read_bytes()
+        assert 36 <= len(data) <= 65536 and struct.unpack_from("<I", data, 4)[0] == len(data), (
+            "compiled ACPI length", name, len(data))
+        assert sum(data) % 256 == 0, ("compiled ACPI checksum", name)
+        if path.suffix == ".aml":
+            sig = "DSDT" if path.stem == "DSDT" else "SSDT"
+        else:
+            sig = {"MADT": "APIC", "FADT": "FACP"}.get(path.stem, path.stem)
+        assert data[:4] == sig.encode("ascii"), ("compiled ACPI signature", name, data[:4], sig)
+        key = table_key(data)
+        assert key not in expected and key != "PRMT", ("duplicate or dynamic ACPI table", key)
+        expected[key] = (name, data)
+    required = {"DSDT", "FACP", "APIC", "PPTT", "GTDT", "WDAT", "TPM2", "CSRT"}
+    assert required <= expected.keys(), ("missing platform tables", sorted(required - expected.keys()))
+    return expected
+
+
+def synthetic_devinfo(malformed=False):
+    """Synthetic /chosen payload, including its little-endian word count."""
+    words = [(0x11C10000 ^ (i * 0x9E3779B9)) & 0xffffffff for i in range(220)]
+    return struct.pack("<221I", 219 if malformed else 220, *words)
+
+
+def expected_devinfo(build):
+    path, = build.glob("AARCH64/**/DevinfoAcpiDxe/OUTPUT/DevinfoSsdt.aml")
+    data = bytearray(path.read_bytes())
+    tag = synthetic_devinfo()
+    assert table_key(data) == "SSDT-T70DVINF" and sum(data) % 256 == 0
+    assert data[-len(tag)-11:-len(tag)-5] == b"\x08DVIF\x11"
+    assert data.endswith(b"\x0b" + struct.pack("<H", len(tag)) + b"\xa5" * len(tag))
+    assert struct.unpack_from("<I", data, 4)[0] == len(data)
+    data[-len(tag):] = tag
+    data[9] = (data[9] - sum(data)) & 255
+    return path.name, bytes(data)
+
+
+def check_prmt(prm, address_of, modem_present=False):
+    """PrmLoaderDxe builds PRMT dynamically. Match each export to its loaded image."""
+    expected = {
+        "8b81c558-6f0c-47a0-9d6c-195930c4fd75": ("MtkUfsPrm", {
+            "c9aef12d-e26c-4be7-b345-62c5f306d184": "MtkUfsPrmHandler",
+            "9f58ca73-6bc4-45b8-b69c-f33c6261d081": "MtkPmicPrmHandler"}),
+        "549fc0e7-6e13-4040-87fd-5afe373f7049": ("EmuTpmRuntimeDxe", {
+            "1503a67c-19a3-4a57-b3c3-c5daa3ce1071": "EmuTpmStartHandler",
+            "9488426a-ddd2-4799-a513-bf7cb1f98652": "EmuTpmSyncHandler"}),
+    }
+    if modem_present:
+        expected["b3f27087-df52-4c50-9102-a9a7224b017b"] = ("MtkMdPrm", {
+            "69de3cf5-97ed-40af-b4e8-4e335d64a271": "MtkMdPrmHandler"})
+    assert len(prm) >= 60 and prm[8] == 0
+    assert prm[36:52] == uuid.UUID("a16813b1-6789-4b71-90df-d68d15d18156").bytes_le
+    pos, count = struct.unpack_from("<II", prm, 52)
+    assert pos == 60 and count == len(expected), ("PRMT module array", pos, count)
+    handlers = []
+    for _ in range(count):
+        assert pos + 38 <= len(prm), "truncated PRMT module"
+        revision, length = struct.unpack_from("<HH", prm, pos)
+        module_guid = str(uuid.UUID(bytes_le=prm[pos+4:pos+20]))
+        assert revision == 0 and module_guid in expected, ("unexpected PRMT module", module_guid)
+        image, exports = expected.pop(module_guid)
+        n, offset = struct.unpack_from("<HI", prm, pos+24)
+        assert n == len(exports) and offset == 38 and length == offset + n*44 and pos+length <= len(prm), (
+            "PRMT handler array", image, length, n, offset)
+        for off in range(pos+offset, pos+length, 44):
+            revision, size = struct.unpack_from("<HH", prm, off)
+            guid = str(uuid.UUID(bytes_le=prm[off+4:off+20]))
+            address = struct.unpack_from("<Q", prm, off+20)[0]
+            assert revision == 0 and size == 44 and guid in exports, ("unexpected PRMT handler", image, guid)
+            name = exports.pop(guid)
+            assert address and address == address_of(image, name), ("PRMT exported handler address", image, name)
+            handlers.append(dict(module=image, guid=guid, name=name, address=hex(address)))
+        assert not exports
+        pos += length
+    assert not expected and pos == len(prm), "incomplete or trailing PRMT data"
+    return handlers
+
+
 class Probe:
     scratch=0x40100000
     def __init__(self,remote,monitor,build,out):
@@ -93,7 +221,10 @@ class Probe:
         path=self.out/(name+".raw")
         self.q.hmp(f'pmemsave 0x49000000 0xc08000 "{path}"')
         d=path.read_bytes()
-        Image.frombytes("RGB",(1408,2240),d,"raw","BGRX").crop((0,0,1400,2240)).save(self.out/(name+".png"))
+        screen=Image.frombytes("RGB",(1408,2240),d,"raw","BGRX").crop((0,0,1400,2240))
+        screen.save(self.out/(name+".png"))
+        # Diagnostic app tests compare the menu region before entry and after ESC.
+        self.ui_hash=hashlib.sha256(screen.crop((60,880,1340,1405)).tobytes()).hexdigest()
         return hashlib.sha256(d).hexdigest()
     def dirty_pages(self):
         path=self.out/"framebuffer-dirty-count.bin"
@@ -111,7 +242,7 @@ class Probe:
             return list(struct.unpack("<"+"Q"*count,self.r.memory(pointer,count*8)))
         assert rc==0x800000000000000e,hex(rc)
         return []
-    def acpi_tables(self):
+    def acpi_tables(self, devinfo=False):
         # Read installed firmware tables through the live EFI system table.
         # This catches a successful standalone ASL build left out of the image.
         st=self.read64(self.address("DxeCore","gDxeCoreST"))
@@ -135,11 +266,6 @@ class Probe:
             return data
         xsdt=table(struct.unpack_from("<Q",rsdp,24)[0])
         assert xsdt[:4]==b"XSDT" and (len(xsdt)-36)%8==0
-        def table_key(data):
-            signature=data[:4].decode("ascii")
-            if signature=="SSDT":
-                return signature+"-"+data[16:24].decode("ascii").rstrip("\x00 ")
-            return signature
         installed={}
         for at in range(36,len(xsdt),8):
             address=struct.unpack_from("<Q",xsdt,at)[0];data=table(address)
@@ -148,52 +274,33 @@ class Probe:
             installed[key]=(address,data)
         assert "FACP" in installed and "DSDT" not in installed
         fadt=installed["FACP"][1]
-        dsdt=self.read64(installed["FACP"][0]+140) or struct.unpack_from("<I",fadt,40)[0]
+        assert len(fadt) >= 148, "truncated FADT"
+        dsdt=struct.unpack_from("<Q",fadt,140)[0] or struct.unpack_from("<I",fadt,40)[0]
         installed["DSDT"]=(dsdt,table(dsdt))
-        expected_dir=self.b/"AARCH64/t70pro/AcpiTables/OUTPUT"
-        expected={sig:expected_dir/"MT6789"/(name+".acpi")
-            for sig,name in (("FACP","FADT"),("APIC","MADT"),("GTDT","GTDT"),("PPTT","PPTT"))}
-        for path in sorted(expected_dir.glob("*.aml")):
-            data=path.read_bytes()
-            assert len(data)>=36 and data[:4] in (b"DSDT",b"SSDT"),path
-            key=table_key(data)
-            assert key not in expected,("duplicate compiled ACPI table",key)
-            expected[key]=path
-        assert "DSDT" in expected
-        assert set(installed)==set(expected)|{"PRMT"},("installed ACPI table set",sorted(installed))
-        # PRMT is generated at DXE time, rather than a compiled ASL/C table.
-        # Verify the one configured module and both actual exported handlers.
+        output=self.b/"AARCH64/t70pro/AcpiTables/OUTPUT"
+        manifest=Path(__file__).resolve().parents[5]/"Silicium-ACPI/Platforms/Teclast/t70pro/AcpiTables.inf"
+        expected=compiled_tables(output,manifest)
+        assert "SSDT-T70DVINF" not in expected
+        if devinfo:
+            expected["SSDT-T70DVINF"] = expected_devinfo(self.b)
+        required=set(expected)|{"PRMT"}
+        if "BGRT" in installed:
+            # The normal boot path can advertise its boot logo dynamically.
+            bgrt = installed["BGRT"][1]
+            assert len(bgrt) == 56 and struct.unpack_from("<H", bgrt, 36)[0] == 1
+            assert bgrt[39] == 0, "unsupported BGRT image type"
+            required.add("BGRT")
+        assert installed.keys()==required,("installed ACPI table set",
+            "missing",sorted(required-installed.keys()),"unexpected",sorted(installed.keys()-required))
         prm_address,prm=installed["PRMT"]
-        assert prm[8]==0 and prm[36:52]==uuid.UUID("a16813b1-6789-4b71-90df-d68d15d18156").bytes_le
-        module_offset,module_count=struct.unpack_from("<II",prm,52)
-        assert module_count==1 and module_offset==60
-        module=prm[module_offset:]
-        revision,length=struct.unpack_from("<HH",module)
-        assert revision==0 and length==len(module)
-        assert module[4:20]==uuid.UUID("8b81c558-6f0c-47a0-9d6c-195930c4fd75").bytes_le
-        handler_count=struct.unpack_from("<H",module,24)[0]
-        handler_offset=struct.unpack_from("<I",module,26)[0]
-        assert handler_count==2 and handler_offset==38
-        assert handler_offset+handler_count*44==len(module)
-        expected_handlers={"c9aef12d-e26c-4be7-b345-62c5f306d184":"MtkUfsPrmHandler",
-                           "9f58ca73-6bc4-45b8-b69c-f33c6261d081":"MtkPmicPrmHandler"}
-        handlers=[]
-        for off in range(handler_offset,len(module),44):
-            revision,size=struct.unpack_from("<HH",module,off)
-            guid=str(uuid.UUID(bytes_le=module[off+4:off+20]))
-            address=struct.unpack_from("<Q",module,off+20)[0]
-            assert revision==0 and size==44 and guid in expected_handlers
-            name=expected_handlers.pop(guid)
-            assert address==self.address("MtkUfsPrm",name),("PRMT exported handler address",name)
-            handlers.append(dict(guid=guid,name=name,address=hex(address)))
-        assert not expected_handlers
+        handlers=check_prmt(prm,self.address,(self.b/"AARCH64/MtkMdPrm.efi").is_file())
         (self.out/"installed-PRMT.bin").write_bytes(prm)
         result={"PRMT":dict(address=hex(prm_address),bytes=len(prm),
             installed_sha256=hashlib.sha256(prm).hexdigest(),
             dynamic_module_and_handlers_validated=True,handlers=handlers,
             handler_execution_validated=False)}
-        for sig,path in expected.items():
-            address,actual=installed[sig];original=path.read_bytes()
+        for sig,(name,original) in expected.items():
+            address,actual=installed[sig]
             assert actual[:4]==original[:4] and len(actual)==len(original),(sig,len(actual),len(original))
             normalized=bytearray(actual)
             # AcpiTableDxe fixes FACS/DSDT addresses and the FADT checksum.
@@ -201,13 +308,15 @@ class Probe:
             for off,size in fields:normalized[off:off+size]=original[off:off+size]
             assert normalized==original,("installed ACPI differs from current build",sig)
             (self.out/("installed-"+sig+".bin")).write_bytes(actual)
-            result[sig]=dict(address=hex(address),bytes=len(actual),
+            result[sig]=dict(address=hex(address),bytes=len(actual),compiled_file=name,
                 installed_sha256=hashlib.sha256(actual).hexdigest(),
                 compiled_sha256=hashlib.sha256(original).hexdigest(),
                 compiled_match_after_runtime_address_fixups=True,
                 normalized_runtime_fields=fields)
         return dict(rsdp=hex(roots[0]),tables=result,
-            method="live EFI configuration table -> RSDP -> XSDT -> FADT -> DSDT; checksums and compiled bytes compared",
+            source_inf_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            built_inf_sha256=hashlib.sha256((output/"T70ProAcpiTables.inf").read_bytes()).hexdigest(),
+            method="source and as-built INF -> compiled bytes vs live EFI configuration table -> RSDP -> XSDT -> FADT -> DSDT",
             physical_hardware_validated=False)
 
     def timer_check(self):
@@ -235,6 +344,7 @@ class Probe:
                 number=int(reg.attrib.get("regnum",index));index=number+1
                 if reg.attrib["name"].upper() in {
                     "SCTLR_EL1","SCTLR_EL2","TCR_EL1","TCR_EL2","TTBR0_EL1","TTBR0_EL2",
+                    "ESR_EL1","ESR_EL2","ELR_EL1","ELR_EL2","FAR_EL1","FAR_EL2",
                     "VBAR_EL1","VBAR_EL2","HCR_EL2","CNTHP_CTL_EL2","CNTV_CTL_EL0"}:
                     value=self.r.send(f"p{number:x}")
                     if value and not value.startswith("E"):
@@ -305,9 +415,12 @@ class Probe:
         root=self.read64(s+0x600)
         self.write(s+0x1000,("\\EFI\\BOOT\\BOOTAA64.EFI\0").encode("utf-16le"))
         assert self.file_call(root,8,"Open",s+0x608,s+0x1000,1,0)==0
+        # The call stack and return breakpoint use scratch+0xf0000..0xff000, so
+        # the file lands above them, still inside the reserved 8 MiB payload.
+        buffer=s+0x100000;assert buffer+len(expected)<=0x40800000,("file too large",len(expected))
         file=self.read64(s+0x608);self.write(s+0x610,struct.pack("<Q",len(expected)))
-        assert self.file_call(file,32,"Read",s+0x610,s+0x10000)==0
-        size=self.read64(s+0x610);data=self.r.memory(s+0x10000,size)
+        assert self.file_call(file,32,"Read",s+0x610,buffer)==0
+        size=self.read64(s+0x610);data=self.r.memory(buffer,size)
         assert size==len(expected) and data==expected,("EFI file bytes differ",size,len(expected))
         assert self.file_call(file,16,"Close")==0
         self.write(s+0x1000,("\\EFI\\BOOT\\MISSING.EFI\0").encode("utf-16le"))
@@ -362,6 +475,14 @@ class Probe:
             launch="real CoreLoadImage from USB device path + CoreStartImage; no source buffer",
             kernel_booted=False)
 
+def select_device_check(p):
+    # Six RAM diagnostics precede the language and boot options.
+    # Device Check follows Reset. Require the firmware to repaint each move.
+    for i in range(12):
+        latency = p.key("down")
+        assert latency is not None, ("no menu response", i)
+
+
 def check_front_page_keys(p):
     front_page=uuid.UUID("9e0c30bc-3f06-4ba6-8288-09179b855dbe")
     boot_manager=uuid.UUID("847bc3fe-b974-446d-9449-5ad5412e993b")
@@ -385,7 +506,7 @@ def check_front_page_keys(p):
 def exercise(remote,monitor,build,out,mode,report):
     p=Probe(remote,monitor,build,out);report["probe_calls"]=p.calls;p.refresh()
     report["loaded_modules"]={n:hex(a) for n,a in sorted(p.images.items())}
-    report["installed_acpi"]=p.acpi_tables()
+    report["installed_acpi"]=p.acpi_tables(report.get("devinfo_fixture") == "valid")
     report["system_registers"]=p.sysregs()
     report["timer_interrupts"]=p.timer_check()
     p.idle()
@@ -484,6 +605,10 @@ def exercise(remote,monitor,build,out,mode,report):
     if mode=="ufs":
         from ufs_fixture import exercise
         exercise(p,report)
+    # Diagnostic wrappers receive the empty-host mode. The direct probe
+    # must still exercise the attached USB device independently.
+    if mode=="ufs-no-lu":
+        mode=report["usb_mode"]
     if mode not in ("none","sd","ufs"):
         p.idle();report["usb_fixture"]=p.prepare_usb(report["usb_power_path_fixture"],report.get("usb_expect_active_rejection",False))
         if report.get("usb_expect_active_rejection"):

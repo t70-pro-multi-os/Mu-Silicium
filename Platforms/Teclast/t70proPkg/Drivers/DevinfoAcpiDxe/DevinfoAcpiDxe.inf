@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# LK's /chosen atag,devinfo as the SSDT that defines \_SB.DVIF.
+[Defines]
+  INF_VERSION                    = 0x00010019
+  BASE_NAME                      = DevinfoAcpiDxe
+  FILE_GUID                      = 9337AB0F-DDC3-4F2E-95E1-686A7CBF8989
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = DevinfoAcpiDxeEntry
+
+[Sources]
+  DevinfoAcpiDxe.c
+  DevinfoSsdt.asl
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  FdtLib
+  IoLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Guids]
+  gEfiEndOfDxeEventGroupGuid
+  gFdtTableGuid
+
+[Protocols]
+  gEfiAcpiTableProtocolGuid
+
+[Depex]
+  TRUE

@@ -19,7 +19,7 @@ def exercise(r, m, b, o, mode, report):
     r.resume_for(2); p.idle()
     p.call('DxeCore', 'CoreConnectController', int(report['usb_fixture']['handle'], 16), 0, 0, 1)
     r.resume_for(2); p.idle()
-    for _ in range(6): p.key('down')
+    f.select_device_check(p)
     p.framebuffer('selected'); selected = p.ui_hash
     p.key('ret'); p.refresh()
     assert 'T70DeviceCheck' in p.images, 'embedded EFI diagnostic did not launch'

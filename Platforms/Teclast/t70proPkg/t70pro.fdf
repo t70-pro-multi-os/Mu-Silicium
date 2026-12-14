@@ -54,12 +54,17 @@ APRIORI DXE {
   INF MediaTekPkg/Drivers/MT6358PmicDxe/MT6358PmicDxe.inf
   INF t70proPkg/Drivers/GpuPowerDxe/GpuPowerDxe.inf
   INF t70proPkg/Drivers/AudioPowerDxe/AudioPowerDxe.inf
+  INF t70proPkg/Drivers/ScpBootDxe/ScpBootDxe.inf
   INF SiliciumPkg/Drivers/KeypadDeviceDxe/KeypadDeviceDxe.inf
   INF SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.inf
   INF MediaTekPkg/Drivers/MtkUfsHandoffDxe/MtkUfsHandoffDxe.inf
   INF PrmPkg/PrmConfigDxe/PrmConfigDxe.inf
   INF PrmPkg/PrmLoaderDxe/PrmLoaderDxe.inf
   INF MediaTekPkg/Drivers/MtkUfsPrm/MtkUfsPrm.inf
+  INF MediaTekPkg/Drivers/MtkMdPrm/MtkMdPrm.inf
+  INF t70proPkg/EmuTpmPkg/Drivers/EmuTpmRuntimeDxe/EmuTpmRuntimeDxe.inf
+  INF t70proPkg/EmuTpmPkg/Drivers/EmuTpmStoreDxe/EmuTpmStoreDxe.inf
+  INF SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.inf
   INF MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruDxe.inf
   INF MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
   INF MediaTekPkg/Drivers/MtkUfsReadOnlyBlockIoDxe/MtkUfsReadOnlyBlockIoDxe.inf
@@ -97,6 +102,12 @@ APRIORI DXE {
   INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf
   INF RuleOverride = ACPITABLE t70pro/AcpiTables.inf
   INF t70proPkg/Drivers/BootStatusDxe/BootStatusDxe.inf
+  INF t70proPkg/Drivers/IdleRecordDxe/IdleRecordDxe.inf
+  INF t70proPkg/Drivers/DriverDiskDxe/DriverDiskDxe.inf
+  INF t70proPkg/Drivers/DevinfoAcpiDxe/DevinfoAcpiDxe.inf
+  # SMBIOS: system and processor identity for the OS.
+  INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
+  INF SiliciumPkg/Drivers/SmBiosTableDxe/SmBiosTableDxe.inf
 
 [FV.FVMAIN_COMPACT]
 FvAlignment = 8

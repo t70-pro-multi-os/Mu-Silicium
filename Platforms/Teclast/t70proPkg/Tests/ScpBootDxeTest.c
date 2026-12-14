@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Native host test of the actual ScpBootDxe with a fake MT6789 register,
+// secure-monitor, device-tree and SCP model; no tablet access.
+//
+// Sequence, not just outcome: the model checks the stock order (calibration,
+// 26 MHz hold, SCP_REQ_26M, region queries, MPU region 7, release; READY,
+// SPM clear, ULPOSC sync under the awake lock, hold dropped, op 12, request
+// dropped, SCP_SLEEP_OFF), every poll's time budget, and that the record's
+// signature appears only after a complete start.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <Uefi.h>
+#include <Pi/PiDxeCis.h>
+#include <Library/ArmSmcLib.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/CacheMaintenanceLib.h>
+#include <Library/DebugLib.h>
+#include <Library/DxeServicesTableLib.h>
+#include <Library/FdtLib.h>
+#include <Library/IoLib.h>
+#include <Library/TimerLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include "../Drivers/ScpBootDxe/ScpBootDxe.c"
+
+static unsigned Checks;
+#define CHECK(x) do { Checks++; if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
+#define MUST(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
+
+EFI_GUID gEfiEventReadyToBootGuid = { 0x7ce88fb3, 0x4bd7, 0x4679, { 0x87, 0xa8, 0xa8, 0xd8, 0xde, 0xe5, 0x0d, 0x2b } };
+static EFI_BOOT_SERVICES Services;
+EFI_BOOT_SERVICES *gBS = &Services;
+static EFI_DXE_SERVICES Dxe;
+EFI_DXE_SERVICES *gDS = &Dxe;
+
+#define SHARE_BASE 0x7E000000U
+#define SHARE_BYTES 0x800000U
+#define FDT_ADDR 0x47D00000ULL
+
+// ---- Model ----------------------------------------------------------------
+typedef enum { EvCal, EvHold, EvReq1, EvRegion, EvMpu1, EvMpu0, EvRelease, EvReady, EvSpm1, EvSpmFF,
+               EvSync, EvHoldOff, EvOp12, EvReq0, EvSleep, EvCount } EVENT;
+static unsigned Order[64], OrderCount;
+static void Note (EVENT E) { MUST (OrderCount < 64); Order[OrderCount++] = E; }
+
+static UINT32 Record[MTK_SCP_HANDOFF_BYTES / 4];
+static UINT64 BootSig = BOOT_SIGNATURE, DtbAddr = FDT_ADDR, DtbBytes = 0x40000;
+static UINT64 TimeUs;
+static UINT32 ClkCfg0 = (2U << 16) | SCP_SEL_PDN, ClkUpdates, Cali0 = 0x8000, Dbg = 0x12345, Misc = 0x00ABCDEF;
+static BOOLEAN Metering, MeterStuck, Ulposc;
+static UINT32 Con[3];
+static UINT32 SramWord = 0xE59FF018U;
+static BOOLEAN Released, ReadyCleared, Locked, LockedEver, Requested;
+static UINT64 ReleaseUs, ReadyDelayUs = 80000;
+static UINT32 Mbox1[0x40], Mbox1Pending, AwakeReq, SpmClearWrites[8], SpmCount;
+static unsigned SleepSends, SyncSends, AckDrop, LockWrites, NoReadyAck, DropSleepAck;
+static UINT32 SyncWords[3];
+static BOOLEAN ReadyAlready;
+// SMC results to inject.
+static UINTN FailMpu, FailRelease, FailReq, FailOp12;
+static UINT64 MpuArgs[2][4];
+static unsigned MpuCalls, RegionCalls, Done5, OffCalls;
+// Device tree knobs.
+static UINT32 TableData2 = 0x100000, TableAlign9 = 0, ShareOffset;
+static int NoShareNode, BadKey;
+static EFI_EVENT_NOTIFY Notify;
+static unsigned MapCalls, MapFail;
+
+// ULPOSC2 frequency for the current settings: slope over the 7-bit code,
+// centred near code 70 for each target.
+static UINT32 UlposcKhz (void) {
+  UINT32 Target = (Con[0] & ~0x7FU) == 0x0038A900U ? 250000U :
+                  (Con[0] & ~0x7FU) == 0x0052A900U ? 330000U :
+                  (Con[0] & ~0x7FU) == 0x005EA900U ? 400000U : 0U;
+  if (!Ulposc || Target == 0 || Con[1] != 0x2900 || Con[2] != 0x41) return 0;
+  UINT32 Code = Con[0] & 0x7FU;
+  return (UINT32)((UINT64)Target * (600U + Code * 800U / 140U) / 1000U);
+}
+
+// Fake fmeter: the count reflects ULPOSC2 only when ABIST 0x24 is selected.
+static UINT32 MeterRaw (void) {
+  if (((Dbg >> 16) & 0x7F) != FM_ULPOSC2 || (Misc >> 24) != 3U) return 0;
+  return (UINT32)((UINT64)UlposcKhz () / 4U * 1024U / 26000U);
+}
+
+static UINT32 *Rec32 (UINTN A) {
+  if (A >= REC && A < REC + MTK_SCP_HANDOFF_BYTES && !(A & 3)) return &Record[(A - REC) / 4];
+  return NULL;
+}
+
+static UINT32 PendingBits (void) {
+  UINT32 Bits = Mbox1Pending;
+  if (ReadyAlready || (Released && !ReadyCleared && TimeUs - ReleaseUs >= ReadyDelayUs && !NoReadyAck))
+    Bits |= 1U << SLOT_READY;
+  return Bits;
+}
+
+UINT64 EFIAPI MmioRead64 (UINTN A) {
+  if (A == BOOT_SIGNATURE_ADDR) return BootSig;
+  if (A == BOOT_DTB_ADDR) return DtbAddr;
+  if (A == BOOT_DTB_BYTES) return DtbBytes;
+  MUST (0);
+  return 0;
+}
+
+UINT32 EFIAPI MmioRead32 (UINTN A) {
+  UINT32 *R = Rec32 (A);
+  if (R) return *R;
+  switch (A) {
+    case CLK_CFG_0: return ClkCfg0;
+    case CLK26CALI_0: return Metering && MeterStuck ? (Cali0 | BIT4) : (Cali0 & ~BIT4);
+    case CLK26CALI_1: return Metering ? MeterRaw () : 0x1234U;
+    case CLK_DBG_CFG: return Dbg;
+    case CLK_MISC_CFG_0: return Misc;
+    case ULPOSC2_CON0: return Con[0];
+    case ULPOSC2_CON1: return Con[1];
+    case ULPOSC2_CON2: return Con[2];
+    case SCP_SRAM: return SramWord;
+    case AWAKE_REQ: return AwakeReq & ~(BIT0 | BIT1);
+    case MBOX1_SET: return 0;
+    case MBOX1_CLR: return PendingBits ();
+  }
+  if (A >= MBOX1 && A < MBOX1 + 0x100) return Mbox1[(A - MBOX1) / 4];
+  fprintf (stderr, "read %lx\n", (unsigned long)A);
+  MUST (0);
+  return 0;
+}
+
+UINT32 EFIAPI MmioWrite32 (UINTN A, UINT32 V) {
+  UINT32 *R = Rec32 (A);
+  if (R) { *R = V; return V; }
+  switch (A) {
+    case CLK_CFG_0_SET:
+      ClkCfg0 |= V;
+      if (V == SCP_SEL_PDN && Released) Note (EvHoldOff);
+      return V;
+    case CLK_CFG_0_CLR:
+      ClkCfg0 &= ~V;
+      if (V == SCP_SEL_PDN && !Released) Note (EvHold);
+      return V;
+    case CLK_CFG_UPDATE: MUST (V == SCP_SEL_UPDATE); ClkUpdates++; return V;
+    case CLK26CALI_0:
+      if (V == 0x9010) Metering = TRUE;
+      if (V == 0x8000) Metering = FALSE;
+      Cali0 = V;
+      return V;
+    case CLK_DBG_CFG: Dbg = V; return V;
+    case CLK_MISC_CFG_0: Misc = V; return V;
+    case ULPOSC2_CON0: Con[0] = V; return V;
+    case ULPOSC2_CON1: Con[1] = V; return V;
+    case ULPOSC2_CON2: Con[2] = V; return V;
+    case AWAKE_REQ: AwakeReq = V; return V;
+    case AWAKE_SET:
+      MUST (V == AwakeReq);
+      Locked = V == AWAKE_LOCK;
+      LockedEver |= Locked;
+      LockWrites++;
+      return V;
+    case SCP_CFG_SPM_CLEAR:
+      MUST (SpmCount < 8);
+      SpmClearWrites[SpmCount++] = V;
+      if (V == 0xFF) Note (EvSpmFF);
+      return V;
+    case MBOX1_CLR:
+      if (V & (1U << SLOT_READY)) { MUST (Released || ReadyAlready); ReadyCleared = TRUE; Note (EvReady); }
+      Mbox1Pending &= ~V;
+      return V;
+    case MBOX1_SET:
+      // Mailbox SRAM and doorbell only under the awake lock.
+      MUST (Locked && V == (1U << SLOT_C_SLEEP));
+      if (Mbox1[SLOT_C_SLEEP * 2] == SCP_SYNC_ULPOSC) {
+        MUST (SyncSends < 3);
+        SyncWords[SyncSends++] = Mbox1[SLOT_C_SLEEP * 2 + 1];
+        Note (EvSync);
+      } else {
+        MUST (Mbox1[SLOT_C_SLEEP * 2] == SCP_SLEEP_OFF && Mbox1[SLOT_C_SLEEP * 2 + 1] == 0);
+        SleepSends++;
+        Note (EvSleep);
+        if (DropSleepAck) return V;
+      }
+      if (AckDrop) AckDrop--;
+      else { Mbox1[SLOT_C_SLEEP_ACK * 2] = 0; Mbox1Pending |= 1U << SLOT_C_SLEEP_ACK; }
+      return V;
+  }
+  if (A >= MBOX1 && A < MBOX1 + 0x100) {
+    MUST (Locked);
+    Mbox1[(A - MBOX1) / 4] = V;
+    return V;
+  }
+  fprintf (stderr, "write %lx\n", (unsigned long)A);
+  MUST (0);
+  return V;
+}
+
+UINTN EFIAPI MicroSecondDelay (UINTN Us) { TimeUs += Us; return Us; }
+UINT64 EFIAPI GetPerformanceCounter (VOID) { return TimeUs; }
+UINT64 EFIAPI GetTimeInNanoSecond (UINT64 Ticks) { return Ticks * 1000U; }
+VOID *EFIAPI WriteBackDataCacheRange (VOID *Address, UINTN Length) { (void)Length; return Address; }
+VOID EFIAPI DebugPrint (UINTN ErrorLevel, CONST CHAR8 *Format, ...) { (void)ErrorLevel; (void)Format; }
+BOOLEAN EFIAPI DebugPrintLevelEnabled (CONST UINTN ErrorLevel) { (void)ErrorLevel; return FALSE; }
+VOID EFIAPI MemoryFence (VOID) {}
+VOID *EFIAPI ZeroMem (VOID *B, UINTN L) { return memset (B, 0, L); }
+VOID *EFIAPI SetMem (VOID *B, UINTN L, UINT8 V) { return memset (B, V, L); }
+INTN EFIAPI AsciiStrCmp (CONST CHAR8 *A, CONST CHAR8 *B) { return strcmp (A, B); }
+UINT64 EFIAPI DivU64x32 (UINT64 D, UINT32 S) { return D / S; }
+
+VOID EFIAPI ArmCallSmc (ARM_SMC_ARGS *Args) {
+  UINTN F = Args->Arg0, Op = Args->Arg1;
+  Args->Arg0 = 0;
+  if (F == SIP_SCP_DVFS) {
+    MUST (!Released || Op == DVFS_RESOURCE_REQ);
+    if (Op == DVFS_ULPOSC2_ON) Ulposc = TRUE;
+    else if (Op == DVFS_ULPOSC2_OFF) { Ulposc = FALSE; OffCalls++; }
+    else if (Op == DVFS_ULPOSC2_DONE) { MUST (!Ulposc); Done5++; Note (EvCal); }
+    else if (Op == DVFS_RESOURCE_REQ) {
+      // SCP_REQ_26M is taken once and dropped only while it is held.
+      MUST (Args->Arg2 == (Requested ? 0U : 1U));
+      Note (Args->Arg2 ? EvReq1 : EvReq0);
+      if (FailReq) Args->Arg0 = FailReq;
+      else Requested = Args->Arg2 != 0;
+    } else MUST (0);
+    return;
+  }
+  if (F == SIP_TINYSYS_SCP) {
+    if (Op == SCP_REGION_INFO) { MUST (Args->Arg2 == RegionCalls); RegionCalls++; if (RegionCalls == 1) Note (EvRegion); return; }
+    if (Op == SCP_RESET_RELEASE) {
+      // Released with scp_sel ungated on 26 MHz.
+      MUST (!Released && !(ClkCfg0 & SCP_SEL_PDN) && !(ClkCfg0 & SCP_SEL_MASK));
+      Note (EvRelease);
+      if (FailRelease) { Args->Arg0 = FailRelease; return; }
+      Released = TRUE;
+      ReleaseUs = TimeUs;
+      return;
+    }
+    if (Op == SCP_START_DONE) { MUST (Released && ReadyCleared); Note (EvOp12); if (FailOp12) Args->Arg0 = FailOp12; return; }
+    MUST (0);
+  }
+  if (F == SIP_EMIMPU_SET) {
+    MUST (MpuCalls < 2 && Args->Arg1 == 0);
+    MpuArgs[MpuCalls][0] = Args->Arg2; MpuArgs[MpuCalls][1] = Args->Arg3; MpuArgs[MpuCalls][2] = Args->Arg4;
+    Note (MpuCalls ? EvMpu0 : EvMpu1);
+    MpuCalls++;
+    if (FailMpu) Args->Arg0 = FailMpu;
+    return;
+  }
+  MUST (0);
+}
+
+// Device tree: big-endian property buffers.
+static UINT8 RegProp[16], TblProp[14 * 12], DumpSize[4];
+static void Put (UINT8 *P, UINT32 V) { P[0] = (UINT8)(V >> 24); P[1] = (UINT8)(V >> 16); P[2] = (UINT8)(V >> 8); P[3] = (UINT8)V; }
+static void BuildTree (void) {
+  static CONST UINT32 Sizes[14] = { 0, 0xCA700, 0x100000, 0x180000, 0x200000, 0xA000, 0x100, 0x19000,
+                                    0x10000, 0x1000, 0x2000, 0x100, 0x100, 0x19000 };
+  Put (RegProp, 0); Put (RegProp + 4, SHARE_BASE + ShareOffset); Put (RegProp + 8, 0); Put (RegProp + 12, SHARE_BYTES);
+  for (UINT32 I = 0; I < 14; ++I) {
+    Put (TblProp + I * 12, I);
+    Put (TblProp + I * 12 + 4, I == 2 ? TableData2 : Sizes[I]);
+    Put (TblProp + I * 12 + 8, I == 9 ? TableAlign9 : 0);
+  }
+  Put (DumpSize, 0x200000);
+}
+INT32 EFIAPI FdtCheckHeader (CONST VOID *Fdt) { return Fdt == (CONST VOID *)(UINTN)FDT_ADDR ? 0 : -1; }
+INT32 EFIAPI FdtNodeOffsetByCompatible (CONST VOID *Fdt, INT32 Start, CONST CHAR8 *C) {
+  (void)Fdt;
+  if (!strcmp (C, "mediatek,reserve-memory-scp_share")) return Start < 0 && !NoShareNode ? 100 : -1;
+  if (!strcmp (C, "mediatek,scp")) return Start < 0 ? 200 : -1;
+  return -1;
+}
+INT32 EFIAPI FdtParentOffset (CONST VOID *Fdt, INT32 Node) { (void)Fdt; return Node == 100 ? 50 : -1; }
+INT32 EFIAPI FdtAddressCells (CONST VOID *Fdt, INT32 Node) { (void)Fdt; return Node == 50 ? 2 : -1; }
+INT32 EFIAPI FdtSizeCells (CONST VOID *Fdt, INT32 Node) { (void)Fdt; return Node == 50 ? 2 : -1; }
+CONST VOID *EFIAPI FdtGetProp (CONST VOID *Fdt, INT32 Node, CONST CHAR8 *Name, INT32 *Length) {
+  static CONST char Key[] = "mediatek,reserve-memory-scp_share", Wrong[] = "mediatek,reserve-memory-scp_shar";
+  (void)Fdt;
+  if (Node == 100 && !strcmp (Name, "reg")) { *Length = 16; return RegProp; }
+  if (Node == 200 && !strcmp (Name, "scp-mem-key")) {
+    *Length = BadKey ? (INT32)sizeof (Wrong) : (INT32)sizeof (Key);
+    return BadKey ? Wrong : Key;
+  }
+  if (Node == 200 && !strcmp (Name, "secure-dump")) { *Length = 7; return "enable"; }
+  if (Node == 200 && !strcmp (Name, "secure-dump-size")) { *Length = 4; return DumpSize; }
+  if (Node == 200 && !strcmp (Name, "scp-mem-tbl")) { *Length = sizeof (TblProp); return TblProp; }
+  *Length = -1;
+  return NULL;
+}
+
+static EFI_STATUS EFIAPI FakeDescriptor (EFI_PHYSICAL_ADDRESS B, EFI_GCD_MEMORY_SPACE_DESCRIPTOR *D) {
+  memset (D, 0, sizeof (*D)); D->BaseAddress = B; D->Length = SIZE_4KB;
+  D->GcdMemoryType = B == SCP_SRAM ? EfiGcdMemoryTypeNonExistent : EfiGcdMemoryTypeMemoryMappedIo;
+  return MapFail && ++MapCalls >= MapFail ? EFI_NOT_FOUND : EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI FakeAdd (EFI_GCD_MEMORY_TYPE T, EFI_PHYSICAL_ADDRESS B, UINT64 L, UINT64 C) {
+  MUST (T == EfiGcdMemoryTypeMemoryMappedIo && B == SCP_SRAM && L == SIZE_4KB && C == EFI_MEMORY_UC); return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI FakeAttr (EFI_PHYSICAL_ADDRESS B, UINT64 L, UINT64 A) { (void)B; MUST (L == SIZE_4KB && A == EFI_MEMORY_UC); return EFI_SUCCESS; }
+static EFI_STATUS EFIAPI FakeCreate (UINT32 Type, EFI_TPL Tpl, EFI_EVENT_NOTIFY Function, CONST VOID *Context,
+                                     CONST EFI_GUID *Group, EFI_EVENT *Event) {
+  MUST (Type == EVT_NOTIFY_SIGNAL && Tpl == TPL_CALLBACK && !Context && !memcmp (Group, &gEfiEventReadyToBootGuid, sizeof (EFI_GUID)));
+  Notify = Function; *Event = (EFI_EVENT)(UINTN)0x1234; return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI FakeClose (EFI_EVENT E) { MUST (E == (EFI_EVENT)(UINTN)0x1234); return EFI_SUCCESS; }
+
+static void Reset (void) {
+  memset (Record, 0xA5, sizeof (Record));
+  memset (Order, 0, sizeof (Order)); OrderCount = 0;
+  BootSig = BOOT_SIGNATURE; DtbAddr = FDT_ADDR; DtbBytes = 0x40000;
+  TimeUs = 0; ClkCfg0 = (2U << 16) | SCP_SEL_PDN; ClkUpdates = 0; Cali0 = 0x8000; Metering = MeterStuck = Ulposc = FALSE;
+  memset (Con, 0, sizeof (Con)); SramWord = 0xE59FF018U;
+  Released = ReadyCleared = Locked = LockedEver = Requested = FALSE; ReadyDelayUs = 80000; ReadyAlready = FALSE;
+  memset (Mbox1, 0, sizeof (Mbox1)); Mbox1Pending = 0; AwakeReq = 0; SpmCount = 0;
+  SleepSends = SyncSends = AckDrop = LockWrites = NoReadyAck = DropSleepAck = 0;
+  FailMpu = FailRelease = FailReq = FailOp12 = 0; MpuCalls = RegionCalls = Done5 = OffCalls = 0;
+  TableData2 = 0x100000; TableAlign9 = 0; ShareOffset = 0; NoShareNode = BadKey = 0;
+  Notify = NULL; MapCalls = MapFail = 0;
+  mFlags = 0; mStarted = FALSE; memset (mCodes, 0, sizeof (mCodes));
+  BuildTree ();
+}
+
+static void Run (void) {
+  CHECK (ScpBootDxeEntryPoint (NULL, NULL) == EFI_SUCCESS);
+  if (Notify) Notify ((EFI_EVENT)(UINTN)0x1234, NULL);
+}
+
+static UINT32 R (unsigned Offset) { return Record[Offset / 4]; }
+static BOOLEAN Seen (EVENT E) { for (unsigned I = 0; I < OrderCount; ++I) if (Order[I] == E) return TRUE; return FALSE; }
+// Nothing of the start is left held on the AP side: scp_sel gated, no
+// SCP_REQ_26M request.
+static BOOLEAN Dropped (void) { return (ClkCfg0 & SCP_SEL_PDN) && !Requested; }
+
+static UINT32 BestCode (UINT32 Mhz, UINT32 Con0) {
+  UINT32 Best = 0, BestDiff = ~0U, Want = (Mhz << 9) / 26U;
+  for (UINT32 Code = 0; Code < 128; ++Code) {
+    Con[0] = Con0 | Code; Con[1] = 0x2900; Con[2] = 0x41; Ulposc = TRUE;
+    UINT32 Khz = 4U * (UINT32)(((UINT64)((UINT64)UlposcKhz () / 4U * 1024U / 26000U) * 26000U) >> 10);
+    UINT32 Count = (UINT32)(((UINT64)Khz << 9) / 26000U);
+    UINT32 Diff = Count > Want ? Count - Want : Want - Count;
+    if (Diff < BestDiff) { BestDiff = Diff; Best = Code; }
+  }
+  return Best;
+}
+
+static void Success (void) {
+  Reset ();
+  Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (4) == (MTK_SCP_HANDOFF_VERSION | (0x40U << 16)));
+  CHECK (R (8) == MTK_SCP_HANDOFF_REQUIRED && R (0x0C) == MTK_SCP_STEP_DONE && R (0x10) == 0);
+  CHECK (R (0x14) == SHARE_BASE && R (0x18) == SHARE_BYTES);
+  CHECK (R (0x1C) == SHARE_BASE + 0x2CA700U && R (0x20) == MTK_SCP_DATA_BYTES);
+  CHECK (R (0x24) == SHARE_BASE + 0x76D800U && R (0x28) == MTK_SCP_AUX_BYTES);
+  CHECK (R (0x30) >= 80 && R (0x30) <= 82);
+  // The binary search finds the nearest code for every target.
+  UINT32 Codes = R (0x2C);
+  UINT32 Saved[3] = { Con[0], Con[1], Con[2] };
+  BOOLEAN SavedOn = Ulposc;
+  CHECK ((Codes & 0x7F) == BestCode (250, 0x0038A940U & ~0x7FU));
+  CHECK (((Codes >> 8) & 0x7F) == BestCode (330, 0x0052A940U & ~0x7FU));
+  CHECK (((Codes >> 16) & 0x7F) == BestCode (400, 0x005EA940U & ~0x7FU));
+  Con[0] = Saved[0]; Con[1] = Saved[1]; Con[2] = Saved[2]; Ulposc = SavedOn;
+  CHECK (!Ulposc && Done5 == 1 && Cali0 == 0x8000 && Dbg == 0x12345 && Misc == 0x00ABCDEF);
+  // Stock order of the whole start-up.
+  static CONST EVENT Expect[] = { EvCal, EvHold, EvReq1, EvRegion, EvMpu1, EvMpu0, EvHold, EvRelease, EvReady,
+                                  EvSpmFF, EvSync, EvSync, EvSync, EvHoldOff, EvOp12, EvReq0, EvSleep };
+  CHECK (OrderCount == ARRAY_SIZE (Expect));
+  for (unsigned I = 0; I < ARRAY_SIZE (Expect) && I < OrderCount; ++I) CHECK (Order[I] == Expect[I]);
+  CHECK (RegionCalls == SCP_REGION_COUNT);
+  // EMI MPU region 7, domain group 1 first, then group 0 (domains 0, 3 open).
+  CHECK (MpuArgs[0][0] == ((SHARE_BASE >> 16) | (7U << 24)) && MpuArgs[0][1] == (((SHARE_BASE + SHARE_BYTES - 1U) >> 16) | (1U << 24)) &&
+         MpuArgs[0][2] == 0xB6DB6D);
+  CHECK (MpuArgs[1][0] == MpuArgs[0][0] && MpuArgs[1][1] == ((SHARE_BASE + SHARE_BYTES - 1U) >> 16) && MpuArgs[1][2] == 0xB6D168);
+  // Sync payloads: MHz | code << 16.
+  CHECK (SyncWords[0] == (250U | ((Codes & 0x7F) << 16)) && SyncWords[1] == (330U | (((Codes >> 8) & 0x7F) << 16)) &&
+         SyncWords[2] == (400U | (((Codes >> 16) & 0x7F) << 16)));
+  CHECK (SleepSends == 1 && !Locked && LockWrites == 8);
+  // SPM clear after the READY receive (1), on READY (0xFF), after each ack (1).
+  CHECK (SpmCount == 6 && SpmClearWrites[0] == 1 && SpmClearWrites[1] == 0xFF && SpmClearWrites[5] == 1);
+  // scp_sel left on 26 MHz and gated, as stock.
+  CHECK ((ClkCfg0 & SCP_SEL_MASK) == 0 && (ClkCfg0 & SCP_SEL_PDN) && ClkUpdates == 2);
+  CHECK (Mbox1Pending == 0 && ReadyCleared && Dropped ());
+}
+
+static void ExpectFail (UINT32 Step, INT32 Reason, BOOLEAN Release) {
+  CHECK (R (0) == 0 && R (0x0C) == Step && (INT32)R (0x10) == Reason);
+  CHECK (Released == Release);
+  CHECK ((R (8) & MTK_SCP_HANDOFF_REQUIRED) != MTK_SCP_HANDOFF_REQUIRED);
+}
+
+static void Failures (void) {
+  // Table problems stop before any secure call.
+  Reset (); BootSig = 0; Run (); ExpectFail (MTK_SCP_STEP_TABLE, E_DTB, FALSE); CHECK (OrderCount == 0 && !Notify);
+  Reset (); DtbAddr = 0x40000000; Run (); ExpectFail (MTK_SCP_STEP_TABLE, E_DTB, FALSE);
+  Reset (); NoShareNode = 1; Run (); ExpectFail (MTK_SCP_STEP_TABLE, E_SHARE, FALSE);
+  Reset (); ShareOffset = 0x1000; BuildTree (); Run (); ExpectFail (MTK_SCP_STEP_TABLE, E_ALIGN, FALSE);
+  Reset (); TableData2 = 0x80000; BuildTree (); Run (); ExpectFail (MTK_SCP_STEP_TABLE, E_TABLE, FALSE);
+  Reset (); TableAlign9 = 0x1000; BuildTree (); Run (); ExpectFail (MTK_SCP_STEP_TABLE, E_TABLE, FALSE);
+  Reset (); BadKey = 1; Run (); ExpectFail (MTK_SCP_STEP_TABLE, E_TABLE, FALSE);
+  CHECK (R (8) == 0 && OrderCount == 0);
+  // A reg whose 64-bit Base + Bytes wraps must not pass as below 4 GiB.
+  Reset (); Put (RegProp, 0xFFFFFFFFU); Put (RegProp + 4, 0xFFFF0000U); Run ();
+  ExpectFail (MTK_SCP_STEP_TABLE, E_SHARE, FALSE); CHECK (OrderCount == 0 && R (0x14) == 0);
+  Reset (); Put (RegProp + 8, 0xFFFFFFFFU); Put (RegProp + 12, 0xFFFF0000U); Run ();
+  ExpectFail (MTK_SCP_STEP_TABLE, E_SHARE, FALSE); CHECK (OrderCount == 0 && R (0x18) == 0);
+  Reset (); ShareOffset = 0xFFF80000U - SHARE_BASE; BuildTree (); Run (); ExpectFail (MTK_SCP_STEP_TABLE, E_SHARE, FALSE);
+  // scp_share over the boot handoff page, which holds this record: the
+  // sensor data window would cover the record slot. Refused before any
+  // secure call; regions just below and just above the page start.
+  Reset (); ShareOffset = 0x43C70000U - SHARE_BASE; BuildTree (); Run ();
+  ExpectFail (MTK_SCP_STEP_TABLE, E_SHARE, FALSE); CHECK (OrderCount == 0 && R (0x1C) == 0);
+  Reset (); ShareOffset = 0x43F70000U - SHARE_BASE; BuildTree (); Run (); ExpectFail (MTK_SCP_STEP_TABLE, E_SHARE, FALSE);
+  Reset (); ShareOffset = 0x43770000U - SHARE_BASE; BuildTree (); Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (0x14) == 0x43770000U && R (0x1C) == 0x43770000U + 0x2CA700U);
+  Reset (); ShareOffset = 0x43F80000U - SHARE_BASE; BuildTree (); Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (0x14) == 0x43F80000U);
+  Reset (); MapFail = 3; Run (); ExpectFail (MTK_SCP_STEP_MAP, E_MAP, FALSE);
+  // Something else already started the SCP: leave it alone.
+  Reset (); ReadyAlready = TRUE; Run (); ExpectFail (MTK_SCP_STEP_IMAGE, E_ALREADY, FALSE);
+  CHECK (OrderCount == 0 && !Ulposc && R (8) == MTK_SCP_FLAG_TABLE);
+  // No image in SCP SRAM.
+  Reset (); SramWord = 0; Run (); ExpectFail (MTK_SCP_STEP_IMAGE, E_IMAGE, FALSE);
+  Reset (); SramWord = 0xFFFFFFFFU; Run (); ExpectFail (MTK_SCP_STEP_IMAGE, E_IMAGE, FALSE);
+  // A stuck fmeter fails within its poll budget and turns ULPOSC2 off.
+  Reset (); MeterStuck = TRUE; Run (); ExpectFail (MTK_SCP_STEP_CALIBRATE, E_FMETER, FALSE);
+  CHECK (!Ulposc && TimeUs < 20000 && Cali0 == 0x8000 && Dbg == 0x12345);
+  // Secure monitor refusals.
+  // Every stop after the 26 MHz hold gives it back (and the request when
+  // it was granted); the failing SMC's result stays in the record.
+  Reset (); FailReq = 3; Run (); ExpectFail (MTK_SCP_STEP_RESOURCE, E_SMC, FALSE); CHECK (R (0x38) == 3 && MpuCalls == 0);
+  CHECK (Dropped () && !Seen (EvReq0));
+  Reset (); FailMpu = 0xFFFFFFFFU; Run (); ExpectFail (MTK_SCP_STEP_MPU, E_SMC, FALSE);
+  CHECK (MpuCalls == 1 && !(R (8) & MTK_SCP_FLAG_MPU));
+  CHECK (Dropped () && Seen (EvReq0) && R (0x38) == 0xFFFFFFFFU);
+  // A refused release is recorded; the missing READY then stops the start.
+  Reset (); FailRelease = 1; Run (); ExpectFail (MTK_SCP_STEP_READY, E_TIMEOUT, FALSE); CHECK (R (0x38) == 1 && SyncSends == 0);
+  CHECK (Dropped ());
+  // READY never comes: bounded wait, nothing sent to the SCP.
+  Reset (); NoReadyAck = 1; Run (); ExpectFail (MTK_SCP_STEP_READY, E_TIMEOUT, TRUE);
+  CHECK (TimeUs - ReleaseUs <= 3001000U && SyncSends == 0 && SleepSends == 0);
+  CHECK (Dropped () && Seen (EvHoldOff) && Seen (EvReq0) && !Seen (EvOp12));
+  // A sync acknowledgement is missing.
+  Reset (); AckDrop = 1; Run (); ExpectFail (MTK_SCP_STEP_SYNC, E_TIMEOUT, TRUE);
+  CHECK (SyncSends == 1 && !Locked && (R (8) & MTK_SCP_FLAG_READY));
+  CHECK (Dropped () && !Seen (EvOp12));
+  // Results after READY are only recorded (stock logs them).
+  Reset (); FailOp12 = 2; Run (); CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (0x38) == 2 && SleepSends == 1);
+  // SLEEP_OFF not acknowledged: everything else done, record still rejected.
+  Reset (); DropSleepAck = 1; Run (); ExpectFail (MTK_SCP_STEP_SLEEP, E_TIMEOUT, TRUE);
+  CHECK (SleepSends == 1 && (R (8) & MTK_SCP_FLAG_RUNNING) && !(R (8) & MTK_SCP_FLAG_SLEEP_OFF) && !Locked);
+  CHECK (Dropped ());
+  // A stale acknowledgement is cleared, not taken as the answer.
+  Reset (); Mbox1Pending = 1U << SLOT_C_SLEEP_ACK; DropSleepAck = 0; AckDrop = 1; Run ();
+  ExpectFail (MTK_SCP_STEP_SYNC, E_TIMEOUT, TRUE);
+}
+
+int main (void) {
+  Services.CreateEventEx = FakeCreate;
+  Services.CloseEvent = FakeClose;
+  Dxe.GetMemorySpaceDescriptor = FakeDescriptor;
+  Dxe.AddMemorySpace = FakeAdd;
+  Dxe.SetMemorySpaceAttributes = FakeAttr;
+  Success ();
+  Failures ();
+  printf ("ScpBootDxeTest: %u checks passed\n", Checks);
+  return 0;
+}

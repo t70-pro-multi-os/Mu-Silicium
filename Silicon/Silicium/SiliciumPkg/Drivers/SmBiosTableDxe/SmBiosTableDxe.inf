@@ -45,6 +45,10 @@
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemModel
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailModel
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailSku
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorManufacturer
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorMaxSpeed
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorCurrentSpeed
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorExternalClock
 
 [Protocols]
   gEfiSmbiosProtocolGuid

@@ -146,6 +146,9 @@ static UINT8 SenseTraceReg[16],SenseTraceValue[16];
 static UINT8 ColdAttachCc,ColdPowerDriftOnFifo,TcpcRegisters[256];
 static UINTN ColdTcpcWrites,ColdTcpcFailure,ColdTcpcIgnore,ColdUsbWrites;
 static UINT8 ColdTcpcTraceReg[64],ColdTcpcTraceValue[64];
+static UINTN PowerUpWrites,PowerUpReads,PowerUpWriteFailure,PowerUpWritesWithBoost,ChargerOtgIdles;
+static BOOLEAN PowerUpStickyFault;
+static UINT8 PowerUpTraceReg[32],PowerUpTraceValue[32];
 static UINT8 ColdTcpcInitialRole,ColdTcpcInitialRx;
 static UINT8 CcRaw, CcRole, HubLevels[3];
 static UINTN HubWrites, HubWriteFailure, HubIgnoreWrite, HubFailOff;
@@ -837,6 +840,12 @@ static EFI_STATUS EFIAPI LeaseTransfer(MTK_I2C_EXCLUSIVE_PROTOCOL *This,UINT64 T
         if(FinalBoostMutation==5U) FailVsafeReadOnce=TRUE;
         FinalBoostMutation=0U; FinalBoostMutationObserved=TRUE;
       }
+    } else if(mHandoff.TypecPowerUpWrites&&Address==TCPC_ADDRESS&&
+              (Reg==0x10U||Reg==0x11U||Reg==0x19U||Reg==0x1cU||Reg==0x1fU||
+               Reg==0x90U||Reg==0x95U||Reg==0x98U||Reg==0x9bU||Reg==0xa1U)) {
+      CHECK((Reg==0x10U&&Bytes==2U)||Bytes==1U);
+      ++PowerUpReads;
+      for(UINTN N=0;N<Bytes;++N) Out[N]=TcpcRegisters[(UINTN)Reg+N];
     } else if(Reg==0U||Reg==2U) {
       CHECK(Bytes==2U); Out[0]=((DeviceBadTcpcId&&Reg==0U)||(DeviceBadTcpcProduct&&Reg==2U))?0U:(Reg==0U?0x99U:0x11U); Out[1]=Reg==0U?0x2eU:0x03U;
     } else if(ColdTcpcModel&&Reg!=0x1aU&&Reg!=0x1dU&&Reg!=0x1eU&&Reg!=0x97U) {
@@ -873,6 +882,36 @@ static EFI_STATUS EFIAPI LeaseTransfer(MTK_I2C_EXCLUSIVE_PROTOCOL *This,UINT64 T
           ((PowerOn?0x04U:0U)|(VbusDetectEnabled?0x08U:0U)|
            ((VconnStatusStuck||(VconnSupply&&(TcpcRegisters[0x1c]&1U)))?2U:0U)));
     }
+  } else if(Address==TCPC_ADDRESS&&mHandoff.TypecPowerUpWrites) {
+    // MtkHusb311TypecPowerUp: the stock start-up writes, nothing else.
+    CHECK(P->OperationCount==1U&&P->Operation[0].LengthInBytes==2U&&
+          mHandoff.ColdTypecBusy&&!mHandoff.ExitingBootServices&&
+          !mHandoff.ColdTypecBound&&!mHandoff.OtgBound);
+    UINT8 V=P->Operation[0].Buffer[1];
+    if(BoostOn)++PowerUpWritesWithBoost;
+    CHECK(PowerUpWrites<ARRAY_SIZE(PowerUpTraceReg));
+    PowerUpTraceReg[PowerUpWrites]=Reg; PowerUpTraceValue[PowerUpWrites]=V; ++PowerUpWrites;
+    switch(Reg) {
+    case 0x90U: case 0x23U:
+      CHECK(V==(Reg==0x90U?0x07U:0x33U)); if(Reg==0x90U)TcpcRegisters[Reg]=V;
+      // POWER_STATUS[3] follows 0x90[1] (Hynetek datasheet p17). Incoming
+      // VBUS shows up when detection turns on, not on a repeated write.
+      { BOOLEAN WasDetecting=VbusDetectEnabled;
+        VbusDetectEnabled=!SenseStuck;
+        if(!WasDetecting&&VbusDetectEnabled&&SenseWakeVbus)PowerOn=TRUE; }
+      VendorStatusReg97=(VbusDetectEnabled&&!PowerOn)?2U:0U; break;
+    case 0x9bU: CHECK(V==0x38U); TcpcRegisters[Reg]=V; break;
+    case 0xa1U: CHECK(V==0x0fU); TcpcRegisters[Reg]=V; break;
+    case 0x95U: CHECK(V==0x01U); TcpcRegisters[Reg]=V; break;
+    case 0x1cU: CHECK((V&1U)==0U&&(V&0xfeU)==(TcpcRegisters[Reg]&0xfeU)); TcpcRegisters[Reg]=V; break;
+    case 0x19U: CHECK((V&2U)==0U&&(V&0xfdU)==(TcpcRegisters[Reg]&0xfdU)); TcpcRegisters[Reg]=V; break;
+    case 0x10U: case 0x11U: case 0x1fU: case 0x98U:
+      CHECK(V!=0U&&(V&~TcpcRegisters[Reg])==0U);
+      if(!(Reg==0x1fU&&PowerUpStickyFault)) TcpcRegisters[Reg]&=(UINT8)~V;
+      break;
+    default: CHECK(0);
+    }
+    if(PowerUpWrites==PowerUpWriteFailure)S=EFI_DEVICE_ERROR;
   } else if(Address==TCPC_ADDRESS&&Reg==0x1cU) {
     CHECK(ColdTcpcModel&&P->OperationCount==1U&&P->Operation[0].LengthInBytes==2U&&
           ((mHandoff.DeviceDisconnectInProgress && mHandoff.SenseAttempted) ||
@@ -933,6 +972,15 @@ static EFI_STATUS EFIAPI LeaseTransfer(MTK_I2C_EXCLUSIVE_PROTOCOL *This,UINT64 T
       }
     }
     if(ColdTcpcWrites==ColdTcpcFailure) S=EFI_DEVICE_ERROR;
+  } else if(Address==SC_ADDRESS&&mHandoff.TypecPowerUpWrites) {
+    // Stock OTG-off: clear the stale REG03 OTG_CONFIG bit, nothing else, and
+    // only while the OTG pin is low and VBUS is at 0 V.
+    CHECK(P->OperationCount==1U&&P->Operation[0].LengthInBytes==2U&&Reg==3U);
+    UINT8 V=P->Operation[0].Buffer[1];
+    UINT8 Current=(UINT8)((ScRegisters[3]&~0x20U)|(BoostOn?0x20U:0U));
+    CHECK((V&0x20U)==0U&&(V|0x20U)==(Current|0x20U)&&SourcePin86==0U&&!PowerOn&&
+          (VendorStatusReg97&2U)!=0U);
+    ScRegisters[3]=V; BoostOn=FALSE; ++ChargerOtgIdles;
   } else {
     CHECK(P->OperationCount==1U&&Address==SC_ADDRESS&&P->Operation[0].LengthInBytes==2U);
     CHECK((Reg==0U||Reg==3U||Reg==0x0aU)&&mHandoff.OtgBusy&&!mHandoff.ExitingBootServices);
@@ -1076,6 +1124,8 @@ static VOID Reset(VOID) {
   PhysicalReplayPowerWritten=FALSE;
   memset(SenseTraceReg,0,sizeof(SenseTraceReg));memset(SenseTraceValue,0,sizeof(SenseTraceValue));
   memset(TcpcRegisters,0,sizeof(TcpcRegisters));
+  PowerUpWrites=PowerUpReads=PowerUpWriteFailure=PowerUpWritesWithBoost=ChargerOtgIdles=0U;PowerUpStickyFault=FALSE;
+  memset(PowerUpTraceReg,0,sizeof(PowerUpTraceReg));memset(PowerUpTraceValue,0,sizeof(PowerUpTraceValue));
   memset(ColdTcpcTraceReg,0,sizeof(ColdTcpcTraceReg));
   memset(ColdTcpcTraceValue,0,sizeof(ColdTcpcTraceValue));
   memset(ColdClockTrace,0,sizeof(ColdClockTrace));
@@ -1223,6 +1273,11 @@ static VOID TickUntilReady (VOID) {
             mHandoff.DeviceSettled, mHandoff.ColdBound, mHandoff.PogoEnabled,
             mHandoff.TypecVbus, mHandoff.HostRetryTicks,
             mHandoff.PreparationFailed, mHandoff.DiagnosticReason);
+    fprintf(stderr, "typec power-up=%u step=%u status=%u writes=%lu sense-owned=%x core-state=%u probe=%u cc=%x role=%x power-on=%u vbus-detect=%u\n",
+            mHandoff.TypecPoweredUp, mHandoff.ColdTypecCore.PowerUpStep,
+            (unsigned)mHandoff.ColdTypecCore.PowerUpStatus, (unsigned long)PowerUpWrites,
+            mHandoff.SenseOwnedMask, (unsigned)mHandoff.ColdTypecCore.State,
+            mHandoff.ColdProbePending, CcRaw, CcRole, PowerOn, VbusDetectEnabled);
   }
   CHECK(mHandoff.HostBusConnected && InstalledReady && UsbHostConnects == 1U);
 }
@@ -1317,6 +1372,103 @@ static VOID SleepTypecDetector (VOID) {
   TcpcRegisters[0x90] = 0x80U;
 }
 
+// The stock driver parks the TCPC on shutdown and reboot (husb311_tcpc_deinit:
+// CC open, masks and alerts cleared, BMC_CTRL 0); an RT1711H-family software
+// reset also latches FAULT_STATUS[7] and the ALERT fault bit.
+static VOID ParkTypecLikeShutdown (UINT8 Fault, UINT8 AlertHigh, UINT8 VendorAlert) {
+  SleepTypecDetector();
+  TcpcRegisters[0x90] = 0x00U;
+  TcpcRegisters[0x1f] = Fault;
+  TcpcRegisters[0x11] = AlertHigh;
+  TcpcRegisters[0x98] = VendorAlert;
+}
+
+// A USB-C stick plugged in at power-on after Android shut down or rebooted.
+static VOID CheckColdBootAfterShutdown (VOID) {
+  for (UINTN Case = 0U; Case < 4U; ++Case) {
+    ColdBootFixture();
+    PogoDocked = FALSE;
+    if (Case == 0U || Case == 3U) ParkTypecLikeShutdown(0x80U, 0x02U, 0x02U);
+    if (Case == 1U) ParkTypecLikeShutdown(0U, 0U, 0U);
+    if (Case == 2U) { TcpcRegisters[0x1f] = 0x80U; TcpcRegisters[0x11] = 0x02U; TcpcRegisters[0x1c] = 1U; }
+    StartRoleTimer();
+    if (Case == 3U) {
+      // The firmware before the power-up step: the latched fault keeps every
+      // probe out and the stick never gets VBUS.
+      mHandoff.TypecPoweredUp = TRUE;
+      for (UINTN Count = 0U; Count < 400U; ++Count) Tick();
+      CHECK(!BoostOn && !mHandoff.TypecVbus && PowerUpWrites == 0U && SourceWrites == 0U);
+      CHECK(mHandoff.ColdTypecCore.FirstFailure.Step == 5U);
+      CHECK(LeaseToken == 0U && LeaseAcquires == LeaseReleases);
+      continue;
+    }
+    TickUntilReady();
+    for (UINTN Count = 0U; Count < 200U && !mHandoff.TypecVbus; ++Count) Tick();
+    CHECK(mHandoff.TypecPoweredUp && mHandoff.ColdTypecCore.PowerUpStep == 9U &&
+          mHandoff.ColdTypecCore.PowerUpStatus == MtkHusb311TypecSuccess);
+    CHECK(mHandoff.ColdTypecCore.PowerUpEntryFault == (Case == 1U ? 0U : 0x80U));
+    CHECK(BoostOn && mHandoff.TypecVbus && mHandoff.HostBusConnected && VbusDetectEnabled);
+    CHECK(TcpcRegisters[0x1f] == 0U && TcpcRegisters[0x11] == 0U && TcpcRegisters[0x98] == 0U);
+    CHECK(TcpcRegisters[0x90] == 0x07U && TcpcRegisters[0x9b] == 0x38U &&
+          TcpcRegisters[0xa1] == 0x0fU && TcpcRegisters[0x95] == 0x01U &&
+          (TcpcRegisters[0x1c] & 1U) == 0U);
+    CHECK(SenseWrites == 0U);
+    Ebs();
+    CHECK(Record(0) == 1U && Record(15) == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
+    CHECK(LeaseToken == 0U && LeaseAcquires == LeaseReleases);
+  }
+
+  // A fault that does not clear (e.g. VCONN over-voltage still present):
+  // power-up stops, nothing probes or sources, and it is retried.
+  ColdBootFixture();
+  PogoDocked = FALSE;
+  ParkTypecLikeShutdown(0x01U, 0x02U, 0U);
+  PowerUpStickyFault = TRUE;
+  StartRoleTimer();
+  for (UINTN Count = 0U; Count < 200U; ++Count) Tick();
+  CHECK(!mHandoff.TypecPoweredUp && mHandoff.ColdTypecCore.PowerUpStep == 6U &&
+        mHandoff.ColdTypecCore.PowerUpStatus == MtkHusb311TypecNotReady);
+  CHECK(!BoostOn && !mHandoff.TypecVbus && SourceWrites == 0U && ColdTcpcWrites == 0U);
+  PowerUpStickyFault = FALSE;
+  for (UINTN Count = 0U; Count < 400U && !mHandoff.TypecVbus; ++Count) Tick();
+  CHECK(mHandoff.TypecPoweredUp && BoostOn && mHandoff.TypecVbus);
+  CHECK(LeaseToken == 0U && LeaseAcquires == LeaseReleases);
+}
+
+// The charger after sc8989x_init_device's register reset: REG03 OTG_CONFIG
+// is 1 by default while the OTG pin (GPIO86) is low, so nothing sources VBUS.
+// Seen on the tablet on 12-01 (keyboard docked, USB-C stick plugged in): the
+// probe stopped at its guards on "boost enabled" for the whole boot.
+static VOID CheckStaleChargerOtgBit (VOID) {
+  for (UINTN Case = 0U; Case < 3U; ++Case) {
+    IdLowFixture(TRUE);
+    PowerOn = FALSE;
+    VendorStatusReg97 = 2U;
+    CcRaw = 0U;
+    ColdAutoAttach = TRUE;
+    BoostOn = TRUE;
+    if (Case == 1U) { PowerOn = TRUE; VendorStatusReg97 = 0U; }  // VBUS really present
+    StartRoleTimer();
+    if (Case == 2U) mHandoff.TypecPoweredUp = TRUE;            // the firmware before this change
+    TickUntilReady();
+    for (UINTN Count = 0U; Count < 200U && !mHandoff.TypecVbus; ++Count) Tick();
+    if (Case == 0U) {
+      CHECK(mHandoff.ChargerOtgIdled && ChargerOtgIdles == 1U && mHandoff.TypecPoweredUp);
+      CHECK((mHandoff.ChargerOtgEntry & 0x20U) != 0U);
+      CHECK(mHandoff.TypecVbus && BoostOn && SourcePin86 && mHandoff.PogoEnabled &&
+            mHandoff.HostBusConnected);
+      Ebs();
+      CHECK(Record(0) == 1U && Record(15) == MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_SOURCE);
+    } else {
+      CHECK(!mHandoff.ChargerOtgIdled && ChargerOtgIdles == 0U && !mHandoff.TypecVbus);
+      CHECK(SourcePin86 == 0U && mHandoff.PogoEnabled && mHandoff.HostBusConnected);
+      if (Case == 2U) CHECK(mHandoff.ColdTypecCore.FirstFailure.Step == 1U &&
+                            (mHandoff.ColdTypecCore.FirstFailure.GuardFlags & 0x08U) == 0U);
+    }
+    CHECK(LeaseToken == 0U && LeaseAcquires == LeaseReleases);
+  }
+}
+
 static VOID CheckColdTypecSense (VOID) {
   ColdBootFixture();
   PogoDocked=FALSE;
@@ -1325,17 +1477,22 @@ static VOID CheckColdTypecSense (VOID) {
   SenseWakeVbus = TRUE;
   StartRoleTimer();
   for (UINTN Count = 0; Count < 10U; ++Count) Tick();
+  // The firmware starts the parked TCPC the stock way, sees the incoming VBUS
+  // and does not source against it.
   CHECK(VbusDetectEnabled && PowerOn && !BoostOn && !InstalledReady);
-  CHECK(SenseWrites == 3U && ColdTcpcWrites == 0U && SourceWrites == 0U);
-  CHECK(SenseTraceReg[0] == 0x9bU && SenseTraceValue[0] == 0x38U);
-  CHECK(SenseTraceReg[1] == 0x99U && SenseTraceValue[1] == 0x82U);
-  CHECK(SenseTraceReg[2] == 0x90U && SenseTraceValue[2] == 0x82U);
+  CHECK(mHandoff.TypecPoweredUp && mHandoff.ColdTypecCore.PowerUpStep == 9U);
+  CHECK(SenseWrites == 0U && ColdTcpcWrites == 0U && SourceWrites == 0U);
+  CHECK(PowerUpTraceReg[0] == 0x90U && PowerUpTraceValue[0] == 0x07U);
+  CHECK(PowerUpTraceReg[1] == 0x9bU && PowerUpTraceValue[1] == 0x38U);
+  CHECK(PowerUpTraceReg[2] == 0xa1U && PowerUpTraceValue[2] == 0x0fU);
+  CHECK(PowerUpTraceReg[3] == 0x95U && PowerUpTraceValue[3] == 0x01U);
+  CHECK(TcpcRegisters[0x90] == 0x07U && TcpcRegisters[0x9b] == 0x38U);
   CHECK(LeaseToken == 0U && LeaseAcquires == LeaseReleases);
 
   PowerOn = FALSE;
   VendorStatusReg97 = 2U;
   TickUntilReady();
-  CHECK(mHandoff.TypecVbus && BoostOn && SenseWrites == 3U);
+  CHECK(mHandoff.TypecVbus && BoostOn && SenseWrites == 0U);
   CHECK(!mHandoff.DeviceDisconnectAttempted && mHandoff.SenseOwnedMask == 0U);
 }
 
@@ -1346,11 +1503,12 @@ static VOID CheckColdTypecSenseTimeout (VOID) {
   SenseStuck = TRUE;
   StartRoleTimer();
   for (UINTN Count = 0; Count < 12U; ++Count) Tick();
-  CHECK(mHandoff.DiagnosticSenseFailure.Stage == 6U && !VbusDetectEnabled);
-  CHECK(SenseWrites == 6U && mHandoff.SenseOwnedMask == 0U);
-  CHECK(SenseTraceReg[3] == 0x90U && TcpcRegisters[0x90] == 0x80U);
-  CHECK(SenseTraceReg[4] == 0x99U && TcpcRegisters[0x99] == 0x80U);
-  CHECK(SenseTraceReg[5] == 0x9bU && TcpcRegisters[0x9b] == 0x3aU);
+  // VBUS detection never reports on: power-up stops at its wait, is retried,
+  // and nothing probes or sources meanwhile.
+  CHECK(!mHandoff.TypecPoweredUp && !VbusDetectEnabled);
+  CHECK(mHandoff.ColdTypecCore.PowerUpStep == 5U &&
+        mHandoff.ColdTypecCore.PowerUpStatus == MtkHusb311TypecNotReady);
+  CHECK(SenseWrites == 0U && mHandoff.SenseOwnedMask == 0U && PowerUpWrites != 0U);
   CHECK(ColdTcpcWrites == 0U && SourceWrites == 0U && !InstalledReady);
   CHECK(LeaseToken == 0U && LeaseAcquires == LeaseReleases);
 }
@@ -1543,11 +1701,12 @@ static VOID CheckBeforeExitReleasesTypec (VOID) {
   SleepTypecDetector();
   SenseStuck = TRUE;
   StartRoleTimer();
-  for (UINTN Count = 0U; Count < 10U && mHandoff.SenseOwnedMask == 0U; ++Count) Tick();
-  CHECK(mHandoff.SenseOwnedMask != 0U && !InstalledReady);
+  for (UINTN Count = 0U; Count < 10U && PowerUpWrites == 0U; ++Count) Tick();
+  CHECK(PowerUpWrites != 0U && !mHandoff.TypecPoweredUp && !InstalledReady);
   Ebs();
-  CHECK(TcpcRegisters[0x90] == 0x80U && TcpcRegisters[0x99] == 0x80U &&
-        TcpcRegisters[0x9b] == 0x3aU && mHandoff.SenseOwnedMask == 0U);
+  // The chip keeps the stock running values; nothing was borrowed to restore.
+  CHECK(TcpcRegisters[0x90] == 0x07U && TcpcRegisters[0x99] == 0x80U &&
+        TcpcRegisters[0x9b] == 0x38U && mHandoff.SenseOwnedMask == 0U);
   CHECK(!BoostOn && !mHandoff.ColdTypecBound && Record(0) == 0U);
   CHECK(LeaseToken == 0U && LeaseAcquires == LeaseReleases);
 }
@@ -1875,7 +2034,11 @@ static VOID CheckClockOffWithVconn (VOID) {
   VconnSettleReads = 2U;
   StartRoleTimer();
   for (UINTN Count = 0U; Count < 10U && !mHandoff.ColdProbePending; ++Count) Tick();
-  CHECK(VconnWrites == 1U && TcpcRegisters[0x1cU] == 0x80U &&
+  // Power-up turns VCONN off with the rest of the stock start-up.
+  BOOLEAN VconnOffByPowerUp = FALSE;
+  for (UINTN I = 0U; I < PowerUpWrites; ++I)
+    if (PowerUpTraceReg[I] == 0x1cU && PowerUpTraceValue[I] == 0x80U) VconnOffByPowerUp = TRUE;
+  CHECK(VconnOffByPowerUp && VconnWrites == 0U && TcpcRegisters[0x1cU] == 0x80U &&
         VbusDetectEnabled && mHandoff.ColdProbePending && mHandoff.SenseOwnedMask == 0U);
   // Host-first: the hub host does not wait for the receptacle. Its cold start
   // takes the clocks and quiesces the controller while the probe settles.
@@ -2031,6 +2194,8 @@ int main(int argc,char **argv) {
   CheckTypecHostLocked();
   CheckTypecBeforeHubIsReady();
   CheckTypecIdChangeDuringAttach();
+  CheckColdBootAfterShutdown();
+  CheckStaleChargerOtgBit();
   CheckColdTypecSense();
   CheckColdTypecSenseTimeout();
   CheckPogoFirstOtgHotplug();

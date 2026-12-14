@@ -176,7 +176,7 @@ commands run through the STP/BTIF queues and fragmented reply dispatch too.
 The verifier executes the original register worker and pin-control branch for
 2,832 register and 514 GPS sync comparisons, including intentional stricter
 validation. Synthetic flags do not establish this board's runtime support. It requires the
-existing Unicorn Python package and `T70_MALI_ZIG` pointing to the existing Zig
+existing Unicorn Python package and `MTK_MALI_ZIG` pointing to the existing Zig
 binary. It never downloads tools or accesses a device. Temporary objects are
 removed after each run. Current results and source/artifact hashes are in
 `analysis/gnss-stp-verification.json` at the project root.

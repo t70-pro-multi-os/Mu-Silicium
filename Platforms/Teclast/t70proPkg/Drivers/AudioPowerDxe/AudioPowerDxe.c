@@ -27,6 +27,13 @@
 //  10  pinctrl state aud_gpio_i2s3_on (mt6789-pinctrl.dtsi:282-302) as
 //      pinctrl-paris applies it (mt6789-afe-gpio.c:176-177, mt6789-dai-i2s.c:372).
 //  11  read-only check of every Windows/MtkAudio AudioPlatform.c rule.
+//  12  MTKAIF pins for the codec uplink: pinctrl states aud_clk_mosi_on,
+//      aud_clk_miso_on, aud_dat_miso0_on and aud_dat_miso1_on of the stock
+//      AFE node (GPIO169/173/175/176 function 1, input-schmitt-enable,
+//      bias-disable), applied as pinctrl-paris applies a state, then read
+//      back. Stock selects the two data states around each capture
+//      (mt6789-afe-gpio.c mt6789_afe_gpio_adda_ul) and leaves the two clock
+//      pins to the boot chain; here all four stay in the "on" state.
 // AFE block (0x11210000) writes - CLK_AFE, APLL24M, APLL2 tuner, HD engine -
 // are left to Windows/MtkAudio AfeBringup.c. APLL1 is not set: the Windows
 // driver supports only the 48 kHz family on APLL2.
@@ -77,6 +84,7 @@
 #define AUD_STEP_APLL2_MUX   9U
 #define AUD_STEP_PINCTRL     10U
 #define AUD_STEP_VERIFY      11U
+#define AUD_STEP_MTKAIF_PINS 12U
 
 // Stock device tree register blocks (mt6789.dtsi, mt6789-pinctrl.dtsi:11-13).
 #define AUD_TOPCKGEN         0x10000000UL
@@ -168,6 +176,26 @@ typedef struct {
 } AUD_PIN;
 
 STATIC CONST AUD_PIN mI2s3Pins[] = { { 50, 1 }, { 51, 0 }, { 52, 2 } };
+
+// MTKAIF pins (pinctrl-mt6789.c: mode 0x300 + (pin / 8) * 0x10, DIR 0x050
+// for pins 160-187; IES/SMT/PU/PD rows 255-262, 446-453, 609-616, 772-779
+// on base index 4, iocfg_lm 0x11E20000). The four pins share SMT bit 23.
+#define AUD_IOCFG_LM         0x11E20000UL
+#define AUD_GPIO_DIR5        (AUD_GPIO + 0x050U)
+#define AUD_GPIO_DIR5_CLR    (AUD_GPIO + 0x058U)
+#define AUD_LM_PD            (AUD_IOCFG_LM + 0x0F0U)
+#define AUD_LM_PU            (AUD_IOCFG_LM + 0x130U)
+#define AUD_LM_SMT           (AUD_IOCFG_LM + 0x1E0U)
+#define AUD_LM_SMT_MTKAIF    BIT23
+#define AUD_MTKAIF_FUNC      1U                       // AUD_CLK_MOSI/CLK_MISO/DAT_MISO0/1
+
+STATIC CONST AUD_PIN mMtkaifPins[] = { { 169, 2 }, { 173, 1 }, { 175, 3 }, { 176, 4 } };
+
+STATIC UINTN
+AudPinMode (UINT8 Pin)
+{
+  return AUD_GPIO + 0x300U + (Pin / 8U) * 0x10U;
+}
 
 // MTK_SIP_SMC_CMD(0x517): fast call, SMC64, SiP (mtk_sip_svc_ext.h:113-114);
 // ops from mtk-base-afe.h:60-62.
@@ -414,6 +442,44 @@ AudVerify (VOID)
   return 0;
 }
 
+// Step 12: each "on" state as pinctrl_commit_state applies it (mux, then
+// bias-disable PU=0/PD=0, then input-schmitt-enable DIR=0/SMT=1). Returns 0
+// or the 1-based readback rule that failed.
+STATIC UINT32
+AudMtkaifPins (VOID)
+{
+  UINT32 Bits = 0;
+
+  for (UINTN Index = 0; Index < ARRAY_SIZE (mMtkaifPins); ++Index) {
+    UINT8 Pin = mMtkaifPins[Index].Pin;
+    MmioWrite32 (AudPinMode (Pin) + 0xCU, (0x8U | AUD_MTKAIF_FUNC) << ((Pin % 8U) * 4U));
+    MmioWrite32 (AUD_LM_PU + AUD_CFG_CLR, 1U << mMtkaifPins[Index].PullBit);
+    MmioWrite32 (AUD_LM_PD + AUD_CFG_CLR, 1U << mMtkaifPins[Index].PullBit);
+    MmioWrite32 (AUD_GPIO_DIR5_CLR, 1U << (Pin - 160U));
+    MmioWrite32 (AUD_LM_SMT + AUD_CFG_SET, AUD_LM_SMT_MTKAIF);
+    Bits |= 1U << mMtkaifPins[Index].PullBit;
+  }
+  for (UINTN Index = 0; Index < ARRAY_SIZE (mMtkaifPins); ++Index) {
+    UINT8 Pin = mMtkaifPins[Index].Pin;
+    if (((MmioRead32 (AudPinMode (Pin)) >> ((Pin % 8U) * 4U)) & 7U) != AUD_MTKAIF_FUNC) {
+      return 1U + (UINT32)Index;
+    }
+    if ((MmioRead32 (AUD_GPIO_DIR5) & (1U << (Pin - 160U))) != 0) {
+      return 5U;
+    }
+  }
+  if ((MmioRead32 (AUD_LM_PU) & Bits) != 0) {
+    return 6U;
+  }
+  if ((MmioRead32 (AUD_LM_PD) & Bits) != 0) {
+    return 7U;
+  }
+  if ((MmioRead32 (AUD_LM_SMT) & AUD_LM_SMT_MTKAIF) == 0) {
+    return 8U;
+  }
+  return 0;
+}
+
 // Returns 0 or the step that did not complete.
 STATIC UINT32
 AudPowerUp (VOID)
@@ -520,6 +586,14 @@ AudPowerUp (VOID)
     return AUD_STEP_VERIFY;
   }
   AudStepDone (AUD_STEP_VERIFY);
+
+  // Step 12: the codec uplink pins, after every playback prerequisite.
+  Rule = AudMtkaifPins ();
+  if (Rule != 0) {
+    AudRec (AUD_REC_DETAIL, Rule);
+    return AUD_STEP_MTKAIF_PINS;
+  }
+  AudStepDone (AUD_STEP_MTKAIF_PINS);
   return 0;
 }
 

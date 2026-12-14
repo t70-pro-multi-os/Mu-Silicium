@@ -1,0 +1,29 @@
+## @file
+#  Tpm2DeviceLib over the firmware TPM engine without the dependency on the
+#  ready protocol, for EmuTpmStoreDxe, which starts the engine and installs it.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Tpm2DeviceLibEmuNoDepex
+  FILE_GUID      = 7A032A9B-CFDD-4C62-BBFC-E4D029EEEEF6
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = Tpm2DeviceLib|DXE_DRIVER
+
+[Sources]
+  Tpm2DeviceLibEmu.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SecurityPkg/SecurityPkg.dec
+  t70proPkg/EmuTpmPkg/EmuTpmPkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  DebugLib
+  UefiBootServicesTableLib
+
+[Protocols]
+  gEmuTpmEngineProtocolGuid  ## CONSUMES

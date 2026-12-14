@@ -5,13 +5,21 @@
 #include <stdint.h>
 /* UFSHCI legacy single-slot transport. The caller serializes all functions.
  * DMA memory must be contiguous, uncached, and owned until Stop succeeds.
- * No caller data pointer is ever programmed into the controller. */
+ * Data goes through the private data area, except for the block READ/WRITE
+ * of MtkUfsTransportScsiDirect, where the controller moves it straight to
+ * and from pages the operating system mapped for that request. Uncached
+ * memory is device memory on Windows ARM64: the transport only touches it
+ * with aligned accesses. */
 #define MTK_UFS_DMA_BYTES       0x21000U
 #define MTK_UFS_DATA_OFFSET     0x1000U
 #define MTK_UFS_DATA_BYTES      0x20000U
 #define MTK_UFS_COMMAND_OFFSET  0x0800U
 #define MTK_UFS_RESPONSE_OFFSET 0x0820U
 #define MTK_UFS_PRD_OFFSET      0x0860U
+/* PRDT entries between MTK_UFS_PRD_OFFSET and the data area, and the most
+ * one entry may move (UFSHCI 2.1 PRDT data byte count, 18 bits). */
+#define MTK_UFS_PRD_ENTRIES     ((MTK_UFS_DATA_OFFSET - MTK_UFS_PRD_OFFSET) / 16U)
+#define MTK_UFS_PRD_MAX_BYTES   0x40000U
 /* Linux ufshcd UFSHCD_ERROR_MASK: UIC error plus INT_FATAL_ERRORS (device
  * fatal, controller fatal, system bus fatal, crypto engine fatal, link lost).
  * UDEPRI and UTP error are not enabled, as in Linux. */
@@ -42,6 +50,8 @@ typedef struct {
   MTK_UFS_TRANSPORT_IO Io;
   volatile uint8_t *Dma;
   uint64_t Physical;
+  /* First bus address the controller cannot reach (CAP.64AS: 36 bits). */
+  uint64_t DmaLimit;
   uint32_t ExpectedBytes;
   uint8_t NextTag, ActiveTag, ActiveLun;
   uint8_t Attached, Active, Nop, Faulted;
@@ -97,7 +107,31 @@ MTK_UFS_IO_STATUS MtkUfsTransportScsi(MTK_UFS_TRANSPORT *T,
  * Copies data into private common DMA before ringing the doorbell. */
 MTK_UFS_IO_STATUS MtkUfsTransportWriteScsi(MTK_UFS_TRANSPORT *T,
   const uint8_t *Cdb, size_t CdbLength, uint32_t Bytes, const void *Data);
+/* One piece of a request's data as the controller sees it: a bus address
+ * the operating system mapped for this request and its length. */
+typedef struct {
+  uint64_t Address;
+  uint32_t Bytes;
+} MTK_UFS_SEGMENT;
+/* A block READ or WRITE (6/10/12/16) to LU2 whose data the controller moves
+ * straight to or from Segments, the operating system's scatter/gather list
+ * for the request: the OS maps the pages below the host's DMA limit and, for
+ * a non-coherent host (ACPI _CCA 0), does the cache maintenance around the
+ * transfer, as for any bus master. No data area copy. Each segment must be
+ * dword aligned, a multiple of four bytes and at most MTK_UFS_PRD_MAX_BYTES,
+ * below DmaLimit; together exactly Bytes, in at most MTK_UFS_PRD_ENTRIES.
+ * Anything else is refused before any write. Poll completes it as usual;
+ * the caller must not touch the data before the OS ends the mapping. */
+MTK_UFS_IO_STATUS MtkUfsTransportScsiDirect(MTK_UFS_TRANSPORT *T,
+  const uint8_t *Cdb, size_t CdbLength, uint32_t Bytes, int Write,
+  const MTK_UFS_SEGMENT *Segments, uint32_t Count);
 MTK_UFS_IO_STATUS MtkUfsTransportPoll(MTK_UFS_TRANSPORT *T, MTK_UFS_IO_RESULT *Result);
+/* DME_GET of a local UniPro attribute (selector 0) through the UIC command
+ * registers, polled with StallUs for at most MaxPolls rounds of PollUs. Only
+ * while no command, UIC command or stop is in progress; Is.UCCS is cleared
+ * afterwards. MtkUfsIoError when the UIC result code is not SUCCESS. */
+MTK_UFS_IO_STATUS MtkUfsTransportDmeGet(MTK_UFS_TRANSPORT *T, uint16_t Attribute,
+  uint32_t PollUs, uint32_t MaxPolls, uint32_t *Value);
 /* Linux ufshcd_check_errors: 1 when Is carries an error that needs a host
  * reset (a fatal interrupt, or behind UIC_ERROR a DL PA_INIT error or an
  * unreadable error register). Reads, and so clears, the UIC error code

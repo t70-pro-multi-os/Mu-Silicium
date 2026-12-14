@@ -1,0 +1,647 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//
+// SCP (sensor hub) start-up for the Teclast T70 Pro (MT6789).
+//
+// Stock LK only loads the SCP image; the stock kernel modules finish the
+// job. This driver replays their AP-side sequence so that a Windows driver
+// can talk to the running sensor hub over mailbox 2:
+//
+//   at entry (stock scp-dvfs probe, module init and SCP probe)
+//     ULPOSC2 calibration for 250/330/400 MHz (algorithm v0, fmeter ABIST 36,
+//     ULPOSC2 on/off through the secure monitor), scp_sel on 26 MHz,
+//     SCP_REQ_26M, region queries, EMI MPU region 7 over the LK share memory
+//     for domains 0 and 3, then the reset release;
+//   at ReadyToBoot (stock scp_A_notify_ws)
+//     READY (IPI 9), SPM clear 0xFF, ULPOSC code sync (IPI 5) under the
+//     awake lock, scp_sel gated, secure op 12, SCP_REQ_26M dropped.
+//
+// It then disables SCP sleep (C_SLEEP SCP_SLEEP_OFF, IPI 5). Stock keeps the
+// SCP asleep when idle and wraps every mailbox access in the infracfg_ao
+// awake lock; Windows has no owner for that page in the sensor device, so the
+// SCP stays awake instead. No DVFS vote is made: the SCP keeps its default
+// operating point.
+//
+// Every step is recorded in the MtkScpHandoff record; SNS0 reports present
+// only when all steps completed. A missing table, image or acknowledgement
+// stops the sequence before anything further is changed; a stop after the
+// 26 MHz hold was taken gives the hold and the SCP_REQ_26M request back.
+//
+#include <PiDxe.h>
+#include <Library/ArmSmcLib.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/CacheMaintenanceLib.h>
+#include <Library/DebugLib.h>
+#include <Library/DxeServicesTableLib.h>
+#include <Library/FdtLib.h>
+#include <Library/IoLib.h>
+#include <Library/TimerLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiLib.h>
+#include <Library/MtkScpHandoff.h>
+#include <Guid/EventGroup.h>
+
+#define REC                 ((UINTN)MTK_SCP_HANDOFF_ADDRESS)
+
+// LK DTB published by the boot shim (MemoryMapLib reads the same words).
+#define BOOT_SIGNATURE_ADDR 0x43F7F000UL
+#define BOOT_SIGNATURE      0x0000000148303754ULL
+#define BOOT_DTB_ADDR       0x43F7F008UL
+#define BOOT_DTB_BYTES      0x43F7F010UL
+#define DTB_LOW             0x47C80000ULL
+#define DTB_END             0x48080000ULL
+// The page holding those words and this driver's record (MtkScpHandoff.h).
+#define HANDOFF_PAGE        BOOT_SIGNATURE_ADDR
+
+// Stock /soc/scp@10500000 reg entries.
+#define SCP_SRAM            0x10500000UL
+#define SCP_CFG             0x10724000UL
+#define SCP_CFG_SPM_CLEAR   (SCP_CFG + 0x94)
+#define MBOX1               0x107FC000UL
+#define MBOX1_SET           (MBOX1 + 0x100)
+#define MBOX1_CLR           (MBOX1 + 0x10C)
+// Mailbox 1 slots (8 bytes each) from the stock send/recv tables.
+#define SLOT_C_SLEEP        2U    // IPI 5 out, 2 words
+#define SLOT_READY          15U   // IPI 9 in, 1 word
+#define SLOT_C_SLEEP_ACK    21U   // IPI 5 ack in, 1 word
+
+// Clocks (clk-mt6789 scp_sel, clk-fmeter-mt6789).
+#define TOPCKGEN            0x10000000UL
+#define CLK_CFG_UPDATE      (TOPCKGEN + 0x004)
+#define CLK_CFG_0           (TOPCKGEN + 0x010)
+#define CLK_CFG_0_SET       (TOPCKGEN + 0x014)
+#define CLK_CFG_0_CLR       (TOPCKGEN + 0x018)
+#define SCP_SEL_MASK        (0x7U << 16)
+#define SCP_SEL_PDN         BIT23
+#define SCP_SEL_UPDATE      BIT2
+#define CLK_MISC_CFG_0      (TOPCKGEN + 0x140)
+#define CLK_DBG_CFG         (TOPCKGEN + 0x17C)
+#define CLK26CALI_0         (TOPCKGEN + 0x220)
+#define CLK26CALI_1         (TOPCKGEN + 0x224)
+#define FM_ULPOSC2          0x24U
+#define APMIXED             0x1000C000UL
+#define ULPOSC2_CON0        (APMIXED + 0x2C0)
+#define ULPOSC2_CON1        (APMIXED + 0x2C4)
+#define ULPOSC2_CON2        (APMIXED + 0x2C8)
+#define ULPOSC_CODE_MASK    0x7FU
+
+// Awake lock in infracfg_ao (stock scp_awake_lock, direct MMIO path).
+#define INFRACFG_AO         0x10001000UL
+#define AWAKE_REQ           (INFRACFG_AO + 0xB14)
+#define AWAKE_SET           (INFRACFG_AO + 0xB18)
+#define AWAKE_LOCK          0xA1U
+#define AWAKE_UNLOCK        0xA2U
+#define AWAKE_TRIES         100000U
+
+// Secure monitor calls (SMC64 fast calls).
+#define SIP_SCP_DVFS        0xC2000232UL
+#define DVFS_RESOURCE_REQ   1U
+#define DVFS_ULPOSC2_ON     2U
+#define DVFS_ULPOSC2_OFF    3U
+#define DVFS_ULPOSC2_DONE   5U
+#define SIP_TINYSYS_SCP     0xC2000528UL
+#define SCP_RESET_RELEASE   3U
+#define SCP_REGION_INFO     10U
+#define SCP_REGION_COUNT    14U
+#define SCP_START_DONE      12U
+#define SIP_EMIMPU_SET      0xC200050BUL
+#define MPU_REGION          7U
+#define MPU_GROUP1_PERM     0xB6DB6DU   // domains 8..15: 5 (forbidden)
+#define MPU_GROUP0_PERM     0xB6D168U   // domains 0 and 3: 0 (no protection)
+
+// IPI 5 C_SLEEP commands.
+#define SCP_SLEEP_OFF       0U
+#define SCP_SYNC_ULPOSC     7U
+
+#define READY_MS            3000U
+#define SYNC_ACK_MS         100U
+#define SLEEP_ACK_MS        500U
+#define MBOX_BUSY_US        10000U
+
+// Failure reasons recorded in Status.
+#define E_MAP               (-1)
+#define E_DTB               (-2)
+#define E_SHARE             (-3)
+#define E_TABLE             (-4)
+#define E_ALREADY           (-5)
+#define E_IMAGE             (-6)
+#define E_FMETER            (-7)
+#define E_RANGE             (-8)
+#define E_SMC               (-9)
+#define E_ALIGN             (-10)
+#define E_TIMEOUT           (-11)
+#define E_AWAKE             (-12)
+#define E_BUSY              (-13)
+
+typedef struct {
+  UINT32 Id;
+  UINT32 Bytes;
+} SCP_MEM_ENTRY;
+
+// Stock sizes for the payloads the sensor hub shares with the AP.
+STATIC CONST SCP_MEM_ENTRY mExpected[] = {
+  { 2, MTK_SCP_DATA_BYTES }, { 8, 0x10000 }, { 9, 0x1000 }, { 10, 0x2000 }, { 11, 0x100 }, { 12, 0x100 }
+};
+
+// DT ulposc-cali-config, one row per target.
+typedef struct {
+  UINT32 Mhz;
+  UINT32 Con0;
+  UINT32 Con1;
+  UINT32 Con2;
+} ULPOSC_TARGET;
+
+STATIC CONST ULPOSC_TARGET mTargets[3] = {
+  { 250, 0x0038A940, 0x2900, 0x41 },
+  { 330, 0x0052A940, 0x2900, 0x41 },
+  { 400, 0x005EA940, 0x2900, 0x41 },
+};
+
+STATIC EFI_EVENT mReadyToBoot;
+STATIC UINT32    mFlags;
+STATIC UINT32    mCodes[3];
+STATIC UINT64    mReleaseNs;
+STATIC BOOLEAN   mStarted;
+
+STATIC VOID Rec (UINTN Offset, UINT32 Value) { MmioWrite32 (REC + Offset, Value); }
+
+STATIC VOID
+Publish (VOID)
+{
+  Rec (0x08, mFlags);
+  WriteBackDataCacheRange ((VOID *)REC, MTK_SCP_HANDOFF_BYTES);
+}
+
+STATIC VOID
+Step (UINT32 Number)
+{
+  Rec (0x0C, Number);
+  Publish ();
+}
+
+STATIC VOID
+Fail (UINT32 Number, INT32 Reason)
+{
+  Rec (0x0C, Number);
+  Rec (0x10, (UINT32)Reason);
+  Publish ();
+  DEBUG ((DEBUG_WARN, "T70 SCP: step %u failed (%d), flags 0x%x\n", Number, Reason, mFlags));
+}
+
+STATIC EFI_STATUS
+MapMmio (EFI_PHYSICAL_ADDRESS Base, UINT64 Bytes)
+{
+  EFI_GCD_MEMORY_SPACE_DESCRIPTOR D;
+  EFI_STATUS Status = gDS->GetMemorySpaceDescriptor (Base, &D);
+  if (EFI_ERROR (Status)) return Status;
+  if (D.GcdMemoryType == EfiGcdMemoryTypeNonExistent) {
+    Status = gDS->AddMemorySpace (EfiGcdMemoryTypeMemoryMappedIo, Base, Bytes, EFI_MEMORY_UC);
+    if (EFI_ERROR (Status)) return Status;
+  } else if (D.GcdMemoryType != EfiGcdMemoryTypeMemoryMappedIo) {
+    return EFI_UNSUPPORTED;
+  }
+  return gDS->SetMemorySpaceAttributes (Base, Bytes, EFI_MEMORY_UC);
+}
+
+STATIC UINTN
+Smc (UINTN Function, UINTN A1, UINTN A2, UINTN A3, UINTN A4)
+{
+  ARM_SMC_ARGS Args;
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = Function;
+  Args.Arg1 = A1;
+  Args.Arg2 = A2;
+  Args.Arg3 = A3;
+  Args.Arg4 = A4;
+  ArmCallSmc (&Args);
+  return Args.Arg0;
+}
+
+STATIC UINT32
+Be32 (CONST UINT8 *P)
+{
+  return ((UINT32)P[0] << 24) | ((UINT32)P[1] << 16) | ((UINT32)P[2] << 8) | P[3];
+}
+
+STATIC UINT64
+NowNs (VOID)
+{
+  return GetTimeInNanoSecond (GetPerformanceCounter ());
+}
+
+// ---- LK share memory and scp-mem-tbl --------------------------------------
+
+STATIC INT32
+ReadTable (VOID)
+{
+  CONST VOID *Fdt;
+  CONST UINT8 *Value;
+  INT32 Length, Node, Parent;
+  UINT64 Address, Size, Base, Bytes, Offset;
+
+  if (MmioRead64 (BOOT_SIGNATURE_ADDR) != BOOT_SIGNATURE) return E_DTB;
+  Address = MmioRead64 (BOOT_DTB_ADDR);
+  Size = MmioRead64 (BOOT_DTB_BYTES);
+  if (Address < DTB_LOW || Address >= DTB_END || (Address & 7U) || Size < 0x28U ||
+      Size > DTB_END - Address) {
+    return E_DTB;
+  }
+  Fdt = (CONST VOID *)(UINTN)Address;
+  if (FdtCheckHeader (Fdt) != 0) return E_DTB;
+
+  // LK adds the node at boot; stock reads it through scp-mem-key.
+  Node = FdtNodeOffsetByCompatible (Fdt, -1, "mediatek,reserve-memory-scp_share");
+  if (Node < 0 || FdtNodeOffsetByCompatible (Fdt, Node, "mediatek,reserve-memory-scp_share") >= 0) {
+    return E_SHARE;
+  }
+  Parent = FdtParentOffset (Fdt, Node);
+  if (Parent < 0 || FdtAddressCells (Fdt, Parent) != 2 || FdtSizeCells (Fdt, Parent) != 2) return E_SHARE;
+  Value = FdtGetProp (Fdt, Node, "reg", &Length);
+  if (Value == NULL || Length != 16) return E_SHARE;
+  Base = ((UINT64)Be32 (Value) << 32) | Be32 (Value + 4);
+  Bytes = ((UINT64)Be32 (Value + 8) << 32) | Be32 (Value + 12);
+  // The SCP addresses the region with 32 bits; the MPU needs 64 KiB units.
+  // Compared without forming Base + Bytes, which a bad tree can wrap.
+  if (Base == 0 || Bytes == 0 || Base >= BASE_4GB || Bytes > BASE_4GB - Base) return E_SHARE;
+  if ((Base & 0xFFFFU) || (Bytes & 0xFFFFU)) return E_ALIGN;
+  // The SCP writes into the region: it must not cover the boot handoff page,
+  // where this record and the boot shim's words live.
+  if (Base < HANDOFF_PAGE + SIZE_4KB && HANDOFF_PAGE < Base + Bytes) return E_SHARE;
+
+  Node = FdtNodeOffsetByCompatible (Fdt, -1, "mediatek,scp");
+  if (Node < 0) return E_TABLE;
+  Value = FdtGetProp (Fdt, Node, "scp-mem-key", &Length);
+  if (Value == NULL || Length != (INT32)sizeof ("mediatek,reserve-memory-scp_share") ||
+      AsciiStrCmp ((CONST CHAR8 *)Value, "mediatek,reserve-memory-scp_share") != 0) {
+    return E_TABLE;
+  }
+  // Secure dump puts its area first (stock scp_reserve_memory_ioremap).
+  Offset = 0;
+  Value = FdtGetProp (Fdt, Node, "secure-dump", &Length);
+  if (Value == NULL || Length != (INT32)sizeof ("enable") || AsciiStrCmp ((CONST CHAR8 *)Value, "enable") != 0) {
+    return E_TABLE;
+  }
+  Value = FdtGetProp (Fdt, Node, "secure-dump-size", &Length);
+  if (Value == NULL || Length != 4) return E_TABLE;
+  Offset = Be32 (Value);
+
+  Value = FdtGetProp (Fdt, Node, "scp-mem-tbl", &Length);
+  if (Value == NULL || Length <= 0 || Length % 12) return E_TABLE;
+  UINT64 Found[13];
+  SetMem (Found, sizeof (Found), 0xFF);
+  for (INT32 Index = 0; Index < Length / 12; ++Index) {
+    UINT32 Id = Be32 (Value + Index * 12);
+    UINT32 EntryBytes = Be32 (Value + Index * 12 + 4);
+    UINT32 Align = Be32 (Value + Index * 12 + 8);
+    // The stock table has no alignment; refuse a layout this code cannot place.
+    if (Id != (UINT32)Index || Align != 0) return E_TABLE;
+    if (Id < ARRAY_SIZE (Found)) Found[Id] = Offset;
+    Offset += EntryBytes;
+    for (UINTN Want = 0; Want < ARRAY_SIZE (mExpected); ++Want) {
+      if (mExpected[Want].Id == Id && mExpected[Want].Bytes != EntryBytes) return E_TABLE;
+    }
+  }
+  if (Offset > Bytes) return E_TABLE;
+  for (UINTN Want = 0; Want < ARRAY_SIZE (mExpected); ++Want) {
+    if (mExpected[Want].Id >= ARRAY_SIZE (Found) || Found[mExpected[Want].Id] == MAX_UINT64) return E_TABLE;
+  }
+  // Ids 8..12 must be one window in the auxiliary layout order.
+  if (Found[9] != Found[8] + MTK_SCP_AUX_LIST || Found[10] != Found[8] + MTK_SCP_AUX_DEBUG ||
+      Found[11] != Found[8] + MTK_SCP_AUX_CUSTOM_W || Found[12] != Found[8] + MTK_SCP_AUX_CUSTOM_R) {
+    return E_TABLE;
+  }
+  Rec (0x14, (UINT32)Base);
+  Rec (0x18, (UINT32)Bytes);
+  Rec (0x1C, (UINT32)(Base + Found[2]));
+  Rec (0x20, MTK_SCP_DATA_BYTES);
+  Rec (0x24, (UINT32)(Base + Found[8]));
+  Rec (0x28, MTK_SCP_AUX_BYTES);
+  return 0;
+}
+
+// ---- 26 MHz hold on scp_sel (stock scp_pll_ctrl_set(·, 26)) ---------------
+
+STATIC VOID
+Hold26M (BOOLEAN Enable)
+{
+  if (!Enable) {
+    MmioWrite32 (CLK_CFG_0_SET, SCP_SEL_PDN);
+    return;
+  }
+  MmioWrite32 (CLK_CFG_0_CLR, SCP_SEL_PDN);
+  if (MmioRead32 (CLK_CFG_0) & SCP_SEL_MASK) {
+    MmioWrite32 (CLK_CFG_0_CLR, SCP_SEL_MASK);
+    MmioWrite32 (CLK_CFG_0_SET, 0);   // parent index 0: tck_26m_mx9
+  }
+  MmioWrite32 (CLK_CFG_UPDATE, SCP_SEL_UPDATE);
+}
+
+// A start that stops once the 26 MHz hold is taken gives it back, and the
+// SCP_REQ_26M request when it was granted, as the running path does; a
+// failed start must not keep scp_sel on 26 MHz or the 26 MHz request up.
+// The SMC result of the failure itself stays in the record.
+STATIC VOID
+FailHeld (UINT32 Number, INT32 Reason, BOOLEAN Requested)
+{
+  UINTN Result;
+
+  Hold26M (FALSE);
+  if (Requested) {
+    Result = Smc (SIP_SCP_DVFS, DVFS_RESOURCE_REQ, 0, 0, 0);
+    if (Result != 0 && MmioRead32 (REC + 0x38) == 0) Rec (0x38, (UINT32)Result);
+  }
+  Fail (Number, Reason);
+}
+
+// ---- ULPOSC2 calibration (stock ulposc_cali_process, algorithm v0) --------
+
+// One fmeter ABIST measurement of ULPOSC2 in kHz; 0 if the meter is busy.
+STATIC UINT32
+MeasureKhz (VOID)
+{
+  UINT32 Tries, Dbg, Misc, Raw;
+  BOOLEAN Done = FALSE;
+
+  for (Tries = 0; (MmioRead32 (CLK26CALI_0) & BIT4) && Tries < 31U; ++Tries) MicroSecondDelay (10);
+  if (MmioRead32 (CLK26CALI_0) & BIT4) return 0;
+  MmioWrite32 (CLK26CALI_0, MmioRead32 (CLK26CALI_0) & ~BIT15);
+  MemoryFence ();
+  MmioWrite32 (CLK26CALI_0, MmioRead32 (CLK26CALI_0) | BIT15);
+  MemoryFence ();
+  Dbg = MmioRead32 (CLK_DBG_CFG);
+  Misc = MmioRead32 (CLK_MISC_CFG_0);
+  MmioWrite32 (CLK_DBG_CFG, (Dbg & 0xFF80FFFCU) | (FM_ULPOSC2 << 16));
+  MmioWrite32 (CLK_MISC_CFG_0, (Misc & 0x00FFFFFFU) | 0x03000000U);
+  (VOID)MmioRead32 (CLK26CALI_1);
+  MmioWrite32 (CLK26CALI_0, 0x9000);
+  MmioWrite32 (CLK26CALI_0, 0x9010);
+  for (Tries = 0; Tries < 30U; ++Tries) {
+    MicroSecondDelay (10);
+    if (!(MmioRead32 (CLK26CALI_0) & BIT4)) { Done = TRUE; break; }
+  }
+  Raw = MmioRead32 (CLK26CALI_1) & 0xFFFFU;
+  MmioWrite32 (CLK_DBG_CFG, Dbg);
+  MmioWrite32 (CLK_MISC_CFG_0, Misc);
+  MmioWrite32 (CLK26CALI_0, 0x8000);
+  if (!Done) return 0;
+  return 4U * (UINT32)(((UINT64)Raw * 26000U) >> 10);
+}
+
+// Counts of a 26 MHz reference window (stock units): f * 512 / 26 MHz.
+STATIC UINT32
+MeasureCount (UINT32 Code)
+{
+  MmioWrite32 (ULPOSC2_CON0, (MmioRead32 (ULPOSC2_CON0) & ~ULPOSC_CODE_MASK) | (Code & ULPOSC_CODE_MASK));
+  MicroSecondDelay (50);
+  return (UINT32)(((UINT64)MeasureKhz () << 9) / 26000U);
+}
+
+STATIC UINT32
+Distance (UINT32 A, UINT32 B)
+{
+  return A > B ? A - B : B - A;
+}
+
+STATIC INT32
+CalibrateOne (CONST ULPOSC_TARGET *Target, UINT32 *Code)
+{
+  CONST UINT32 Want = (Target->Mhz << 9) / 26U;
+  UINT32 Lo = 0, Hi = ULPOSC_CODE_MASK, Mid, Measured, AtLo, AtHi;
+
+  (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_OFF, 0, 0, 0);
+  MicroSecondDelay (50);
+  MmioWrite32 (ULPOSC2_CON0, Target->Con0);
+  MmioWrite32 (ULPOSC2_CON1, Target->Con1);
+  MmioWrite32 (ULPOSC2_CON2, Target->Con2);
+  (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_ON, 0, 0, 0);
+  MicroSecondDelay (50);
+
+  for (;;) {
+    Mid = (Lo + Hi) >> 1;
+    if (Mid == Lo) break;
+    Measured = MeasureCount (Mid);
+    if (Measured == 0) return E_FMETER;
+    if (Measured > Want) Hi = Mid; else Lo = Mid;
+  }
+  AtLo = MeasureCount (Lo);
+  AtHi = MeasureCount (Hi);
+  *Code = Distance (AtLo, Want) < Distance (AtHi, Want) ? Lo : Hi;
+  Measured = MeasureCount (*Code);
+  if (Measured == 0) return E_FMETER;
+  // Strict +-2 % (stock pass test).
+  if (!(Measured > (Want * 980U) / 1000U && Measured < (Want * 1020U) / 1000U)) return E_RANGE;
+  return 0;
+}
+
+STATIC INT32
+Calibrate (VOID)
+{
+  for (UINTN Index = 0; Index < ARRAY_SIZE (mTargets); ++Index) {
+    INT32 Reason = CalibrateOne (&mTargets[Index], &mCodes[Index]);
+    if (Reason != 0) {
+      (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_OFF, 0, 0, 0);
+      MicroSecondDelay (50);
+      return Reason;
+    }
+  }
+  (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_OFF, 0, 0, 0);
+  MicroSecondDelay (50);
+  (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_DONE, 0, 0, 0);
+  Rec (0x2C, mCodes[0] | (mCodes[1] << 8) | (mCodes[2] << 16));
+  return 0;
+}
+
+// ---- Mailbox 1 and the awake lock -----------------------------------------
+
+STATIC BOOLEAN
+AwakeRequest (UINT32 Value, UINT32 Busy)
+{
+  MmioWrite32 (AWAKE_REQ, Value);
+  if (0xA0U & ~MmioRead32 (AWAKE_REQ)) return FALSE;
+  for (UINT32 Tries = 0; MmioRead32 (AWAKE_REQ) & Busy; ++Tries) {
+    if (Tries >= AWAKE_TRIES) return FALSE;
+    MicroSecondDelay (10);
+  }
+  MmioWrite32 (AWAKE_SET, Value);
+  return TRUE;
+}
+
+// IPI 5 send under the awake lock, then wait for its 1-word acknowledgement.
+STATIC INT32
+SendCSleep (UINT32 Word0, UINT32 Word1, UINT32 AckMs, UINT32 *Ack)
+{
+  CONST UINT32 Bit = 1U << SLOT_C_SLEEP;
+  CONST UINT32 AckBit = 1U << SLOT_C_SLEEP_ACK;
+  INT32 Reason = 0;
+  UINT32 Waited;
+
+  // A stale acknowledgement must not complete this request.
+  if (MmioRead32 (MBOX1_CLR) & AckBit) {
+    MmioWrite32 (MBOX1_CLR, AckBit);
+    MmioWrite32 (SCP_CFG_SPM_CLEAR, 1);
+  }
+  if (!AwakeRequest (AWAKE_LOCK, BIT0)) return E_AWAKE;
+  for (Waited = 0; MmioRead32 (MBOX1_SET) & Bit; Waited += 10U) {
+    if (Waited >= MBOX_BUSY_US) { Reason = E_BUSY; break; }
+    MicroSecondDelay (10);
+  }
+  if (Reason == 0) {
+    MmioWrite32 (MBOX1 + SLOT_C_SLEEP * 8U, Word0);
+    MmioWrite32 (MBOX1 + SLOT_C_SLEEP * 8U + 4U, Word1);
+    MemoryFence ();
+    MmioWrite32 (MBOX1_SET, Bit);
+  }
+  if (!AwakeRequest (AWAKE_UNLOCK, BIT1) && Reason == 0) Reason = E_AWAKE;
+  if (Reason != 0) return Reason;
+  for (Waited = 0; !(MmioRead32 (MBOX1_CLR) & AckBit); ++Waited) {
+    if (Waited >= AckMs) return E_TIMEOUT;
+    MicroSecondDelay (1000);
+  }
+  *Ack = MmioRead32 (MBOX1 + SLOT_C_SLEEP_ACK * 8U);
+  MmioWrite32 (MBOX1_CLR, AckBit);
+  MmioWrite32 (SCP_CFG_SPM_CLEAR, 1);
+  return 0;
+}
+
+// ---- Sequence -------------------------------------------------------------
+
+STATIC VOID
+Prepare (VOID)
+{
+  STATIC CONST struct { UINTN Base; UINTN Bytes; } Windows[] = {
+    { TOPCKGEN, SIZE_4KB }, { INFRACFG_AO, SIZE_4KB }, { APMIXED, SIZE_4KB },
+    { SCP_SRAM, SIZE_4KB }, { SCP_CFG, SIZE_4KB }, { MBOX1, SIZE_4KB },
+  };
+  INT32 Reason;
+  UINTN Result;
+
+  for (UINTN Index = 0; Index < ARRAY_SIZE (Windows); ++Index) {
+    if (EFI_ERROR (MapMmio (Windows[Index].Base, Windows[Index].Bytes))) {
+      Fail (MTK_SCP_STEP_MAP, E_MAP);
+      return;
+    }
+  }
+  Step (MTK_SCP_STEP_TABLE);
+  Reason = ReadTable ();
+  if (Reason != 0) { Fail (MTK_SCP_STEP_TABLE, Reason); return; }
+  mFlags |= MTK_SCP_FLAG_TABLE;
+
+  // A pending READY means something else already started the SCP.
+  Step (MTK_SCP_STEP_IMAGE);
+  if (MmioRead32 (MBOX1_CLR) & (1U << SLOT_READY)) { Fail (MTK_SCP_STEP_IMAGE, E_ALREADY); return; }
+  // LK copies the image into SCP SRAM; an erased or absent image reads 0 or ~0.
+  Result = MmioRead32 (SCP_SRAM);
+  if (Result == 0 || Result == MAX_UINT32) { Fail (MTK_SCP_STEP_IMAGE, E_IMAGE); return; }
+
+  Step (MTK_SCP_STEP_CALIBRATE);
+  Reason = Calibrate ();
+  if (Reason != 0) { Fail (MTK_SCP_STEP_CALIBRATE, Reason); return; }
+  mFlags |= MTK_SCP_FLAG_CALIBRATED;
+
+  Step (MTK_SCP_STEP_RESOURCE);
+  Hold26M (TRUE);
+  Result = Smc (SIP_SCP_DVFS, DVFS_RESOURCE_REQ, 1, 0, 0);
+  if (Result != 0) { Rec (0x38, (UINT32)Result); FailHeld (MTK_SCP_STEP_RESOURCE, E_SMC, FALSE); return; }
+  for (UINTN Region = 0; Region < SCP_REGION_COUNT; ++Region) (VOID)Smc (SIP_TINYSYS_SCP, SCP_REGION_INFO, Region, 0, 0);
+
+  Step (MTK_SCP_STEP_MPU);
+  {
+    CONST UINT64 Start = MmioRead32 (REC + 0x14);
+    CONST UINT64 End = Start + MmioRead32 (REC + 0x18) - 1U;
+    Result = Smc (SIP_EMIMPU_SET, 0, (UINTN)((Start >> 16) | ((UINT64)MPU_REGION << 24)),
+                  (UINTN)((End >> 16) | (1ULL << 24)), MPU_GROUP1_PERM);
+    if (Result == 0) {
+      Result = Smc (SIP_EMIMPU_SET, 0, (UINTN)((Start >> 16) | ((UINT64)MPU_REGION << 24)),
+                    (UINTN)(End >> 16), MPU_GROUP0_PERM);
+    }
+    if (Result != 0) { Rec (0x38, (UINT32)Result); FailHeld (MTK_SCP_STEP_MPU, E_SMC, TRUE); return; }
+  }
+  mFlags |= MTK_SCP_FLAG_MPU;
+
+  Step (MTK_SCP_STEP_RELEASE);
+  Hold26M (FALSE);
+  Hold26M (TRUE);
+  // Stock reset_scp ignores x0 here; READY is what proves the release.
+  Result = Smc (SIP_TINYSYS_SCP, SCP_RESET_RELEASE, 0, 0, 0);
+  if (Result != 0) Rec (0x38, (UINT32)Result);
+  mReleaseNs = NowNs ();
+  mFlags |= MTK_SCP_FLAG_RELEASED;
+  mStarted = TRUE;
+  Step (MTK_SCP_STEP_READY);
+}
+
+STATIC VOID
+Finish (VOID)
+{
+  CONST UINT32 Ready = 1U << SLOT_READY;
+  UINT32 Ack = 0;
+  INT32 Reason;
+  UINTN Result;
+  UINT64 Now;
+
+  for (;;) {
+    if (MmioRead32 (MBOX1_CLR) & Ready) break;
+    Now = NowNs ();
+    if (Now - mReleaseNs >= (UINT64)READY_MS * 1000000ULL) { FailHeld (MTK_SCP_STEP_READY, E_TIMEOUT, TRUE); return; }
+    MicroSecondDelay (1000);
+  }
+  Rec (0x30, (UINT32)DivU64x32 (NowNs () - mReleaseNs, 1000000U));
+  Rec (0x34, MmioRead32 (MBOX1 + SLOT_READY * 8U));
+  MmioWrite32 (MBOX1_CLR, Ready);
+  MmioWrite32 (SCP_CFG_SPM_CLEAR, 1);
+  MmioWrite32 (SCP_CFG_SPM_CLEAR, 0xFF);
+  mFlags |= MTK_SCP_FLAG_READY;
+
+  Step (MTK_SCP_STEP_SYNC);
+  for (UINTN Index = 0; Index < ARRAY_SIZE (mTargets); ++Index) {
+    Reason = SendCSleep (SCP_SYNC_ULPOSC, mTargets[Index].Mhz | (mCodes[Index] << 16), SYNC_ACK_MS, &Ack);
+    if (Reason != 0) { FailHeld (MTK_SCP_STEP_SYNC, Reason, TRUE); return; }
+  }
+  mFlags |= MTK_SCP_FLAG_SYNCED;
+
+  Step (MTK_SCP_STEP_RUNNING);
+  Hold26M (FALSE);
+  // The SCP is already running: stock only logs these results.
+  Result = Smc (SIP_TINYSYS_SCP, SCP_START_DONE, 0, 0, 0);
+  if (Result != 0) Rec (0x38, (UINT32)Result);
+  Result = Smc (SIP_SCP_DVFS, DVFS_RESOURCE_REQ, 0, 0, 0);
+  if (Result != 0) Rec (0x38, (UINT32)Result);
+  mFlags |= MTK_SCP_FLAG_RUNNING;
+
+  Step (MTK_SCP_STEP_SLEEP);
+  Reason = SendCSleep (SCP_SLEEP_OFF, 0, SLEEP_ACK_MS, &Ack);
+  if (Reason != 0) { Fail (MTK_SCP_STEP_SLEEP, Reason); return; }
+  mFlags |= MTK_SCP_FLAG_SLEEP_OFF;
+
+  Step (MTK_SCP_STEP_DONE);
+  // ACPI accepts the record only with the signature, written last.
+  MemoryFence ();
+  Rec (0x00, MTK_SCP_HANDOFF_SIGNATURE);
+  WriteBackDataCacheRange ((VOID *)REC, MTK_SCP_HANDOFF_BYTES);
+  DEBUG ((DEBUG_INFO, "T70 SCP: running, READY after %u ms\n", MmioRead32 (REC + 0x30)));
+}
+
+STATIC VOID EFIAPI
+OnReadyToBoot (EFI_EVENT Event, VOID *Context)
+{
+  (VOID)Context;
+  gBS->CloseEvent (Event);
+  if (mStarted) Finish ();
+}
+
+EFI_STATUS EFIAPI
+ScpBootDxeEntryPoint (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
+{
+  (VOID)ImageHandle;
+  (VOID)SystemTable;
+  // No previous boot's record may survive into this one.
+  for (UINTN Offset = 0; Offset < MTK_SCP_HANDOFF_BYTES; Offset += 4U) Rec (Offset, 0);
+  Rec (0x04, MTK_SCP_HANDOFF_VERSION | (MTK_SCP_HANDOFF_BYTES << 16));
+  mFlags = 0;
+  mStarted = FALSE;
+  Step (MTK_SCP_STEP_MAP);
+  Prepare ();
+  if (!mStarted) return EFI_SUCCESS;
+  return gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, OnReadyToBoot, NULL,
+                             &gEfiEventReadyToBootGuid, &mReadyToBoot);
+}

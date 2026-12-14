@@ -65,7 +65,24 @@ int main(int argc,char **argv) {
   ReenterAt=1;CHECK(LibGetTime(&T,&C)==EFI_SUCCESS&&Reads==8);ReenterAt=0;
   CHECK(C.Resolution==1 && C.Accuracy==MAX_UINT32 && !C.SetsToZero);
   CHECK(T.Year==2024&&T.Month==2&&T.Day==29&&T.Second==59&&T.Minute==58&&T.Hour==23);
+  // No zone recorded: the calendar as it is, zone and daylight kept as the
+  // last SetTime recorded them (UEFI: GetTime returns those values).
   CHECK(T.TimeZone==EFI_UNSPECIFIED_TIMEZONE&&!T.Daylight&&!T.Nanosecond);
+  T=Before;T.Daylight=EFI_TIME_ADJUST_DAYLIGHT|EFI_TIME_IN_DAYLIGHT;Reads=0;
+  CHECK(LibGetTime(&T,NULL)==EFI_SUCCESS&&T.Day==29&&T.Hour==23&&T.Minute==58);
+  CHECK(T.TimeZone==EFI_UNSPECIFIED_TIMEZONE&&T.Daylight==(EFI_TIME_ADJUST_DAYLIGHT|EFI_TIME_IN_DAYLIGHT));
+  // The RTC keeps UTC. UEFI 2.10 8.3.1: Localtime = UTC - TimeZone minutes
+  // (PST is +480, Korea -540). The calendar holds 2024-02-29 23:58:59 UTC.
+  T=Before;T.TimeZone=-540;T.Daylight=EFI_TIME_ADJUST_DAYLIGHT;Reads=0;
+  CHECK(LibGetTime(&T,NULL)==EFI_SUCCESS&&Reads==8);
+  CHECK(T.Year==2024&&T.Month==3&&T.Day==1&&T.Hour==8&&T.Minute==58&&T.Second==59);
+  CHECK(T.TimeZone==-540&&T.Daylight==EFI_TIME_ADJUST_DAYLIGHT);
+  T=Before;T.TimeZone=480;Reads=0;
+  CHECK(LibGetTime(&T,NULL)==EFI_SUCCESS&&T.Year==2024&&T.Month==2&&T.Day==29&&T.Hour==15&&T.Minute==58&&T.TimeZone==480);
+  T=Before;T.TimeZone=-1440;Reads=0;
+  CHECK(LibGetTime(&T,NULL)==EFI_SUCCESS&&T.Year==2024&&T.Month==3&&T.Day==1&&T.Hour==23&&T.TimeZone==-1440);
+  T=Before;T.TimeZone=1440;Reads=0;
+  CHECK(LibGetTime(&T,NULL)==EFI_SUCCESS&&T.Year==2024&&T.Month==2&&T.Day==28&&T.Hour==23&&T.TimeZone==1440);
   for(I=1;I<=8;I++) {Reads=0;FailAt=I;T=Before;CHECK(LibGetTime(&T,NULL)==EFI_DEVICE_ERROR);CHECK(!memcmp(&T,&Before,sizeof(T)));}
   FailAt=0;Reads=0;Rollovers=2;CHECK(LibGetTime(&T,NULL)==EFI_SUCCESS&&Reads==24);
   Reads=0;Rollovers=3;T=Before;CHECK(LibGetTime(&T,NULL)==EFI_NOT_READY&&Reads==24);CHECK(!memcmp(&T,&Before,sizeof(T)));

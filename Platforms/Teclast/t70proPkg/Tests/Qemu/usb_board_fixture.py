@@ -258,6 +258,11 @@ def discover_usb(p,expect_unready=False):
         sense_expected=hex(raw[19]),sense_live=hex(raw[20]),sense_status=hex(struct.unpack_from('<Q',raw,24)[0]))
     result['controller_registers']={hex(off):p.r.memory(0x11200000+off,size).hex()
         for off,size in ((1,1),(2,2),(4,2),(6,2),(8,2),(0xa,1),(0xb,1),(0x60,1),(0x200,1))}
+    if not cold_evidence['enabled']:
+        written=struct.unpack('<4I',p.r.memory(0x1101af84,16))
+        result['retained_chip_writes']=[hex(v) for v in written]
+    if expect_unready:
+        result['interrupt_mask_attempts']=struct.unpack('<I',p.r.memory(0x1120f018,4))[0]
     (p.out/'usb-board-discovery.json').write_text(json.dumps(result,indent=2)+'\n')
     assert stats[0]>0 and stats[2:]==(0,0),result
     if cold_evidence['enabled']:
@@ -294,12 +299,14 @@ def discover_usb(p,expect_unready=False):
         assert diagnostics['ready']==1 and not diagnostics['failed'],result
         assert len(handles)==1,result
     else:
-        assert stats[1]==0,result
+        # MtkHusb311TypecPowerUp programs exactly four run-state registers.
+        # Reject any extra write, including changes to power or role.
+        assert stats[1]==4 and written==(0x4e9007,0x4e9b38,0x4ea10f,0x4e9501),result
     if expect_unready:
         d=result['producer_diagnostics']
         assert not handles and d['status']=='0x8000000000000006' and d['reason']==5,result
         assert not d['ready'] and result['host_started']=='00',result
-        assert result['controller_registers']['0xb']=='30',result
+        assert result['controller_registers']['0xb']=='30' and result['interrupt_mask_attempts']>0,result
         assert not p.handles('2b2f68d6-0cd2-44cf-8e8b-bba20b1b5b75'),result
         result['expected_active_controller_rejection']=True
         return result

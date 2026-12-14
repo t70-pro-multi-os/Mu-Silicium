@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Decode the Windows sensor hub driver's record (Windows/MtkSensors/Diagnostics.h).
+
+On the tablet, in an administrator command prompt:
+    reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\HANA67A0\\0\\Device Parameters\\MtkSensors" /v MtkSensorsDiag
+or export the key with "reg export ... sensors.reg". Save the output in a
+text file and run
+    decode-sensors-diag.py dump.txt
+
+The input may be the "reg query" line (one long hex string), a .reg export
+("hex:53,4e,...", continuation lines allowed, UTF-16 or ASCII) or plain hex
+bytes. Only the MtkSensorsDiag value is decoded.
+"""
+import re
+import struct
+import sys
+
+MAGIC = 0x44534E53
+LAYOUT = 0xA0
+STAGES = ["none", "resources mapped", "interrupt created", "READY answered", "memory shared",
+          "time synchronised", "sensor list read", "calibration restored", "sensors created",
+          "D0", "left D0", "released"]
+SENSORS = ["accelerometer", "gyrometer", "magnetometer", "ambient light", "proximity", "pedometer",
+           "orientation", "relative orientation", "geomagnetic orientation", "gravity", "linear acceleration"]
+HUB_TYPES = {1: "accelerometer", 2: "magnetometer", 3: "orientation", 4: "gyroscope", 5: "light",
+             8: "proximity", 9: "gravity", 10: "linear acceleration", 11: "rotation vector",
+             14: "magnetometer (uncalibrated)", 15: "game rotation vector", 16: "gyroscope (uncalibrated)",
+             17: "significant motion", 18: "step detector", 19: "step counter",
+             20: "geomagnetic rotation vector", 22: "tilt", 23: "wake gesture", 27: "device orientation",
+             35: "accelerometer (uncalibrated)"}
+COMMANDS = {0: "DISABLE", 1: "ENABLE", 2: "FLUSH", 3: "CALI", 4: "CONFIG", 5: "SELFTEST",
+            8: "MASK_NOTIFY", 9: "UNMASK_NOTIFY", 10: "TIMESYNC", 11: "SHARE_MEMORY"}
+NOTIFIES = {0: "DATA", 1: "FULL", 2: "SUPER_DATA", 3: "SUPER_FULL", 4: "READY", 5: "LIST"}
+STATUS = {0: "STATUS_SUCCESS", 0xC00000B5: "STATUS_IO_TIMEOUT", 0xC00000A3: "STATUS_DEVICE_NOT_READY",
+          0xC0000186: "STATUS_DEVICE_PROTOCOL_ERROR", 0xC0000182: "STATUS_DEVICE_CONFIGURATION_ERROR",
+          0xC000009A: "STATUS_INSUFFICIENT_RESOURCES", 0x80000011: "STATUS_DEVICE_BUSY",
+          0xC000000D: "STATUS_INVALID_PARAMETER", 0xC00000E5: "STATUS_INTERNAL_ERROR",
+          0xC00000BB: "STATUS_NOT_SUPPORTED"}
+
+
+def parse(text):
+    """Return the record bytes from reg query, .reg export or plain hex."""
+    m = re.search(r"MtkSensorsDiag\s+REG_BINARY\s+([0-9A-Fa-f]+)", text)
+    if m:
+        return bytes.fromhex(m.group(1))
+    m = re.search(r'"MtkSensorsDiag"\s*=\s*hex:((?:[0-9A-Fa-f]{2}\s*,?\s*\\?\s*)+)', text)
+    if m:
+        return bytes(int(x, 16) for x in re.findall(r"[0-9A-Fa-f]{2}", m.group(1)))
+    return bytes(int(x, 16) for x in re.findall(r"\b[0-9A-Fa-f]{2}\b", text))
+
+
+def status(value):
+    value &= 0xFFFFFFFF
+    return f"{value:#010x} {STATUS.get(value, '')}".rstrip()
+
+
+def stage(value):
+    return f"{value} {STAGES[value] if value < len(STAGES) else '?'}"
+
+
+def sensors(mask):
+    return ", ".join(n for b, n in enumerate(SENSORS) if mask >> b & 1) or "none"
+
+
+def command(value, table):
+    return f"type {value >> 8} ({HUB_TYPES.get(value >> 8, 'hub') if value >> 8 else 'hub'}) " \
+           f"{table.get(value & 0xFF, value & 0xFF)}"
+
+
+def decode(d):
+    if len(d) < LAYOUT:
+        sys.exit(f"{len(d)} bytes: the record is {LAYOUT:#x} bytes")
+    u32 = lambda o: struct.unpack_from("<I", d, o)[0]
+    i32 = lambda o: struct.unpack_from("<i", d, o)[0]
+    u64 = lambda o: struct.unpack_from("<Q", d, o)[0]
+    magic, version, size = struct.unpack_from("<IHH", d, 0)
+    print(f"magic {magic:#010x} ({'ok' if magic == MAGIC else 'NOT the record'}), version {version}, "
+          f"bytes {size:#x}, writes {u32(8)}, tick {u32(0x9c)} ms")
+    if version != 1 or size != LAYOUT:
+        print("unknown layout: the fields below assume version 1")
+    print(f"stage {stage(u32(0x0c))}, status {status(u32(0x10))}")
+    if u32(0x14):
+        print(f"FIRST FAILURE: stage {stage(u32(0x14))}, status {status(u32(0x18))}")
+    listed = [t for t in range(96) if u32(0x1c + 4 * (t // 32)) >> (t % 32) & 1]
+    print(f"hub list ({u32(0x74)} entries):", ", ".join(f"{t} {HUB_TYPES.get(t, '?')}" for t in listed) or "none")
+    print("created:", sensors(u32(0x28)))
+    print("started:", sensors(u32(0x2c)))
+    print("enabled on the hub:", sensors(u32(0x30)))
+    print(f"interrupts {u32(0x34)}, acks {u32(0x38)}, ack timeouts {u32(0x3c)}, refused {u32(0x40)} "
+          f"(last firmware status {i32(0x60)})")
+    print(f"last control: {command(u32(0x64), COMMANDS)}; last notify: {command(u32(0x98), NOTIFIES)}")
+    print(f"notifies {u32(0x44)} (data {u32(0x48)}), items {u32(0x4c)}, skipped {u32(0x50)}, "
+          f"corrupt ring positions {u32(0x54)}, other dropped {u32(0x58)}, reports {u32(0x5c)}")
+    print(f"READY wait {u32(0x68)} ms, SCP restarts {u32(0x90)}, D0 entries {u32(0x6c)}, D0 exits {u32(0x70)}, "
+          f"calibration saves {u32(0x94)}")
+    print(f"data ring {u64(0x78):#x}+{u32(0x80):#x}, aux {u64(0x88):#x}+{u32(0x84):#x}")
+    print("counters are written when they reach a power of two; the last write may be older than the counts")
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    raw = open(sys.argv[1], "rb").read()
+    text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("latin-1")
+    decode(parse(text))
+
+
+if __name__ == "__main__":
+    main()

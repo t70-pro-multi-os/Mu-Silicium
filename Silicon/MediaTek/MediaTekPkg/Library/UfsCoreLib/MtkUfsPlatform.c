@@ -29,6 +29,11 @@
 #define UFS_HCE_BASE        1U
 #define UFS_HIB_ENTER       8U
 #define UFS_HIB_EXIT        13U
+/* Power mode change: sequence and values in MtkUfsLinkPowerMode.h, shared
+ * with the runtime PRM restore. IS fatal bits: UIC link lost, device,
+ * controller, system bus and crypto engine fatal, the set the OS handoff
+ * refuses (MTK_UFS_FATAL_INTERRUPTS). */
+#define IS_FATAL            0x00070880U
 
 static int Valid(const MTK_UFS_PLATFORM *P)
 {
@@ -108,6 +113,18 @@ static void Recovery(MTK_UFS_PLATFORM *P, MTK_UFS_PLATFORM_STATUS Status)
   if (P->RecoveryStatus == MtkUfsPlatformOk && Status != MtkUfsPlatformOk) P->RecoveryStatus = Status;
 }
 
+static void ResetPowerMode(MTK_UFS_POWER_MODE *R)
+{
+  size_t I;
+  R->Status = MtkUfsPlatformOk;
+  R->Step = MtkUfsPowerModeNotRun;
+  R->Attribute = 0;
+  R->RxGear = R->TxGear = R->RxLanes = R->TxLanes = R->HsSeries = R->PwrMode = 0;
+  R->AdaptStatus = MtkUfsPlatformOk;
+  R->Is = R->Upmcrs = 0;
+  for (I = 0; I < sizeof(R->Uec) / sizeof(R->Uec[0]); I++) R->Uec[I] = 0;
+}
+
 static MTK_UFS_PLATFORM_STATUS Quiescent(MTK_UFS_PLATFORM *P, int RequireStopped)
 {
   uint32_t Value;
@@ -148,6 +165,7 @@ MTK_UFS_PLATFORM_STATUS MtkUfsPlatformInitialize(MTK_UFS_PLATFORM *P, const MTK_
   P->RecoveryStatus = MtkUfsPlatformOk;
   P->LastSmcResult = 0;
   P->IpVersion = 0;
+  ResetPowerMode(&P->PowerMode);
   P->Signature = PLATFORM_SIGNATURE;
   return MtkUfsPlatformOk;
 }
@@ -487,6 +505,114 @@ MTK_UFS_PLATFORM_STATUS MtkUfsPlatformPostLink(MTK_UFS_PLATFORM *P)
   return MtkUfsPlatformOk;
 }
 
+static MTK_UFS_PLATFORM_STATUS PowerModeFail(MTK_UFS_PLATFORM *P, uint16_t Attribute, MTK_UFS_PLATFORM_STATUS Status)
+{
+  P->PowerMode.Attribute = Attribute;
+  P->PowerMode.Status = Status;
+  return Status;
+}
+
+/* Linux 6.12 ufshcd_config_pwr_mode (drivers/ufs/core/ufshcd.c:4811-4831);
+ * the order, values and sources are in MtkUfsLinkPowerMode.h, shared with the
+ * runtime PRM restore. A failed DME before PA_PWRMODE changes no link state:
+ * those attributes only take effect with the PA_PWRMODE request. Nothing here
+ * resets the host or the link, so any failure keeps the link startup mode. */
+MTK_UFS_PLATFORM_STATUS MtkUfsPlatformChangePowerMode(MTK_UFS_PLATFORM *P)
+{
+  MTK_UFS_DME_WRITE Writes[MTK_UFS_POWER_MODE_WRITES];
+  MTK_UFS_POWER_MODE *R;
+  MTK_UFS_PLATFORM_STATUS Status;
+  uint32_t RxLanes = 0, TxLanes = 0, RxGear = 0, TxGear = 0, Is = 0, Hcs = 0;
+  size_t I;
+
+  if (!Valid(P)) return MtkUfsPlatformInvalid;
+  R = &P->PowerMode;
+  ResetPowerMode(R);
+  if (P->State != MtkUfsPlatformLinkReady || P->RefClock != MtkUfsRefClockOn) {
+    return PowerModeFail(P, 0, MtkUfsPlatformWrongState);
+  }
+  if (P->Io.PeerDme == NULL) return PowerModeFail(P, 0, MtkUfsPlatformUnsupported);
+  Status = Quiescent(P, 0);
+  if (Status != MtkUfsPlatformOk) return PowerModeFail(P, 0, Status);
+
+  /* ufshcd_get_max_pwr_mode (ufshcd.c:4655-4716): connected lanes, the
+   * host's and the device's (peer) PA_MaxRxHSGear. Stock LK 03db5c.S:864-916.
+   * Without a lane or an HS gear Linux would pick PWM: keep the startup mode. */
+  R->Step = MtkUfsPowerModeCapabilities;
+  Status = P->Io.Dme(P->Io.Context, 1, MTK_UFS_PA_CONNECTEDRXDATALANES, &RxLanes);
+  if (Status != MtkUfsPlatformOk) return PowerModeFail(P, MTK_UFS_PA_CONNECTEDRXDATALANES, Status);
+  Status = P->Io.Dme(P->Io.Context, 1, MTK_UFS_PA_CONNECTEDTXDATALANES, &TxLanes);
+  if (Status != MtkUfsPlatformOk) return PowerModeFail(P, MTK_UFS_PA_CONNECTEDTXDATALANES, Status);
+  if (RxLanes == 0) return PowerModeFail(P, MTK_UFS_PA_CONNECTEDRXDATALANES, MtkUfsPlatformUnsupported);
+  if (TxLanes == 0) return PowerModeFail(P, MTK_UFS_PA_CONNECTEDTXDATALANES, MtkUfsPlatformUnsupported);
+  Status = P->Io.Dme(P->Io.Context, 1, MTK_UFS_PA_MAXRXHSGEAR, &RxGear);
+  if (Status != MtkUfsPlatformOk) return PowerModeFail(P, MTK_UFS_PA_MAXRXHSGEAR, Status);
+  if (RxGear == 0) return PowerModeFail(P, MTK_UFS_PA_MAXRXHSGEAR, MtkUfsPlatformUnsupported);
+  Status = P->Io.PeerDme(P->Io.Context, 1, MTK_UFS_PA_MAXRXHSGEAR, &TxGear);
+  if (Status != MtkUfsPlatformOk) return PowerModeFail(P, MTK_UFS_PA_MAXRXHSGEAR, Status);
+  if (TxGear == 0) return PowerModeFail(P, MTK_UFS_PA_MAXRXHSGEAR, MtkUfsPlatformUnsupported);
+  if (!MtkUfsPowerModePlan(RxLanes, TxLanes, RxGear, TxGear, Writes)) {
+    return PowerModeFail(P, 0, MtkUfsPlatformUnsupported);
+  }
+  R->RxGear = Writes[1].Value;
+  R->RxLanes = Writes[2].Value;
+  R->TxGear = Writes[4].Value;
+  R->TxLanes = Writes[5].Value;
+  R->HsSeries = Writes[7].Value;
+  R->PwrMode = Writes[MTK_UFS_POWER_MODE_REQUEST_WRITE].Value;
+
+  /* PA_TxHsAdaptType may be refused; it only keeps its default. Any other
+   * refused attribute stops before PA_PWRMODE. */
+  R->Step = MtkUfsPowerModeAttributes;
+  for (I = 0; I < MTK_UFS_POWER_MODE_REQUEST_WRITE; I++) {
+    Status = DmeSet(P, Writes[I].Attribute, Writes[I].Value);
+    if (I == MTK_UFS_POWER_MODE_ADAPT_WRITE) R->AdaptStatus = Status;
+    else if (Status != MtkUfsPlatformOk) return PowerModeFail(P, Writes[I].Attribute, Status);
+  }
+
+  /* ufshcd_uic_pwr_ctrl: DME_SET PA_PWRMODE, wait for IS.UPMS, then
+   * HCS.UPMCRS must be PWR_LOCAL (ufshcd.c:4423-4428). The stock LK polls
+   * IS.UCCS and IS.UPMS and acknowledges both (03c1f8.S:194-300). Clear a
+   * stale UPMS first so it cannot stand in for this request. */
+  R->Step = MtkUfsPowerModeRequest;
+  Status = Write(P, MtkUfsControllerBank, MTK_UFS_REG_IS, MTK_UFS_IS_POWER_MODE);
+  if (Status != MtkUfsPlatformOk) return PowerModeFail(P, 0, Status);
+  Status = DmeSet(P, MTK_UFS_PA_PWRMODE, R->PwrMode);
+  if (Status != MtkUfsPlatformOk) return PowerModeFail(P, MTK_UFS_PA_PWRMODE, Status);
+  R->Step = MtkUfsPowerModeCompletion;
+  Status = Poll(P, MTK_UFS_REG_IS, MTK_UFS_IS_POWER_MODE, MTK_UFS_IS_POWER_MODE, MTK_UFS_POWER_MODE_TIMEOUT_US);
+  {
+    /* Keep IS and UPMCRS even after a timeout; they explain the failure. */
+    MTK_UFS_PLATFORM_STATUS ReadStatus = Read(P, MTK_UFS_REG_IS, &Is);
+    if (ReadStatus == MtkUfsPlatformOk) R->Is = Is;
+    else if (Status == MtkUfsPlatformOk) Status = ReadStatus;
+    ReadStatus = Read(P, REG_HCS, &Hcs);
+    if (ReadStatus == MtkUfsPlatformOk && Hcs != UINT32_MAX) R->Upmcrs = (Hcs >> MTK_UFS_UPMCRS_SHIFT) & 7U;
+    else if (Status == MtkUfsPlatformOk) Status = ReadStatus == MtkUfsPlatformOk ? MtkUfsPlatformIoError : ReadStatus;
+  }
+  if (Status != MtkUfsPlatformOk) return PowerModeFail(P, MTK_UFS_PA_PWRMODE, Status);
+  Status = Write(P, MtkUfsControllerBank, MTK_UFS_REG_IS, MTK_UFS_IS_POWER_MODE);
+  if (Status != MtkUfsPlatformOk) return PowerModeFail(P, MTK_UFS_PA_PWRMODE, Status);
+
+  /* ufshcd_check_errors/ufshcd_update_uic_error (ufshcd.c:6978-7060): only a
+   * data link PA_INIT error behind IS.UE needs a host reset; PHY lane errors
+   * are logged. Acknowledge only that benign case, so the OS handoff still
+   * refuses a link with a fatal or PA_INIT error. */
+  if (Is == UINT32_MAX || (Is & IS_FATAL)) return PowerModeFail(P, MTK_UFS_PA_PWRMODE, MtkUfsPlatformIoError);
+  if (Is & MTK_UFS_IS_UIC_ERROR) {
+    for (I = 0; I < sizeof(R->Uec) / sizeof(R->Uec[0]); I++) {
+      Status = Read(P, MTK_UFS_REG_UECPA + 4U * (uint32_t)I, &R->Uec[I]);
+      if (Status != MtkUfsPlatformOk) return PowerModeFail(P, MTK_UFS_PA_PWRMODE, Status);
+      if (R->Uec[I] == UINT32_MAX) return PowerModeFail(P, MTK_UFS_PA_PWRMODE, MtkUfsPlatformIoError);
+    }
+    if (MtkUfsUicErrorNeedsReset(R->Uec[1])) return PowerModeFail(P, MTK_UFS_PA_PWRMODE, MtkUfsPlatformIoError);
+    Status = Write(P, MtkUfsControllerBank, MTK_UFS_REG_IS, MTK_UFS_IS_UIC_ERROR);
+    if (Status != MtkUfsPlatformOk) return PowerModeFail(P, MTK_UFS_PA_PWRMODE, Status);
+  }
+  if (R->Upmcrs != MTK_UFS_UPMCRS_PWR_LOCAL) return PowerModeFail(P, MTK_UFS_PA_PWRMODE, MtkUfsPlatformIoError);
+  R->Step = MtkUfsPowerModeDone;
+  return MtkUfsPlatformOk;
+}
 
 static MTK_UFS_PLATFORM_STATUS SelectLinkProbe(MTK_UFS_PLATFORM *P)
 {

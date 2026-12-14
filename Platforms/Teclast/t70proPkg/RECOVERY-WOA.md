@@ -39,8 +39,23 @@ T70_BUILD_OUTPUT=Build/<이름> bash Platforms/Teclast/t70proPkg/build.sh firmwa
 ~/teclast-t70pro/.venv/bin/python Platforms/Teclast/t70proPkg/Tests/Qemu/verify-qemu.py --output O --build-dir B --ufs
 ```
 
+에뮬레이션 TPM 엔진 원본(ms-tpm-20-ref)은 저장소에 없다.
+`build.sh`가 `EmuTpmPkg/Library/TpmRefLib/prepare-source.py --locked`로 고정 커밋을
+저장소 옆 `tpm-sources/`에 받고 sha256을 확인한다. 처음 빌드할 때는 네트워크가 필요하다.
+호스트 시험은 `python3 -B Platforms/Teclast/t70proPkg/EmuTpmPkg/Tests/run-host-tests.py`이다.
+꾸러미 tpm2-tools, libtss2-tcti-mssim0t64, acpica-tools, libssl-dev가 필요하다.
+Windows 쪽 저장 도우미는 `python3 Windows/build.py --tpm-nv [--test]`로 빌드한다.
+설계는 `Docs/emulated-tpm.md`.
+
 boot_b 이미지(64 MiB, AVB 서명 없음 꼬리말)와 기기 쓰기:
 `Platforms/Teclast/t70proPkg/Tools/flash-boot-b.sh` (기기 쓰기는 매번 주인 승인).
+
+Windows가 코어를 모두 켜려면 슬롯 B의 하이퍼바이저도 PSCI 규약을 지켜야 한다
+(`Docs/gz-psci-context.md`). 순정 V1.08 묶음의 `Firmware/gz.img`로
+`Tools/gz-psci-context.py`가 고칠 자리(순정 명령 확인·54바이트)를 정의하고,
+`Tests/verify-gz-psci-context.py STOCK`(builder venv의 Unicorn)이 순정과 고친 처리를 실행해 비교한다.
+gz 파티션은 순정 그대로 두고, lk 파티션의 `bl2_ext`가 gz를 적재한 직후 이 고침을 적용한다
+(LK 쪽 명세는 문서의 "LK 쪽 구현 명세").
 
 ## 3. Windows 드라이버
 
@@ -64,28 +79,95 @@ python3 Windows/Setup/test-start-t70-setup.py   # 런처·키트 검사
 ```
 
 공식 ISO: Microsoft 배포 `Windows11_Client_arm64_ko-kr_26300_9457.iso`(맥 `~/Downloads`).
-런처 `Windows/Setup/StartT70Setup.cmd`가 실기 기록(T70-progress.txt, T70-devices*.txt,
-T70-setup.log)을 메모리에 남긴다.
+런처 `Windows/Setup/WoaSetup.cmd`가 실기 기록(WOA-progress.txt, WOA-devices*.txt,
+WOA-setup.log)을 메모리에 남긴다.
 
 ## 6. 가상 PC 시험
 
 `Windows/Tests/VirtualPc/`. builder에서 `make-stick*.sh`로 가상 메모리, `make-many-parts.sh`로
 안드로이드식 파티션 60개 디스크를 만들고 `run-virt-tcg.py NAME stick.img target.img`
 (화면은 NAME/ 아래 PNG, 키 입력은 NAME/cmd 에 `key ret` 등). 시험 폴더는 8 GB 안팎이라
-확인 즉시 지운다. `t70test/`의 devcon.exe·infverif.exe 는 WDK NuGet의 arm64 도구,
-`tool/t70devnode.exe`는 `tool/build.py`로 빌드.
+확인 즉시 지운다. `woatest/`의 devcon.exe·infverif.exe 는 WDK NuGet의 arm64 도구,
+`tool/woadevnode.exe`는 `tool/build.py`로 빌드.
+
+`gpt-view-winpe.py --sign-dir <서명 작업 폴더> --work <빈 폴더> [--trace]`: MtkUfs가 안드로이드
+파티션을 숨김·펌웨어는 필수로 보여 주는 방식(`Windows/MtkUfs/GptView.h`)을 격리 WinPE로
+확인한다. 순정 배치 61개 파티션으로 WinPE가 문자를 주지 않는지, diskpart가 nvram 삭제를
+거부하고 super는 지우는지, 파티션 표를 다시 쓴 뒤 드라이버가 되돌린 결과(머리말 바로잡기
+포함)가 유효하고 남은 항목이 바이트 단위로 같은지 본다. `--trace`는 QEMU 쓰기 기록으로
+Windows의 파티션 표 쓰기 모양을 보여 준다. `--plain`은 드라이버 없이 같은 디스크.
 
 ## 7. 실기 기록 읽기
 
 `Windows/Tools/records/`:
-`decode-progress.py T70-progress.txt <그 판 MtkUfs Driver.c>`,
-`decode-t70init.py T70-devices.txt <MtkUfs Driver.c>`,
-`decode-t70slot.py T70-devices.txt <MtkSd Driver.c>`(줄 번호는 그 판 소스와만 맞으니
-시험한 판의 Driver.c 사본을 함께 둔다). `sdcmd.py`는 sdport.sys 명령 틀 해석,
+`decode-progress.py WOA-progress.txt <그 판 MtkUfs Driver.c>`,
+`decode-woainit.py WOA-devices.txt <MtkUfs Driver.c>`,
+`decode-woaslot.py WOA-devices.txt <MtkSd Driver.c>`(줄 번호는 그 판 소스와만 맞으니
+시험한 판의 Driver.c 사본을 함께 둔다).
+`decode-smbios.py WOA-devices.txt`는 펌웨어가 넘긴 SMBIOS 표(시스템·프로세서 문자열)를 푼다.
+`sdcmd.py`는 sdport.sys 명령 틀 해석,
 `pdbinfo.py`·`symva.py`는 Microsoft 기호(PDB)로 주소 이름 붙이기.
+
+한 회차 기록을 한 번에 모아 푸는 도구는 `Platforms/Teclast/t70proPkg/Tools/woa-records.py`이다.
+`python3 -m venv ~/teclast-t70pro/.venv && ~/teclast-t70pro/.venv/bin/pip install regipy python-evtx`로
+만든 venv 하나로 맥과 빌더 어디서든 돌린다(타인에게서 받은 기록을 볼 때는 `python -I`로 실행).
+
+    ~/teclast-t70pro/.venv/bin/python Platforms/Teclast/t70proPkg/Tools/woa-records.py <Windows 파티션 루트> --out <출력 폴더> [--since YYYY-MM-DDTHH:MM]
+
+입력 폴더는 읽기만 하고, SYSTEM 거래 기록(LOG1/LOG2)을 적용한 하이브, decode-*-diag.py 전부의
+풀이, Enum\ACPI\HANA*·Enum\USB 장치 목록, System/Application 이벤트 기록(한 줄 한 이벤트,
+마지막 부팅 구간과 종료·절전·충돌 요약), WoaUpdate pnputil 기록(UTF-8로 바꾸고 "devices with
+problems" 부분)을 출력 폴더의 report.txt 하나로 모은다. 이벤트 한 줄 풀이만 따로 볼 때는 같은
+폴더의 `evtx2txt.py`(python-evtx)를 쓴다.
 
 ## 8. 저장소 밖 입력 (환경)
 
 - 순정 펌웨어: 맥 `~/Downloads`의 Teclast T70 Pro V1.08 RAR. 순정 DT 대조용
   `merged.dts`는 그 안 dtb/dtbo를 `dtc`로 풀어 만든다.
+- 순정 모듈·펌웨어 모음(`analysis/stock-binaries`)도 같은 공식 RAR에서 만든다.
+  `prepare-stock-binaries.py --rar <RAR 경로>`가 RAR 안의 super/vendor_boot/boot를
+  임시 작업 폴더에 풀고(simg2img), super의 LP 표를 검증한 뒤 vendor_a의 /firmware,
+  vendor_dlkm_a·system_dlkm_a·odm_dlkm_a·vendor_boot 램디스크의 모듈을
+  `dump.erofs`와 CPIO 읽기로 꺼내 매니페스트 두 개와 함께 쓴다. 검증을 통과한
+  순정 Image는 `analysis/stock-kernel-image`로 남기고, GNSS 사용자 공간 일곱
+  파일(`mnld`, MT6789 `libmnl.so`, 서비스·구현 라이브러리)은 `vendor_a_gnss/`에
+  정규 파일만 기록해 `gnss-userspace.json`에 출처를 남긴다. 스파스 이미지 사본은
+  작업 폴더와 함께 지우고, 출력에는 논리 파티션 사본을 두지 않는다. 기기 백업
+  폴더는 열지 않는다. `inspect-stock-kernel.py`는 `analysis/stock-kernel-image`
+  사본을 먼저 해시로 검증하고, `platform-modules.py --stock-source <RAR 경로>`는
+  같은 RAR에서 원본 모듈 목록 전체를 다시 검사한다. 두 경로 모두 기존 검증 규칙과
+  해시 고정을 그대로 유지한다.
 - 문서: `Platforms/Teclast/t70proPkg/Docs/` (드라이버 감사 driver-audit-20261129.md 등).
+
+### Weston 빌드 기록과 초기 사용자 공간 복구
+
+맥에서 OrbStack의 builder 루트를 열고 그 아래 `home/builder/teclast-t70pro`에서
+실행한다. `desktop.py`는 프로젝트에서 세 단계 위를 Linux 시스템 루트로 쓴다.
+`MTK_MALI_ZIG`는 맥용 Zig 실행 파일의 절대 경로로 지정한다. Apple Clang,
+Homebrew의 Meson·Ninja·pkg-config·glslc, `tools/native-macos/ld.lld`,
+`tools/wayland/build/src/wayland-scanner` 1.24.0과 Weston 소스가 필요하다.
+
+```sh
+pkg=Mu-Silicium/Platforms/Teclast/t70proPkg
+lock=Mu-Silicium/Resources/Scripts/with-build-lock
+python3 -I -B "$pkg/Linux/desktop.py" plan
+"$lock" T70Pro 'Stage Weston dependencies' -- python3 -I -B "$pkg/Linux/desktop.py" deps
+"$lock" T70Pro 'Cross-build and qualify Weston' -- python3 -I -B "$pkg/Linux/desktop.py" build
+```
+
+- 패키지 버전이 바뀌어 파일이 충돌하면 이전 폴더를 보존하고 빈 폴더에 다시 푼다.
+  Weston은 `tools/linux-desktop-deps`, BlueZ와 Wi-Fi는 `tools/linux-radio-deps`를 쓴다.
+- builder에 설치된 패키지를 재사용할 때도 `runtime_catalog()`는
+  `usr/bin/fc-cache`와 `usr/lib/aarch64-linux-gnu/gbm/dri_gbm.so`를
+  `tools/linux-desktop-deps` 아래에서 찾는다. 빠진 파일만 builder의 같은 경로에서
+  가져와 SHA-256을 대조한다. PanVK는 `mesa/build-woa-panvk/src/panfrost/vulkan/libvulkan_panfrost.so`에서 찾는다.
+- `build`는 마지막에 `qualify`를 호출한다. 컴파일이 끝난 뒤 실행 파일 확인 단계만
+  다시 할 때는 마지막 명령의 `build`를 `qualify`로 바꾼다.
+  `analysis/linux-desktop-build.json`과 함께 `Build/t70proPkg/LinuxDesktop`,
+  두 `linux-desktop-*.ini`, 의존 파일과 해당 소스를 보존한다.
+
+builder에서는 `Linux/README.md`에 따라 `linux-platform-modules.json`의
+`payload_extra_roots`를 모두 넘겨 모듈 CPIO를 만든다. `Linux/Tests/test_desktop_startup.py`를
+실행한 뒤 `Linux/build-early-userspace.py`와 `Tests/test-early-userspace.py`를 차례로 실행한다.
+빌드가 `Applications/LinuxBoot/BootPayload.h`의 크기와 해시를 바꾸므로 별도 작업 공간에서
+해당 헤더와 이미지, 모듈 CPIO 및 감사 보고서를 한 세트로 검사한다.

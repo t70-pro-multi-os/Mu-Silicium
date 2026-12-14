@@ -344,7 +344,9 @@ STATIC BOOLEAN BrokerPmicAddressAllowed(UINT32 Address)
          Address == 0x1BE2U ||
          Address == 0x1E48U || Address == 0x1E4CU || Address == 0x1D70U ||
          Address == 0x1CD8U || Address == 0x1CC4U ||
-         MtkPmicBrokerConnAddressAllowed(Address);
+         MtkPmicBrokerConnAddressAllowed(Address) ||
+         MtkPmicBrokerGaugeAddressAllowed(Address) ||
+         MtkPmicBrokerAudioAddressAllowed(Address);
 }
 STATIC MTK_PMIC_BROKER_IO_STATUS RuntimePmicWrite32(
   void *Context, uint32_t Offset, uint32_t Value)

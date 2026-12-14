@@ -85,14 +85,17 @@ static MTK_CONN_POWER_STATUS WaitBits(const MTK_CONN_POWER_IO *Io, MTK_CONN_REGI
   return MtkConnPowerTimeout;
 }
 
-static MTK_CONN_POWER_STATUS CheckIsland(const MTK_CONN_POWER_IO *Io, int On) {
-  MTK_CONN_POWER_STATUS Status;
-  unsigned Index;
-  Status = CheckBits(Io, MtkConnSpm, POWER_STATUS, POWER_STATUS_SECOND, CONN_STATUS,
-                     On ? CONN_STATUS : 0);
+static MTK_CONN_POWER_STATUS CheckPowerState(const MTK_CONN_POWER_IO *Io, int On) {
+  MTK_CONN_POWER_STATUS Status = CheckBits(Io, MtkConnSpm, POWER_STATUS, POWER_STATUS_SECOND,
+                                           CONN_STATUS, On ? CONN_STATUS : 0);
   if (Status != MtkConnPowerOk) return Status;
-  Status = CheckBits(Io, MtkConnSpm, CONN_CONTROL, 0, CONTROL_MASK,
-                     On ? RESET_RELEASE | POWER_ON | POWER_ON_SECOND : ISOLATE | DISABLE_CLOCK);
+  return CheckBits(Io, MtkConnSpm, CONN_CONTROL, 0, CONTROL_MASK,
+                   On ? RESET_RELEASE | POWER_ON | POWER_ON_SECOND : ISOLATE | DISABLE_CLOCK);
+}
+
+static MTK_CONN_POWER_STATUS CheckIsland(const MTK_CONN_POWER_IO *Io, int On) {
+  MTK_CONN_POWER_STATUS Status = CheckPowerState(Io, On);
+  unsigned Index;
   if (Status != MtkConnPowerOk) return Status;
   for (Index = 0; Index < PROTECTION_COUNT; ++Index) {
     const CONN_PROTECTION *Entry = &Protection[Index];
@@ -104,18 +107,42 @@ static MTK_CONN_POWER_STATUS CheckIsland(const MTK_CONN_POWER_IO *Io, int On) {
   return MtkConnPowerOk;
 }
 
+static MTK_CONN_POWER_STATUS DriveProtection(const MTK_CONN_POWER_IO *Io,
+                                            const CONN_PROTECTION *Entry, int Enable) {
+  if (!Write(Io, MtkConnInfra, Enable ? Entry->Set : Entry->Clear, Entry->Mask))
+    return MtkConnPowerIoError;
+  return WaitBits(Io, MtkConnInfra, Entry->Enable, Enable ? Entry->Ack : 0,
+                  Entry->Mask, Enable ? Entry->Mask : 0);
+}
+
 static MTK_CONN_POWER_STATUS SetProtection(const MTK_CONN_POWER_IO *Io, int Enable) {
   unsigned Index;
   for (Index = 0; Index < PROTECTION_COUNT; ++Index) {
     const CONN_PROTECTION *Entry = &Protection[Enable ? Index : PROTECTION_COUNT - Index - 1];
-    MTK_CONN_POWER_STATUS Status;
-    if (!Write(Io, MtkConnInfra, Enable ? Entry->Set : Entry->Clear, Entry->Mask))
-      return MtkConnPowerIoError;
-    Status = WaitBits(Io, MtkConnInfra, Entry->Enable, Enable ? Entry->Ack : 0,
-                      Entry->Mask, Enable ? Entry->Mask : 0);
+    MTK_CONN_POWER_STATUS Status = DriveProtection(Io, Entry, Enable);
     if (Status != MtkConnPowerOk) return Status;
   }
   return MtkConnPowerOk;
+}
+
+MTK_CONN_POWER_STATUS MtkConnPowerPrepareOff(const MTK_CONN_POWER_IO *Io) {
+  if (!ValidIo(Io)) return MtkConnPowerInvalid;
+  MTK_CONN_POWER_STATUS Status = CheckPowerState(Io, 0);
+  if (Status != MtkConnPowerOk) return Status;
+
+  /* LK can leave CONN powered off without every protection request set.
+   * Qualify the domain again before asserting a missing protection step. */
+  for (unsigned Index = 0; Index < PROTECTION_COUNT; ++Index) {
+    const CONN_PROTECTION *Entry = &Protection[Index];
+    Status = CheckBits(Io, MtkConnInfra, Entry->Enable, Entry->Ack, Entry->Mask, Entry->Mask);
+    if (Status == MtkConnPowerNotReady) {
+      Status = CheckPowerState(Io, 0);
+      if (Status != MtkConnPowerOk) return Status;
+      Status = DriveProtection(Io, Entry, 1);
+    }
+    if (Status != MtkConnPowerOk) return Status;
+  }
+  return CheckIsland(Io, 0);
 }
 
 static MTK_CONN_POWER_STATUS CheckRemap(const MTK_CONN_POWER *Power) {

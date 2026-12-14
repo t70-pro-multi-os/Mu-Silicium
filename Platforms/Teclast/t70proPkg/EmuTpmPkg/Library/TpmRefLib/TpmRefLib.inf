@@ -1,0 +1,252 @@
+## @file
+#  TPM 2.0 reference engine (ms-tpm-20-ref, pinned in source.json and fetched
+#  by prepare-source.py) with the firmware platform layer. Hashing, AES and
+#  big-number arithmetic come from OpenSSL; elliptic-curve arithmetic is
+#  implemented on OpenSSL big numbers in OsslLite. All memory comes from a
+#  static arena that is emptied after every command, so nothing allocated
+#  outlives a command (see Support/EmuTpmHeap.c).
+#
+#  The runtime driver must also link Support/OsslErrStub.c as an object.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = TpmRefLib
+  FILE_GUID      = 504F6637-FD8C-4445-A14A-EFD4815B93A1
+  MODULE_TYPE    = BASE
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = TpmRefLib|DXE_RUNTIME_DRIVER
+
+[Sources]
+  # BEGIN GENERATED SOURCES
+  ms-tpm-20-ref/TPMCmd/tpm/src/X509/TpmASN1.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/X509/X509_ECC.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/X509/X509_RSA.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/X509/X509_spt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Asymmetric/ECC_Decrypt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Asymmetric/ECC_Encrypt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Asymmetric/ECC_Parameters.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Asymmetric/ECDH_KeyGen.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Asymmetric/ECDH_ZGen.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Asymmetric/EC_Ephemeral.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Asymmetric/RSA_Decrypt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Asymmetric/RSA_Encrypt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Asymmetric/ZGen_2Phase.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/AttachedComponent/AC_GetCapability.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/AttachedComponent/AC_Send.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/AttachedComponent/AC_spt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/AttachedComponent/Policy_AC_SendSelect.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Attestation/Attest_spt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Attestation/Certify.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Attestation/CertifyCreation.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Attestation/CertifyX509.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Attestation/GetCommandAuditDigest.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Attestation/GetSessionAuditDigest.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Attestation/GetTime.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Attestation/Quote.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Capability/GetCapability.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Capability/SetCapability.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Capability/TestParms.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/ClockTimer/ACT_SetTimeout.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/ClockTimer/ACT_spt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/ClockTimer/ClockRateAdjust.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/ClockTimer/ClockSet.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/ClockTimer/ReadClock.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/CommandAudit/SetCommandCodeAuditStatus.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Context/ContextLoad.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Context/ContextSave.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Context/Context_spt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Context/EvictControl.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Context/FlushContext.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/DA/DictionaryAttackLockReset.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/DA/DictionaryAttackParameters.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Duplication/Duplicate.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Duplication/Import.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Duplication/Rewrap.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyAuthValue.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyAuthorize.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyAuthorizeNV.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyCapability.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyCommandCode.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyCounterTimer.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyCpHash.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyDuplicationSelect.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyGetDigest.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyLocality.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyNV.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyNameHash.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyNvWritten.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyOR.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyPCR.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyParameters.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyPassword.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyPhysicalPresence.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicySecret.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicySigned.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyTemplate.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/PolicyTicket.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/EA/Policy_spt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Ecdaa/Commit.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/FieldUpgrade/FieldUpgradeData.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/FieldUpgrade/FieldUpgradeStart.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/FieldUpgrade/FirmwareRead.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/HashHMAC/EventSequenceComplete.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/HashHMAC/HMAC_Start.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/HashHMAC/HashSequenceStart.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/HashHMAC/MAC_Start.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/HashHMAC/SequenceComplete.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/HashHMAC/SequenceUpdate.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Hierarchy/ChangeEPS.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Hierarchy/ChangePPS.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Hierarchy/Clear.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Hierarchy/ClearControl.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Hierarchy/CreatePrimary.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Hierarchy/HierarchyChangeAuth.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Hierarchy/HierarchyControl.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Hierarchy/SetPrimaryPolicy.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Misc/PP_Commands.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Misc/SetAlgorithmSet.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_Certify.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_ChangeAuth.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_DefineSpace.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_DefineSpace2.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_Extend.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_GlobalWriteLock.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_Increment.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_Read.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_ReadLock.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_ReadPublic.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_ReadPublic2.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_SetBits.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_UndefineSpace.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_UndefineSpaceSpecial.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_Write.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_WriteLock.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/NVStorage/NV_spt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Object/ActivateCredential.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Object/Create.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Object/CreateLoaded.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Object/Load.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Object/LoadExternal.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Object/MakeCredential.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Object/ObjectChangeAuth.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Object/Object_spt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Object/ReadPublic.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Object/Unseal.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/PCR/PCR_Allocate.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/PCR/PCR_Event.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/PCR/PCR_Extend.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/PCR/PCR_Read.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/PCR/PCR_Reset.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/PCR/PCR_SetAuthPolicy.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/PCR/PCR_SetAuthValue.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Random/GetRandom.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Random/StirRandom.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Session/PolicyRestart.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Session/StartAuthSession.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Signature/Sign.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Signature/VerifySignature.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Startup/Shutdown.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Startup/Startup.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Symmetric/EncryptDecrypt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Symmetric/EncryptDecrypt2.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Symmetric/EncryptDecrypt_spt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Symmetric/HMAC.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Symmetric/Hash.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Symmetric/MAC.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Testing/GetTestResult.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Testing/IncrementalSelfTest.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Testing/SelfTest.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/command/Vendor/Vendor_TCG_Test.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/AlgorithmTests.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptCmac.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptEccCrypt.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptEccData.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptEccKeyExchange.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptEccMain.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptEccSignature.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptHash.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptPrime.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptPrimeSieve.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptRand.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptRsa.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptSelfTest.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptSmac.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptSym.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/CryptUtil.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/PrimeData.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/RsaKeyCache.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/Ticket.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/ecc/TpmEcc_Signature_ECDAA.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/ecc/TpmEcc_Signature_ECDSA.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/ecc/TpmEcc_Signature_SM2.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/ecc/TpmEcc_Signature_Schnorr.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/ecc/TpmEcc_Signature_Util.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/ecc/TpmEcc_Util.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/math/TpmMath_Debug.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/crypt/math/TpmMath_Util.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/events/_TPM_Hash_Data.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/events/_TPM_Hash_End.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/events/_TPM_Hash_Start.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/events/_TPM_Init.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/main/CommandDispatcher.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/main/ExecCommand.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/main/SessionProcess.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/subsystem/CommandAudit.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/subsystem/DA.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/subsystem/Hierarchy.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/subsystem/NvDynamic.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/subsystem/NvReserved.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/subsystem/Object.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/subsystem/PCR.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/subsystem/PP.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/subsystem/Session.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/subsystem/Time.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/AlgorithmCap.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/Bits.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/CommandCodeAttributes.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/Entity.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/Global.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/Handle.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/IoBuffers.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/Locality.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/Manufacture.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/Marshal.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/MathOnByteBuffers.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/Memory.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/Power.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/PropertyCap.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/Response.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/ResponseCodeProcessing.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/TableDrivenMarshal.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/TableMarshalData.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/TpmFail.c
+  ms-tpm-20-ref/TPMCmd/tpm/src/support/TpmSizeChecks.c
+  ms-tpm-20-ref/TPMCmd/tpm/cryptolibs/TpmBigNum/BnConvert.c
+  ms-tpm-20-ref/TPMCmd/tpm/cryptolibs/TpmBigNum/BnEccConstants.c
+  ms-tpm-20-ref/TPMCmd/tpm/cryptolibs/TpmBigNum/BnMath.c
+  ms-tpm-20-ref/TPMCmd/tpm/cryptolibs/TpmBigNum/BnMemory.c
+  ms-tpm-20-ref/TPMCmd/tpm/cryptolibs/TpmBigNum/BnUtil.c
+  ms-tpm-20-ref/TPMCmd/tpm/cryptolibs/TpmBigNum/TpmBigNumThunks.c
+  OsslLite/BnToOsslLiteMath.c
+  Platform/EmuTpmPlatform.c
+  Platform/EmuTpmPcr.c
+  Platform/EmuTpmEngine.c
+  Support/EmuTpmHeap.c
+  # END GENERATED SOURCES
+
+[Packages]
+  MdePkg/MdePkg.dec
+  t70proPkg/EmuTpmPkg/EmuTpmPkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  EmuTpmNvLib
+  IntrinsicLib
+  OpensslLib
+
+[BuildOptions]
+  # The engine is plain C11 with its own type and macro names; it is built
+  # against the OpenSSL CRT shims instead of the UEFI headers it does not use.
+  GCC:*_CLANGPDB_*_CC_FLAGS = -std=gnu11 -Wno-error -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-macro-redefined -U_MSC_VER -U_WIN32 -U_WIN64 -UWIN32 -DNDEBUG -DEMU_TPM_FIRMWARE -include $(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/Support/FirmwarePrelude.h -DHASH_LIB=OsslLite -DSYM_LIB=OsslLite -DMATH_LIB=TpmBigNum -DBN_MATH_LIB=OsslLite -DEDK2_OPENSSL_NOEC=1 -DOPENSSL_NO_ASM -DL_ENDIAN -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/Config -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/Platform -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/Support -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/ms-tpm-20-ref/TPMCmd/tpm/include -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/ms-tpm-20-ref/TPMCmd/tpm/include/platform_interface -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/ms-tpm-20-ref/TPMCmd/tpm/include/platform_interface/prototypes -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/ms-tpm-20-ref/TPMCmd/tpm/include/private -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/ms-tpm-20-ref/TPMCmd/tpm/include/private/prototypes -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/ms-tpm-20-ref/TPMCmd/tpm/include/public -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/ms-tpm-20-ref/TPMCmd/tpm/cryptolibs -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/ms-tpm-20-ref/TPMCmd/tpm/cryptolibs/common/include -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/ms-tpm-20-ref/TPMCmd/tpm/cryptolibs/TpmBigNum/include -I$(WORKSPACE)/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/ms-tpm-20-ref/TPMCmd/tpm/cryptolibs/TpmBigNum -I$(WORKSPACE)/Silicon/Silicium/OpensslPkg/Library/Include -I$(WORKSPACE)/Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl/include -I$(WORKSPACE)/Silicon/Silicium/OpensslPkg/Library/OpensslLib/OpensslGen/include

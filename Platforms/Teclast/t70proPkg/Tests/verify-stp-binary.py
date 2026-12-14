@@ -551,7 +551,7 @@ with build_directory() as folder:
  gnss_native=t/'GnssTest';run([*cc,'-O1','-g','-fsanitize=address,undefined','-fno-sanitize-recover=all','-DSTP_TEST_NATIVE',SOURCE,GNSS_SOURCE,gnss_test,'-o',gnss_native]);gnss_native_result=run([gnss_native]);print(gnss_native_result,flush=True)
  shared=t/('libStp.dylib' if sys.platform=='darwin' else 'libStp.so');run([*cc,'-O2','-fPIC','-dynamiclib' if sys.platform=='darwin' else '-shared',*SOURCES,'-o',shared])
  output=run([sys.executable,__file__,'--locked','--compare',shared]).splitlines();print('\n'.join(output[:-1]),flush=True);comparison=json.loads(output[-1]);nmea=comparison.pop('_software_NMEA');nmea_stream=comparison.pop('_software_NMEA_STREAM')
- zig=os.environ.get('T70_MALI_ZIG');assert zig,'Set T70_MALI_ZIG to the existing Zig binary; no download is performed'
+ zig=os.environ.get('MTK_MALI_ZIG');assert zig,'Set MTK_MALI_ZIG to the existing Zig binary; no download is performed'
  flags=[*cc,'--target=aarch64-pc-windows-msvc','-O2','-ffreestanding','-fno-builtin','-fno-stack-protector','-mstack-probe-size=65536','-fstack-usage','-c']
  obj=t/'StpCore.obj';btif_obj=t/'BtifCore.obj';testobj=t/'StpTest.obj';btif_testobj=t/'BtifTest.obj';vcn28_obj=t/'Vcn28Core.obj';vcn28_testobj=t/'Vcn28Test.obj';gnss_obj=t/'GnssCore.obj';gnss_testobj=t/'GnssTest.obj'
  for source,target in ((SOURCE,obj),(BTIF_SOURCE,btif_obj),(test,testobj),(btif_test,btif_testobj),(VCN28_SOURCE,vcn28_obj),(vcn28_test,vcn28_testobj),(GNSS_SOURCE,gnss_obj),(gnss_test,gnss_testobj)):

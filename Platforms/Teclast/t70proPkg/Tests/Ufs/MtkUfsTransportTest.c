@@ -8,6 +8,10 @@ static unsigned Checks;
 #define CHECK(X) do { Checks++; if(!(X)) { fprintf(stderr,"line %u: %s\n",__LINE__,#X); abort(); } } while(0)
 static uint32_t Reg[0x2300/4], Writes, Fences, Stalls;
 static int Stuck;
+/* UicModel: a DME_GET written to UICCMD completes at once with UicResult
+ * (Arg2) and UicValue (Arg3), as a host that answers within the first poll. */
+static int UicModel;
+static uint32_t UicResult, UicValue;
 static _Alignas(4096) uint8_t Memory[MTK_UFS_DMA_BYTES+16];
 static uint32_t Read(void *C,uint32_t O) { CHECK(C==Reg && O<sizeof(Reg) && !(O&3)); return Reg[O/4]; }
 static void Write(void *C,uint32_t O,uint32_t V) {
@@ -16,6 +20,7 @@ static void Write(void *C,uint32_t O,uint32_t V) {
   else if(O==0x34 && !V && !Stuck) { Reg[O/4]=0; Reg[0x58/4]=Reg[0x78/4]=0; }
   else if(O==0x34 && !V && Stuck) { }
   else Reg[O/4]=V;
+  if(O==0x90 && V==1 && UicModel) { Reg[0x20/4]|=1U<<10; Reg[0x98/4]=UicResult; Reg[0x9c/4]=UicValue; }
 }
 static void EnableInterrupts(void) { Write(Reg,0x24,MTK_UFS_INTERRUPTS); }
 static void Fence(void *C) { CHECK(C==Reg); Fences++; }
@@ -25,7 +30,7 @@ static void Reset(MTK_UFS_TRANSPORT *T) {
   memset(T,0,sizeof(*T)); memset(Reg,0,sizeof(Reg)); memset(Memory,0xa5,sizeof(Memory));
   Reg[0]=0x0100001f; Reg[8/4]=0x210; Reg[0x34/4]=1; Reg[0x30/4]=0xf;
   Reg[0x2240/4]=0x10450000;
-  Writes=Fences=Stalls=0; Stuck=0;
+  Writes=Fences=Stalls=0; Stuck=0; UicModel=0; UicResult=UicValue=0;
 }
 static uint32_t L32(const uint8_t *P) { return (uint32_t)P[0]|((uint32_t)P[1]<<8)|((uint32_t)P[2]<<16)|((uint32_t)P[3]<<24); }
 static void Complete(MTK_UFS_TRANSPORT *T, int Nop) {
@@ -38,6 +43,137 @@ static void CompleteQuery(MTK_UFS_TRANSPORT *T,uint8_t Value) {
   memset(P,0,64); P[0]=0x36; P[3]=T->ActiveTag;
   P[5]=T->QueryOpcode==5U?1U:0x81U; P[12]=T->QueryOpcode; P[13]=4; P[23]=Value;
   Memory[8]=0; Reg[0x58/4]=0; Reg[0x20/4]|=1;
+}
+/* Block READ/WRITE straight to the caller's pages: one PRDT entry a segment,
+ * the data area untouched, every bad segment list refused before a write. */
+static void TestDirectTransfers(void) {
+  MTK_UFS_TRANSPORT T; MTK_UFS_IO_RESULT Out; uint32_t Saved; unsigned I;
+  uint8_t Read10[10]={0x28,0,0,0,0,100,0,0,2,0},Write10[10]={0x2a,0,0,0,0,100,0,0,2,0};
+  const uint8_t Inquiry[6]={0x12,0,0,0,36,0};
+  MTK_UFS_SEGMENT Seg[3]={{0x90000000ULL,4096},{0x90003000ULL,2048},{0x123456780ULL,2048}};
+  static MTK_UFS_SEGMENT Many[MTK_UFS_PRD_ENTRIES+1];
+  CHECK(MTK_UFS_PRD_ENTRIES==122 && MTK_UFS_PRD_OFFSET+16*MTK_UFS_PRD_ENTRIES<=MTK_UFS_DATA_OFFSET);
+  CHECK(MtkUfsTransportScsiDirect(NULL,Read10,10,8192,0,Seg,3)==MtkUfsIoNotReady);
+  Reset(&T);
+  CHECK(MtkUfsTransportScsiDirect(&T,Read10,10,8192,0,Seg,3)==MtkUfsIoNotReady);
+  CHECK(MtkUfsTransportAttach(&T,&Io,Memory,sizeof(Memory),0x80000000)==MtkUfsIoSuccess);
+  CHECK(T.DmaLimit==0x1000000000ULL);
+  Saved=Writes;
+  /* Refusals before any write: direction, non-block command, missing or
+   * empty list, sum, alignment, length, DMA limit, entry size and count. */
+  CHECK(MtkUfsTransportScsiDirect(&T,Read10,10,8192,1,Seg,3)==MtkUfsIoInvalid);
+  CHECK(MtkUfsTransportScsiDirect(&T,Write10,10,8192,0,Seg,3)==MtkUfsIoInvalid);
+  CHECK(MtkUfsTransportScsiDirect(&T,Inquiry,6,36,0,Seg,1)==MtkUfsIoInvalid);
+  CHECK(MtkUfsTransportScsiDirect(&T,Read10,10,8192,0,NULL,3)==MtkUfsIoInvalid);
+  CHECK(MtkUfsTransportScsiDirect(&T,Read10,10,8192,0,Seg,0)==MtkUfsIoInvalid);
+  CHECK(MtkUfsTransportScsiDirect(&T,Read10,10,8192,0,Seg,2)==MtkUfsIoInvalid);
+  Seg[1].Address+=2; CHECK(MtkUfsTransportScsiDirect(&T,Read10,10,8192,0,Seg,3)==MtkUfsIoInvalid); Seg[1].Address-=2;
+  Seg[1].Bytes=2046; Seg[2].Bytes=2050; CHECK(MtkUfsTransportScsiDirect(&T,Read10,10,8192,0,Seg,3)==MtkUfsIoInvalid);
+  Seg[1].Bytes=2048; Seg[2].Bytes=2048;
+  Seg[2].Address=0xFFFFFF804ULL; CHECK(MtkUfsTransportScsiDirect(&T,Read10,10,8192,0,Seg,3)==MtkUfsIoInvalid);
+  Seg[2].Address=0x123456780ULL;
+  {
+    MTK_UFS_SEGMENT Big[1]={{0x90000000ULL,MTK_UFS_PRD_MAX_BYTES+4}};
+    uint8_t Read16[16]={0x88,0,0,0,0,0,0,0,0,100,0,0,0,32,0,0};
+    CHECK(MtkUfsTransportScsiDirect(&T,Read16,16,131072,0,Big,1)==MtkUfsIoInvalid);
+  }
+  for(I=0;I<=MTK_UFS_PRD_ENTRIES;I++) { Many[I].Address=0x90000000ULL+I*8192ULL; Many[I].Bytes=1024; }
+  {
+    uint8_t Read30[10]={0x28,0,0,0,0,100,0,0,30,0};
+    CHECK(MtkUfsTransportScsiDirect(&T,Read30,10,30*4096,0,Many,MTK_UFS_PRD_ENTRIES+1)==MtkUfsIoInvalid);
+  }
+  CHECK(Writes==Saved && !T.Active);
+  /* Read: data-in UPIU, one PRDT entry a segment, the data area untouched. */
+  memset(Memory+MTK_UFS_DATA_OFFSET,0x5c,MTK_UFS_DATA_BYTES);
+  CHECK(MtkUfsTransportScsiDirect(&T,Read10,10,8192,0,Seg,3)==MtkUfsIoSuccess && T.Active);
+  CHECK(L32(Memory)==0x15000000 && L32(Memory+28)==((24U<<16)|3U));
+  CHECK(Memory[MTK_UFS_COMMAND_OFFSET]==1 && Memory[MTK_UFS_COMMAND_OFFSET+1]==0x40 &&
+        Memory[MTK_UFS_COMMAND_OFFSET+2]==MTK_UFS_USER_LUN && !memcmp(Memory+MTK_UFS_COMMAND_OFFSET+16,Read10,10));
+  for(I=0;I<3;I++) {
+    const uint8_t *P=Memory+MTK_UFS_PRD_OFFSET+16*I;
+    CHECK(L32(P)==(uint32_t)Seg[I].Address && L32(P+4)==(uint32_t)(Seg[I].Address>>32) &&
+          !L32(P+8) && L32(P+12)==Seg[I].Bytes-1);
+  }
+  for(I=0;I<MTK_UFS_DATA_BYTES;I++) if(Memory[MTK_UFS_DATA_OFFSET+I]!=0x5c) break;
+  CHECK(I==MTK_UFS_DATA_BYTES);
+  CHECK(MtkUfsTransportScsiDirect(&T,Read10,10,8192,0,Seg,3)==MtkUfsIoBusy);
+  Complete(&T,0); CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoSuccess && Out.Transferred==8192 && !T.Active);
+  /* Write: data-out UPIU, no data area use. */
+  CHECK(MtkUfsTransportScsiDirect(&T,Write10,10,8192,1,Seg,3)==MtkUfsIoSuccess);
+  CHECK(L32(Memory)==0x13000000 && Memory[MTK_UFS_COMMAND_OFFSET+1]==0x20 && L32(Memory+28)==((24U<<16)|3U));
+  for(I=0;I<MTK_UFS_DATA_BYTES;I++) if(Memory[MTK_UFS_DATA_OFFSET+I]!=0x5c) break;
+  CHECK(I==MTK_UFS_DATA_BYTES);
+  Complete(&T,0); CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoSuccess && Out.Transferred==8192);
+  /* 120 entries of 1 KiB (30 blocks) fit the descriptor. */
+  {
+    uint8_t Read30[10]={0x28,0,0,0,0,100,0,0,30,0};
+    CHECK(MtkUfsTransportScsiDirect(&T,Read30,10,30*4096,0,Many,120)==MtkUfsIoSuccess);
+    CHECK(L32(Memory+28)==((24U<<16)|120U) &&
+          L32(Memory+MTK_UFS_PRD_OFFSET+16*119)==(uint32_t)Many[119].Address &&
+          L32(Memory+MTK_UFS_PRD_OFFSET+16*119+12)==1023);
+    Complete(&T,0); CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoSuccess && Out.Transferred==30*4096);
+  }
+  /* The data-area path clears only what the command moves. */
+  {
+    const uint8_t SenseCdb[6]={0x03,0,0,0,18,0};
+    memset(Memory+MTK_UFS_DATA_OFFSET,0xa5,32);
+    CHECK(MtkUfsTransportScsi(&T,SenseCdb,6,18)==MtkUfsIoSuccess);
+    for(I=0;I<20;I++) CHECK(!Memory[MTK_UFS_DATA_OFFSET+I]);
+    CHECK(Memory[MTK_UFS_DATA_OFFSET+20]==0xa5 && L32(Memory+28)==((24U<<16)|1U));
+    Complete(&T,0); CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoSuccess);
+  }
+  /* Data-area write of a length that is not a dword multiple, from an
+   * unaligned source: byte-exact, padding zeroed, nothing beyond touched. */
+  {
+    static uint8_t Param[40]; uint8_t Unmap[10]={0x42,0,0,0,0,0,0,0,22,0};
+    for(I=0;I<sizeof(Param);I++) Param[I]=(uint8_t)(0xc0+I);
+    memset(Memory+MTK_UFS_DATA_OFFSET,0xa5,64);
+    CHECK(MtkUfsTransportWriteScsi(&T,Unmap,10,22,Param+3)==MtkUfsIoSuccess);
+    CHECK(!memcmp(Memory+MTK_UFS_DATA_OFFSET,Param+3,22) && !Memory[MTK_UFS_DATA_OFFSET+22] &&
+          !Memory[MTK_UFS_DATA_OFFSET+23] && Memory[MTK_UFS_DATA_OFFSET+24]==0xa5 &&
+          L32(Memory+MTK_UFS_PRD_OFFSET+12)==23);
+    Complete(&T,0); CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoSuccess);
+  }
+  CHECK(MtkUfsTransportStop(&T)==MtkUfsIoSuccess);
+  CHECK(MtkUfsTransportScsiDirect(&T,Read10,10,8192,0,Seg,3)==MtkUfsIoNotReady);
+}
+/* DME_GET: arguments, completion through Is.UCCS, result code, bounded polls. */
+static void TestDmeGet(void) {
+  MTK_UFS_TRANSPORT T; uint32_t Value=7,Saved;
+  CHECK(MtkUfsTransportDmeGet(NULL,0x1571,10,3,&Value)==MtkUfsIoNotReady);
+  Reset(&T);
+  CHECK(MtkUfsTransportDmeGet(&T,0x1571,10,3,&Value)==MtkUfsIoNotReady && Value==7);
+  CHECK(MtkUfsTransportAttach(&T,&Io,Memory,sizeof(Memory),0x80000000)==MtkUfsIoSuccess);
+  CHECK(MtkUfsTransportDmeGet(&T,0x1571,10,3,NULL)==MtkUfsIoNotReady);
+  /* UIC not ready: nothing written. */
+  Reg[0x30/4]=0x7; Saved=Writes;
+  CHECK(MtkUfsTransportDmeGet(&T,0x1571,10,3,&Value)==MtkUfsIoNotReady && Writes==Saved);
+  Reg[0x30/4]=0xf;
+  /* A host that never answers: three polls, then pending; value untouched. */
+  Saved=Stalls;
+  CHECK(MtkUfsTransportDmeGet(&T,0x1583,10,3,&Value)==MtkUfsIoPending && Stalls==Saved+3 && Value==7);
+  CHECK(Reg[0x90/4]==1 && Reg[0x94/4]==0x15830000U && !Reg[0x98/4] && !Reg[0x9c/4]);
+  /* Answered with SUCCESS: the value, UCCS cleared, no stall. */
+  UicModel=1; UicResult=0; UicValue=0x11; Saved=Stalls;
+  CHECK(MtkUfsTransportDmeGet(&T,0x1571,10,3,&Value)==MtkUfsIoSuccess && Value==0x11 &&
+        Stalls==Saved && !(Reg[0x20/4]&(1U<<10)) && Reg[0x94/4]==0x15710000U);
+  /* A failure result code leaves the value. */
+  UicResult=5; Value=7;
+  CHECK(MtkUfsTransportDmeGet(&T,0x1571,10,3,&Value)==MtkUfsIoError && Value==7 && !T.Faulted);
+  /* A stale UCCS is cleared first; the fresh answer is the one used. */
+  UicResult=0; UicValue=3; Reg[0x20/4]|=1U<<10;
+  CHECK(MtkUfsTransportDmeGet(&T,0x1583,10,3,&Value)==MtkUfsIoSuccess && Value==3);
+  /* A command in flight: busy, nothing written. */
+  {
+    uint8_t Read10[10]={0x28,0,0,0,0,100,0,0,1,0};
+    MTK_UFS_IO_RESULT Out;
+    CHECK(MtkUfsTransportScsi(&T,Read10,10,4096)==MtkUfsIoSuccess);
+    Saved=Writes;
+    CHECK(MtkUfsTransportDmeGet(&T,0x1571,10,3,&Value)==MtkUfsIoBusy && Writes==Saved);
+    Complete(&T,0); CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoSuccess);
+  }
+  CHECK(!T.Faulted && !T.UicPending);
+  CHECK(MtkUfsTransportStop(&T)==MtkUfsIoSuccess);
 }
 static void TestPrivatePowerTransport(void) {
   MTK_UFS_TRANSPORT T; MTK_UFS_IO_RESULT Out,Before;
@@ -550,6 +686,8 @@ int main(void) {
   }
   TestAllCommandOwnership();
   TestPrivatePowerTransport();
+  TestDirectTransfers();
+  TestDmeGet();
   printf("MtkUfsTransportTest: %u checks passed (ASan/UBSan, fake MMIO and DMA)\n",Checks);
   return 0;
 }

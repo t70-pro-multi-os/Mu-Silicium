@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Find exact stock DT supplier modules; no module/device execution."""
-import argparse,hashlib,importlib.util,json,re,struct
+import argparse,contextlib,hashlib,importlib.util,json,re,shutil,struct,subprocess,tempfile
 from pathlib import Path
 
 # Property formats are explicit. Never treat an arbitrary integer as a phandle.
@@ -374,9 +374,45 @@ def load(name,path):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--extract',action='store_true',help='extract only missing original supplier modules, preserving the existing manifest')
+    parser.add_argument('--stock-source',type=Path,help='official firmware RAR instead of the original device backup; it must contain Firmware/super.img and Firmware/vendor_boot.img')
     args=parser.parse_args()
     pkg=Path(__file__).resolve().parent.parent;repo=pkg.parents[2];project=repo.parent
     analysis=project/'analysis';backup=Path('/mnt/mac/Users/you/.tmp/teclast-t70pro/device-backup')
+    if args.stock_source:
+        if not args.stock_source.is_file():raise ValueError('Official firmware RAR is missing: '+str(args.stock_source))
+        source_work=Path(tempfile.mkdtemp(prefix='platform-stock-source-',dir=repo/'Build'))
+        try:
+            for member in ('Firmware/super.img','Firmware/vendor_boot.img'):
+                subprocess.run(['bsdtar','-x','-f',str(args.stock_source),'-C',str(source_work),member],check=True)
+            def ensure_raw(path):
+                with path.open('rb') as head:
+                    magic=head.read(4)
+                if len(magic)<4 or struct.unpack('<I',magic)[0]!=0xED26FF3A:return path
+                raw=path.with_suffix('.raw.img')
+                subprocess.run(['simg2img',str(path),str(raw)],check=True)
+                return raw
+            super_image=ensure_raw(source_work/'Firmware/super.img');vendor_boot_image=ensure_raw(source_work/'Firmware/vendor_boot.img')
+        except BaseException:
+            shutil.rmtree(source_work,ignore_errors=True);raise
+        super_part={'offset_bytes':0,'size_bytes':super_image.stat().st_size}
+        vendor_boot_part={'offset_bytes':0,'size_bytes':vendor_boot_image.stat().st_size}
+        @contextlib.contextmanager
+        def open_source():
+            with super_image.open('rb') as stream:yield stream
+        @contextlib.contextmanager
+        def open_boot():
+            with vendor_boot_image.open('rb') as stream:yield stream
+    else:
+        layout=json.loads((backup/'partition-layout.json').read_text())
+        if not layout['primary_header_crc_valid'] or not layout['partition_entries_crc_valid']:raise ValueError('original GPT evidence missing')
+        super_part=next(p for p in layout['partitions'] if p['name']=='super')
+        vendor_boot_part=next(p for p in layout['partitions'] if p['name']=='vendor_boot_a')
+        @contextlib.contextmanager
+        def open_source():
+            with (backup/'images/ufs-lu2.img').open('rb') as stream:yield stream
+        @contextlib.contextmanager
+        def open_boot():
+            with (backup/'images/ufs-lu2.img').open('rb') as stream:yield stream
     sm=load('platform_stock_modules',pkg/'inspect-stock-modules.py')
     catalog=json.loads((analysis/'stock-modules.json').read_text());hardware=json.loads((analysis/'runtime-hardware.json').read_text())
     manifest=json.loads((analysis/'stock-binaries/manifest.json').read_text());audit=json.loads((analysis/'linux-stock-module-audit.json').read_text())
@@ -404,12 +440,10 @@ def main():
             original=(catalog['vendor_boot_a']['fragments'][int(source.split(':')[1])]['modules'][name]
                       if source.startswith('vendor_boot_a:') else catalog['partitions'][source]['modules'][name])
             add(source,name,raw,original['sha256'],original['modinfo'].get('alias',[]))
-    layout=json.loads((backup/'partition-layout.json').read_text())
-    if not layout['primary_header_crc_valid'] or not layout['partition_entries_crc_valid']:raise ValueError('original GPT evidence missing')
-    super_part=next(p for p in layout['partitions'] if p['name']=='super')
     inspected={}
-    with (backup/'images/ufs-lu2.img').open('rb') as stream:
-        sm.inspect_vendor_boot(stream,next(p for p in layout['partitions'] if p['name']=='vendor_boot_a'),hardware,Capture())
+    with open_boot() as boot_stream:
+        sm.inspect_vendor_boot(boot_stream,vendor_boot_part,hardware,Capture())
+    with open_source() as stream:
         logical,_=sm.logical_partitions(stream,super_part)
         for source in ('vendor_dlkm_a','system_dlkm_a','odm_dlkm_a'):
             if source not in logical or not logical[source]['bytes']:continue
@@ -465,13 +499,15 @@ def main():
             if not any(e['name']==name and e['sha256']==info['sha256'] for e in manifest['modules']):extractions.append(selection)
     if args.extract and extractions:
         extraction=sm.ModuleExtraction(analysis/'stock-binaries',extractions)
-        with (backup/'images/ufs-lu2.img').open('rb') as stream:
-            if any(x.startswith('vendor_boot_a:') for x in extractions):
-                sm.inspect_vendor_boot(stream,next(p for p in layout['partitions'] if p['name']=='vendor_boot_a'),hardware,extraction)
+        if any(x.startswith('vendor_boot_a:') for x in extractions):
+            with open_boot() as boot_stream:
+                sm.inspect_vendor_boot(boot_stream,vendor_boot_part,hardware,extraction)
+        with open_source() as stream:
             for source in ('vendor_dlkm_a','system_dlkm_a','odm_dlkm_a'):
                 if any(x.startswith(source+':') for x in extractions):
                     sm.inspect_dlkm(stream,super_part,logical[source],source,hardware,extraction)
         extraction.finish()
+    if args.stock_source:shutil.rmtree(source_work,ignore_errors=True)
     by_compatible={}
     for name,item in modules.items():
         for row in item['matches']:by_compatible.setdefault(row['compatible'],set()).add(name)

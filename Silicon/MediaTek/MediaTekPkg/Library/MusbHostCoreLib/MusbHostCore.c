@@ -1298,16 +1298,16 @@ PrepareTxEndpoint(MUSB_HOST *Host, uint8_t DeviceAddress, uint8_t Endpoint,
 }
 
 static MUSB_STATUS
-PrepareRxEndpoint(MUSB_HOST *Host, uint8_t DeviceAddress, uint8_t Endpoint,
-                  uint8_t Speed, uint8_t TransferType, uint16_t MaximumPacket,
-                  uint8_t Interval, uint8_t Toggle,
-                  const MUSB_HOST_ROUTE *Route)
+PrepareRxEndpointOn(MUSB_HOST *Host, uint8_t HwEndpoint, uint8_t DeviceAddress,
+                    uint8_t Endpoint, uint8_t Speed, uint8_t TransferType,
+                    uint16_t MaximumPacket, uint8_t Interval, uint8_t Toggle,
+                    const MUSB_HOST_ROUTE *Route)
 {
   MUSB_STATUS Status;
   uint8_t TypeRegister;
   uint16_t Csr;
 
-  Status = SelectEndpoint(Host, MUSB_HOST_PIO_ENDPOINT);
+  Status = SelectEndpoint(Host, HwEndpoint);
   if (Status != MusbOk) {
     return Status;
   }
@@ -1352,12 +1352,23 @@ PrepareRxEndpoint(MUSB_HOST *Host, uint8_t DeviceAddress, uint8_t Endpoint,
   if (Status != MusbOk) {
     return Status;
   }
-  Status = SetTargetAddress(Host, MUSB_HOST_PIO_ENDPOINT, DeviceAddress,
+  Status = SetTargetAddress(Host, HwEndpoint, DeviceAddress,
                             Speed, TypeRegister, 1, Route);
   if (Status != MusbOk) {
     return Status;
   }
-  return SetToggle(Host, MUSB_HOST_PIO_ENDPOINT, Toggle, 1);
+  return SetToggle(Host, HwEndpoint, Toggle, 1);
+}
+
+static MUSB_STATUS
+PrepareRxEndpoint(MUSB_HOST *Host, uint8_t DeviceAddress, uint8_t Endpoint,
+                  uint8_t Speed, uint8_t TransferType, uint16_t MaximumPacket,
+                  uint8_t Interval, uint8_t Toggle,
+                  const MUSB_HOST_ROUTE *Route)
+{
+  return PrepareRxEndpointOn(Host, MUSB_HOST_PIO_ENDPOINT, DeviceAddress,
+                             Endpoint, Speed, TransferType, MaximumPacket,
+                             Interval, Toggle, Route);
 }
 
 static MUSB_STATUS
@@ -1844,7 +1855,7 @@ MusbHostInitialize(
       (Config->InterruptVector != MUSB_HOST_GSIV) ||
       (Config->EndpointCount != MUSB_HOST_MAX_ENDPOINTS) ||
       (Config->PortCount != MUSB_HOST_PORT_COUNT) ||
-      (Config->FifoProfile != MUSB_HOST_T70_FIFO_PROFILE) ||
+      (Config->FifoProfile != MUSB_HOST_FIFO_PROFILE) ||
       ((Config->InterruptMask & MUSB_HOST_CONNECT_DISCONNECT_MASK) !=
        MUSB_HOST_CONNECT_DISCONNECT_MASK) ||
       (Io->ControllerLength < Config->ControllerLength)) {
@@ -2461,4 +2472,395 @@ MusbHostDataTransfer(
            Host, TransferType, DeviceAddress, EndpointAddress, DeviceSpeed,
            MaximumPacketLength, Interval, Data, DataLength, DataToggle,
            TimeoutMilliseconds, NULL, BytesTransferred);
+}
+
+/*
+ * IN pipes on hardware endpoints 2..8 (see MusbHostCore.h). Every function
+ * selects the pipe's endpoint under the controller lock; the EP0 and EP1
+ * paths select their own endpoint before they touch an indexed register.
+ */
+#define RXCSR_PIPE_FAULTS (RXCSR_H_RXSTALL | RXCSR_H_ERROR | RXCSR_INCOMPRX | \
+                           RXCSR_DATAERROR)
+
+static uint16_t
+PipeFifoBytes(uint8_t HwEndpoint)
+{
+  return (HwEndpoint == MUSB_HOST_PIPE_SMALL_ENDPOINT) ?
+         (uint16_t)MUSB_HOST_PIPE_SMALL_FIFO_BYTES :
+         (uint16_t)MUSB_HOST_DATA_FIFO_BYTES;
+}
+
+static MUSB_STATUS
+ValidateInPipe(const MUSB_HOST_IN_PIPE *Pipe)
+{
+  uint8_t Speed;
+  uint16_t Packet;
+
+  if ((Pipe == NULL) ||
+      (Pipe->HwEndpoint < MUSB_HOST_PIPE_FIRST_ENDPOINT) ||
+      (Pipe->HwEndpoint > MUSB_HOST_PIPE_LAST_ENDPOINT)) {
+    return MusbInvalid;
+  }
+  Speed = Pipe->DeviceSpeed;
+  Packet = Pipe->MaximumPacketLength;
+  if (((Pipe->TransferType != MUSB_TRANSFER_INTERRUPT) &&
+       (Pipe->TransferType != MUSB_TRANSFER_BULK)) ||
+      (Pipe->DeviceAddress > 127U) ||
+      ((Pipe->EndpointAddress & 0xF0U) != 0x80U) ||
+      ((Pipe->EndpointAddress & 0x0FU) == 0U) ||
+      ((Speed != MUSB_SPEED_LOW) && (Speed != MUSB_SPEED_FULL) &&
+       (Speed != MUSB_SPEED_HIGH)) ||
+      (Packet == 0U) || (Packet > PipeFifoBytes(Pipe->HwEndpoint)) ||
+      ((Speed == MUSB_SPEED_LOW) &&
+       ((Packet > 8U) || (Pipe->TransferType == MUSB_TRANSFER_BULK))) ||
+      ((Speed == MUSB_SPEED_FULL) && (Packet > 64U)) ||
+      ((Pipe->TransferType == MUSB_TRANSFER_INTERRUPT) &&
+       ((Pipe->Interval == 0U) ||
+        ((Speed == MUSB_SPEED_HIGH) && (Pipe->Interval > 16U))))) {
+    return MusbInvalid;
+  }
+  return MusbOk;
+}
+
+/* Take the controller lock with the pipe's hardware endpoint selected. */
+static MUSB_STATUS
+TakePipe(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe, int Operational)
+{
+  MUSB_STATUS Status;
+
+  Status = ValidateInPipe(Pipe);
+  if (Status != MusbOk) {
+    return Status;
+  }
+  Status = TakeLock(Host);
+  if (Status != MusbOk) {
+    return Status;
+  }
+  if (Operational && (Host->State != MUSB_HOST_STATE_OPERATIONAL)) {
+    Status = MusbNotReady;
+  } else {
+    Status = SelectEndpoint(Host, Pipe->HwEndpoint);
+  }
+  if (Status != MusbOk) {
+    DropLock(Host);
+  }
+  return Status;
+}
+
+/* No further IN token from the selected endpoint; RXPKTRDY is kept. */
+static MUSB_STATUS
+WithdrawRxRequest(MUSB_HOST *Host, uint8_t HwEndpoint, uint16_t *Csr)
+{
+  MUSB_STATUS Status;
+  uint16_t Value;
+  uint32_t Offset;
+
+  Offset = EpReg(HwEndpoint, REG_RXCSR);
+  Value = 0U;
+  Status = Read16(Host, Offset, &Value);
+  if ((Status == MusbOk) &&
+      ((Value & (RXCSR_H_REQPKT | RXCSR_H_AUTOREQ)) != 0U)) {
+    Value |= RXCSR_H_WZC_BITS;
+    Value &= (uint16_t)~(RXCSR_H_REQPKT | RXCSR_H_AUTOREQ);
+    Status = Write16(Host, Offset, Value);
+    if (Status == MusbOk) {
+      Status = Read16(Host, Offset, &Value);
+    }
+  }
+  if ((Status == MusbOk) && (Csr != NULL)) {
+    *Csr = Value;
+  }
+  return Status;
+}
+
+/* Empty FIFO, no request and no error bits; type, interval, address and
+ * toggle stay programmed, so the pipe can be armed again. */
+static MUSB_STATUS
+RecoverRxPipe(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe)
+{
+  MUSB_STATUS Status;
+
+  Status = WithdrawRxRequest(Host, Pipe->HwEndpoint, NULL);
+  if (Status == MusbOk) {
+    Status = FlushRx(Host);
+  }
+  if (Status == MusbOk) {
+    Status = Write16(Host, EpReg(Pipe->HwEndpoint, REG_RXCSR),
+                     (Pipe->TransferType == MUSB_TRANSFER_INTERRUPT) ?
+                     RXCSR_DISNYET : 0U);
+  }
+  return Status;
+}
+
+MUSB_STATUS
+MusbHostInPipeOpen(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe, uint8_t DataToggle)
+{
+  MUSB_STATUS Status;
+  uint8_t DevCtl;
+
+  if (DataToggle > 1U) {
+    return MusbInvalid;
+  }
+  Status = TakePipe(Host, Pipe, 1);
+  if (Status != MusbOk) {
+    return Status;
+  }
+  Status = ValidateRoute(Host, Pipe->DeviceSpeed, &Pipe->Route);
+  if (Status == MusbOk) {
+    Status = ReadBusState(Host, &DevCtl);
+  }
+  if (Status == MusbOk) {
+    Status = CheckConnected(Host);
+  }
+  if (Status == MusbOk) {
+    // A request left by an earlier owner would keep FlushRx from emptying it.
+    Status = SelectEndpoint(Host, Pipe->HwEndpoint);
+  }
+  if (Status == MusbOk) {
+    Status = WithdrawRxRequest(Host, Pipe->HwEndpoint, NULL);
+  }
+  if (Status == MusbOk) {
+    // Linux encodes RXINTERVAL as frames at full/low speed and as 2^(n-1)
+    // microframes at high speed, the descriptor's own bInterval in both
+    // cases. Zero turns the NAK limit off for bulk.
+    Status = PrepareRxEndpointOn(
+               Host, Pipe->HwEndpoint, Pipe->DeviceAddress,
+               (uint8_t)(Pipe->EndpointAddress & 0x0FU), Pipe->DeviceSpeed,
+               Pipe->TransferType, Pipe->MaximumPacketLength,
+               (Pipe->TransferType == MUSB_TRANSFER_INTERRUPT) ? Pipe->Interval : 0U,
+               DataToggle, &Pipe->Route);
+  }
+  DropLock(Host);
+  return Status;
+}
+
+MUSB_STATUS
+MusbHostInPipeState(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe, uint8_t *State)
+{
+  MUSB_STATUS Status;
+  uint16_t Csr;
+
+  if (State == NULL) {
+    return MusbInvalid;
+  }
+  *State = MUSB_PIPE_IDLE;
+  Status = TakePipe(Host, Pipe, 0);
+  if (Status != MusbOk) {
+    return Status;
+  }
+  Status = Read16(Host, EpReg(Pipe->HwEndpoint, REG_RXCSR), &Csr);
+  if (Status == MusbOk) {
+    if ((Csr & RXCSR_PIPE_FAULTS) != 0U) {
+      *State = MUSB_PIPE_FAULT;
+    } else if ((Csr & RXCSR_RXPKTRDY) != 0U) {
+      *State = MUSB_PIPE_READY;
+    } else if ((Csr & RXCSR_H_REQPKT) != 0U) {
+      *State = MUSB_PIPE_ARMED;
+    }
+  }
+  DropLock(Host);
+  return Status;
+}
+
+MUSB_STATUS
+MusbHostInPipeArm(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe)
+{
+  MUSB_STATUS Status;
+  uint16_t Csr;
+
+  Status = TakePipe(Host, Pipe, 1);
+  if (Status != MusbOk) {
+    return Status;
+  }
+  Status = CheckConnected(Host);
+  if (Status == MusbOk) {
+    Status = Read16(Host, EpReg(Pipe->HwEndpoint, REG_RXCSR), &Csr);
+  }
+  if ((Status == MusbOk) &&
+      ((Csr & (RXCSR_RXPKTRDY | RXCSR_H_REQPKT | RXCSR_PIPE_FAULTS)) == 0U)) {
+    Status = RequestRxPacket(Host);
+  }
+  DropLock(Host);
+  return Status;
+}
+
+MUSB_STATUS
+MusbHostInPipeReceive(
+  MUSB_HOST *Host,
+  const MUSB_HOST_IN_PIPE *Pipe,
+  void *Data,
+  uint32_t Capacity,
+  uint32_t MaximumPackets,
+  uint32_t *BytesReceived,
+  uint8_t *DataToggle,
+  uint8_t *Ended
+  )
+{
+  MUSB_STATUS Status;
+  uint32_t Actual;
+  uint32_t Packets;
+  uint32_t Polls;
+  uint32_t Offset;
+  uint16_t Csr;
+  uint16_t Length;
+  int More;
+
+  if ((BytesReceived == NULL) || (DataToggle == NULL) || (Ended == NULL) ||
+      ((Capacity != 0U) && (Data == NULL)) || (MaximumPackets == 0U)) {
+    return MusbInvalid;
+  }
+  *BytesReceived = 0U;
+  *Ended = 0U;
+  Status = TakePipe(Host, Pipe, 1);
+  if (Status != MusbOk) {
+    return Status;
+  }
+  Status = CheckConnected(Host);
+  Offset = EpReg(Pipe->HwEndpoint, REG_RXCSR);
+  Csr = 0U;
+  Actual = 0U;
+  Packets = 0U;
+  Polls = 0U;
+  while (Status == MusbOk) {
+    Status = Read16(Host, Offset, &Csr);
+    if (Status != MusbOk) {
+      break;
+    }
+    if ((Csr & RXCSR_H_RXSTALL) != 0U) {
+      Status = MusbStall;
+      break;
+    }
+    if ((Csr & (RXCSR_H_ERROR | RXCSR_INCOMPRX)) != 0U) {
+      Status = MusbProtocolError;
+      break;
+    }
+    if ((Csr & RXCSR_DATAERROR) != 0U) {
+      // A NAK limit is never programmed for a pipe; treat it as idle.
+      Status = MusbTimeout;
+      break;
+    }
+    if ((Csr & RXCSR_RXPKTRDY) == 0U) {
+      if (Packets == 0U) {
+        Status = MusbTimeout;
+      } else if (((Csr & RXCSR_H_REQPKT) != 0U) &&
+                 (++Polls < MUSB_HOST_PIPE_SPIN_POLLS)) {
+        continue;
+      }
+      // The device paused; the controller keeps polling for this request.
+      break;
+    }
+    Polls = 0U;
+    Status = ReadRxToggle(Host, Pipe->HwEndpoint, DataToggle);
+    if (Status != MusbOk) {
+      break;
+    }
+    Status = Read16(Host, EpReg(Pipe->HwEndpoint, REG_RXCOUNT), &Length);
+    if (Status != MusbOk) {
+      break;
+    }
+    if (Length > Pipe->MaximumPacketLength) {
+      Status = MusbProtocolError;
+      break;
+    }
+    if (Length > (Capacity - Actual)) {
+      Status = MusbBufferOverflow;
+      break;
+    }
+    Status = ReadFifo(Host, Pipe->HwEndpoint,
+                      (Length == 0U) ? NULL : (uint8_t *)Data + Actual, Length);
+    if (Status != MusbOk) {
+      break;
+    }
+    Actual += Length;
+    ++Packets;
+    if (Length < Pipe->MaximumPacketLength) {
+      *Ended = 1U;
+    }
+    // A bulk pipe asks for the next packet at once; an interrupt pipe and
+    // a full buffer leave the next request to the caller.
+    More = !*Ended && (Actual < Capacity) && (Packets < MaximumPackets) &&
+           (Pipe->TransferType == MUSB_TRANSFER_BULK);
+    Status = FinishRxPacket(Host, More);
+    if (!More) {
+      break;
+    }
+  }
+  if ((Status != MusbOk) && (Status != MusbTimeout)) {
+    (void)SelectEndpoint(Host, Pipe->HwEndpoint);
+    (void)RecoverRxPipe(Host, Pipe);
+  } else if ((Status == MusbTimeout) && (Packets == 0U) &&
+             ((Csr & RXCSR_DATAERROR) != 0U)) {
+    (void)RecoverRxPipe(Host, Pipe);
+  }
+  *BytesReceived = Actual;
+  DropLock(Host);
+  return Status;
+}
+
+MUSB_STATUS
+MusbHostInPipeStop(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe, uint32_t SettleUs,
+                   uint8_t *DataToggle, uint8_t *Landed)
+{
+  MUSB_STATUS Status;
+  uint16_t Csr;
+  uint32_t Waited;
+  uint32_t Offset;
+  int Requested;
+
+  if ((DataToggle == NULL) || (Landed == NULL)) {
+    return MusbInvalid;
+  }
+  *Landed = 0U;
+  Status = TakePipe(Host, Pipe, 0);
+  if (Status != MusbOk) {
+    return Status;
+  }
+  Offset = EpReg(Pipe->HwEndpoint, REG_RXCSR);
+  Csr = 0U;
+  Status = Read16(Host, Offset, &Csr);
+  Requested = (Status == MusbOk) && ((Csr & RXCSR_H_REQPKT) != 0U) &&
+              ((Csr & RXCSR_RXPKTRDY) == 0U);
+  if (Status == MusbOk) {
+    Status = WithdrawRxRequest(Host, Pipe->HwEndpoint, &Csr);
+  }
+  for (Waited = 0U; Requested && (Status == MusbOk);
+       Waited += MUSB_POLL_DELAY_US) {
+    Status = Read16(Host, Offset, &Csr);
+    if ((Status != MusbOk) ||
+        ((Csr & (RXCSR_RXPKTRDY | RXCSR_PIPE_FAULTS)) != 0U) ||
+        (Waited >= SettleUs)) {
+      break;
+    }
+    Pause(Host, MUSB_POLL_DELAY_US);
+  }
+  if (Status == MusbOk) {
+    *Landed = (uint8_t)(((Csr & RXCSR_RXPKTRDY) != 0U) &&
+                        ((Csr & RXCSR_PIPE_FAULTS) == 0U));
+    Status = ReadRxToggle(Host, Pipe->HwEndpoint, DataToggle);
+  }
+  DropLock(Host);
+  return Status;
+}
+
+MUSB_STATUS
+MusbHostInPipeClose(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe, uint8_t *DataToggle)
+{
+  MUSB_STATUS Status;
+
+  Status = TakePipe(Host, Pipe, 0);
+  if (Status != MusbOk) {
+    return Status;
+  }
+  Status = MusbOk;
+  if (DataToggle != NULL) {
+    Status = ReadRxToggle(Host, Pipe->HwEndpoint, DataToggle);
+  }
+  if (Status == MusbOk) {
+    Status = WithdrawRxRequest(Host, Pipe->HwEndpoint, NULL);
+  }
+  if (Status == MusbOk) {
+    Status = ClearDataEndpointAfterError(Host, 1);
+  }
+  DropLock(Host);
+  return Status;
 }

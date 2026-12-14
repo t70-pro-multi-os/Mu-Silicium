@@ -45,10 +45,38 @@ Alarms remain unsupported. GetTime accepts an optional capabilities pointer
 and fills resolution 1 count/second, accuracy MAX_UINT32, and SetsToZero=FALSE.
 The UEFI field is a numeric accuracy measure, not an unknown-value marker; the
 maximum value is returned because no calibrated oscillator measurement is
-available, so it must not be presented as a measured accuracy. The wrapper's
-timezone/daylight is preserved. Failed reads leave the library caller's outputs
-unchanged (the parent wrapper itself sets timezone and daylight first). This
-does not establish full Windows RTC compliance.
+available, so it must not be presented as a measured accuracy. Failed reads
+leave the library caller's outputs unchanged (the parent wrapper itself sets
+timezone and daylight first). This does not establish full Windows RTC
+compliance.
+
+## Time zone
+
+The PMIC calendar holds UTC, the convention the tablet's other operating
+system already uses. `EFI_TIME.TimeZone` follows UEFI 2.10 section 8.3.1:
+Localtime = UTC - TimeZone, in minutes (PST is 480, Korea -540), so UTC =
+Localtime + TimeZone. The in-tree PL031 and virtual RTC libraries use the
+opposite sign; this provider follows the specification. TimeZone already
+includes daylight saving time; Daylight is only recorded.
+
+SetTime converts a zoned time to UTC before writing. A time with
+`EFI_UNSPECIFIED_TIMEZONE` is a local time of unknown offset and is written
+as given. GetTime returns the calendar shifted back to the recorded zone, or
+unchanged with no zone, together with the zone and daylight bits of the last
+SetTime, as the specification requires. Validation still happens on the
+caller's time first, so an invalid time fails exactly as before; a valid
+local time whose UTC falls outside 1968..2095 is rejected.
+
+Linux sets the clock with UTC fields and no zone. Windows with
+`RealTimeIsUniversal` hands over UTC. Both therefore leave UTC in the
+calendar, which the tablet's other operating system reads directly.
+
+Windows ignores the reported zone: by default it reads the RTC as local time.
+The installation kit therefore sets
+`HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation\RealTimeIsUniversal`
+(REG_DWORD 1) in the Setup image and the installed Windows. Microsoft documents
+local time as the default and describes this value as not officially
+supported; it is the only Windows switch for a UTC hardware clock.
 
 The DT must be available before the pre-exit handoff. Missing/unqualified DT,
 failed event creation, absent provider, non-runtime PWRAP mapping or busy

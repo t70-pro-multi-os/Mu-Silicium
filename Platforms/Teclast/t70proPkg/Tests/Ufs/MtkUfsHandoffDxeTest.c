@@ -189,6 +189,11 @@ typedef struct {
 } TEST_PAGE_ALLOCATION;
 static TEST_PAGE_ALLOCATION FakePageAllocations[TEST_MAX_PAGE_ALLOCATIONS];
 static UINT32 Attributes[0x10000];
+/* Device-side UniPro attributes (DME_PEER_GET/SET) and the HCS.UPMCRS the
+ * fake controller reports once PA_PWRMODE is written. */
+static UINT32 PeerAttributes[0x10000];
+static UINT32 PowerModeUpmcrs, PowerModeIsExtra;
+static UINTN PeerUicCalls, PowerModeRequests;
 static UINTN SmcCalls, Smc32OffCalls, Smc32OnCalls, ResetWrites, UicCalls;
 static BOOLEAN ColdResources, ClockState[6], VemcEnabled;
 static UINT32 VemcVoltage;
@@ -365,6 +370,21 @@ static EFI_STATUS EFIAPI ColdUic(EDKII_UFS_HC_DRIVER_INTERFACE *This, EDKII_UIC_
     CHECK((Command->Arg1 & 0xFFFF) == 0 && Command->Arg2 == 0);
     if (Command->Opcode == UfsUicDmeGet) Command->Arg3 = Attributes[Attr];
     else Attributes[Attr] = Command->Arg3;
+    if (Command->Opcode == UfsUicDmeSet && Attr == 0x1571U && UicResult == 0U) {
+      /* A power mode change request completes with IS.UPMS and HCS.UPMCRS. */
+      PowerModeRequests++;
+      ColdRegs[UFS_HC_IS_OFFSET / 4] |= 0x10U | PowerModeIsExtra;
+      HcsValue = (HcsValue & ~0x700U) | (PowerModeUpmcrs << 8);
+    }
+    Command->Arg2 = UicResult;
+    if (UicResult == 0U) CloseIoAtSuccessfulUicReturn();
+    return EFI_SUCCESS;
+  }
+  if (Command->Opcode == UfsUicDmePeerGet || Command->Opcode == UfsUicDmePeerSet) {
+    CHECK((Command->Arg1 & 0xFFFF) == 0 && Command->Arg2 == 0);
+    PeerUicCalls++;
+    if (Command->Opcode == UfsUicDmePeerGet) Command->Arg3 = PeerAttributes[Attr];
+    else PeerAttributes[Attr] = Command->Arg3;
     Command->Arg2 = UicResult;
     if (UicResult == 0U) CloseIoAtSuccessfulUicReturn();
     return EFI_SUCCESS;
@@ -1215,6 +1235,12 @@ ResetHarness (void)
   Services.LocateProtocol = LocateCold;
   SmcCalls = Smc32OffCalls = Smc32OnCalls = ResetWrites = UicCalls = 0;
   ZeroMem(ColdRegs, sizeof(ColdRegs)); ZeroMem(Attributes, sizeof(Attributes));
+  ZeroMem(PeerAttributes, sizeof(PeerAttributes));
+  /* The tablet's link after link startup: two connected lanes each way, host and
+   * device PA_MaxRxHSGear 3 (UFS 2.1). */
+  Attributes[0x1581] = 2U; Attributes[0x1561] = 2U; Attributes[0x1587] = 3U;
+  PeerAttributes[0x1587] = 3U;
+  PowerModeUpmcrs = 1U; PowerModeIsExtra = 0U; PeerUicCalls = PowerModeRequests = 0U;
   ColdRegs[0x2240 / 4] = 0x10450000;
   ColdResources = FALSE; VemcEnabled = TRUE;
   for (UINTN I = 0; I < ARRAY_SIZE(ClockState); I++) ClockState[I] = TRUE;
@@ -1744,7 +1770,21 @@ static VOID CheckColdHost(CONST CHAR8 *StockPath)
   CHECK(mContext.Platform.Callback(SEED_HANDLE, EdkiiUfsHcPostHce, &Interface) == EFI_SUCCESS);
   CHECK(mContext.Platform.Callback(SEED_HANDLE, EdkiiUfsHcPreLinkStartup, &Interface) == EFI_SUCCESS);
   CHECK(mContext.Platform.Callback(SEED_HANDLE, EdkiiUfsHcPostLinkStartup, &Interface) == EFI_SUCCESS);
-  CHECK(mContext.ColdHost.Platform.State == MtkUfsPlatformLinkReady && UicCalls == 10);
+  /* 10 link setup UICs, then the power mode change: 3 local and 1 peer
+   * capability reads, PA_TxHsAdaptType, 7 mode attributes, 9 timeouts and
+   * PA_PWRMODE. */
+  CHECK(mContext.ColdHost.Platform.State == MtkUfsPlatformLinkReady && UicCalls == 32);
+  CHECK(PeerUicCalls == 1 && PowerModeRequests == 1 && mContext.ColdHost.Interface == NULL);
+  CHECK(mContext.ColdHost.Platform.PowerMode.Status == MtkUfsPlatformOk &&
+        mContext.ColdHost.Platform.PowerMode.Step == MtkUfsPowerModeDone &&
+        mContext.ColdHost.Platform.PowerMode.Upmcrs == 1U);
+  CHECK(Attributes[0x1571] == 0x11U && Attributes[0x1583] == 3U && Attributes[0x1568] == 3U &&
+        Attributes[0x1580] == 2U && Attributes[0x1560] == 2U && Attributes[0x1584] == 1U &&
+        Attributes[0x1569] == 1U && Attributes[0x156A] == 2U && Attributes[0x15D4] == 3U);
+  CHECK(Attributes[0x15B0] == 8191U && Attributes[0x15B1] == 65535U && Attributes[0x15B2] == 32767U &&
+        Attributes[0x15B3] == 8191U && Attributes[0x15B4] == 65535U && Attributes[0x15B5] == 32767U &&
+        Attributes[0xD041] == 8191U && Attributes[0xD042] == 65535U && Attributes[0xD043] == 32767U);
+  CHECK(((HcsValue >> 8) & 7U) == 1U && (ColdRegs[UFS_HC_IS_OFFSET / 4] & 0x14U) == 0U);
   CheckManufacturerReadOnlyPath();
   TransferDoorbellValue = 1;
   CHECK(MtkUfsColdHostSuspend(&mContext.ColdHost, &Interface) == EFI_NOT_READY && !mContext.ColdHost.Suspended);
@@ -1804,7 +1844,84 @@ static VOID CheckColdHost(CONST CHAR8 *StockPath)
   CHECK(MmioWriteCalls == 0 && SmcCalls == 0 && UicCalls == 0);
   CHECK(mContext.Platform.Callback(IMAGE_HANDLE, EdkiiUfsHcPreHce, &Interface) == EFI_INVALID_PARAMETER);
   CHECK(mContext.Platform.Callback(SEED_HANDLE, EdkiiUfsHcPreHce, NULL) == EFI_INVALID_PARAMETER);
+  /* The retained (handoff) link keeps the mode the boot loader set. */
+  CHECK(PeerUicCalls == 0 && PowerModeRequests == 0);
   free(Stock); free(Mutable);
+}
+
+/* The cold start gears the link up after link startup (Linux
+ * ufshcd_config_pwr_mode). Whatever the change does, PostLinkStartup
+ * succeeds and the link stays LinkReady; only a fatal UIC error (data link
+ * PA_INIT) stays latched in IS, so the ExitBootServices gate does not hand
+ * that link to the OS. */
+static VOID CheckColdPowerModeChange(CONST CHAR8 *StockPath)
+{
+  VOID *Tree = LoadStockTree(StockPath);
+  EDKII_UFS_HC_DRIVER_INTERFACE Interface;
+  CONST MTK_UFS_POWER_MODE *Result = &mContext.ColdHost.Platform.PowerMode;
+  UINT32 Value;
+  UINTN Case, I;
+
+  for (Case = 0; Case < 6; Case++) {
+    ResetHarness();
+    ColdResources = TRUE; HceValue = 0;
+    for (I = 0; I < 5; I++) ClockState[I] = FALSE;
+    VemcEnabled = FALSE;
+    PublishRuntimeTree(Tree);
+    CHECK(MtkUfsHandoffEntryPoint(IMAGE_HANDLE, NULL) == EFI_SUCCESS && mContext.Started && mContext.ColdStart);
+    ZeroMem(&Interface, sizeof(Interface));
+    Interface.UfsHcProtocol = &mContext.HostController;
+    Interface.UfsExecUicCommand = ColdUic;
+    if (Case == 1) PeerAttributes[0x1587] = 0U;                         /* device without HS */
+    if (Case == 2) Attributes[0x1561] = 0U;                             /* no connected TX lane */
+    if (Case == 3) PowerModeUpmcrs = 4U;                                /* PWR_ERROR_CAP */
+    if (Case == 4) { PowerModeIsExtra = 4U; ColdRegs[0x38 / 4] = 0x80000001U; } /* PHY lane error */
+    if (Case == 5) { PowerModeIsExtra = 4U; ColdRegs[0x3C / 4] = 0x80002000U; } /* DL PA_INIT */
+    CHECK(mContext.Platform.Callback(SEED_HANDLE, EdkiiUfsHcPreHce, &Interface) == EFI_SUCCESS);
+    Value = 1;
+    CHECK(MtkUfsWriteMmio(&mContext.HostController, EfiUfsHcWidthUint32, UFS_HC_ENABLE_OFFSET, 1, &Value) == EFI_SUCCESS);
+    CHECK(mContext.Platform.Callback(SEED_HANDLE, EdkiiUfsHcPostHce, &Interface) == EFI_SUCCESS);
+    CHECK(mContext.Platform.Callback(SEED_HANDLE, EdkiiUfsHcPreLinkStartup, &Interface) == EFI_SUCCESS);
+    CHECK(mContext.Platform.Callback(SEED_HANDLE, EdkiiUfsHcPostLinkStartup, &Interface) == EFI_SUCCESS);
+    CHECK(mContext.ColdHost.Platform.State == MtkUfsPlatformLinkReady && mContext.ColdHost.Interface == NULL);
+    CHECK((ColdRegs[UFS_HC_IS_OFFSET / 4] & 0x10U) == 0U);
+    switch (Case) {
+      case 0:
+        CHECK(Result->Status == MtkUfsPlatformOk && Result->Step == MtkUfsPowerModeDone);
+        CHECK(Result->RxGear == 3U && Result->TxGear == 3U && Result->RxLanes == 2U && Result->TxLanes == 2U);
+        CHECK(Result->HsSeries == 2U && Result->PwrMode == 0x11U && Result->Upmcrs == 1U);
+        CHECK(PowerModeRequests == 1 && Attributes[0x1571] == 0x11U);
+        break;
+      case 1:
+      case 2:
+        /* Nothing was staged: the startup mode stays fully configured. */
+        CHECK(Result->Status == MtkUfsPlatformUnsupported && Result->Step == MtkUfsPowerModeCapabilities);
+        CHECK(Result->Attribute == (Case == 1 ? 0x1587U : 0x1561U));
+        CHECK(PowerModeRequests == 0 && PeerUicCalls == (Case == 1 ? 1U : 0U));
+        CHECK(Attributes[0x1571] == 0U && Attributes[0x1583] == 0U && Attributes[0x15D4] == 0U);
+        CHECK(((HcsValue >> 8) & 7U) == 0U);
+        break;
+      case 3:
+        CHECK(Result->Status == MtkUfsPlatformIoError && Result->Step == MtkUfsPowerModeCompletion);
+        CHECK(Result->Attribute == 0x1571U && Result->Upmcrs == 4U && ((HcsValue >> 8) & 7U) == 4U);
+        break;
+      case 4:
+        CHECK(Result->Status == MtkUfsPlatformOk && Result->Step == MtkUfsPowerModeDone);
+        CHECK(Result->Uec[0] == 0x80000001U && (Result->Is & 4U) && !(ColdRegs[UFS_HC_IS_OFFSET / 4] & 4U));
+        break;
+      default:
+        CHECK(Result->Status == MtkUfsPlatformIoError && Result->Step == MtkUfsPowerModeCompletion);
+        CHECK(Result->Uec[1] == 0x80002000U && (ColdRegs[UFS_HC_IS_OFFSET / 4] & 4U));
+        break;
+    }
+    /* ExitBootServices hands the link over unless the UIC error is fatal. */
+    HcsValue |= 15U; ColdRegs[UFS_HC_VER_OFFSET / 4] = 0x210;
+    FireEventAtCallbackTpl(ExitNotify, EXIT_EVENT_HANDLE);
+    CHECK(mContext.ExitedBootServices);
+    if (Case == 5) CHECK(!OsPublications && !OsHandoff[0] && HceValue == 0);
+    else CHECK(OsPublications == 1 && OsHandoff[0] == 1 && HceValue == 1 && mContext.QuiesceStatus == EFI_SUCCESS);
+  }
+  free(Tree);
 }
 
 static VOID StartColdUfsLink(CONST VOID *Tree, UINT32 PreEnabledClockMask,
@@ -3869,6 +3986,7 @@ main (int argc, char **argv)
   CheckOsHandoff(argv[1]);
   CheckRetainedOsHandoff(argv[1]);
   CheckColdHost(argv[1]);
+  CheckColdPowerModeChange(argv[1]);
   CheckUnstartedReleaseRequiresAllRoots(argv[1]);
   CheckPartialEnableRollbackRequiresAllRoots(argv[1]);
   CheckColdSuspendResourceChecks(argv[1]);

@@ -143,6 +143,12 @@ static void t70_i2c_start(T70Test *s, uint32_t start)
                     }
                 }
             }
+            /* The first four writes follow the existing diagnostic bank.
+             * Keep the chip address too, to distinguish TCPC from charger. */
+            if (s->chip_writes < 4) {
+                t70_put(s, T70_I2C + 0xf84 + s->chip_writes * 4,
+                        (address << 16) | (reg << 8) | data);
+            }
             s->chip_writes++;
         }
     }
@@ -236,14 +242,16 @@ static bool t70_usb_board_write(T70Test *s, hwaddr off, uint64_t value,
             }
             return true;
         }
-        if (size != 4) {
+        /* MtkI2cCoreLib uses writew for controller registers, writeb
+         * for the FIFO and writel only for the separate APDMA block. */
+        if (off == T70_I2C || size != 2 || (off & 3)) {
             s->bad_i2c_width++;
             return true;
         }
         if (off == T70_I2C + 0x0c) {
-            t70_put(s, off, t70_reg(s, off) & ~value); /* W1C */
+            stw_le_p(s->registers + off, t70_reg(s, off) & ~value); /* W1C */
         } else {
-            t70_put(s, off, value);
+            stw_le_p(s->registers + off, value);
         }
         if (off == T70_I2C + 0x38 && (value & 1)) {
             s->fifo_n = s->fifo_pos = 0;

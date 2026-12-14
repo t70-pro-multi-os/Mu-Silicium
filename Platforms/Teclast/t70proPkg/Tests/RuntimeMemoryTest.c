@@ -10,7 +10,8 @@ BOOLEAN EFIAPI ArmMmuEnabled (VOID) { return TestMmuEnabled; }
 #include "../Library/MemoryMapLib/MemoryMapLib.c"
 #include "Display/LkDisplayFixture.h"
 static LK_DISPLAY_FIXTURE *LkIo;
-static UINT8 CcciHandoffImage[T70_CCCI_MEMORY_HANDOFF_BYTES];
+static UINT8 CcciHandoffImage[MTK_CCCI_MEMORY_HANDOFF_BYTES];
+static UINT8 CcciRuntimeImage[MTK_CCCI_RUNTIME_BYTES];
 static UINTN CcciHandoffWriteOffsets[16], CcciHandoffWriteWidths[16];
 static UINT64 CcciHandoffWriteValues[16];
 static UINTN CcciHandoffWriteCount;
@@ -20,10 +21,10 @@ static UINTN CcciSmcCalls;
 static UINTN CcciSmcReturn;
 static UINTN CcciSmcBootStatus0 = 0x5443000CU;
 static UINTN CcciSmcBootStatus1;
-static UINT8 ConnHandoffImage[T70_CONN_EMI_HANDOFF_BYTES];
+static UINT8 ConnHandoffImage[MTK_CONN_EMI_HANDOFF_BYTES];
 static UINTN ConnHandoffWrites;
 static VOID TrackCcciHandoffWrite(UINTN Address, UINT64 Value, UINTN Bytes) {
-  UINT64 Base=T70_CCCI_MEMORY_HANDOFF_ADDRESS;
+  UINT64 Base=MTK_CCCI_MEMORY_HANDOFF_ADDRESS;
   if ((UINT64)Address<Base || (UINT64)Address-Base>=sizeof(CcciHandoffImage) ||
       Bytes>sizeof(CcciHandoffImage)-((UINT64)Address-Base)) return;
   UINTN Offset=(UINTN)((UINT64)Address-Base);
@@ -37,7 +38,7 @@ static VOID TrackCcciHandoffWrite(UINTN Address, UINT64 Value, UINTN Bytes) {
   CopyMem(CcciHandoffImage+Offset,&Value,Bytes);
 }
 static VOID EFIAPI TestArmCallSmc (ARM_SMC_ARGS *Args) {
-  CHECK(Args!=NULL && Args->Arg0==T70_CCCI_SMC_BOOT_STATUS_FID &&
+  CHECK(Args!=NULL && Args->Arg0==MTK_CCCI_SMC_BOOT_STATUS_FID &&
       Args->Arg1==T70_CCCI_SMC_POWER_CONFIG &&
       Args->Arg2==T70_CCCI_SMC_MD_BOOT_STATUS);
   if(Args==NULL) return;
@@ -56,27 +57,37 @@ VOID *EFIAPI WriteBackDataCacheRange(VOID *Address, UINTN Length) {
 }
 UINT32 EFIAPI MmioWrite32(UINTN Address,UINT32 Value) {
   TrackCcciHandoffWrite(Address,Value,sizeof(Value));
-  if ((UINT64)Address>=T70_CCCI_MEMORY_HANDOFF_ADDRESS &&
-      (UINT64)Address<T70_CCCI_MEMORY_HANDOFF_ADDRESS+T70_CCCI_MEMORY_HANDOFF_BYTES) return Value;
+  if ((UINT64)Address>=MTK_CCCI_MEMORY_HANDOFF_ADDRESS &&
+      (UINT64)Address<MTK_CCCI_MEMORY_HANDOFF_ADDRESS+MTK_CCCI_MEMORY_HANDOFF_BYTES) return Value;
   CHECK(LkIo!=NULL); CHECK(LkFixtureWrite(LkIo,Address,Value)==EFI_SUCCESS); return Value;
 }
 VOID EFIAPI MemoryFence(VOID) { __sync_synchronize(); }
 UINT64 EFIAPI MmioRead64(UINTN Address) {
   UINT64 Value=0;
   if ((UINT64)Address==T70_CCCI_MEMORY_MAP_STATE_ADDRESS) return CcciMapState;
-  if ((UINT64)Address>=T70_CCCI_MEMORY_HANDOFF_ADDRESS &&
-      (UINT64)Address-T70_CCCI_MEMORY_HANDOFF_ADDRESS<=
+  if ((UINT64)Address>=MTK_CCCI_RUNTIME_ADDRESS &&
+      (UINT64)Address-MTK_CCCI_RUNTIME_ADDRESS<=sizeof(CcciRuntimeImage)-sizeof(Value)) {
+    CopyMem(&Value,CcciRuntimeImage+(Address-MTK_CCCI_RUNTIME_ADDRESS),sizeof(Value));
+    return Value;
+  }
+  if ((UINT64)Address>=MTK_CCCI_MEMORY_HANDOFF_ADDRESS &&
+      (UINT64)Address-MTK_CCCI_MEMORY_HANDOFF_ADDRESS<=
           sizeof(CcciHandoffImage)-sizeof(Value)) {
     CopyMem(&Value,CcciHandoffImage+
-        ((UINT64)Address-T70_CCCI_MEMORY_HANDOFF_ADDRESS),sizeof(Value));
+        ((UINT64)Address-MTK_CCCI_MEMORY_HANDOFF_ADDRESS),sizeof(Value));
   }
   return Value;
 }
 UINT64 EFIAPI MmioWrite64(UINTN Address,UINT64 Value) {
-  if ((UINT64)Address>=T70_CONN_EMI_HANDOFF_ADDRESS &&
-      (UINT64)Address-T70_CONN_EMI_HANDOFF_ADDRESS<=sizeof(ConnHandoffImage)-sizeof(Value)) {
+  if ((UINT64)Address>=MTK_CCCI_RUNTIME_ADDRESS &&
+      (UINT64)Address-MTK_CCCI_RUNTIME_ADDRESS<=sizeof(CcciRuntimeImage)-sizeof(Value)) {
+    CopyMem(CcciRuntimeImage+(Address-MTK_CCCI_RUNTIME_ADDRESS),&Value,sizeof(Value));
+    return Value;
+  }
+  if ((UINT64)Address>=MTK_CONN_EMI_HANDOFF_ADDRESS &&
+      (UINT64)Address-MTK_CONN_EMI_HANDOFF_ADDRESS<=sizeof(ConnHandoffImage)-sizeof(Value)) {
     CHECK(((UINT64)Address&7U)==0U);
-    CopyMem(ConnHandoffImage+((UINT64)Address-T70_CONN_EMI_HANDOFF_ADDRESS),&Value,sizeof(Value));
+    CopyMem(ConnHandoffImage+((UINT64)Address-MTK_CONN_EMI_HANDOFF_ADDRESS),&Value,sizeof(Value));
     ConnHandoffWrites++;
     return Value;
   }
@@ -182,6 +193,34 @@ static void TestCcciTagParser(void) {
   CcciTags[76U+64U+12U+4U+13U]=1U;
   CHECK(ParseCcciMdMemory(PropertyV2,sizeof(PropertyV2),TRUE,
       CcciTags,sizeof(CcciTags),&Memory)==EFI_SUCCESS && !Memory.ImageLoadReportedOk);
+
+  WriteCcciTags(CcciTags,64U);
+  PutLe32(PropertyV2+20,3U);
+  CopyMem(CcciTags+0x200U,CcciTags+156U,4U*24U);
+  PutLe32(CcciTags+76U+64U,0x200U);
+  PutLe32(CcciTags+76U+64U+8U,152U);
+  CopyMem(CcciTags+152U,"smem_layout",sizeof("smem_layout"));
+  PutLe32(CcciTags+152U+64U,0x300U);
+  PutLe32(CcciTags+152U+64U+4U,40U);
+  PutLe32(CcciTags+152U+64U+8U,0U);
+  PutLe64(CcciTags+0x300U,0x8e000000ULL);
+  PutLe32(CcciTags+0x300U+12U,0x00200000U);
+  CHECK(ParseCcciMdMemory(PropertyV2,sizeof(PropertyV2),TRUE,
+      CcciTags,sizeof(CcciTags),&Memory)==EFI_SUCCESS);
+  CHECK(Memory.Runtime.Signature==MTK_CCCI_RUNTIME_SIGNATURE &&
+        Memory.Runtime.SharedBase==0x8e000000ULL);
+  PutLe32(CcciTags+152U+64U+4U,36U);
+  CHECK(ParseCcciMdMemory(PropertyV2,sizeof(PropertyV2),TRUE,
+      CcciTags,sizeof(CcciTags),&Memory)==EFI_SUCCESS);
+  CHECK(Memory.Base==0x82000000ULL && Memory.Size==0x04000000U &&
+        Memory.ImageLoadReportedOk && Memory.Runtime.Signature==0U);
+
+  RAM_RANGE Reserved[MAX_RANGES]={0};
+  UINTN Count=MAX_RANGES;
+  Reserved[0]=(RAM_RANGE){0x8e000000ULL,0x8e200000ULL,EfiReservedMemoryType,1};
+  CHECK(ReserveCcciRuntimeRange(Reserved,&Count,0x8e000000ULL,0x00200000U)==EFI_SUCCESS);
+  CHECK(Count==MAX_RANGES && Reserved[0].Owner==RANGE_OWNER_MODEM_MEMORY);
+  CHECK(ReserveCcciRuntimeRange(Reserved,&Count,0x8c000000ULL,0x00100000U)==EFI_OUT_OF_RESOURCES);
 }
 
 static void Cell(void *fdt, INT32 node, const char *name, UINT32 value) {
@@ -375,6 +414,34 @@ static void CheckDynamicMemory(const void *original, UINTN size) {
   free(saved); free(tree);
 }
 
+// LK's mblock pools with a fixed reg and neither no-map nor reusable (the
+// GenieZone log, co-processor buffers) stay reserved: Windows must not get
+// them as free memory after EBS. Only a reusable fixed pool is OS memory.
+static void CheckMappedFixedPools(const void *original, UINTN size) {
+  for (unsigned Kind=0;Kind<3;Kind++) {   // 0 map, 1 no-map, 2 reusable
+    UINTN capacity=size+4096; UINT8 *tree=malloc(capacity); CHECK(tree);
+    CHECK(FdtOpenInto(original,tree,(INT32)capacity)==0);
+    INT32 root=FdtPathOffset(tree,"/reserved-memory"); CHECK(root>=0);
+    INT32 node=FdtAddSubnode(tree,root,"mblock-17-gz-log"); CHECK(node>=0);
+    UINT8 reg[16]={0,0,0,1,0x3f,0xe0,0,0,0,0,0,0,0,0x05,0,0};   // 0x13fe00000, 320 KiB
+    CHECK(FdtSetProp(tree,node,"reg",reg,sizeof(reg))==0);
+    if (Kind==1) CHECK(FdtSetPropEmpty(tree,node,"no-map")==0);
+    if (Kind==2) CHECK(FdtSetPropEmpty(tree,node,"reusable")==0);
+    EFI_MEMORY_REGION_DESCRIPTOR r[MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT];
+    UINT8 count=ARRAY_SIZE(mBootstrap),initial=count;
+    CHECK(BuildRuntimeMemoryMap(tree,capacity,r,&count)==EFI_SUCCESS);
+    UINT64 covered=0;
+    for (unsigned i=initial;i<count;i++)
+      if (r[i].Address<0x13fe50000ULL && r[i].Address+r[i].Length>0x13fe00000ULL) {
+        if (Kind==2) CHECK(r[i].MemoryType==EfiBootServicesData && r[i].HobOption==AddMem);
+        else CHECK(r[i].MemoryType==EfiReservedMemoryType && r[i].HobOption==HobOnlyNoCacheSetting);
+        covered+=MIN(r[i].Address+r[i].Length,0x13fe50000ULL)-MAX(r[i].Address,0x13fe00000ULL);
+      }
+    CHECK(covered==0x50000ULL);
+    free(tree);
+  }
+}
+
 static void CheckFixedReservations(const void *original, UINTN size) {
   UINTN capacity=size+4096; UINT8 *tree=malloc(capacity); CHECK(tree);
   CHECK(FdtOpenInto(original,tree,(INT32)capacity)==0);
@@ -519,7 +586,7 @@ static void CheckDuplicateLkReservation(void) {
   free(LkIo);LkIo=NULL;
 }
 static void TestCcciMemoryHandoffPublication(void) {
-  T70_CCCI_MEMORY_HANDOFF Handoff;
+  MTK_CCCI_MEMORY_HANDOFF Handoff;
   mCcciMemoryValid=TRUE;
   mCcciMemory.Base=0x82000000ULL;
   mCcciMemory.Size=0x04000000U;
@@ -529,6 +596,12 @@ static void TestCcciMemoryHandoffPublication(void) {
   mCcciMemory.ExpectedBootStatus=0x5443000CU;
   mCcciMemory.BootStatus0=mCcciMemory.BootStatus1=0U;
   mCcciMemory.BootStatusMatched=FALSE;
+  mCcciMemory.Runtime=(MTK_CCCI_RUNTIME_HANDOFF){
+    .Signature=MTK_CCCI_RUNTIME_SIGNATURE,.Version=MTK_CCCI_RUNTIME_VERSION,
+    .Bytes=MTK_CCCI_RUNTIME_BYTES,.TagsBase=0x40010000,.TagsBytes=0x1000,
+    .TagVersion=2,.TagCount=4,.SharedBase=0x86000000,.SharedBytes=0x200000,
+    .CachedBase=0x88000000,.CachedBytes=0x100000,.ModemBase=0x82000000
+  };
   CcciSmcReturn=T70_CCCI_SMC_SUCCESS;
   CcciSmcBootStatus0=0x5443000CU;
   CcciSmcBootStatus1=0x12345678U;
@@ -537,15 +610,21 @@ static void TestCcciMemoryHandoffPublication(void) {
   CcciHandoffWriteCount=0;
   PublishCcciMemoryHandoff(TRUE);
   CopyMem(&Handoff,CcciHandoffImage,sizeof(Handoff));
-  CHECK(T70CcciMemoryHandoffIsValid(&Handoff));
-  CHECK(Handoff.Version==T70_CCCI_MEMORY_HANDOFF_VERSION &&
+  CHECK(MtkCcciMemoryHandoffIsValid(&Handoff));
+  CHECK(Handoff.Version==MTK_CCCI_MEMORY_HANDOFF_VERSION &&
         Handoff.ModemBase==0x82000000ULL &&
         Handoff.ModemBytes==0x04000000U &&
         Handoff.MdGeneration==6295U && Handoff.MdSubVersion==1U &&
         Handoff.BootStatus0==0x5443000CU &&
         Handoff.BootStatus1==0x12345678U &&
-        Handoff.Flags==(T70_CCCI_MEMORY_FLAG_MD1_IMAGE_LOAD_OK |
-                        T70_CCCI_MEMORY_FLAG_MD1_BOOT_STATUS_MATCHED));
+        Handoff.Flags==(MTK_CCCI_MEMORY_FLAG_MD1_IMAGE_LOAD_OK |
+                        MTK_CCCI_MEMORY_FLAG_MD1_BOOT_STATUS_MATCHED));
+  MTK_CCCI_RUNTIME_HANDOFF Runtime;
+  CopyMem(&Runtime,CcciRuntimeImage,sizeof(Runtime));
+  CHECK(MtkCcciRuntimeHandoffIsValid(&Runtime,&Handoff));
+  CHECK(Runtime.SharedBase==0x86000000 && Runtime.CachedBase==0x88000000);
+  Runtime.CachedBase=Runtime.SharedBase;
+  CHECK(!MtkCcciRuntimeHandoffIsValid(&Runtime,&Handoff));
   CHECK(CcciSmcCalls==1U && CcciHandoffWriteCount==13U);
   CHECK(CcciCacheWritebacks>=3U);
   CcciMapState=T70_CCCI_MEMORY_MAP_STATE_VALID;
@@ -553,7 +632,9 @@ static void TestCcciMemoryHandoffPublication(void) {
   CHECK(mCcciHandoffReused && !mCcciTagReadAllowed &&
         mCcciMemory.Base==0x82000000ULL &&
         mCcciMemory.BootStatusMatched &&
-        mCcciMemory.BootStatus0==0x5443000CU);
+        mCcciMemory.BootStatus0==0x5443000CU &&
+        mCcciMemory.Runtime.SharedBase==0x86000000 &&
+        mCcciMemory.Runtime.TagVersion==2);
   CcciMapState=T70_CCCI_MEMORY_MAP_STATE_FAILED;
   mCcciHandoffReused=FALSE;
   CHECK(!LoadExistingCcciHandoff() && !mCcciTagReadAllowed);
@@ -565,15 +646,15 @@ static void TestCcciMemoryHandoffPublication(void) {
   CHECK(CcciHandoffWriteOffsets[CcciHandoffWriteCount-1U]==0U &&
         CcciHandoffWriteWidths[CcciHandoffWriteCount-1U]==8U &&
         CcciHandoffWriteValues[CcciHandoffWriteCount-1U]==
-            T70_CCCI_MEMORY_HANDOFF_SIGNATURE);
+            MTK_CCCI_MEMORY_HANDOFF_SIGNATURE);
 
   ZeroMem(CcciHandoffImage,sizeof(CcciHandoffImage));
   CcciHandoffWriteCount=0;
   CcciSmcBootStatus0=0U; // LK image load is clean, but the modem is not boot-ready.
   PublishCcciMemoryHandoff(TRUE);
   CopyMem(&Handoff,CcciHandoffImage,sizeof(Handoff));
-  CHECK(T70CcciMemoryHandoffIsValid(&Handoff));
-  CHECK(Handoff.Flags==T70_CCCI_MEMORY_FLAG_MD1_IMAGE_LOAD_OK &&
+  CHECK(MtkCcciMemoryHandoffIsValid(&Handoff));
+  CHECK(Handoff.Flags==MTK_CCCI_MEMORY_FLAG_MD1_IMAGE_LOAD_OK &&
         Handoff.BootStatus0==0U && Handoff.BootStatus1==0U &&
         CcciSmcCalls==2U);
 
@@ -583,8 +664,8 @@ static void TestCcciMemoryHandoffPublication(void) {
   CcciSmcBootStatus0=0x5443000CU;
   PublishCcciMemoryHandoff(TRUE);
   CopyMem(&Handoff,CcciHandoffImage,sizeof(Handoff));
-  CHECK(T70CcciMemoryHandoffIsValid(&Handoff));
-  CHECK(Handoff.Flags==T70_CCCI_MEMORY_FLAG_MD1_IMAGE_LOAD_OK &&
+  CHECK(MtkCcciMemoryHandoffIsValid(&Handoff));
+  CHECK(Handoff.Flags==MTK_CCCI_MEMORY_FLAG_MD1_IMAGE_LOAD_OK &&
         Handoff.BootStatus0==0U && CcciSmcCalls==3U);
 
   CcciSmcCalls=0U;
@@ -592,11 +673,14 @@ static void TestCcciMemoryHandoffPublication(void) {
   CcciHandoffWriteCount=0;
   PublishCcciMemoryHandoff(FALSE);
   CopyMem(&Handoff,CcciHandoffImage,sizeof(Handoff));
-  CHECK(!T70CcciMemoryHandoffIsValid(&Handoff) &&
+  CHECK(!MtkCcciMemoryHandoffIsValid(&Handoff) &&
         CcciHandoffWriteCount==1U && CcciSmcCalls==0U);
   CcciSmcReturn=T70_CCCI_SMC_SUCCESS;
   CcciSmcBootStatus0=0x5443000CU;
   CcciSmcBootStatus1=0U;
+  PublishCcciRuntime(FALSE);
+  CHECK(MmioRead64(MTK_CCCI_RUNTIME_ADDRESS)==0);
+  ZeroMem(&mCcciMemory.Runtime,sizeof(mCcciMemory.Runtime));
 }
 // LK /soc/consys EMI: publish only a 16 MiB-aligned 0x500000 window below
 // 2 GiB that one enabled no-map /reserved-memory node covers, that sits in
@@ -637,8 +721,8 @@ static void CheckConnEmiHandoff(const void *original, UINTN size) {
     CHECK(mConnEmiValid==Expected);
     memset(ConnHandoffImage,0xA5,sizeof(ConnHandoffImage)); ConnHandoffWrites=0;
     PublishConnEmiHandoff(TRUE);
-    T70_CONN_EMI_HANDOFF Handoff; CopyMem(&Handoff,ConnHandoffImage,sizeof(Handoff));
-    CHECK(T70ConnEmiHandoffIsValid(&Handoff)==(Expected?1:0));
+    MTK_CONN_EMI_HANDOFF Handoff; CopyMem(&Handoff,ConnHandoffImage,sizeof(Handoff));
+    CHECK(MtkConnEmiHandoffIsValid(&Handoff)==(Expected?1:0));
     if (Expected) {
       CHECK(Handoff.EmiBase==0x7F000000ULL && Handoff.EmiBytes==0x500000ULL &&
             Handoff.ReservedBase==0x7F000000ULL && Handoff.ReservedBytes==0x500000ULL &&
@@ -653,7 +737,7 @@ static void CheckConnEmiHandoff(const void *original, UINTN size) {
       // A failed or later-invalid build clears the record with one write.
       ConnHandoffWrites=0; PublishConnEmiHandoff(FALSE);
       CopyMem(&Handoff,ConnHandoffImage,sizeof(Handoff));
-      CHECK(!T70ConnEmiHandoffIsValid(&Handoff) && Handoff.Signature==0U && ConnHandoffWrites==1U);
+      CHECK(!MtkConnEmiHandoffIsValid(&Handoff) && Handoff.Signature==0U && ConnHandoffWrites==1U);
     } else {
       CHECK(Handoff.Signature==0U && ConnHandoffWrites==1U);
     }
@@ -857,6 +941,7 @@ int main(void) {
   CheckVideoMemory(original,(UINTN)size);
   CheckDynamicMemory(original,(UINTN)size);
   CheckFixedReservations(original,(UINTN)size);
+  CheckMappedFixedPools(original,(UINTN)size);
   CheckLkMemory();
   CheckDuplicateLkReservation();
   CheckNamedFramebufferContainer();

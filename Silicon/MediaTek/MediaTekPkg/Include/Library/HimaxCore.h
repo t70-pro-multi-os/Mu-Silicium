@@ -6,7 +6,13 @@
  * reset/restart orchestration, GPIO and power sequencing are not implemented. */
 #define HM_MAX_CONTACTS 10
 #define HM_EVENT_COMMAND 0x30
-#define HM_T70_REPORT_BYTES 56
+#define HM_REPORT_BYTES 56
+/* With the firmware stylus function on, a 12-byte pen block follows the
+ * finger report (stock STYLUS_INFO_SZ) and the event is 68 bytes. */
+#define HM_PEN_BYTES 12
+#define HM_EVENT_BYTES (HM_REPORT_BYTES+HM_PEN_BYTES)
+/* Pen coordinates are in 1/10 of a finger unit (firmware stylus ratio). */
+#define HM_PEN_RATIO 10
 #define HM_BUS_WRITE_SENTINEL 0xffffdaf1U
 #define HM_CHIP_ID_REGISTER 0x900000d0U
 #define HM_BUS_WRITE_MAX_BODY 252
@@ -88,6 +94,32 @@ typedef struct {
  * matching the stock parser, not the physical panel's last pixel number. */
 HM_STATUS HmDecode(const unsigned char *Data, unsigned Length, unsigned Slots,
                    unsigned XMax, unsigned YMax, HM_FRAME *Frame);
+/* One pen block in stock pen format 2 (stylus_id_v2): big-endian X, Y and
+ * pressure, signed X/Y tilt in degrees, then a flag byte (bit0 hover, bit1
+ * barrel button, bit2 second button, bit3 ID frame, bits 4-7 ID part) and two
+ * bytes that carry the battery level (byte 9) or ID part bytes. Present
+ * follows the stock range check: X <= (XMax+1)*10-1 and Y <= (YMax+1)*10-1. */
+typedef struct {
+  unsigned short X, Y, Pressure;
+  signed char TiltX, TiltY;
+  unsigned char Present, Hover, Barrel, Barrel2, IdFrame, IdPart, Data[2];
+} HM_PEN;
+/* Decodes a 68-byte event: the finger report and the pen block. The stock
+ * driver sums all 68 bytes when its stylus flag is set and the first 56 when
+ * it is not, so the finger report is accepted under either sum and the pen
+ * block only under the 68-byte sum. An all-zero finger report is HmEmpty
+ * unless the pen block makes a valid 68-byte event, in which case it is a
+ * report without fingers. The return value is the finger status (as
+ * HmDecode); PenStatus is HmOk with *Pen filled, HmEmpty for an all-zero
+ * pen block, HmChecksum when the 68-byte sum fails, or the finger status when
+ * the arguments or the length are wrong. Frame changes only when the return
+ * value is HmOk, Pen only when PenStatus is HmOk. */
+HM_STATUS HmDecodeEvent(const unsigned char *Data, unsigned Length, unsigned Slots,
+                        unsigned XMax, unsigned YMax, HM_FRAME *Frame,
+                        HM_PEN *Pen, HM_STATUS *PenStatus);
+/* Stock pen ID check: Id[0..6] little-endian ID, Id[7] its 6-bit hash
+ * (polynomial 0x43). Returns 1 and the ID on a match, else 0 and ID 0. */
+int HmPenIdCheck(const unsigned char Id[8], unsigned long long *PenId);
 /* Wire-compatible HX83132 indirect-register transport reconstructed from the
  * stock ARM64 driver. HmBusWrite Length excludes the leading command byte;
  * ordinary addresses include the four address bytes, sentinel writes are raw. */
@@ -119,13 +151,13 @@ HM_STATUS HmValidateT70Firmware(const unsigned char *Image, unsigned Length,
  * this core checks format, descriptors and AP CRC32C. Failures stop immediately
  * and report only confirmed completed pages. The stage does not reset or start
  * sensing and is not called by D0/resume paths. */
-HM_STATUS HmProgramT70Firmware(const HM_IO *Io, const unsigned char *Image,
+HM_STATUS HmProgramFirmware(const HM_IO *Io, const unsigned char *Image,
   unsigned Length, const HM_FIRMWARE_UPDATE_PROFILE *Profile,
   HM_FIRMWARE_PROGRESS *Progress);
 /* Uses the stock CRC registers, rejects a busy timeout (stock helper returns
  * ambiguous zero here), compares device CRC with HmCrc32c(Image), and never
  * resets. Caller must attest that this exact image was just programmed. */
-HM_STATUS HmVerifyT70FirmwareFlash(const HM_IO *Io,
+HM_STATUS HmVerifyFirmwareFlash(const HM_IO *Io,
   const unsigned char *Image, unsigned Length,
   const HM_FIRMWARE_UPDATE_PROFILE *Profile, HM_FIRMWARE_PROGRESS *Progress);
 /* Notify already-running T70 firmware of AP state (0=awake, 1=suspended).

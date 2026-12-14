@@ -214,7 +214,7 @@ STATIC VOID EFIAPI Wait(EFI_EVENT Event,VOID *Context) {
 }
 STATIC HM_STATUS ReadReport(TOUCH *T,HM_FRAME *Frame) {
   CONST UINT8 Command=HM_EVENT_COMMAND;
-  UINT8 Data[HM_T70_REPORT_BYTES];
+  UINT8 Data[HM_REPORT_BYTES];
   HM_STATUS Status=HimaxRequest(T,&Command,1,Data,sizeof(Data),TRUE);
   if (Status!=HmOk) return Status;
   return HmDecode(Data,sizeof(Data),T->Board->Slots,T->Board->XMax,T->Board->YMax,Frame);

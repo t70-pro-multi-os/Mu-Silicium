@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = IdleRecordDxe
+  FILE_GUID = BFBEC768-5B66-46F3-B488-6BA7C8A22F9B
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT = IdleRecordEntry
+[Sources]
+  IdleRecordDxe.c
+[Packages]
+  MdePkg/MdePkg.dec
+  MediaTekPkg/MediaTekPkg.dec
+[LibraryClasses]
+  UefiDriverEntryPoint
+[Depex]
+  TRUE

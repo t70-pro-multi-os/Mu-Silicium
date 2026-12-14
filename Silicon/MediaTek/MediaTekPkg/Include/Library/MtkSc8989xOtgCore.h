@@ -49,6 +49,10 @@ typedef struct {
   uint8_t Husb311VendorStatusReg97;
   uint8_t Husb311CcStatus;
   uint8_t Husb311RoleControl;
+  /* Zero unless the source also has VCONN on: then the TCPC_CONTROL and
+   * POWER_CONTROL of the same sample (MtkMusbPlatformHusb311VconnSourceAttached). */
+  uint8_t Husb311TcpcControl;
+  uint8_t Husb311PowerControl;
   MTK_SC8989X_OTG_GPIO_STATE Gpio48;
   MTK_SC8989X_OTG_GPIO_STATE Gpio86;
 } MTK_SC8989X_OTG_EVIDENCE;
@@ -133,6 +137,19 @@ MtkSc8989xOtgEnable(
  * Program the stock DT selectors before arming the boost output. */
 MTK_SC8989X_OTG_STATUS
 MtkSc8989xOtgEnableCold(
+  MTK_SC8989X_OTG_CORE *Core
+  );
+
+/* Take over a boost state this core did not create, such as a source that an
+ * earlier boot stage left running. Each field found in its source position is
+ * owned with the stock idle value as its original: OTG_CONFIG clear, the OTG
+ * and enable pins low and, only when the boost was configured, CHG_CONFIG set.
+ * REG00 and the boost profile stay as found. With nothing in a source position
+ * the core stays idle. Otherwise it reports the output enabled, so Disable
+ * returns every owned field to idle in the usual reverse order. Adopt does
+ * not write to hardware and does not require a sink to be attached. */
+MTK_SC8989X_OTG_STATUS
+MtkSc8989xOtgAdopt(
   MTK_SC8989X_OTG_CORE *Core
   );
 

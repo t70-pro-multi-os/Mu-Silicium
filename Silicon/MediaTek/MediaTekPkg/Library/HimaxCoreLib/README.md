@@ -75,7 +75,7 @@ EDK2 `Start`와 Windows `D0Entry`는 보드가 순정 펌웨어 실행 중과 �
 IRQ가 대기 중일 때만 읽고, 오류 3회 뒤 눌림을 해제한다. 보드 준비부가 실행 중인 순정
 펌웨어·독점 핀/버스 소유권과 IRQ 대기 조건을 검증해 `HIMAX_TOUCH_BOARD`를 발행해야
 연결된다. 칩 ID는 DXE가 직접 읽고 검증한다.
-T70GpioPlatformDxe에 발행부를 구현했다. 정확한 DTB·GPIO9 입력/하강 에지·GPIO152 리셋 해제·모든 EINT mask/AP 도메인을 검사한다. 단독 I²C 사용권을 얻어 ID·정상 보고를 읽고 IRQ가 해제된 뒤 사용권을 반환해야 발행한다. revision 2의 State 콜백은 시작·유효 보고·오류·중단을 전달하며, 시작 뒤 유효 보고가 있어야 EBS 준비 값과 ACPI HMXR이 허용된다. 최대 3회만 통신 검증하며, 콜드 기동·펌웨어 복구·절전 복귀는 구현하지 않았다. 보드 공급자와 HimaxTouchDxe는 현재 FV에 포함되며, 실제 준비 조건을 통과해야 입력을 노출한다.
+MtkGpioPlatformDxe에 발행부를 구현했다. 정확한 DTB·GPIO9 입력/하강 에지·GPIO152 리셋 해제·모든 EINT mask/AP 도메인을 검사한다. 단독 I²C 사용권을 얻어 ID·정상 보고를 읽고 IRQ가 해제된 뒤 사용권을 반환해야 발행한다. revision 2의 State 콜백은 시작·유효 보고·오류·중단을 전달하며, 시작 뒤 유효 보고가 있어야 EBS 준비 값과 ACPI HMXR이 허용된다. 최대 3회만 통신 검증하며, 콜드 기동·펌웨어 복구·절전 복귀는 구현하지 않았다. 보드 공급자와 HimaxTouchDxe는 현재 FV에 포함되며, 실제 준비 조건을 통과해야 입력을 노출한다.
 
 ASan/UBSan 검사: `Tests/HimaxCoreTest.c`, `Tests/HimaxDxeTest.c`; 최신 181,120개와 6,788개 검사가 통과했다. 보드 공급자 `GpioPlatformTest.c`의 111,124개 검사도 통과했다. DXE 실행 검사는 타이머 해제, 이벤트 닫기, 프로토콜 제거·닫기 실패 때 콜백 문맥을 보존하고 재시도하는 경로도 확인한다. Windows 실제 드라이버의 초기화 경로도 ARM64 실행 검사에 추가했으며 ARM64 실행 검사 결과는 `Windows/Build/HimaxTouch-driver-tests.json`에 기록한다.
 `Tests/verify-himax-binary.py`는 원본 함수에 ELF 재배치 135개를 적용해 Unicorn에서 실행하고,

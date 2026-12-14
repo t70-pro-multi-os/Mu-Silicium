@@ -20,6 +20,7 @@ typedef struct {
   uint64_t FirstSendMs, LastSendMs;
   unsigned TxNext, TxLength, RxNext, AckPending, Faulted;
   unsigned HeaderUsed, BodyUsed, Resync, SyncUsed, OfferedLength;
+  unsigned GpsL5;
   unsigned char Header[4];
   unsigned char Body[MTK_STP_FULL_RX_MAX+2U];
   /* Keep space for the stock four-byte sync prefix when retrying. */
@@ -31,6 +32,11 @@ typedef struct {
  * callback. Input/output argument storage must not overlap the link. */
 MTK_STP_STATUS MtkStpFullInit(MTK_STP_FULL_LINK *Link,void *Context,
   MTK_STP_WRITE Write);
+
+/* Enable the stock use of task 6 for GPS L5 for this negotiated session.
+ * Only call between frames, before sending the L5 function-on command.
+ * Init clears the flag; otherwise task 6 can contain firmware diagnostics. */
+MTK_STP_STATUS MtkStpFullEnableGpsL5(MTK_STP_FULL_LINK *Link);
 
 /* Transmit atomically accepts at most one outstanding frame. Call Service
  * after receive/accept and on a monotonic millisecond timer for ACKs, retries

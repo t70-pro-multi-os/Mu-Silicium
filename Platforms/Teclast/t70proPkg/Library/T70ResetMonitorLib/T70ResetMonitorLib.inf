@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = T70ResetMonitorLib
+  FILE_GUID = 7BB515CB-ABB0-4DF1-B273-B8E8757D63BA
+  MODULE_TYPE = BASE
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS = ArmMonitorLib|DXE_RUNTIME_DRIVER
+
+[Sources.AARCH64]
+  T70ResetMonitorLib.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  ArmSmcLib
+  BaseMemoryLib

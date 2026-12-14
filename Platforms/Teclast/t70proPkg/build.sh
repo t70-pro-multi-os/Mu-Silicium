@@ -19,6 +19,7 @@ case "$target" in
   module)
     platform=t70pro.dsc; mode=RELEASE
     [[ ${2:-} == MediaTekPkg/Drivers/*.inf || ${2:-} == t70proPkg/Drivers/*.inf ||
+       ${2:-} == t70proPkg/EmuTpmPkg/Drivers/*.inf ||
        ${2:-} == PrmPkg/PrmConfigDxe/PrmConfigDxe.inf ||
        ${2:-} == PrmPkg/PrmLoaderDxe/PrmLoaderDxe.inf ]] || { echo "Provide a MediaTek, T70Pro or configured PRM driver module" >&2; exit 2; }
     module_args=(-m "$2") ;;
@@ -46,6 +47,11 @@ export WORKSPACE="$repo"
 export EDK_TOOLS_PATH="$repo/Mu_Basecore/BaseTools"
 export PYTHON_COMMAND="${PYTHON_COMMAND:-$(command -v python3)}"
 export PACKAGES_PATH="$repo/Mu_Basecore:$repo/Common/Mu:$repo/Common/Mu_OEM_Sample:$repo/Silicon/Silicium:$repo/Silicon/MediaTek:$repo/Platforms/Teclast:$repo/Silicium-ACPI:$repo/Silicium-ACPI/Platforms/Teclast:$repo/Silicium-ACPI/Silicon/MediaTek"
+# t70pro.dsc lists the emulated TPM, whose pinned reference sources live
+# outside the repository: fetch them once if absent, verify them always.
+if [[ $platform == t70pro.dsc ]]; then
+  "$PYTHON_COMMAND" "$repo/Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/TpmRefLib/prepare-source.py" --locked
+fi
 if [[ $target == xnuboot || $target == xnuboot-macos || $target == xnuqemu ]]; then
   "$PYTHON_COMMAND" "$repo/Platforms/Teclast/t70proPkg/Xnu/prepare-sources.py" --check
   export PACKAGES_PATH="$PACKAGES_PATH:$repo/../xnu-sources/UniXNU/package:$repo/../xnu-sources/DarwinBoot"
@@ -114,14 +120,18 @@ fi
 
 # GenFw emits the C data section, including a trailing reference pointer.
 # Publish precisely Header.Length bytes and finalize the ACPI checksum.
-"$PYTHON_COMMAND" - "$repo/$build_output/${mode}_CLANGPDB" <<'FINALIZE'
+"$PYTHON_COMMAND" - "$repo/$build_output/${mode}_CLANGPDB" \
+  "$repo/Silicium-ACPI/Platforms/Teclast/t70pro/AcpiTables.inf" <<'FINALIZE'
 from pathlib import Path
 import struct
 import sys
 root = Path(sys.argv[1])
 assert root.is_dir(), root
+sources = Path(sys.argv[2]).read_text().split("[Sources]", 1)[1].split("\n[", 1)[0]
+tables = [line.partition("#")[0].strip() for line in sources.splitlines()]
 files = list(root.rglob("*.acpi"))
-assert len(files) == 4, files
+# One .acpi per C table source listed in the platform's ACPI table module.
+assert len(files) == sum(name.endswith(".aslc") for name in tables), (files, tables)
 for p in files:
     data = bytearray(p.read_bytes())
     size = struct.unpack_from("<I", data, 4)[0]
@@ -137,6 +147,7 @@ if [[ $target == firmware || $target == firmware-trial ]]; then
   output="$repo/$build_output/RELEASE_CLANGPDB"
   fd="$output/FV/SILICIUM_UEFI.fd"
   [[ $("$PYTHON_COMMAND" -c 'import os,sys;print(os.stat(sys.argv[1]).st_size)' "$fd") == 4194304 ]] || { echo "Unexpected FD size" >&2; exit 1; }
+  "$PYTHON_COMMAND" "$repo/Platforms/Teclast/t70proPkg/EmuTpmPkg/Tests/check-firmware-build.py" "$output"
   stem=T70Pro-UEFI
   trial=0
   if [[ $target == firmware-trial ]]; then

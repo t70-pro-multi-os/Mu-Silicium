@@ -37,6 +37,11 @@
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemModel|"Not Specified"|VOID*|0x0000A204
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailModel|"Not Specified"|VOID*|0x0000A205
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailSku|"Not Specified"|VOID*|0x0000A206
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorManufacturer|"Not Specified"|VOID*|0x0000A207
+  # Processor speeds in MHz; 0 reports them as unknown.
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorMaxSpeed|0|UINT16|0x0000A208
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorCurrentSpeed|0|UINT16|0x0000A209
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorExternalClock|0|UINT16|0x0000A20A
 
   #
   # UFP Device

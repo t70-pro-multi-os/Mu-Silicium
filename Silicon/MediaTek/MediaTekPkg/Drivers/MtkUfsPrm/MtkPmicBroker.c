@@ -184,6 +184,10 @@ static int GaugeReadable(uint32_t Address)
          Address==PMIC_OTP_READ_TRIGGER || Address==PMIC_OTP_READ_ENABLE ||
          Address==PMIC_OTP_READ_DATA || Address==PMIC_OTP_READ_BUSY;
 }
+int MtkPmicBrokerGaugeAddressAllowed(uint32_t Address)
+{
+  return GaugeReadable(Address) || GaugeAlias(Address)!=NULL;
+}
 static int GaugeControlValueAllowed(uint32_t Value)
 {
   return Value==0U || Value==1U || Value==8U || Value==0x8008U;
@@ -219,6 +223,80 @@ static int GaugeWriteAllowed(const MTK_PMIC_BROKER *Core)
          (Core->RequestedValue&~PMIC_AUXADC_REQUEST_MASK)==0U &&
          (Core->RequestedValue&(Core->RequestedValue-1U))==0U;
 }
+/* MT6366 codec uplink fields used by the stock mt6358 driver for an analog
+ * microphone (snd_soc_mt6366/mt6358.c: codec_init_reg, capture_gpio_set/
+ * reset, the AIF1TX supplies, mt_adc_supply_event, mt6358_amic_enable/
+ * disable and mtkaif_tx_enable/disable for MTKAIF protocol 1). */
+enum { AudioAny=0, AudioSetOnly, AudioClearOnly, AudioListed, AudioReadOnly };
+static const struct {
+  uint16_t Address,Mask;
+  uint8_t Kind;
+} AudioRegisters[] = {
+  {0x0030U,0x0FF0U,AudioSetOnly},   /* SMT_CON1 audio pad schmitt */
+  {0x0088U,0xF000U,AudioClearOnly}, /* GPIO_DIR0 MISO pads input */
+  {0x00DEU,0xFFFFU,AudioListed},    /* GPIO_MODE3 MISO pads: 0 or 0x0249 */
+  {0x07ACU,0x2000U,AudioAny},       /* DCXO_CW14 RG_XO_AUDIO_EN_M */
+  {0x1AC4U,0x0001U,AudioSetOnly},   /* LDO_VAUD28_CON0 enable, always-on */
+  {0x220CU,0x0006U,AudioAny},       /* AUD_TOP_CKPDN_CON0 AUD_CK, AUDIF_CK */
+  {0x2288U,0x0001U,AudioAny},       /* AFE_UL_DL_CON0 AFE_ON */
+  {0x228CU,0xFFFFU,AudioClearOnly}, /* AFE_UL_SRC_CON0_H */
+  {0x228EU,0xFFFFU,AudioAny},       /* AFE_UL_SRC_CON0_L */
+  {0x2292U,0x00ADU,AudioAny},       /* AUDIO_TOP_CON0 uplink PDN bits */
+  {0x22B4U,0xFFFFU,AudioClearOnly}, /* AFE_ADDA_MTKAIF_CFG0 protocol 1 */
+  {0x22CCU,0xFF00U,AudioListed},    /* AFE_AUD_PAD_TOP TX: 0x31 or 0x30 */
+  {0x2388U,0xFFFDU,AudioAny},       /* AUDENC_ANA_CON0 L PGA/ADC */
+  {0x238AU,0xFFFDU,AudioAny},       /* AUDENC_ANA_CON1 R PGA/ADC */
+  {0x238EU,0xFFFFU,AudioClearOnly}, /* AUDENC_ANA_CON3 ADC clock 13 MHz */
+  {0x2394U,0x0003U,AudioAny},       /* AUDENC_ANA_CON6 CLKSQ */
+  {0x239AU,0xFFFFU,AudioListed},    /* AUDENC_ANA_CON9 MICBIAS0 off/1.9 V */
+  {0x239CU,0x0001U,AudioClearOnly}, /* AUDENC_ANA_CON10 MICBIAS1 off */
+  {0x23A0U,0x0000U,AudioReadOnly},  /* AUDENC_ANA_CON12 ADC RC status */
+  {0x2422U,0x0030U,AudioAny},       /* AUDDEC_ANA_CON13 AUDGLB, ADC CLKGEN */
+  {0x2424U,0x2500U,AudioAny}        /* AUDDEC_ANA_CON14 LCLDO_ENC */
+};
+#define AUDIO_REGISTER_COUNT (sizeof(AudioRegisters)/sizeof(*AudioRegisters))
+
+static uint32_t AudioRegisterIndex(uint32_t Address)
+{
+  uint32_t Index;
+  for (Index=0U; Index<AUDIO_REGISTER_COUNT; ++Index) {
+    if (AudioRegisters[Index].Address==Address) break;
+  }
+  return Index;
+}
+int MtkPmicBrokerAudioAddressAllowed(uint32_t Address)
+{
+  return AudioRegisterIndex(Address)<AUDIO_REGISTER_COUNT;
+}
+/* Mask and data are the two halves of the v6 write value. */
+static int AudioWriteAllowed(uint32_t Address,uint32_t Mask,uint32_t Data)
+{
+  uint32_t Index=AudioRegisterIndex(Address);
+  if (Index>=AUDIO_REGISTER_COUNT || Mask==0U || Mask>0xFFFFU ||
+      (Mask&~(uint32_t)AudioRegisters[Index].Mask)!=0U || (Data&~Mask)!=0U)
+    return 0;
+  switch (AudioRegisters[Index].Kind) {
+    case AudioAny: return 1;
+    case AudioSetOnly: return Data==Mask;
+    case AudioClearOnly: return Data==0U;
+    case AudioListed:
+      if (Address==0x00DEU) return Mask==0xFFFFU && (Data==0U || Data==0x0249U);
+      if (Address==0x22CCU) return Mask==0xFF00U && (Data==0x3100U || Data==0x3000U);
+      return (Data&~0x0021U)==0U;
+    default: return 0;
+  }
+}
+static int AudioWriteAllowedCore(const MTK_PMIC_BROKER *Core)
+{
+  return Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_AUDIO && Core->AudioLeaseToken &&
+         AudioWriteAllowed(Core->Address,Core->Mask,Core->AudioWriteData) &&
+         Core->RequestedValue==((Core->ReadValue&~Core->Mask)|Core->AudioWriteData);
+}
+static int AudioOperation(uint32_t Operation)
+{
+  return Operation>=MtkPmicBrokerAcquireAudioLease && Operation<=MtkPmicBrokerBeginAudioWrite;
+}
+
 static int NextGeneration(MTK_PMIC_BROKER *Core,uint32_t Operation,uint64_t *Generation)
 {
   uint64_t SdReserve=(Core->SdPowerToken!=0U || Operation==MtkPmicBrokerAcquireSdPower)?1U:0U;
@@ -250,6 +328,11 @@ static MTK_PMIC_BROKER_RESULT Fault(MTK_PMIC_BROKER *Core,MTK_PMIC_BROKER_RESULT
   Core->State=MtkPmicBrokerStateFault;
   Core->FinalResult=(uint32_t)Result;
   return Result;
+}
+/* The channel has not reached the phase's state yet. */
+static MTK_PMIC_BROKER_RESULT Pending(MTK_PMIC_BROKER *Core,int Expired)
+{
+  return Expired?Fault(Core,MtkPmicBrokerResultTimeout):MtkPmicBrokerResultInProgress;
 }
 static MTK_PMIC_BROKER_RESULT Done(MTK_PMIC_BROKER *Core,MTK_PMIC_BROKER_RESULT Result)
 {
@@ -458,6 +541,7 @@ static MTK_PMIC_BROKER_RESULT Step(
 {
   uint32_t Raw,Fsm;
   uint64_t Now=Io->NowUs(Io->Context);
+  int Expired;
   MTK_PMIC_BROKER_RESULT Result;
   if (Core->Phase==PhaseSdPowerDelay) {
     if (Now<Core->StartedUs) {
@@ -466,8 +550,13 @@ static MTK_PMIC_BROKER_RESULT Step(
     }
     return Now-Core->StartedUs>=1500U?NextSdPowerStage(Core,Io):MtkPmicBrokerResultInProgress;
   }
-  if (Now<Core->StartedUs || Now-Core->StartedUs>PMIC_TIMEOUT_US ||
-      ++Core->PollCount>PMIC_MAX_POLLS) return Fault(Core,MtkPmicBrokerResultTimeout);
+  /* Each Step is one PRM call, and the caller can be descheduled between
+   * calls. Read the channel first: a transfer that finished while the caller
+   * was away is complete, not late. Elapsed time and the poll budget only
+   * judge a channel that is still not where this phase needs it. */
+  if (Core->PollCount<UINT32_MAX) ++Core->PollCount;
+  Expired=Now<Core->StartedUs || Now-Core->StartedUs>PMIC_TIMEOUT_US ||
+          Core->PollCount>PMIC_MAX_POLLS;
 
   if (Core->Phase==PhaseReadStart || Core->Phase==PhaseVerifyStart) {
     uint32_t ReadAddress=ReadCommandAddress(Core);
@@ -480,7 +569,8 @@ static MTK_PMIC_BROKER_RESULT Step(
     if (Result!=MtkPmicBrokerResultSuccess) return Result;
     if (Raw==UINT32_MAX) return Fault(Core,MtkPmicBrokerResultIoError);
     /* An unread response belongs to an unknown client. Never clear it. */
-    if (((Raw>>1)&7U)!=0U) return MtkPmicBrokerResultBusy;
+    if (((Raw>>1)&7U)!=0U)
+      return Expired?Fault(Core,MtkPmicBrokerResultTimeout):MtkPmicBrokerResultBusy;
     Core->Phase=Core->Phase==PhaseReadStart?PhaseReadWait:PhaseVerifyWait;
     return Write(Core,Io,WACS_COMMAND,ReadAddress);
   }
@@ -516,7 +606,7 @@ static MTK_PMIC_BROKER_RESULT Step(
   Fsm=(Raw>>1)&7U;
   if (Core->Phase==PhaseReadWait || Core->Phase==PhaseVerifyWait) {
     if (Fsm==0U) return Fault(Core,MtkPmicBrokerResultIoError);
-    if (Fsm!=6U) return MtkPmicBrokerResultInProgress;
+    if (Fsm!=6U) return Pending(Core,Expired);
     Result=Read(Core,Io,WACS_READ_DATA,&Core->ReadValue);
     if (Result!=MtkPmicBrokerResultSuccess) return Result;
     Core->ReadValue&=0xFFFFU;
@@ -524,7 +614,7 @@ static MTK_PMIC_BROKER_RESULT Step(
     return MtkPmicBrokerResultInProgress;
   }
   if (Core->Phase==PhaseReadDrain) {
-    if (Fsm!=0U) return MtkPmicBrokerResultInProgress;
+    if (Fsm!=0U) return Pending(Core,Expired);
     if (SdPowerOperation(Core->Operation)) return ReadSdPower(Core,Io);
     if (Core->Operation==MtkPmicBrokerBeginConnWrite) return ReadConnWrite(Core,0);
     if (Core->Operation==MtkPmicBrokerBeginGaugeWrite && GaugeAlias(Core->Address)!=NULL)
@@ -567,8 +657,17 @@ static MTK_PMIC_BROKER_RESULT Step(
       Core->Phase=PhaseKeyAckWriteData;
       return MtkPmicBrokerResultInProgress;
     }
+    if (Core->Operation==MtkPmicBrokerBeginAudioWrite) {
+      /* regmap_update_bits: keep the unmasked bits as read, skip no-ops. */
+      Core->RequestedValue=(Core->ReadValue&~Core->Mask)|Core->AudioWriteData;
+      Core->Value=Core->ReadValue;
+      if (Core->RequestedValue==Core->ReadValue)
+        return Done(Core,MtkPmicBrokerResultSuccess);
+      Core->Phase=PhaseWriteData;
+      return MtkPmicBrokerResultInProgress;
+    }
     if (Core->Operation==MtkPmicBrokerBeginRead || Core->Operation==MtkPmicBrokerBeginConnRead ||
-        Core->Operation==MtkPmicBrokerBeginGaugeRead) {
+        Core->Operation==MtkPmicBrokerBeginGaugeRead || Core->Operation==MtkPmicBrokerBeginAudioRead) {
       Core->Value=Core->ReadValue;
       return Done(Core,MtkPmicBrokerResultSuccess);
     }
@@ -590,6 +689,12 @@ static MTK_PMIC_BROKER_RESULT Step(
       Core->Phase=PhaseWriteData;
       return MtkPmicBrokerResultInProgress;
     }
+    if (Core->Operation==MtkPmicBrokerBeginGaugeWrite &&
+        Core->Address==PMIC_AUXADC_REQUEST) {
+      /* AUXADC_RQST0 is a self-clearing W1T trigger; always issue the write. */
+      Core->Phase=PhaseWriteData;
+      return MtkPmicBrokerResultInProgress;
+    }
     if (((Core->RequestedValue^Core->ReadValue)&~Core->Mask)!=0U)
       return Done(Core,MtkPmicBrokerResultInvalid);
     if (Core->RequestedValue==Core->ReadValue)
@@ -598,21 +703,32 @@ static MTK_PMIC_BROKER_RESULT Step(
     return MtkPmicBrokerResultInProgress;
   }
   if (Core->Phase==PhaseWriteWait) {
-    if (Fsm!=0U) return MtkPmicBrokerResultInProgress;
+    if (Fsm!=0U) return Pending(Core,Expired);
+    if (Core->Operation==MtkPmicBrokerBeginGaugeWrite &&
+        Core->Address==PMIC_AUXADC_REQUEST) {
+      /* AUXADC_RQST0 bits self-clear in hardware once conversion starts. */
+      return Done(Core,MtkPmicBrokerResultSuccess);
+    }
     Core->Phase=PhaseVerifyStart;
     return MtkPmicBrokerResultInProgress;
   }
   if (Core->Phase==PhaseKeyAckWriteWait) {
-    if (Fsm!=0U) return MtkPmicBrokerResultInProgress;
+    if (Fsm!=0U) return Pending(Core,Expired);
     /* W1C has no safe readback: a same-bit event can coalesce with the
      * captured edge while the bit is set. The captured mask is sent once. */
     return Done(Core,MtkPmicBrokerResultSuccess);
   }
   if (Core->Phase==PhaseVerifyDrain) {
-    if (Fsm!=0U) return MtkPmicBrokerResultInProgress;
+    if (Fsm!=0U) return Pending(Core,Expired);
     if (Core->Operation==MtkPmicBrokerBeginConnWrite) return ReadConnWrite(Core,1);
     if (Core->Operation==MtkPmicBrokerBeginGaugeWrite && GaugeAlias(Core->Address)!=NULL)
       return ReadGaugeAliasWrite(Core,1);
+    if (Core->Operation==MtkPmicBrokerBeginAudioWrite) {
+      /* Unmasked bits may hold live status; only the written field is ours. */
+      Core->Value=Core->ReadValue;
+      return Done(Core,((Core->ReadValue^Core->RequestedValue)&Core->Mask)==0U?
+        MtkPmicBrokerResultSuccess:MtkPmicBrokerResultIoError);
+    }
     if (Core->Operation==MtkPmicBrokerBeginGaugeWrite)
       return Done(Core,((Core->ReadValue^Core->RequestedValue)&~0x8000U)==0U?
         MtkPmicBrokerResultSuccess:MtkPmicBrokerResultIoError);
@@ -654,7 +770,9 @@ void MtkPmicBrokerInitialize(MTK_PMIC_BROKER *Core)
 }
 int MtkPmicBrokerBlocksUfs(const MTK_PMIC_BROKER *Core)
 {
-  return !Valid(Core) || Core->Phase!=PhaseIdle || Core->GaugeLeaseToken!=0U ||
+  /* Leases own register fields, not the WACS channel: only an unfinished job
+   * holds the channel. The gauge fields are not UFS rails. */
+  return !Valid(Core) || Core->Phase!=PhaseIdle ||
          (Core->State!=MtkPmicBrokerStateIdle && Core->State!=MtkPmicBrokerStateDone);
 }
 
@@ -672,6 +790,9 @@ static int WireOperationSupported(uint32_t Version,uint32_t Operation)
     case MTK_PMIC_BROKER_VERSION_GAUGE:
       return (Operation>=MtkPmicBrokerAcquireConnRails && Operation<=MtkPmicBrokerBeginGaugeWrite) ||
              Operation==MtkPmicBrokerQuery || Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
+    case MTK_PMIC_BROKER_VERSION_AUDIO:
+      return AudioOperation(Operation) || Operation==MtkPmicBrokerQuery ||
+             Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
     default: return 0;
   }
 }
@@ -709,6 +830,8 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Request->Flags=MTK_PMIC_BROKER_CAP_SD_POWER_LEASE;
     else if (Version==MTK_PMIC_BROKER_VERSION_CONN_RAILS)
       Request->Flags=MTK_PMIC_BROKER_CAP_CONN_RAIL_LEASE;
+    else if (Version==MTK_PMIC_BROKER_VERSION_AUDIO)
+      Request->Flags=MTK_PMIC_BROKER_CAP_AUDIO_LEASE;
     else
       Request->Flags=MTK_PMIC_BROKER_CAP_CONN_RAIL_LEASE|MTK_PMIC_BROKER_CAP_GAUGE_LEASE;
     return (MTK_PMIC_BROKER_RESULT)Request->Result;
@@ -721,15 +844,6 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     if (InputGeneration || Request->Address || Request->Value)
       return Finish(Core,Request,MtkPmicBrokerResultInvalid);
     return Finish(Core,Request,(MTK_PMIC_BROKER_RESULT)Core->FinalResult);
-  }
-  if (Core->GaugeLeaseToken!=0U &&
-      Operation!=MtkPmicBrokerStep && Operation!=MtkPmicBrokerAck &&
-      Operation!=MtkPmicBrokerReleaseGaugeLease &&
-      Operation!=MtkPmicBrokerBeginGaugeRead && Operation!=MtkPmicBrokerBeginGaugeWrite) {
-    Request->State=MtkPmicBrokerStateIdle;
-    Request->Generation=InputGeneration;
-    Request->Result=MtkPmicBrokerResultBusy;
-    return MtkPmicBrokerResultBusy;
   }
   if (Operation==MtkPmicBrokerReleaseGaugeLease) {
     if (Version!=MTK_PMIC_BROKER_VERSION_GAUGE || !InputGeneration ||
@@ -767,6 +881,41 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     Request->Value=0U;
     return MtkPmicBrokerResultSuccess;
   }
+  if (Operation==MtkPmicBrokerReleaseAudioLease) {
+    if (!InputGeneration || Request->Address || Request->Value)
+      return Finish(Core,Request,MtkPmicBrokerResultInvalid);
+    if (Core->State!=MtkPmicBrokerStateIdle)
+      return Finish(Core,Request,MtkPmicBrokerResultBusy);
+    if (OtherOwned) {
+      Request->State=MtkPmicBrokerStateIdle;
+      Request->Generation=InputGeneration;
+      Request->Result=MtkPmicBrokerResultBusy;
+      Request->Address=0U;
+      Request->Value=0U;
+      return MtkPmicBrokerResultBusy;
+    }
+    if (!Core->AudioLeaseToken && InputGeneration==Core->AudioReleasedToken &&
+        Core->AudioReleasedToken!=0U) {
+      Request->State=MtkPmicBrokerStateIdle;
+      Request->Generation=Core->Generation;
+      Request->Result=MtkPmicBrokerResultSuccess;
+      Request->Address=0U;
+      Request->Value=0U;
+      return MtkPmicBrokerResultSuccess;
+    }
+    if (!Core->AudioLeaseToken)
+      return Finish(Core,Request,MtkPmicBrokerResultWrongState);
+    if (InputGeneration!=Core->AudioLeaseToken)
+      return Finish(Core,Request,MtkPmicBrokerResultStaleGeneration);
+    Core->AudioReleasedToken=Core->AudioLeaseToken;
+    Core->AudioLeaseToken=0U;
+    Request->State=MtkPmicBrokerStateIdle;
+    Request->Generation=Core->Generation;
+    Request->Result=MtkPmicBrokerResultSuccess;
+    Request->Address=0U;
+    Request->Value=0U;
+    return MtkPmicBrokerResultSuccess;
+  }
   if (Operation==MtkPmicBrokerReleaseConnRails) {
     if (!InputGeneration || Request->Address || Request->Value)
       return Finish(Core,Request,MtkPmicBrokerResultInvalid);
@@ -791,13 +940,16 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Operation==MtkPmicBrokerBeginConnRead || Operation==MtkPmicBrokerBeginConnWrite ||
       Operation==MtkPmicBrokerAcquireGaugeLease ||
       Operation==MtkPmicBrokerBeginGaugeRead || Operation==MtkPmicBrokerBeginGaugeWrite ||
+      Operation==MtkPmicBrokerAcquireAudioLease ||
+      Operation==MtkPmicBrokerBeginAudioRead || Operation==MtkPmicBrokerBeginAudioWrite ||
       SdPowerOperation(Operation)) {
     uint32_t Address=0U,Value=0U,Mask=0U;
     int StartsHardware=1;
     if (Request->Address || Request->Value) {
       if (Operation!=MtkPmicBrokerBeginRead && Operation!=MtkPmicBrokerBeginWrite &&
           Operation!=MtkPmicBrokerBeginConnRead && Operation!=MtkPmicBrokerBeginConnWrite &&
-          Operation!=MtkPmicBrokerBeginGaugeRead && Operation!=MtkPmicBrokerBeginGaugeWrite)
+          Operation!=MtkPmicBrokerBeginGaugeRead && Operation!=MtkPmicBrokerBeginGaugeWrite &&
+          Operation!=MtkPmicBrokerBeginAudioRead && Operation!=MtkPmicBrokerBeginAudioWrite)
         return Finish(Core,Request,MtkPmicBrokerResultInvalid);
     }
     if (Core->State!=MtkPmicBrokerStateIdle)
@@ -843,8 +995,9 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       if (Version!=MTK_PMIC_BROKER_VERSION_GAUGE || InputGeneration ||
           Request->Address || Request->Value)
         return Finish(Core,Request,MtkPmicBrokerResultInvalid);
-      if (Core->GaugeLeaseToken || Core->ConnLeaseToken || Core->SdPowerToken ||
-          Core->KeyLeaseState!=KeyLeaseNone || Core->KeySnapshotValid)
+      /* The gauge, AUXADC, OTP-read and their clock-alias fields belong to
+       * no other lease, and each job still runs alone on WACS. */
+      if (Core->GaugeLeaseToken)
         return Finish(Core,Request,MtkPmicBrokerResultBusy);
       StartsHardware=0;
     } else if (Operation==MtkPmicBrokerBeginGaugeRead ||
@@ -881,6 +1034,27 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
         Core->GaugeWriteData=Value;
         if (Mask==0U)
           return Finish(Core,Request,MtkPmicBrokerResultInvalid);
+      }
+    } else if (Operation==MtkPmicBrokerAcquireAudioLease) {
+      if (InputGeneration) return Finish(Core,Request,MtkPmicBrokerResultInvalid);
+      /* The codec uplink fields belong to no other lease. */
+      if (Core->AudioLeaseToken) return Finish(Core,Request,MtkPmicBrokerResultBusy);
+      StartsHardware=0;
+    } else if (Operation==MtkPmicBrokerBeginAudioRead ||
+               Operation==MtkPmicBrokerBeginAudioWrite) {
+      if (!Core->AudioLeaseToken) return Finish(Core,Request,MtkPmicBrokerResultWrongState);
+      if (InputGeneration!=Core->AudioLeaseToken)
+        return Finish(Core,Request,MtkPmicBrokerResultStaleGeneration);
+      Address=Request->Address;
+      if (Operation==MtkPmicBrokerBeginAudioRead) {
+        if (Request->Value || !MtkPmicBrokerAudioAddressAllowed(Address))
+          return Finish(Core,Request,MtkPmicBrokerResultInvalid);
+      } else {
+        Mask=Request->Value>>16;
+        if (!AudioWriteAllowed(Address,Mask,Request->Value&0xFFFFU))
+          return Finish(Core,Request,MtkPmicBrokerResultInvalid);
+        Core->AudioWriteData=Request->Value&0xFFFFU;
+        Value=Request->Value;
       }
     } else if (Operation==MtkPmicBrokerBeginRead || Operation==MtkPmicBrokerBeginWrite) {
       if (InputGeneration || !Readable(Request->Address) || Request->Value>0xFFFFU ||
@@ -966,7 +1140,7 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     if (OtherOwned) {
       if (Operation==MtkPmicBrokerAcquireGaugeLease ||
           Operation==MtkPmicBrokerBeginGaugeRead ||
-          Operation==MtkPmicBrokerBeginGaugeWrite) {
+          Operation==MtkPmicBrokerBeginGaugeWrite || AudioOperation(Operation)) {
         Request->State=MtkPmicBrokerStateIdle;
         Request->Generation=InputGeneration;
         Request->Result=MtkPmicBrokerResultBusy;
@@ -995,6 +1169,9 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     } else if (Operation==MtkPmicBrokerAcquireGaugeLease) {
       Core->GaugeLeaseToken=NewGeneration;
       Core->GaugeReleasedToken=0U;
+    } else if (Operation==MtkPmicBrokerAcquireAudioLease) {
+      Core->AudioLeaseToken=NewGeneration;
+      Core->AudioReleasedToken=0U;
     } else if (Operation==MtkPmicBrokerAcquireKeyLease) {
       Core->KeyLeaseState=KeyLeaseAcquiring;
       Core->KeyLeaseBaselineBits=0U;
@@ -1099,6 +1276,7 @@ int MtkPmicBrokerWacsWriteAllowed(
       return Core->Operation==MtkPmicBrokerBeginWrite ||
              (Core->Operation==MtkPmicBrokerBeginGaugeWrite && GaugeWriteAllowed(Core)) ||
              (Core->Operation==MtkPmicBrokerBeginConnWrite && ConnWriteAllowed(Core)) ||
+             (Core->Operation==MtkPmicBrokerBeginAudioWrite && AudioWriteAllowedCore(Core)) ||
              Core->Operation==MtkPmicBrokerAcquireKeyLease ||
              Core->Operation==MtkPmicBrokerReleaseKeyLease ||
              (SdPowerOperation(Core->Operation) &&
@@ -1120,6 +1298,10 @@ int MtkPmicBrokerWacsWriteAllowed(
          Core->Operation==MtkPmicBrokerBeginGaugeWrite) &&
         (Core->ProtocolVersion!=MTK_PMIC_BROKER_VERSION_GAUGE ||
          !Core->GaugeLeaseToken || !GaugeReadable(Address))) return 0;
+    if ((Core->Operation==MtkPmicBrokerBeginAudioRead ||
+         Core->Operation==MtkPmicBrokerBeginAudioWrite) &&
+        (Core->ProtocolVersion!=MTK_PMIC_BROKER_VERSION_AUDIO ||
+         !Core->AudioLeaseToken || !MtkPmicBrokerAudioAddressAllowed(Address))) return 0;
     return (Core->Phase==PhaseReadWait || Core->Phase==PhaseVerifyWait) &&
            Address==ReadCommandAddress(Core);
   }
@@ -1131,6 +1313,8 @@ int MtkPmicBrokerWacsWriteAllowed(
       return ConnWriteAllowed(Core);
     if (Core->Operation==MtkPmicBrokerBeginGaugeWrite)
       return GaugeWriteAllowed(Core);
+    if (Core->Operation==MtkPmicBrokerBeginAudioWrite)
+      return AudioWriteAllowedCore(Core);
     if (Core->Operation==MtkPmicBrokerAcquireKeyLease ||
         Core->Operation==MtkPmicBrokerReleaseKeyLease)
       return Address==0x910U && Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_KEY_IRQ;

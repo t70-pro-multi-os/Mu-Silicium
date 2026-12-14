@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <stddef.h>
 #include <Library/MtkUfsPowerCore.h>
+#include <Library/MtkUfsLinkPowerMode.h>
 
 #define CORE_OPERATION_NONE  UINT32_MAX
 #define POWER_HCI_LEN        0x2300U
@@ -62,6 +63,7 @@
 #define UFS_ERROR_INTERRUPTS  0x00031886U
 #define UIC_DME_GET           0x01U
 #define UIC_DME_SET           0x02U
+#define UIC_DME_PEER_GET      0x03U
 #define UIC_LINK_STARTUP      0x16U
 #define UIC_HIBERNATE_ENTER   0x17U
 #define DME_SAVEPOWER         0xD0A6U
@@ -232,6 +234,7 @@ static MTK_UFS_POWER_RESULT PmicReadStep(
   MTK_UFS_POWER_RESULT Result;
   uint32_t Raw, Fsm;
   uint64_t Now;
+  int Expired;
   if (Value == NULL || (Address & 1U) != 0) return MtkUfsPowerInvalid;
 
   if (Core->WacsStage != 0U && Core->WacsAddress != Address) {
@@ -265,13 +268,14 @@ static MTK_UFS_POWER_RESULT PmicReadStep(
   Fsm = (Raw >> 1) & 7U;
   Now = Io->NowUs(Io->Context);
   if (Core->WacsPollCount <= MAX_POLL_COUNT) Core->WacsPollCount++;
-  if (Core->WacsPollCount > MAX_POLL_COUNT || ElapsedUs(Core->WacsStartedUs, Now) > PMIC_TIMEOUT_US) {
-    return MtkUfsPowerTimeout;
-  }
+  /* The answer first, the budget second: the OS waits between PRM calls in
+   * clock ticks (15.6 ms by default), so a read the PMIC wrapper finished
+   * long ago must not be reported as timed out (12-02 audit). */
+  Expired = Core->WacsPollCount > MAX_POLL_COUNT || ElapsedUs(Core->WacsStartedUs, Now) > PMIC_TIMEOUT_US;
 
   if (Core->WacsStage == 1) {
     if (Fsm == 0U) return MtkUfsPowerIoError;
-    if (Fsm != 6U) return MtkUfsPowerInProgress;
+    if (Fsm != 6U) return Expired ? MtkUfsPowerTimeout : MtkUfsPowerInProgress;
     Result = Read32(Io, MtkUfsPowerBankPwrap, REG_PWRAP_SWINF2_RDATA31, &Core->WacsValue);
     if (Result != MtkUfsPowerSuccess) return Result;
     Core->WacsValue &= 0xFFFFU;
@@ -289,13 +293,7 @@ static MTK_UFS_POWER_RESULT PmicReadStep(
   }
 
   if (Core->WacsStage == 3 || Core->WacsStage == 4) {
-    if (Fsm != 0U) {
-      if (Core->WacsStage == 4 &&
-          (Core->WacsPollCount > MAX_POLL_COUNT || ElapsedUs(Core->WacsStartedUs, Now) > PMIC_TIMEOUT_US)) {
-        return MtkUfsPowerTimeout;
-      }
-      return MtkUfsPowerInProgress;
-    }
+    if (Fsm != 0U) return Expired ? MtkUfsPowerTimeout : MtkUfsPowerInProgress;
     *Value = Core->WacsValue;
     Core->WacsStage = 0;
     Core->WacsAddress = 0;
@@ -581,6 +579,7 @@ static void BeginOperation(MTK_UFS_POWER_CORE *Core, uint32_t Operation, uint32_
   Core->LastError = MtkUfsPowerSuccess;
   Core->PhaseStartedUs = 0;
   Core->NextPollUs = 0U;
+  Core->UicFatalUecdl = 0U;
 }
 
 static MTK_UFS_POWER_RESULT CompleteOperation(
@@ -638,8 +637,46 @@ static MTK_UFS_POWER_RESULT SmcStep(
   return MtkUfsPowerIoError;
 }
 
+/* IS error bits seen by a UIC step. Linux ufshcd_update_uic_error
+ * (drivers/ufs/core/ufshcd.c:6978-7060) and its error handler reset the host
+ * only for a data link PA_INIT error behind IS.UE; PHY lane errors and a
+ * LINERESET (common around link startup and power mode changes) are logged.
+ * During Restore such a UE is read out (UECPA..UECDME, read-to-clear) and
+ * acknowledged. Any other error bit, a UE outside Restore, or a PA_INIT error
+ * fails the step; the PA_INIT report is consumed by the read, so it is kept
+ * in UicFatalUecdl for the rest of this operation. */
+static MTK_UFS_POWER_RESULT CheckUicErrors(
+  MTK_UFS_POWER_CORE *Core,
+  const MTK_UFS_POWER_CORE_IO *Io,
+  uint32_t Is
+  )
+{
+  MTK_UFS_POWER_RESULT Result;
+  uint32_t Index, Uec;
+  if (Is == UINT32_MAX) return MtkUfsPowerIoError;
+  if ((Is & UFS_ERROR_INTERRUPTS) == 0U) return MtkUfsPowerSuccess;
+  if ((Is & UFS_ERROR_INTERRUPTS) != MTK_UFS_IS_UIC_ERROR ||
+      Core->Operation != MtkUfsPowerRestore || Core->UicFatalUecdl != 0U) {
+    return MtkUfsPowerIoError;
+  }
+  for (Index = 0; Index < 5U; Index++) {
+    Result = Read32(Io, MtkUfsPowerBankHci, MTK_UFS_REG_UECPA + 4U * Index, &Uec);
+    if (Result != MtkUfsPowerSuccess) return Result;
+    if (Uec == UINT32_MAX) return MtkUfsPowerIoError;
+    if (Index == 1U && MtkUfsUicErrorNeedsReset(Uec)) {
+      Core->UicFatalUecdl = Uec;
+      Core->LastError = Uec;
+      return MtkUfsPowerIoError;
+    }
+  }
+  return Write32(Io, MtkUfsPowerBankHci, REG_IS, MTK_UFS_IS_UIC_ERROR);
+}
+
 /* Retain one UIC intent from its bounded readiness wait through UCCS
- * completion. Completion polling never submits an accepted command twice. */
+ * completion. Completion polling never submits an accepted command twice.
+ * The answer first, the budget second (as PmicReadStep): the OS waits between
+ * PRM calls in clock ticks, so a command that became ready or completed
+ * while it slept is not a timeout. */
 static MTK_UFS_POWER_RESULT UicStep(
   MTK_UFS_POWER_CORE *Core,
   const MTK_UFS_POWER_CORE_IO *Io,
@@ -675,16 +712,19 @@ static MTK_UFS_POWER_RESULT UicStep(
     if (Value == UINT32_MAX) return MtkUfsPowerIoError;
     Result = Read32(Io, MtkUfsPowerBankHci, REG_IS, &Is);
     if (Result != MtkUfsPowerSuccess) return Result;
-    if (Is == UINT32_MAX || (Is & UFS_ERROR_INTERRUPTS) != 0U) return MtkUfsPowerIoError;
-    Now = Io->NowUs(Io->Context);
-    if (Core->UicPollCount <= MAX_POLL_COUNT) Core->UicPollCount++;
-    if (Core->UicPollCount > MAX_POLL_COUNT || ElapsedUs(Core->UicStartedUs, Now) > UIC_TIMEOUT_US) {
-      return MtkUfsPowerTimeout;
+    Result = CheckUicErrors(Core, Io, Is);
+    if (Result != MtkUfsPowerSuccess) return Result;
+    if ((Is & UFS_IS_UCCS) != 0U || (Value & UFS_HCS_UCRDY) == 0U) {
+      Now = Io->NowUs(Io->Context);
+      if (Core->UicPollCount <= MAX_POLL_COUNT) Core->UicPollCount++;
+      if (Core->UicPollCount > MAX_POLL_COUNT || ElapsedUs(Core->UicStartedUs, Now) > UIC_TIMEOUT_US) {
+        return MtkUfsPowerTimeout;
+      }
+      /* UCCS predates this request, so it is not ours to acknowledge. Keep the
+       * preparation journal and wait for the owning path to clear the status. */
+      if ((Is & UFS_IS_UCCS) != 0U) return MtkUfsPowerBusy;
+      return MtkUfsPowerInProgress;
     }
-    /* UCCS predates this request, so it is not ours to acknowledge. Keep the
-     * preparation journal and wait for the owning path to clear the status. */
-    if ((Is & UFS_IS_UCCS) != 0U) return MtkUfsPowerBusy;
-    if ((Value & UFS_HCS_UCRDY) == 0U) return MtkUfsPowerInProgress;
 
     Result = Write32(Io, MtkUfsPowerBankHci, REG_UIC_ARG1, Arg1);
     if (Result == MtkUfsPowerSuccess) Result = Write32(Io, MtkUfsPowerBankHci, REG_UIC_ARG2, 0U);
@@ -704,15 +744,20 @@ static MTK_UFS_POWER_RESULT UicStep(
     return MtkUfsPowerBusy;
   }
   if (Core->UicPending == 3U) return MtkUfsPowerIoError;
+  if (Core->UicPending != 1U && Core->UicPending != 2U) return MtkUfsPowerIoError;
   Result = Read32(Io, MtkUfsPowerBankHci, REG_IS, &Is);
   if (Result != MtkUfsPowerSuccess) return Result;
-  if (Is == UINT32_MAX || (Is & UFS_ERROR_INTERRUPTS) != 0U) return MtkUfsPowerIoError;
-  Now = Io->NowUs(Io->Context);
-  if (ElapsedUs(Core->UicStartedUs, Now) > UIC_TIMEOUT_US) return MtkUfsPowerTimeout;
-  if (Core->UicPollCount <= MAX_POLL_COUNT) Core->UicPollCount++;
-  if (Core->UicPollCount > MAX_POLL_COUNT) return MtkUfsPowerTimeout;
+  Result = CheckUicErrors(Core, Io, Is);
+  if (Result != MtkUfsPowerSuccess) return Result;
+  if ((Core->UicPending == 1U && (Is & UFS_IS_UCCS) == 0U) ||
+      (Core->UicPending == 2U && (Is & UFS_IS_UCCS) != 0U)) {
+    Now = Io->NowUs(Io->Context);
+    if (ElapsedUs(Core->UicStartedUs, Now) > UIC_TIMEOUT_US) return MtkUfsPowerTimeout;
+    if (Core->UicPollCount <= MAX_POLL_COUNT) Core->UicPollCount++;
+    if (Core->UicPollCount > MAX_POLL_COUNT) return MtkUfsPowerTimeout;
+    return MtkUfsPowerInProgress;
+  }
   if (Core->UicPending == 1U) {
-    if ((Is & UFS_IS_UCCS) == 0U) return MtkUfsPowerInProgress;
     Result = Read32(Io, MtkUfsPowerBankHci, REG_UIC_ARG2, &Arg2);
     if (Result != MtkUfsPowerSuccess) return Result;
     Result = Read32(Io, MtkUfsPowerBankHci, REG_UIC_ARG3, &Value);
@@ -723,10 +768,6 @@ static MTK_UFS_POWER_RESULT UicStep(
     if ((Arg2 & 0xFFU) != 0U) Core->LastError = Arg2;
     Result = Write32(Io, MtkUfsPowerBankHci, REG_IS, UFS_IS_UCCS);
     if (Result != MtkUfsPowerSuccess) return MtkUfsPowerIoError;
-  } else if (Core->UicPending == 2U) {
-    if ((Is & UFS_IS_UCCS) != 0U) return MtkUfsPowerInProgress;
-  } else {
-    return MtkUfsPowerIoError;
   }
   if ((Core->UicArg2 & 0xFFU) != 0U) {
     Core->UicPending = 3U;
@@ -1041,18 +1082,22 @@ static MTK_UFS_POWER_RESULT ContinuePrepare(
   if (Core->Phase == MtkUfsPowerPhasePrepareHibernateWait) {
     uint32_t Probe;
     uint64_t Now = Io->NowUs(Io->Context);
-    Result = WaitBudget(Core, Io, H8_TIMEOUT_US);
-    if (Result == MtkUfsPowerTimeout) return Result;
-    if (Core->NextPollUs != 0U && Now < Core->NextPollUs) return MtkUfsPowerInProgress;
+    if (Core->NextPollUs != 0U && Now < Core->NextPollUs) {
+      Result = WaitBudget(Core, Io, H8_TIMEOUT_US);
+      return Result == MtkUfsPowerTimeout ? Result : MtkUfsPowerInProgress;
+    }
     Core->NextPollUs = 0U;
     Result = Read32(Io, MtkUfsPowerBankHci, REG_UFS_PROBE, &Probe);
     if (Result != MtkUfsPowerSuccess) return Result;
     if (Probe == UINT32_MAX) return MtkUfsPowerIoError;
+    /* Hibernate8 reached counts even if the OS slept past the budget. */
     if ((Probe >> 28) == UFS_LINK_HIBERN8) {
       Core->Phase = MtkUfsPowerPhasePreparePowerdown;
       Core->RootIndex = 0U;
       return MtkUfsPowerInProgress;
     }
+    Result = WaitBudget(Core, Io, H8_TIMEOUT_US);
+    if (Result == MtkUfsPowerTimeout) return Result;
     Now = Io->NowUs(Io->Context);
     Core->NextPollUs = Now > UINT64_MAX - H8_POLL_STEP_US ? UINT64_MAX : Now + H8_POLL_STEP_US;
     Core->Phase = MtkUfsPowerPhasePrepareHibernateProbe;
@@ -1183,6 +1228,149 @@ static MTK_UFS_POWER_RESULT ContinueRelease(
   }
   (void)Value;
   return MtkUfsPowerIoError;
+}
+
+static void ResetPowerModeRecord(MTK_UFS_POWER_CORE *Core)
+{
+  Core->PowerModeStep = MtkUfsPowerModeNotRun;
+  Core->PowerModeResult = MtkUfsPowerSuccess;
+  Core->PowerModeAttribute = 0U;
+  Core->PowerModeAdaptResult = MtkUfsPowerSuccess;
+  Core->PowerModeRxLanes = Core->PowerModeTxLanes = 0U;
+  Core->PowerModeHostGear = Core->PowerModeDeviceGear = 0U;
+  Core->PowerModeIs = Core->PowerModeUpmcrs = 0U;
+}
+
+/* Ends the link power mode change, and with it the Restore. Whatever the
+ * change did, the link is up: in HS on success, otherwise in the link startup
+ * mode. A fatal or PA_INIT UIC error is left latched in IS for the OS driver,
+ * as the UEFI path leaves it for its ExitBootServices gate. */
+static MTK_UFS_POWER_RESULT FinishPowerMode(
+  MTK_UFS_POWER_CORE *Core,
+  MTK_UFS_POWER_RESULT Result,
+  uint32_t Attribute
+  )
+{
+  Core->PowerModeResult = (uint32_t)Result;
+  Core->PowerModeAttribute = Attribute;
+  if (Result == MtkUfsPowerSuccess) Core->PowerModeStep = MtkUfsPowerModeDone;
+  return CompleteOperation(Core, MtkUfsPowerActive);
+}
+
+/* One step per call: the four capability reads of ufshcd_get_max_pwr_mode,
+ * then the ordered DME_SET plan (MtkUfsLinkPowerMode.h) up to PA_PWRMODE. A
+ * UIC command keeps its journal across calls (UicStep); a refused attribute,
+ * a missing capability or a UIC failure ends the change, never the Restore. */
+static MTK_UFS_POWER_RESULT ContinuePowerMode(
+  MTK_UFS_POWER_CORE *Core,
+  const MTK_UFS_POWER_CORE_IO *Io
+  )
+{
+  static const uint16_t Capabilities[4] = {
+    MTK_UFS_PA_CONNECTEDRXDATALANES, MTK_UFS_PA_CONNECTEDTXDATALANES,
+    MTK_UFS_PA_MAXRXHSGEAR, MTK_UFS_PA_MAXRXHSGEAR
+  };
+  MTK_UFS_DME_WRITE Writes[MTK_UFS_POWER_MODE_WRITES];
+  MTK_UFS_POWER_RESULT Result;
+  uint32_t Index = Core->RootIndex, Returned = 0U;
+
+  if (Index < 4U) {
+    /* The fourth read is the device's PA_MaxRxHSGear (DME_PEER_GET). */
+    Core->PowerModeStep = MtkUfsPowerModeCapabilities;
+    Result = UicStep(Core, Io, Index == 3U ? UIC_DME_PEER_GET : UIC_DME_GET,
+                     (uint32_t)Capabilities[Index] << 16, 0U, &Returned);
+    if (Result == MtkUfsPowerInProgress || Result == MtkUfsPowerBusy) return Result;
+    if (Result != MtkUfsPowerSuccess) return FinishPowerMode(Core, Result, Capabilities[Index]);
+    if (Index == 0U) Core->PowerModeRxLanes = Returned;
+    else if (Index == 1U) Core->PowerModeTxLanes = Returned;
+    else if (Index == 2U) Core->PowerModeHostGear = Returned;
+    else Core->PowerModeDeviceGear = Returned;
+    /* No lane or no HS gear: Linux would pick PWM; keep the startup mode. */
+    if (Returned == 0U) return FinishPowerMode(Core, MtkUfsPowerUnsupported, Capabilities[Index]);
+    Core->RootIndex++;
+    return MtkUfsPowerInProgress;
+  }
+  if (!MtkUfsPowerModePlan(Core->PowerModeRxLanes, Core->PowerModeTxLanes,
+                           Core->PowerModeHostGear, Core->PowerModeDeviceGear, Writes)) {
+    return FinishPowerMode(Core, MtkUfsPowerUnsupported, 0U);
+  }
+  Index -= 4U;
+  if (Index > MTK_UFS_POWER_MODE_REQUEST_WRITE) return FinishPowerMode(Core, MtkUfsPowerIoError, 0U);
+  Core->PowerModeStep = Index == MTK_UFS_POWER_MODE_REQUEST_WRITE ?
+                        MtkUfsPowerModeRequest : MtkUfsPowerModeAttributes;
+  if (Index == MTK_UFS_POWER_MODE_REQUEST_WRITE && Core->UicPending == 0U) {
+    /* ufshcd_uic_pwr_ctrl waits for a new UPMS: clear a stale one first. */
+    Result = Write32(Io, MtkUfsPowerBankHci, REG_IS, MTK_UFS_IS_POWER_MODE);
+    if (Result == MtkUfsPowerBusy) return Result;
+    if (Result != MtkUfsPowerSuccess) return FinishPowerMode(Core, Result, MTK_UFS_PA_PWRMODE);
+  }
+  Result = UicStep(Core, Io, UIC_DME_SET, (uint32_t)Writes[Index].Attribute << 16,
+                   Writes[Index].Value, &Returned);
+  if (Result == MtkUfsPowerInProgress || Result == MtkUfsPowerBusy) return Result;
+  if (Index == MTK_UFS_POWER_MODE_ADAPT_WRITE) {
+    Core->PowerModeAdaptResult = (uint32_t)Result;
+    /* A refused PA_TxHsAdaptType (non-zero ConfigResultCode, UCCS already
+     * acknowledged) only keeps its default; Linux goes on. */
+    if (Result != MtkUfsPowerSuccess && Core->UicPending == 3U && (Core->UicArg2 & 0xFFU) != 0U) {
+      Core->UicPending = 0U;
+      Result = MtkUfsPowerSuccess;
+    }
+  }
+  if (Result != MtkUfsPowerSuccess) return FinishPowerMode(Core, Result, Writes[Index].Attribute);
+  if (Index == MTK_UFS_POWER_MODE_REQUEST_WRITE) {
+    Core->Phase = MtkUfsPowerPhaseRestorePowerModeWait;
+    Core->PowerModeStep = MtkUfsPowerModeCompletion;
+    StartWait(Core, Io);
+    return MtkUfsPowerInProgress;
+  }
+  Core->RootIndex++;
+  return MtkUfsPowerInProgress;
+}
+
+/* ufshcd_uic_pwr_ctrl after the request: IS.UPMS within uic_cmd_timeout, then
+ * HCS.UPMCRS must be PWR_LOCAL (drivers/ufs/core/ufshcd.c:4396-4428; stock LK
+ * 03c1f8.S:269-300). UPMS is looked at before the budget; once seen it is
+ * remembered, so a retried acknowledge cannot lose it. */
+static MTK_UFS_POWER_RESULT WaitPowerMode(
+  MTK_UFS_POWER_CORE *Core,
+  const MTK_UFS_POWER_CORE_IO *Io
+  )
+{
+  MTK_UFS_POWER_RESULT Result;
+  uint32_t Is, Hcs;
+
+  if ((Core->PowerModeIs & MTK_UFS_IS_POWER_MODE) == 0U) {
+    Result = Read32(Io, MtkUfsPowerBankHci, REG_IS, &Is);
+    if (Result == MtkUfsPowerBusy) return Result;
+    if (Result != MtkUfsPowerSuccess) return FinishPowerMode(Core, Result, MTK_UFS_PA_PWRMODE);
+    if (Is == UINT32_MAX) return FinishPowerMode(Core, MtkUfsPowerIoError, MTK_UFS_PA_PWRMODE);
+    Core->PowerModeIs = Is;
+    if ((Is & MTK_UFS_IS_POWER_MODE) == 0U) {
+      Result = WaitBudget(Core, Io, MTK_UFS_POWER_MODE_TIMEOUT_US);
+      if (Result != MtkUfsPowerTimeout) return MtkUfsPowerInProgress;
+      if (Read32(Io, MtkUfsPowerBankHci, REG_HCS, &Hcs) == MtkUfsPowerSuccess && Hcs != UINT32_MAX) {
+        Core->PowerModeUpmcrs = (Hcs >> MTK_UFS_UPMCRS_SHIFT) & 7U;
+      }
+      return FinishPowerMode(Core, MtkUfsPowerTimeout, MTK_UFS_PA_PWRMODE);
+    }
+  }
+  Result = Write32(Io, MtkUfsPowerBankHci, REG_IS, MTK_UFS_IS_POWER_MODE);
+  if (Result == MtkUfsPowerBusy) return Result;
+  if (Result != MtkUfsPowerSuccess) return FinishPowerMode(Core, Result, MTK_UFS_PA_PWRMODE);
+  Result = Read32(Io, MtkUfsPowerBankHci, REG_HCS, &Hcs);
+  if (Result == MtkUfsPowerBusy) return Result;
+  if (Result != MtkUfsPowerSuccess) return FinishPowerMode(Core, Result, MTK_UFS_PA_PWRMODE);
+  if (Hcs == UINT32_MAX) return FinishPowerMode(Core, MtkUfsPowerIoError, MTK_UFS_PA_PWRMODE);
+  Core->PowerModeUpmcrs = (Hcs >> MTK_UFS_UPMCRS_SHIFT) & 7U;
+  /* A lane error or LINERESET during the change is acknowledged; a PA_INIT
+   * or fatal bit stays latched (CheckUicErrors). */
+  Result = CheckUicErrors(Core, Io, Core->PowerModeIs);
+  if (Result == MtkUfsPowerBusy) return Result;
+  if (Result != MtkUfsPowerSuccess) return FinishPowerMode(Core, Result, MTK_UFS_PA_PWRMODE);
+  if (Core->PowerModeUpmcrs != MTK_UFS_UPMCRS_PWR_LOCAL) {
+    return FinishPowerMode(Core, MtkUfsPowerIoError, MTK_UFS_PA_PWRMODE);
+  }
+  return FinishPowerMode(Core, MtkUfsPowerSuccess, 0U);
 }
 
 static MTK_UFS_POWER_RESULT ContinueRestore(
@@ -1615,9 +1803,16 @@ static MTK_UFS_POWER_RESULT ContinueRestore(
     if (Core->RootIndex == 6U) {
       Result = UicStep(Core, Io, UIC_DME_SET, (uint32_t)DME_DEBUGCLOCK << 16, Core->UicArg3, &Returned);
       if (Result != MtkUfsPowerSuccess) return Result;
-      return CompleteOperation(Core, MtkUfsPowerActive);
+      /* The link is up in the link startup mode (PWM-G1, one lane). Gear it
+       * up as the UEFI cold start does (MtkUfsPlatformChangePowerMode). */
+      Core->Phase = MtkUfsPowerPhaseRestorePowerMode;
+      Core->RootIndex = 0U;
+      ResetPowerModeRecord(Core);
+      return MtkUfsPowerInProgress;
     }
   }
+  if (Core->Phase == MtkUfsPowerPhaseRestorePowerMode) return ContinuePowerMode(Core, Io);
+  if (Core->Phase == MtkUfsPowerPhaseRestorePowerModeWait) return WaitPowerMode(Core, Io);
   return MtkUfsPowerIoError;
 }
 

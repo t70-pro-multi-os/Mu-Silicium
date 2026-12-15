@@ -84,14 +84,14 @@
 | A11 | 덮개(Hall) | ◐ | LID0 `PNP0C0D` | 기본 ACPI 덮개 (설치, 동작 없음) | woa/input-fix |
 | A12 | 키보드 커버 키 | ◐ | USB0 | MtkUsb + 기본 HID (열거됨) | woa/usb-fix |
 | A13 | 키보드 커버 터치패드 | ◐ | USB0 | 같음 | woa/pen (확인) |
-| B1 | 가속도 센서 | ◐ | SNS0 | MtkSensors 0.2.4.1, 실기 확인 전 | woa/sensors |
-| B2 | 자이로 | ◐ | SNS0 | MtkSensors 0.2.4.1, 실기 확인 전 | woa/sensors |
-| B3 | 지자기(나침반) | ◐ | SNS0 | MtkSensors 0.2.4.1, 실기 확인 전 | woa/sensors |
-| B4 | 조도·자동 밝기 | ◐ | SNS0 | MtkSensors 0.2.4.1, 실기 확인 전 | woa/sensors |
-| B5 | 근접 | ◐ | SNS0 | MtkSensors 0.2.4.1, 실기 확인 전 | woa/sensors |
-| B6 | 걸음 수·걸음 감지 | ◐ | SNS0 | MtkSensors 0.2.4.1, 실기 확인 전 | woa/sensors |
-| B7 | 방향·회전 벡터·중력(융합) | ◐ | SNS0 | MtkSensors 0.2.4.1, 실기 확인 전 | woa/sensors |
-| B8 | 움직임·기울기 감지(깨우기 센서) | ◐ | SNS0 | MtkSensors 0.2.4.1, 실기 확인 전 | woa/sensors |
+| B1 | 가속도 센서 | ◐ | SNS0 | MtkSensors 0.2.4.2, 실기 확인 전 | woa/sensors |
+| B2 | 자이로 | ◐ | SNS0 | MtkSensors 0.2.4.2, 실기 확인 전 | woa/sensors |
+| B3 | 지자기(나침반) | ◐ | SNS0 | MtkSensors 0.2.4.2, 실기 확인 전 | woa/sensors |
+| B4 | 조도·자동 밝기 | ◐ | SNS0 | MtkSensors 0.2.4.2, 실기 확인 전 | woa/sensors |
+| B5 | 근접 | ◐ | SNS0 | MtkSensors 0.2.4.2, 실기 확인 전 | woa/sensors |
+| B6 | 걸음 수·걸음 감지 | ◐ | SNS0 | MtkSensors 0.2.4.2, 실기 확인 전 | woa/sensors |
+| B7 | 방향·회전 벡터·중력(융합) | ◐ | SNS0 | MtkSensors 0.2.4.2, 실기 확인 전 | woa/sensors |
+| B8 | 움직임·기울기 감지(깨우기 센서) | ◐ | SNS0 | MtkSensors 0.2.4.2, 실기 확인 전 | woa/sensors |
 | C1 | 후면 주 카메라 | ○ | CAMS `HANA67AB`, CAM0 `HANA67A9` | MtkCameraHub 0.1.0.0 + MtkCamera 0.1.0.0 (빌드만, 미설치) | woa/camera |
 | C2 | 후면 보조 카메라 | ○ | 없음 | 없음 (`cam2` 후보만, 순정 HAL 메타데이터에 없음) | woa/camera |
 | C3 | 전면 카메라 | ○ | CAMS, CAM1 `HANA67AA` | C1과 같음 | woa/camera |
@@ -247,7 +247,7 @@
 - 순정 센서는 SCP(센서 허브)가 돌린다. `scp@10500000` (DT:5304), `scp.ko`(VD:125), `hf_manager.ko`(VD:135), `sensorhub.ko`(VD:136), K `mindone/modules/hf_manager`·`mindone/modules/include/drivers/misc/mediatek/sensor/2.0/sensorhub`.
 - HAL: `android.hardware.sensors` multihal (V `etc/vintf/manifest/android.hardware.sensors-multihal.xml`), 하위 HAL `sensors.mt6789.so`, `ro.vendor.mtk.sensor.support=yes` (V `build.prop:756`).
 - SCP 펌웨어의 부품 드라이버: `icm4n607` (`detect ICM42607-P id`, 가속·자이로), `qmi8658` (가속·자이로, 다른 부품 후보), `qmc6308` (지자기), `stk3x1x` (`[ALS/PS]`, 조도·근접). 가상 센서: `STEP_RECOGNITION`, `tilt_detector`, `motion`(any/no motion), `dev_ori`, `fusion`, `uncali`, `wakeup`. 실제 실장 부품은 SCP 탐지 결과로 정한다.
-- ACPI 장치 SNS0(HANA67A0)는 SCP 인계가 확인될 때 표시된다. MtkSensors 0.2.4.1은 순정 HAL의 29개 유형을 지원하며 현재 SCP 목록에서 확인한 센서만 생성한다. 실제 인식 여부는 MtkSensorsDiag와 Windows 장치 기록에서 확인해야 한다.
+- ACPI 장치 SNS0(HANA67A0)는 SCP 인계가 확인될 때 표시된다. MtkSensors 0.2.4.2은 순정 HAL의 29개 유형을 지원하며 현재 SCP 목록에서 확인한 센서만 생성한다. 실제 인식 여부는 MtkSensorsDiag와 Windows 장치 기록에서 확인해야 한다.
 - 모델: [센서 드라이버(SensorsCx)][sensors]. 규모: SCP 소유자 L, 센서마다 S. 담당: woa/sensors.
 
 | ID | 기능 | 순정 근거 | 빠진 것 |

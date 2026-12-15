@@ -108,4 +108,34 @@ static inline EFI_STATUS MtkRtcWriteCalendar(const MTK_RTC_IO *Io,
   return EFI_TIMEOUT;
 }
 
+// Shift a validated civil time across day and year boundaries.
+STATIC inline INT64 MtkRtcDaysFromCivil(INT64 Year,INT64 Month,INT64 Day) {
+  INT64 Era,YearOfEra,DayOfYear,DayOfEra;
+  Year-=Month<=2;
+  Era=(Year>=0?Year:Year-399)/400;
+  YearOfEra=Year-Era*400;
+  DayOfYear=(153*(Month>2?Month-3:Month+9)+2)/5+Day-1;
+  DayOfEra=YearOfEra*365+YearOfEra/4-YearOfEra/100+DayOfYear;
+  return Era*146097+DayOfEra-719468;
+}
+
+STATIC inline VOID MtkRtcShiftMinutes(EFI_TIME *Time,INT32 Minutes) {
+  INT64 Total,Days,Era,DayOfEra,YearOfEra,DayOfYear,MonthPart,Year;
+  Total=MtkRtcDaysFromCivil(Time->Year,Time->Month,Time->Day)*1440+
+        (INT64)Time->Hour*60+Time->Minute+Minutes;
+  Days=(Total>=0?Total:Total-1439)/1440;
+  Total-=Days*1440;
+  Time->Hour=(UINT8)(Total/60); Time->Minute=(UINT8)(Total%60);
+  Days+=719468;
+  Era=(Days>=0?Days:Days-146096)/146097;
+  DayOfEra=Days-Era*146097;
+  YearOfEra=(DayOfEra-DayOfEra/1460+DayOfEra/36524-DayOfEra/146096)/365;
+  Year=YearOfEra+Era*400;
+  DayOfYear=DayOfEra-(365*YearOfEra+YearOfEra/4-YearOfEra/100);
+  MonthPart=(5*DayOfYear+2)/153;
+  Time->Day=(UINT8)(DayOfYear-(153*MonthPart+2)/5+1);
+  Time->Month=(UINT8)(MonthPart<10?MonthPart+3:MonthPart-9);
+  Time->Year=(UINT16)(Year+(Time->Month<=2));
+}
+
 #endif

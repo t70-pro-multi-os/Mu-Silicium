@@ -28,6 +28,26 @@ SHA256 of existing inputs (not copied into source):
 - MFD module: `becf4329aea9c0e64e8abbcd1f6022889a08d254cda5a8608648b93e850d0610`
 - RTC module: `04bfab810f235e3132f47ce3a7e663665e3e96e63e7f168abe0b1ef7d23f0652`
 
+## Windows ACPI clock
+
+The MT6789 FADT advertises the absence of a PC CMOS RTC. The T70 Pro ACPI
+namespace describes RTC0 with the ACPI000E time and alarm device ID and the
+calendar capability (bit 2). Both the UEFI time services and RTC0 use the same
+PMIC calendar and the shared WACS2 lock in MtkUfsPrm.
+
+RTC0 becomes present when the firmware confirms the stock DT and runtime
+PWRAP mapping at BeforeExitBootServices. Its PRM buffer is in runtime memory
+and is located through the boot handoff and the PRMT entry for the RTC handler.
+The ACPI clock reports the platform's UTC calendar at one-second resolution.
+The set method converts an explicit local UTC offset to UTC before committing
+the calendar. The existing UEFI wrapper can report the same instant in its
+recorded zone. [ACPI time and alarm device](https://uefi.org/specs/ACPI/6.6/09_ACPI_Defined_Devices_and_Device_Specific_Objects.html#time-and-alarm-device).
+[Windows ACPI devices](https://learn.microsoft.com/en-us/windows-hardware/drivers/bringup/acpi-defined-devices#control-method-time-and-alarm-device).
+
+The QEMU calendar probe seeds PMIC register values, then calls the published
+PRM handler and the UEFI clock after ExitBootServices. It checks that writing a
+zoned time through PRM produces the same UTC calendar on both paths.
+
 ## Limits
 
 Boot-time access uses the existing PmicWrapperDxe protocol. For runtime, the
@@ -92,8 +112,9 @@ From the repository root:
 CC=gcc python3 Platforms/Teclast/t70proPkg/Tests/test-boot-rtc.py --dtb ../analysis/stock-fdt/effective.dtb
 ```
 
-Runs the actual provider with fake transport under ASan/UBSan, plus the existing
-real runtime-wrapper failure tests. Covers all represented years 1968..2095,
+Runs the actual providers with fake transport under ASan/UBSan, including the
+runtime-wrapper failure tests and the ACPI PRM calendar boundary. Covers all
+represented years 1968..2095,
 month/day boundaries, rollover/retry limit, each read error, reentry, DT mismatch,
 failed event output, EBS and untouched failure output. This is not a full firmware
 build, FD integration check or tablet execution.

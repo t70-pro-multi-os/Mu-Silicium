@@ -146,6 +146,10 @@ def replay(build, run, tmp):
         broken = prm.copy()
         broken[at] ^= 4
         change(address("PRMT"), checksum(broken), "PRMT exported handler address")
+        if "acpi_parameter_buffer" in handler:
+            broken = prm.copy()
+            struct.pack_into("<Q", broken, at+16, 0)
+            change(address("PRMT"), checksum(broken), "PRMT RTC parameter address")
 
 
 if __name__ == "__main__":

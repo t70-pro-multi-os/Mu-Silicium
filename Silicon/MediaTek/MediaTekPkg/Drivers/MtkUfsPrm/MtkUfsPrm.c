@@ -4,9 +4,11 @@
 #include <Protocol/PrmConfig.h>
 #include <Protocol/MtkPmicRtcRuntime.h>
 #include <Library/MtkRtcCalendar.h>
+#include <Library/MtkRtcAcpi.h>
 #include <Library/ArmSmcLib.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/CacheMaintenanceLib.h>
 #include <Library/IoLib.h>
 #include <Library/MtkUfsPowerCore.h>
 #include <Library/MtkPmicBroker.h>
@@ -39,11 +41,15 @@ STATIC CONST UINT32 mAccessLengths[RUNTIME_BANK_COUNT] = {
 STATIC CONST EFI_GUID mHandlerGuid = MTK_UFS_PRM_HANDLER_GUID;
 STATIC CONST EFI_GUID mModuleGuid = EFI_CALLER_ID_GUID;
 STATIC CONST EFI_GUID mPmicHandlerGuid = MTK_PMIC_PRM_HANDLER_GUID;
+STATIC CONST EFI_GUID mRtcHandlerGuid = MTK_RTC_ACPI_PRM_HANDLER_GUID;
 STATIC MTK_PMIC_BROKER mPmicBroker;
 STATIC MTK_UFS_POWER_CORE mPowerCore;
 STATIC volatile UINT32 mPowerLock;
 STATIC EFI_HANDLE mConfigHandle;
-STATIC PRM_CONTEXT_BUFFER mContextBuffers[2];
+STATIC PRM_CONTEXT_BUFFER mContextBuffers[3];
+STATIC ACPI_PARAMETER_BUFFER_DESCRIPTOR mRtcParamDescriptor;
+STATIC MTK_RTC_ACPI_BUFFER mRtcAcpiBuffer;
+STATIC BOOLEAN mRtcAcpiEnabled;
 STATIC UFS_RUNTIME_RANGES mRuntimeRanges;
 STATIC PRM_CONFIG_PROTOCOL mConfiguration;
 
@@ -62,6 +68,7 @@ STATIC BOOLEAN SpansOverlap(UINTN Left, UINTN LeftBytes, UINTN Right, UINTN Righ
 STATIC BOOLEAN BuildRuntimeContext(
   CONST PRM_CONTEXT_BUFFER *ContextBuffer,
   CONST VOID *ParameterBuffer,
+  UINTN ParameterBytes,
   CONST EFI_GUID *HandlerGuid,
   UFS_RUNTIME_IO_CONTEXT *IoContext
   )
@@ -71,9 +78,9 @@ STATIC BOOLEAN BuildRuntimeContext(
   UINTN Index, Other, Base, End, OtherEnd;
   UINT64 Count;
   if (!PointerSpanValid((UINTN)ContextBuffer, sizeof(Context)) ||
-      !PointerSpanValid((UINTN)ParameterBuffer, sizeof(MTK_UFS_POWER_REQUEST)) ||
+      !PointerSpanValid((UINTN)ParameterBuffer, ParameterBytes) ||
       IoContext == NULL ||
-      SpansOverlap((UINTN)ParameterBuffer, sizeof(MTK_UFS_POWER_REQUEST),
+      SpansOverlap((UINTN)ParameterBuffer, ParameterBytes,
                    (UINTN)ContextBuffer, sizeof(Context))) return FALSE;
   CopyMem(&Context, ContextBuffer, sizeof(Context));
   if (Context.Signature != PRM_CONTEXT_BUFFER_SIGNATURE ||
@@ -81,7 +88,7 @@ STATIC BOOLEAN BuildRuntimeContext(
       Context.Reserved != 0 || !CompareGuid(&Context.HandlerGuid, HandlerGuid) ||
       Context.StaticDataBuffer != NULL ||
       !PointerSpanValid((UINTN)Context.RuntimeMmioRanges, sizeof(Ranges)) ||
-      SpansOverlap((UINTN)ParameterBuffer, sizeof(MTK_UFS_POWER_REQUEST),
+      SpansOverlap((UINTN)ParameterBuffer, ParameterBytes,
                    (UINTN)Context.RuntimeMmioRanges, sizeof(Ranges)) ||
       SpansOverlap((UINTN)ContextBuffer, sizeof(Context),
                    (UINTN)Context.RuntimeMmioRanges, sizeof(Ranges))) return FALSE;
@@ -98,7 +105,7 @@ STATIC BOOLEAN BuildRuntimeContext(
     End = Base + Range->Length - 1U;
     /* A request must never turn the final response copy into a register write,
      * nor overwrite the context/range metadata used by later invocations. */
-    if (SpansOverlap(Base, Range->Length, (UINTN)ParameterBuffer, sizeof(MTK_UFS_POWER_REQUEST)) ||
+    if (SpansOverlap(Base, Range->Length, (UINTN)ParameterBuffer, ParameterBytes) ||
         SpansOverlap(Base, Range->Length, (UINTN)ContextBuffer, sizeof(Context)) ||
         SpansOverlap(Base, Range->Length, (UINTN)Context.RuntimeMmioRanges, sizeof(Ranges))) return FALSE;
     for (Other = 0; Other < Index; Other++) {
@@ -223,7 +230,77 @@ STATIC EFI_STATUS EFIAPI RuntimeRtcAccess(UINTN Base,BOOLEAN SetTime,EFI_TIME *T
   return Status;
 }
 
-STATIC MTK_PMIC_RTC_RUNTIME_PROTOCOL mRtcAccess={RuntimeRtcAccess};
+STATIC VOID EFIAPI PublishRtcAcpi(VOID)
+{
+  UINTN Base = MTK_RTC_ACPI_HANDOFF_ADDRESS;
+  // The RTC library calls this after checking the stock FDT and the runtime
+  // PWRAP mapping at BeforeExitBootServices.
+  mRtcAcpiEnabled = TRUE;
+  MmioWrite32(Base + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, Length), sizeof(mRtcAcpiBuffer));
+  MmioWrite64(Base + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, BufferAddress), (UINTN)&mRtcAcpiBuffer);
+  MemoryFence();
+  MmioWrite32(Base, MTK_RTC_ACPI_HANDOFF_SIGNATURE);
+  WriteBackDataCacheRange((VOID *)Base, sizeof(MTK_RTC_ACPI_HANDOFF));
+}
+
+STATIC MTK_PMIC_RTC_RUNTIME_PROTOCOL mRtcAccess={RuntimeRtcAccess, PublishRtcAcpi};
+
+PRM_HANDLER_EXPORT(MtkRtcPrmHandler)
+{
+  UFS_RUNTIME_IO_CONTEXT Context;
+  MTK_RTC_ACPI_BUFFER Request;
+  EFI_TIME Time = {0};
+  EFI_STATUS Status;
+  UINT16 Values[MTK_RTC_FIELDS];
+
+  if (!mRtcAcpiEnabled) return EFI_UNSUPPORTED;
+  if (!BuildRuntimeContext(ContextBuffer, ParameterBuffer, sizeof(Request), &mRtcHandlerGuid, &Context)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  CopyMem(&Request, ParameterBuffer, sizeof(Request));
+  if (Request.Signature != MTK_RTC_ACPI_BUFFER_SIGNATURE ||
+      Request.Length != sizeof(Request) || Request.Reserved != 0) return EFI_INVALID_PARAMETER;
+
+  switch (Request.Command) {
+  case MtkRtcAcpiGetTime:
+    Status = RuntimeRtcAccess(Context.Base[MtkUfsPowerBankPwrap], FALSE, &Time);
+    if (!EFI_ERROR(Status)) {
+      // The platform calendar is UTC. Seconds are the supported resolution.
+      MTK_RTC_ACPI_TIME Result = {
+        .Year = Time.Year, .Month = Time.Month, .Day = Time.Day,
+        .Hour = Time.Hour, .Minute = Time.Minute, .Second = Time.Second,
+        .Valid = 1, .Milliseconds = 1, .TimeZone = 0
+      };
+      CopyMem((UINT8 *)ParameterBuffer + OFFSET_OF(MTK_RTC_ACPI_BUFFER, Time), &Result, sizeof(Result));
+    }
+    return Status;
+
+  case MtkRtcAcpiSetTime:
+    if (Request.Time.Milliseconds > 1000 ||
+        Request.Time.Reserved[0] || Request.Time.Reserved[1] || Request.Time.Reserved[2]) {
+      return EFI_INVALID_PARAMETER;
+    }
+    Time.Year = Request.Time.Year;
+    Time.Month = Request.Time.Month;
+    Time.Day = Request.Time.Day;
+    Time.Hour = Request.Time.Hour;
+    Time.Minute = Request.Time.Minute;
+    Time.Second = Request.Time.Second;
+    Time.TimeZone = Request.Time.TimeZone;
+    Time.Daylight = Request.Time.Daylight;
+    Status = MtkRtcEncodeCalendar(&Time, Values);
+    if (EFI_ERROR(Status)) return Status;
+    if (Time.TimeZone != EFI_UNSPECIFIED_TIMEZONE && Time.TimeZone != 0) {
+      MtkRtcShiftMinutes(&Time, Time.TimeZone);
+    }
+    Time.TimeZone = 0;
+    Time.Daylight = 0;
+    return RuntimeRtcAccess(Context.Base[MtkUfsPowerBankPwrap], TRUE, &Time);
+
+  default:
+    return EFI_INVALID_PARAMETER;
+  }
+}
 
 STATIC int RuntimeTryLock(void *Context)
 {
@@ -310,8 +387,9 @@ PRM_HANDLER_EXPORT(MtkUfsPrmHandler)
   UFS_RUNTIME_IO_CONTEXT Context;
   MTK_UFS_POWER_CORE_IO Io;
   MTK_UFS_POWER_REQUEST Request;
-  if (!PointerSpanValid((UINTN)ParameterBuffer, sizeof(Request)) ||
-      !BuildRuntimeContext(ContextBuffer, ParameterBuffer, &mHandlerGuid, &Context)) return EFI_INVALID_PARAMETER;
+  if (!BuildRuntimeContext(ContextBuffer, ParameterBuffer, sizeof(Request), &mHandlerGuid, &Context)) {
+    return EFI_INVALID_PARAMETER;
+  }
   CopyMem(&Request, ParameterBuffer, sizeof(Request));
   ZeroMem(&Io, sizeof(Io));
   Io.Context = &Context;
@@ -374,9 +452,9 @@ PRM_HANDLER_EXPORT(MtkPmicPrmHandler)
   MTK_PMIC_BROKER_IO Io;
   MTK_PMIC_BROKER_REQUEST Request, Input;
   MTK_PMIC_BROKER_RESULT Result;
-  if (!PointerSpanValid((UINTN)ParameterBuffer, sizeof(Request)) ||
-      !BuildRuntimeContext(ContextBuffer, ParameterBuffer, &mPmicHandlerGuid, &Context))
+  if (!BuildRuntimeContext(ContextBuffer, ParameterBuffer, sizeof(Request), &mPmicHandlerGuid, &Context)) {
     return EFI_INVALID_PARAMETER;
+  }
   CopyMem(&Request, ParameterBuffer, sizeof(Request));
   CopyMem(&Input, &Request, sizeof(Input));
   if (InterlockedCompareExchange32(&mPowerLock, 0U, 1U) != 0U) {
@@ -403,17 +481,23 @@ PRM_HANDLER_EXPORT(MtkPmicPrmHandler)
 
 PRM_MODULE_EXPORT(
   PRM_HANDLER_EXPORT_ENTRY(MTK_UFS_PRM_HANDLER_GUID, MtkUfsPrmHandler),
-  PRM_HANDLER_EXPORT_ENTRY(MTK_PMIC_PRM_HANDLER_GUID, MtkPmicPrmHandler)
+  PRM_HANDLER_EXPORT_ENTRY(MTK_PMIC_PRM_HANDLER_GUID, MtkPmicPrmHandler),
+  PRM_HANDLER_EXPORT_ENTRY(MTK_RTC_ACPI_PRM_HANDLER_GUID, MtkRtcPrmHandler)
   );
 
 EFI_STATUS EFIAPI MtkUfsPrmInitialize(
   EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
   )
 {
+  STATIC CONST EFI_GUID *CONST Handlers[] = {&mHandlerGuid, &mPmicHandlerGuid, &mRtcHandlerGuid};
   EFI_STATUS Status;
   UINTN Index;
   (VOID)ImageHandle;
   (VOID)SystemTable;
+  // Retire any previous boot's clock handoff before installing the PRM table.
+  mRtcAcpiEnabled = FALSE;
+  MmioWrite32(MTK_RTC_ACPI_HANDOFF_ADDRESS, 0);
+  WriteBackDataCacheRange((VOID *)MTK_RTC_ACPI_HANDOFF_ADDRESS, sizeof(MTK_RTC_ACPI_HANDOFF));
   MtkUfsPowerCoreInitialize(&mPowerCore);
   MtkPmicBrokerInitialize(&mPmicBroker);
   mPowerLock = 0;
@@ -424,15 +508,24 @@ EFI_STATUS EFIAPI MtkUfsPrmInitialize(
     mRuntimeRanges.Range[Index].Length = mMappedLengths[Index];
   }
   ZeroMem(mContextBuffers, sizeof(mContextBuffers));
-  for (Index = 0; Index < 2U; Index++) {
+  for (Index = 0; Index < ARRAY_SIZE(Handlers); Index++) {
     mContextBuffers[Index].Signature = PRM_CONTEXT_BUFFER_SIGNATURE;
     mContextBuffers[Index].Version = PRM_CONTEXT_BUFFER_INTERFACE_VERSION;
-    CopyGuid(&mContextBuffers[Index].HandlerGuid, Index == 0U ? &mHandlerGuid : &mPmicHandlerGuid);
+    CopyGuid(&mContextBuffers[Index].HandlerGuid, Handlers[Index]);
   }
+  ZeroMem(&mRtcAcpiBuffer, sizeof(mRtcAcpiBuffer));
+  mRtcAcpiBuffer.Signature = MTK_RTC_ACPI_BUFFER_SIGNATURE;
+  mRtcAcpiBuffer.Length = sizeof(mRtcAcpiBuffer);
+  ZeroMem(&mRtcParamDescriptor, sizeof(mRtcParamDescriptor));
+  CopyGuid(&mRtcParamDescriptor.HandlerGuid, &mRtcHandlerGuid);
+  mRtcParamDescriptor.AcpiParameterBufferAddress = (UINTN)&mRtcAcpiBuffer;
+
   ZeroMem(&mConfiguration, sizeof(mConfiguration));
   CopyGuid(&mConfiguration.ModuleContextBuffers.ModuleGuid, &mModuleGuid);
-  mConfiguration.ModuleContextBuffers.BufferCount = 2;
+  mConfiguration.ModuleContextBuffers.BufferCount = ARRAY_SIZE(mContextBuffers);
   mConfiguration.ModuleContextBuffers.Buffer = mContextBuffers;
+  mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptorCount = 1;
+  mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptors = &mRtcParamDescriptor;
   mConfiguration.ModuleContextBuffers.RuntimeMmioRanges =
     (PRM_RUNTIME_MMIO_RANGES *)&mRuntimeRanges;
   Status=gBS->InstallProtocolInterface(

@@ -11,6 +11,39 @@ import subprocess
 import tempfile
 import sys
 import runpy
+import uuid
+
+def verify_rtc_aml(acpiexec, iasl, rtc_aml):
+    '''Check the calendar device and its handoff with the PRM transport disconnected.'''
+    handler_guid = uuid.UUID("427d2c9e-4a99-472f-8e75-4fdac0db3486")
+    assert handler_guid.bytes_le in rtc_aml.read_bytes(), "wrong RTC PRM handler"
+    with tempfile.TemporaryDirectory(prefix="acpi-rtc-") as temp:
+        fixture = Path(temp) / "RtcAcpiTest"
+        source = Path(__file__).resolve().parent / "Tests/RtcAcpiTest.asl"
+        subprocess.run([iasl, "-p", str(fixture), str(source)], capture_output=True, text=True, check=True)
+        group = r"\_SB.RTC0"
+        commands = [
+            f"evaluate {group}._REG 11 0", f"evaluate {group}._HID", f"evaluate {group}._GCP",
+            f"evaluate {group}._STA", f"evaluate {group}._GRT",
+            r"evaluate \_SB.RCFG 0x54523754 0x1F 0x48000000", f"evaluate {group}._STA",
+            r"evaluate \_SB.RCFG 0x54523754 0x20 0x48000001", f"evaluate {group}._STA",
+            r"evaluate \_SB.RCFG 0x54523754 0x20 0x48000000", f"evaluate {group}._STA",
+            f"evaluate {group}._GRT",
+            f"evaluate {group}._SRT (00)",
+            f"evaluate {group}._SRT (EA 07 02 1C 03 04 05 00 00 00 00 00 00 00 00 00)",
+        ]
+        output = subprocess.check_output([acpiexec, "-b", ";".join(commands), str(rtc_aml),
+                                          str(fixture.with_suffix(".aml"))],
+                                         text=True, stderr=subprocess.STDOUT)
+    assert re.findall(r'\[String\].* = "([^"]+)"', output) == ["ACPI000E"], output
+    values = [int(x, 16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)", output)]
+    assert values == [4, 0, 0, 0, 15, 0xFFFFFFFF, 0xFFFFFFFF], output
+    assert output.count("[Buffer] Length 10") == 2, output
+    assert re.findall(r"0000: ((?:00 ){15}00)", output) == ["00 " * 15 + "00"] * 2, output
+    assert "PRM Write invoked" not in output and not re.search(r"\bAE_[A-Z_]+\b", output), output
+    return {"hid": "ACPI000E", "capabilities": values[0], "handoff_statuses": values[1:5],
+            "disconnected_get_valid": 0, "invalid_or_disconnected_set": values[5:]}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -246,8 +279,10 @@ def main():
     # Hardware-reduced, low-power S0 idle (Modern Standby) capable.
     assert struct.unpack_from("<I", fadt, 112)[0] == (1<<20) | (1<<21)
     assert struct.unpack_from("<H", fadt, 129)[0] == 1
+    assert struct.unpack_from("<H", fadt, 109)[0] == 1 << 5, "The PMIC RTC does not use PC CMOS"
     assert fadt[45] == 8 and fadt[131] == 6
     assert fadt[116:129] == bytes(13), "No unverified reset register"
+    rtc_acpi = verify_rtc_aml(acpiexec, iasl, paths["T70RTC"])
 
     # WDAT drives the stock TOPRGU watchdog exactly as stock mtk_wdt does:
     # start = LENGTH(31 s)+key, reload, then MODE with IRQ/dual mode cleared
@@ -2394,6 +2429,7 @@ def main():
                            "scp_share_offsets":{"data":[hex(x) for x in scp_data],"aux":[hex(x) for x in scp_aux]},
                            "record":[hex(x) for x in scp_record],"resource_bytes":sensor_full_resource.hex(),
                            "readiness_cases":sensor_cases},
+        "rtc_acpi": rtc_acpi,
         "touch_readiness_cases": touch_cases, "touch_resume_cases": touch_resume_cases,
         "touch_resource_bytes":resource.hex(),
         "charger_acpi_cases": power_cases, "speaker_i2c_resource_cases": audio_cases,

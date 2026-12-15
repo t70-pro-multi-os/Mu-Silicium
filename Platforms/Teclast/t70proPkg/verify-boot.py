@@ -362,7 +362,7 @@ def verify_prm_module(pe, module_guid):
     descriptor_header = read_rva(exports["PrmModuleExportDescriptor"], 44)
     assert descriptor_header[:8] == b"PRM_MEDT"
     revision, handler_count = struct.unpack_from("<HH", descriptor_header, 8)
-    assert revision == 0 and handler_count == 2
+    assert revision == 0 and handler_count == 3
     handler_entry_size = 16 + 128  # GUID plus PRM_HANDLER_NAME_MAXIMUM_LENGTH.
     descriptor_bytes = 44 + handler_count * handler_entry_size
     raw = read_rva(exports["PrmModuleExportDescriptor"], descriptor_bytes)
@@ -371,6 +371,7 @@ def verify_prm_module(pe, module_guid):
     expected_handlers = {
         uuid.UUID("c9aef12d-e26c-4be7-b345-62c5f306d184"): "MtkUfsPrmHandler",
         uuid.UUID("9f58ca73-6bc4-45b8-b69c-f33c6261d081"): "MtkPmicPrmHandler",
+        uuid.UUID("427d2c9e-4a99-472f-8e75-4fdac0db3486"): "MtkRtcPrmHandler",
     }
     handlers = []
     for index in range(handler_count):
@@ -393,7 +394,7 @@ def verify_prm_module(pe, module_guid):
             "handler_descriptor_bytes":descriptor_bytes, "handlers":handlers,
             "exports":exports, "image_bytes":len(pe),
             "sha256":hashlib.sha256(pe).hexdigest(),
-            "scope":"actual PE runtime/ARM64/two-handler MEDT descriptors and embedded image identity; no OS or hardware execution"}
+            "scope":"actual ARM64 runtime PE, PRM handler descriptors and embedded image identity"}
 
 
 def verify_smbios_identity(dsc, pe, output):

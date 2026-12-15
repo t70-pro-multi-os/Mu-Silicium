@@ -84,9 +84,8 @@ def probe_mode(args):
         return "ufs-no-lu"
     return args.usb
 
-def set_virtual_battery(remote, millivolts):
-    """Seed WACS ADC result words in the stopped QEMU MMIO fixture."""
-    raw = (millivolts * 32768 + 5399) // 5400
+def seed_virtual_pmic(remote, words):
+    """Seed PMIC register words in the stopped QEMU WACS model."""
     command, write_data, status = 0x10026880, 0x10026884, 0x100268A8
     state, = struct.unpack("<I", remote.memory(status, 4))
     assert (state >> 1) & 7 == 0, "QEMU PMIC fixture update needs idle WACS"
@@ -96,12 +95,17 @@ def set_virtual_battery(remote, millivolts):
         data = struct.pack("<I", value)
         assert remote.send(f"M{address:x},4:{data.hex()}") == "OK"
 
-    # Default die trim with a chip sample of 1600 makes the gain correction
-    # zero. The synthetic battery sample then follows raw*5400/32768 exactly.
-    for register, sample in ((0x1090, 1600), (0x1088, raw)):
-        write(write_data, 0x8000 | sample)
+    for register, value in words:
+        write(write_data, value)
         write(command, 0x20000000 | register)
     assert remote.send(f"M{write_data:x},4:{previous.hex()}") == "OK"
+
+
+def set_virtual_battery(remote, millivolts):
+    raw = (millivolts * 32768 + 5399) // 5400
+    # Default die trim with a chip sample of 1600 makes the gain correction
+    # zero. The synthetic battery sample then follows raw*5400/32768 exactly.
+    seed_virtual_pmic(remote, ((0x1090, 0x8000 | 1600), (0x1088, 0x8000 | raw)))
     return raw
 
 
@@ -126,6 +130,8 @@ def main():
     ap.add_argument("--lk-boot-mode",type=int,choices=[0,8,9],help="add LK\'s /chosen atag,boot; 8 and 9 must hold BDS in power-off charging")
     ap.add_argument("--charging-input-fixture",action="store_true",
                     help="simulate an attached adapter with SC8989x power-good and fast-charge status")
+    ap.add_argument("--rtc-calendar",action="store_true",
+                    help="exercise the production RTC PRM and UEFI clock after the USB ExitBootServices probe")
     ap.add_argument("--low-battery-recovery",action="store_true",
                     help="normal boot with a synthetic 3350 mV PMIC sample, followed by recovery to 3650 mV")
     ap.add_argument("--ufs",action="store_true",help="execute the production LU2 path against QEMU UFS; inherited-power fixture")
@@ -148,6 +154,8 @@ def main():
             "charging input requires the cold board fixture and LK charging mode 8 or 9")
     if args.usb_exit:
         assert args.usb == "hub" and board_usb and not args.usb_board_active
+    if args.rtc_calendar:
+        assert args.usb_exit == "ready", "the RTC calendar probe uses the ready USB ExitBootServices path"
     if args.usb_exit == "id-changed":
         assert not args.usb_board_cold_attach, "the ID change test starts on the retained low-ID route"
     args.sd=args.sd or args.sdhc
@@ -176,6 +184,9 @@ def main():
     hdr[1]+=16;hdr[2]+=16;hdr[3]+=16
     tree=struct.pack(">10I",*hdr)+tree[40:]
     dtb=out/"explicit-runtime-fixture.dtb";dtb.write_bytes(tree)
+    if args.rtc_calendar:
+        from rtc_fixture import add_rtc_nodes
+        add_rtc_nodes(dtb, p/"analysis/stock-fdt/effective.dtb")
     if args.devinfo_fixture != "absent":
         from firmware_probe import synthetic_devinfo
         tag=synthetic_devinfo(args.devinfo_fixture == "malformed")
@@ -270,6 +281,10 @@ def main():
         remote=Remote(gdb);monitor=Monitor(qmp)
         remote.send("qSupported");remote.setreg(0,0x47c80000);remote.setreg(33,0x3c0|(args.el<<2)|1,4)
         report["initial_registers"]=remote.regs()
+        if args.rtc_calendar:
+            from rtc_fixture import INITIAL, initial_words
+            seed_virtual_pmic(remote, initial_words())
+            report["rtc_calendar_fixture"] = {"initial_utc": INITIAL}
         if args.charging_input_fixture:
             # SC8989x REG0B: dedicated adapter, fast charge, power good.
             charge_fixture, charge_status = 0x1101af94, 0x74

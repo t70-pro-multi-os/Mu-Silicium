@@ -27,6 +27,8 @@ static unsigned StallRead, StallWrite, Rollovers, BusyAfterTrigger;
 static BOOLEAN BusyAtEntry;
 static UINT16 Data, WriteData, Calendar[MTK_RTC_FIELDS], Shadow[MTK_RTC_FIELDS];
 static UFS_RUNTIME_RANGES ConvertedRanges;
+static MTK_RTC_ACPI_HANDOFF AcpiHandoff;
+static unsigned AcpiHandoffFlushes;
 
 BOOLEAN EFIAPI CompareGuid(CONST GUID *A, CONST GUID *B) {
   return !memcmp(A,B,sizeof(*A));
@@ -66,7 +68,31 @@ UINT32 EFIAPI MmioRead32(UINTN Address) {
   }
 }
 
+UINT64 EFIAPI MmioWrite64(UINTN Address, UINT64 Value) {
+  CHECK(!AfterExit && Address==MTK_RTC_ACPI_HANDOFF_ADDRESS + 8);
+  CHECK(!AcpiHandoff.Signature && AcpiHandoff.Length==sizeof(mRtcAcpiBuffer));
+  AcpiHandoff.BufferAddress=Value;
+  return Value;
+}
+
+VOID *EFIAPI WriteBackDataCacheRange(VOID *Address, UINTN Bytes) {
+  CHECK(!AfterExit && (UINTN)Address==MTK_RTC_ACPI_HANDOFF_ADDRESS);
+  CHECK(Bytes==sizeof(AcpiHandoff));
+  AcpiHandoffFlushes++;
+  return Address;
+}
+
 UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
+  if (Address==MTK_RTC_ACPI_HANDOFF_ADDRESS) {
+    CHECK(!AfterExit && (Value==0 || AcpiHandoff.BufferAddress==(UINTN)&mRtcAcpiBuffer));
+    AcpiHandoff.Signature=Value;
+    return Value;
+  }
+  if (Address==MTK_RTC_ACPI_HANDOFF_ADDRESS+4) {
+    CHECK(!AfterExit && !AcpiHandoff.Signature);
+    AcpiHandoff.Length=Value;
+    return Value;
+  }
   UINT16 Reg=(UINT16)Value;
   UINTN OffsetInRange=Offset(Address);
   CHECK(mPowerLock==1);
@@ -228,7 +254,14 @@ static VOID Boot(VOID *Fdt, UINT32 Supported) {
   const UINT16 Initial[]={59,58,23,29,5,2,56};
   CopyMem(Calendar,Initial,sizeof(Calendar));
   CopyMem(Shadow,Initial,sizeof(Shadow));
+  AcpiHandoff=(MTK_RTC_ACPI_HANDOFF){.Signature=MTK_RTC_ACPI_HANDOFF_SIGNATURE};
+  AcpiHandoffFlushes=0;
   CHECK(MtkUfsPrmInitialize(NULL,&System)==EFI_SUCCESS && Provider);
+  CHECK(!AcpiHandoff.Signature && AcpiHandoffFlushes==1 && !mRtcAcpiEnabled);
+  CHECK(mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptorCount==1);
+  CHECK(mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptors==&mRtcParamDescriptor);
+  CHECK(mRtcParamDescriptor.AcpiParameterBufferAddress==(UINTN)&mRtcAcpiBuffer);
+  CHECK(CompareGuid(&mRtcParamDescriptor.HandlerGuid,&mContextBuffers[2].HandlerGuid));
   ConvertedRanges=mRuntimeRanges;
   for (size_t I=0;I<RUNTIME_BANK_COUNT;I++) {
     ConvertedRanges.Range[I].VirtualBaseAddress=
@@ -258,7 +291,7 @@ static VOID CheckPeers(BOOLEAN Busy) {
   MTK_PMIC_BROKER_REQUEST Request={
     .Size=sizeof(Request),.Version=MTK_PMIC_BROKER_VERSION_SD_POWER,.Operation=MtkPmicBrokerQuery
   };
-  CHECK(BuildRuntimeContext(&mContextBuffers[0],&Request,&mHandlerGuid,&Io));
+  CHECK(BuildRuntimeContext(&mContextBuffers[0],&Request,sizeof(Request),&mHandlerGuid,&Io));
   CHECK(RuntimeTryLock(&Io)==!Busy);
   if (!Busy) RuntimeUnlock(NULL);
   CHECK(MtkPmicPrmHandler(&Request,&mContextBuffers[1])==EFI_SUCCESS);
@@ -275,6 +308,54 @@ static VOID ReadCalendar(VOID) {
   CHECK(Time.TimeZone==-60 && Time.Daylight==EFI_TIME_IN_DAYLIGHT);
 }
 
+static VOID AcpiCalendar(VOID *Fdt) {
+  MTK_RTC_ACPI_BUFFER Request = {
+    .Signature=MTK_RTC_ACPI_BUFFER_SIGNATURE, .Length=sizeof(Request), .Command=MtkRtcAcpiGetTime
+  };
+  EFI_TIME Time={.TimeZone=-540};
+  Boot(Fdt,ALL_SERVICES);
+  CHECK(MtkRtcPrmHandler(&Request,&mContextBuffers[2])==EFI_UNSUPPORTED && !Commands);
+  EnterRuntime(TRUE);
+  CHECK(AcpiHandoff.Signature==MTK_RTC_ACPI_HANDOFF_SIGNATURE && AcpiHandoffFlushes==2);
+  CHECK(AcpiHandoff.Length==sizeof(mRtcAcpiBuffer));
+  CHECK(AcpiHandoff.BufferAddress==(UINTN)&mRtcAcpiBuffer && !Commands);
+
+  CHECK(MtkRtcPrmHandler(&Request,&mContextBuffers[0])==EFI_INVALID_PARAMETER && !Commands);
+  Request.Length--;
+  CHECK(MtkRtcPrmHandler(&Request,&mContextBuffers[2])==EFI_INVALID_PARAMETER && !Commands);
+  Request.Length=sizeof(Request);
+  mPowerLock=1;
+  CHECK(MtkRtcPrmHandler(&Request,&mContextBuffers[2])==EFI_NOT_READY && !Commands);
+  mPowerLock=0;
+  CHECK(MtkRtcPrmHandler(&Request,&mContextBuffers[2])==EFI_SUCCESS && Commands==8 && !Writes);
+  CHECK(Request.Time.Valid==1 && Request.Time.TimeZone==0 && Request.Time.Milliseconds==1);
+  CHECK(Request.Time.Year==2024 && Request.Time.Month==2 && Request.Time.Day==29);
+  CHECK(Request.Time.Hour==23 && Request.Time.Minute==58 && Request.Time.Second==59);
+
+  Request.Command=MtkRtcAcpiSetTime;
+  Request.Time=(MTK_RTC_ACPI_TIME){
+    .Year=2026, .Month=1, .Day=2, .Hour=3, .Minute=4, .Second=5, .TimeZone=-540
+  };
+  Request.Time.Reserved[1]=1;
+  CHECK(MtkRtcPrmHandler(&Request,&mContextBuffers[2])==EFI_INVALID_PARAMETER && Commands==8);
+  Request.Time.Reserved[1]=0;
+  CHECK(MtkRtcPrmHandler(&Request,&mContextBuffers[2])==EFI_SUCCESS && Writes==8 && TriggerCount==1);
+  CHECK(LibGetTime(&Time,NULL)==EFI_SUCCESS);
+  CHECK(Time.Year==2026 && Time.Month==1 && Time.Day==2 && Time.Hour==3 &&
+        Time.Minute==4 && Time.Second==5 && Time.TimeZone==-540);
+
+  Request.Command=MtkRtcAcpiGetTime;
+  CHECK(MtkRtcPrmHandler(&Request,&mContextBuffers[2])==EFI_SUCCESS);
+  CHECK(Request.Time.Year==2026 && Request.Time.Month==1 && Request.Time.Day==1 &&
+        Request.Time.Hour==18 && Request.Time.Minute==4 && Request.Time.Second==5);
+
+  Boot(Fdt,ALL_SERVICES);
+  RuntimeMapped=FALSE;
+  EnterRuntime(TRUE);
+  CHECK(!AcpiHandoff.Signature && AcpiHandoffFlushes==1);
+  CHECK(MtkRtcPrmHandler(&Request,&mContextBuffers[2])==EFI_UNSUPPORTED && !Commands);
+}
+
 int main(int argc, char **argv) {
   static const EFI_TIME Date={.Year=2026,.Month=1,.Day=2,.Hour=3,.Minute=4,.Second=5,
                              .TimeZone=EFI_UNSPECIFIED_TIMEZONE};
@@ -288,6 +369,7 @@ int main(int argc, char **argv) {
   CHECK(Fdt && fread(Fdt,1,(size_t)Length,File)==(size_t)Length);
   CHECK(fclose(File)==0);
 
+  AcpiCalendar(Fdt);
   Boot(Fdt,ALL_SERVICES);
   EnterRuntime(FALSE);
   CHECK(Published->RuntimeServicesSupported==(ALL_SERVICES&~(TIME_SERVICES&~CALENDAR_SERVICES)));

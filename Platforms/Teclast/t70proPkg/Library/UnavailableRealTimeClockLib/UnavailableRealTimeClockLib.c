@@ -28,11 +28,10 @@ static UINT32 mRtcAllowed;
   EFI_RT_SUPPORTED_UPDATE_CAPSULE | EFI_RT_SUPPORTED_QUERY_CAPSULE_CAPABILITIES | \
   EFI_RT_SUPPORTED_QUERY_VARIABLE_INFO)
 
-static VOID EFIAPI StockRtcRuntimeReady(EFI_EVENT Event,VOID *Context) {
+static MTK_PMIC_RTC_RUNTIME_PROTOCOL *StockRtcQualifyRuntime(VOID *Context) {
   EFI_GCD_MEMORY_SPACE_DESCRIPTOR Range;
   MTK_PMIC_RTC_RUNTIME_PROTOCOL *Provider=NULL;
-  (VOID)Event;
-  if (mRtcEnded) return;
+  if (mRtcEnded) return NULL;
   StockRtcFdtChanged(NULL,Context);
   mRtcRuntimeAccess=NULL;
   mProperties.RuntimeServicesSupported&=~CALENDAR_SERVICES;
@@ -41,12 +40,27 @@ static VOID EFIAPI StockRtcRuntimeReady(EFI_EVENT Event,VOID *Context) {
       (Range.GcdMemoryType!=EfiGcdMemoryTypeMemoryMappedIo &&
        Range.GcdMemoryType!=EfiGcdMemoryTypeReserved) ||
       !(Range.Attributes&EFI_MEMORY_RUNTIME) ||
-      Range.BaseAddress>RTC_PW_BASE || Range.Length<RTC_PW_BASE-Range.BaseAddress+RTC_PW_SIZE) return;
+      Range.BaseAddress>RTC_PW_BASE || Range.Length<RTC_PW_BASE-Range.BaseAddress+RTC_PW_SIZE) return NULL;
   if (EFI_ERROR(mRtcBoot->LocateProtocol(&gMtkPmicRtcRuntimeProtocolGuid,NULL,(VOID **)&Provider)) ||
-      !Provider || !Provider->Access) return;
+      !Provider || !Provider->Access) return NULL;
   mRtcRuntimeBase=RTC_PW_BASE;
   mRtcRuntimeAccess=Provider->Access;
   mProperties.RuntimeServicesSupported|=mRtcAllowed;
+  return Provider;
+}
+
+static VOID EFIAPI StockRtcRuntimeReady(EFI_EVENT Event,VOID *Context) {
+  (VOID)Event;
+  (VOID)StockRtcQualifyRuntime(Context);
+}
+
+static VOID EFIAPI StockRtcBeforeExit(EFI_EVENT Event,VOID *Context) {
+  MTK_PMIC_RTC_RUNTIME_PROTOCOL *Provider;
+  (VOID)Event;
+  Provider=StockRtcQualifyRuntime(Context);
+  if (Provider && Provider->PublishAcpi && mRtcAllowed==CALENDAR_SERVICES) {
+    Provider->PublishAcpi();
+  }
 }
 
 static VOID EFIAPI StockRtcVirtual(EFI_EVENT Event,VOID *Context) {
@@ -76,7 +90,7 @@ static VOID StockRtcEnableRuntime(EFI_SYSTEM_TABLE *SystemTable) {
                                &gEfiEventVirtualAddressChangeGuid,&Virtual);
   if (EFI_ERROR(Status) || !Virtual) return;
   // PRM maps the runtime MMIO at EndOfDxe. Shell boots can skip ReadyToBoot.
-  Status=mRtcBoot->CreateEventEx(EVT_NOTIFY_SIGNAL,TPL_CALLBACK,StockRtcRuntimeReady,SystemTable,
+  Status=mRtcBoot->CreateEventEx(EVT_NOTIFY_SIGNAL,TPL_CALLBACK,StockRtcBeforeExit,SystemTable,
                                &gEfiEventBeforeExitBootServicesGuid,&BeforeExit);
   if (EFI_ERROR(Status) || !BeforeExit) { (VOID)mRtcBoot->CloseEvent(Virtual); return; }
   (VOID)mRtcBoot->CreateEventEx(EVT_NOTIFY_SIGNAL,TPL_CALLBACK,StockRtcRuntimeReady,SystemTable,
@@ -96,39 +110,10 @@ static VOID StockRtcEnableRuntime(EFI_SYSTEM_TABLE *SystemTable) {
 // UTC, so the calendar stays in UTC for every OS on the tablet.
 // GetTime returns the zone and daylight bits recorded by the last SetTime,
 // which the parent wrapper puts in Time before calling LibGetTime.
-static INT64 RtcDaysFromCivil(INT64 Year,INT64 Month,INT64 Day) {
-  INT64 Era,YearOfEra,DayOfYear,DayOfEra;
-  Year-=Month<=2;
-  Era=(Year>=0?Year:Year-399)/400;
-  YearOfEra=Year-Era*400;
-  DayOfYear=(153*(Month>2?Month-3:Month+9)+2)/5+Day-1;
-  DayOfEra=YearOfEra*365+YearOfEra/4-YearOfEra/100+DayOfYear;
-  return Era*146097+DayOfEra-719468;
-}
-
-static VOID RtcShiftMinutes(EFI_TIME *Time,INT32 Minutes) {
-  INT64 Total,Days,Era,DayOfEra,YearOfEra,DayOfYear,MonthPart,Year;
-  Total=RtcDaysFromCivil(Time->Year,Time->Month,Time->Day)*1440+
-        (INT64)Time->Hour*60+Time->Minute+Minutes;
-  Days=(Total>=0?Total:Total-1439)/1440;
-  Total-=Days*1440;
-  Time->Hour=(UINT8)(Total/60); Time->Minute=(UINT8)(Total%60);
-  Days+=719468;
-  Era=(Days>=0?Days:Days-146096)/146097;
-  DayOfEra=Days-Era*146097;
-  YearOfEra=(DayOfEra-DayOfEra/1460+DayOfEra/36524-DayOfEra/146096)/365;
-  Year=YearOfEra+Era*400;
-  DayOfYear=DayOfEra-(365*YearOfEra+YearOfEra/4-YearOfEra/100);
-  MonthPart=(5*DayOfYear+2)/153;
-  Time->Day=(UINT8)(DayOfYear-(153*MonthPart+2)/5+1);
-  Time->Month=(UINT8)(MonthPart<10?MonthPart+3:MonthPart-9);
-  Time->Year=(UINT16)(Year+(Time->Month<=2));
-}
-
 static VOID RtcReportZone(EFI_TIME *Time) {
   if (Time->TimeZone!=EFI_UNSPECIFIED_TIMEZONE &&
       Time->TimeZone>=-1440 && Time->TimeZone<=1440) {
-    RtcShiftMinutes(Time,-Time->TimeZone);
+    MtkRtcShiftMinutes(Time,-Time->TimeZone);
   }
 }
 
@@ -138,7 +123,7 @@ static EFI_TIME *RtcUtcRequest(EFI_TIME *Time,EFI_TIME *Utc) {
   if (!Time || Time->TimeZone==EFI_UNSPECIFIED_TIMEZONE ||
       EFI_ERROR(MtkRtcEncodeCalendar(Time,Values))) return Time;
   *Utc=*Time;
-  RtcShiftMinutes(Utc,Time->TimeZone);
+  MtkRtcShiftMinutes(Utc,Time->TimeZone);
   Utc->TimeZone=0; Utc->Daylight=0;
   return Utc;
 }

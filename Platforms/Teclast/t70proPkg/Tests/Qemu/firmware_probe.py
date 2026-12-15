@@ -123,7 +123,8 @@ def check_prmt(prm, address_of, modem_present=False):
     expected = {
         "8b81c558-6f0c-47a0-9d6c-195930c4fd75": ("MtkUfsPrm", {
             "c9aef12d-e26c-4be7-b345-62c5f306d184": "MtkUfsPrmHandler",
-            "9f58ca73-6bc4-45b8-b69c-f33c6261d081": "MtkPmicPrmHandler"}),
+            "9f58ca73-6bc4-45b8-b69c-f33c6261d081": "MtkPmicPrmHandler",
+            "427d2c9e-4a99-472f-8e75-4fdac0db3486": "MtkRtcPrmHandler"}),
         "549fc0e7-6e13-4040-87fd-5afe373f7049": ("EmuTpmRuntimeDxe", {
             "1503a67c-19a3-4a57-b3c3-c5daa3ce1071": "EmuTpmStartHandler",
             "9488426a-ddd2-4799-a513-bf7cb1f98652": "EmuTpmSyncHandler"}),
@@ -152,7 +153,15 @@ def check_prmt(prm, address_of, modem_present=False):
             assert revision == 0 and size == 44 and guid in exports, ("unexpected PRMT handler", image, guid)
             name = exports.pop(guid)
             assert address and address == address_of(image, name), ("PRMT exported handler address", image, name)
-            handlers.append(dict(module=image, guid=guid, name=name, address=hex(address)))
+            parameter, = struct.unpack_from("<Q", prm, off+36)
+            handler = dict(module=image, guid=guid, name=name, address=hex(address))
+            if name == "MtkRtcPrmHandler":
+                assert parameter and parameter == address_of(image, "mRtcAcpiBuffer"), (
+                    "PRMT RTC parameter address", hex(parameter))
+                handler["acpi_parameter_buffer"] = hex(parameter)
+            else:
+                assert parameter == 0, ("unexpected PRMT ACPI parameter buffer", name)
+            handlers.append(handler)
         assert not exports
         pos += length
     assert not expected and pos == len(prm), "incomplete or trailing PRMT data"
@@ -720,5 +729,8 @@ def exercise(remote,monitor,build,out,mode,report):
         if report.get("usb_exit"):
             from usb_board_fixture import exercise_exit_boot_services
             exercise_exit_boot_services(p,report)
+            if report.get("rtc_calendar_fixture"):
+                from rtc_fixture import exercise_calendar
+                exercise_calendar(p, report)
     report["probe_calls"]=p.calls
     (out/"probe.json").write_text(json.dumps(report,indent=2)+"\n")

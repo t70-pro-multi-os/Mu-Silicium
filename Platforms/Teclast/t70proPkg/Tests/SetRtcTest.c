@@ -175,11 +175,11 @@ int main(void) {
       memset(&T,0,sizeof(T));T.Year=(UINT16)Y;T.Month=(UINT8)M;T.Day=(UINT8)D;T.Hour=(UINT8)(D%24);T.Minute=(UINT8)(M*4);
       Epoch=EfiTimeToEpoch(&T);
       if(Shift[I]<0 && Epoch<(UINTN)(-Shift[I])*60) continue;
-      Shifted=T;RtcShiftMinutes(&Shifted,Shift[I]);
+      Shifted=T;MtkRtcShiftMinutes(&Shifted,Shift[I]);
       memset(&Expected,0,sizeof(Expected));EpochToEfiTime(Epoch+(INTN)Shift[I]*60,&Expected);
       CHECK(Shifted.Year==Expected.Year&&Shifted.Month==Expected.Month&&Shifted.Day==Expected.Day);
       CHECK(Shifted.Hour==Expected.Hour&&Shifted.Minute==Expected.Minute&&Shifted.Second==0);
-      RtcShiftMinutes(&Shifted,-Shift[I]);CHECK(!memcmp(&Shifted,&T,sizeof(T)));
+      MtkRtcShiftMinutes(&Shifted,-Shift[I]);CHECK(!memcmp(&Shifted,&T,sizeof(T)));
     }
   }
   printf("Set RTC: %u checks passed (calendar/one commit/quarantine/UTC zones, fake transport only)\n",Checks);

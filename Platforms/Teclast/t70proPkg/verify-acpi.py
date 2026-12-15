@@ -2132,6 +2132,13 @@ def main():
         hub += b"".join(camera_i2c(address, bus) for address, bus in sensors)
         hub += b"".join(camera_gpio_output(pin) for pin in rails + slot_pins + [hwen])
         hub += b"".join(function_config(3, function, [pin], bytes([vendor])) for pin, function, vendor in clocks)
+        # The DT node is the lens dispatcher. The OEM mainaf driver selects
+        # the 7-bit actuator address at runtime after identifying the imager.
+        lens_node = dt_string("/__symbols__", "camera_main_af_mtk")
+        assert lens_node.rsplit("/", 1)[0] == dt_string("/aliases", "i2c8")
+        assert cells(lens_node, "reg") == [0x72]
+        lens_targets = [(0x0C, "I2C8"), (0x0E, "I2C8")]
+        hub += b"".join(camera_i2c(address, bus) for address, bus in lens_targets)
         hub += b"\x79\x00"
         out = camera_run(r"evaluate \_SB.CAMS._HID;evaluate \_SB.CAMS._UID;evaluate \_SB.CAMS._STA;"
                          r"evaluate \_SB.CAMS._CCA;evaluate \_SB.CAMS._CRS")
@@ -2195,7 +2202,7 @@ def main():
         camera_acpi = {"buses": bus_acpi, "bus_runtime_cases": camera_cases,
                        "hub": {"hid": "HANA67AB", "resource_bytes": hub.hex(),
                                "memory": [[hex(base), hex(length)] for base, length in windows],
-                               "gsiv": camsv_gsiv, "i2c": [[hex(a), b] for a, b in sensors],
+                               "gsiv": camsv_gsiv, "i2c": [[hex(a), b] for a, b in sensors + lens_targets],
                                "gpio_outputs": rails + slot_pins + [hwen],
                                "mclk_function_config": [[pin, function, hex(vendor)] for pin, function, vendor in clocks],
                                "DEP": ["GPO0", "I2C4", "I2C8", "SPM0"]},

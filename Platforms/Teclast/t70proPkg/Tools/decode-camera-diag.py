@@ -59,7 +59,7 @@ LINES = ["AVDD", "DVDD", "DOVDD", "AFVDD", "rear PDN", "rear RST", "front PDN", 
          "flash"]
 SLOTS = {0: "rear", 1: "front", 0xFF: "-"}
 EVENT_KINDS = {1: "probe", 2: "start", 3: "stop", 4: "open", 5: "close", 6: "flash",
-               7: "lease", 8: "target", 9: "exposure", 10: "buffers"}
+               7: "lease", 8: "target", 9: "exposure", 10: "buffers", 11: "focus"}
 STATUS = {0: "SUCCESS", 0x102: "TIMEOUT", 0xC000000D: "INVALID_PARAMETER",
           0xC00000A3: "DEVICE_NOT_READY", 0xC0000184: "INVALID_DEVICE_STATE",
           0xC00000B5: "IO_TIMEOUT", 0xC00000BB: "NOT_SUPPORTED",
@@ -72,7 +72,7 @@ STATUS = {0: "SUCCESS", 0x102: "TIMEOUT", 0xC000000D: "INVALID_PARAMETER",
           0x8000001A: "NO_MORE_ENTRIES", 0xC0000056: "DELETE_PENDING",
           0xC00002B6: "DEVICE_REMOVED", 0xC0000225: "NOT_FOUND"}
 TARGETS = {**{i: f"I2C {n}" for i, n in enumerate(("rear 0x36", "rear 0x10", "front 0x21",
-                                                     "front 0x36", "front 0x10"))},
+                                                     "front 0x36", "front 0x10", "DW9714AF", "CN3969PAF"))},
            **{16 + i: f"GPIO {n}" for i, n in enumerate(LINES)},
            32: "rear MCLK pin", 33: "front MCLK pin"}
 
@@ -175,6 +175,8 @@ def event_line(e):
         return f"{head} {name(TARGETS, d)}: {st(e['Status'])}"
     if kind == 9:
         return f"{head} {v} lines: {st(e['Status'])}"
+    if kind == 11:
+        return f"{head} lens {d:#04x}, focus code {v}, {st(e['Status'])}"
     if kind == 10:
         return f"{head} {d} buffers of {v} bytes: {st(e['Status'])}"
     return f"{head} {st(e['Status'])}"
@@ -188,9 +190,9 @@ def hints(r):
                    "system stopped here, that step hung")
     if r["FailStatus"]:
         out.append(f"failed in {stage(r['FailStage'])} with {st(r['FailStatus'])}")
-    if r["MemoryCount"] != 6 or r["I2cCount"] != 5 or r["GpioCount"] != 9 or r["FunctionCount"] != 2:
+    if r["MemoryCount"] != 6 or r["I2cCount"] not in (5, 7) or r["GpioCount"] != 9 or r["FunctionCount"] != 2:
         out.append("the ACPI _CRS does not match the hub contract (6 memory, 1 interrupt, "
-                   "5 I2C, 9 GPIO, 2 function config)")
+                   "5 or 7 I2C, 9 GPIO, 2 function config)")
     if r["LeaseStatus"] and r["StageMask"] & (1 << 5):
         out.append(f"the SPM CAM lease failed ({st(r['LeaseStatus'])}): MtkSpm too old or not started")
     for i, s in enumerate(r["Slots"]):

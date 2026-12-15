@@ -114,6 +114,17 @@ T70ChargerRequestAnimation (
   State->Run = TRUE;
 }
 
+BOOLEAN
+T70ChargerRestartDue (
+  IN CONST T70_CHARGER_STATE *State,
+  IN CONST T70_CHARGER_INPUT *Input
+  )
+{
+  return Input->PowerKeyDown && !State->RestartRequested &&
+         State->KeyDownAt != T70_CHARGER_NEVER &&
+         Input->Now >= State->KeyDownAt + T70_CHARGER_POWER_ON_KEY_MS;
+}
+
 VOID
 T70ChargerStep (
   IN OUT T70_CHARGER_STATE       *State,
@@ -140,7 +151,7 @@ T70ChargerStep (
     if (State->KeyDownAt == T70_CHARGER_NEVER) {
       State->KeyDownAt = Now;
     }
-    if (!State->RestartRequested && Now >= State->KeyDownAt + T70_CHARGER_POWER_ON_KEY_MS) {
+    if (T70ChargerRestartDue (State, Input)) {
       State->RestartRequested = TRUE;
       if (Input->Level > 0 && Input->Level <= 100 && Input->Supply == T70ChargerSupplyOnline) {
         Output->Action = T70ChargerRestart;

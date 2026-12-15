@@ -123,6 +123,33 @@ static void PowerKey(void)
   CHECK(Out.Action == T70ChargerStay);
 }
 
+static void RestartSampling(void)
+{
+  // Key pressed 370 ms after the regular voltage sample. The last supply
+  // poll also predates the decision. A failed or changed reading wins.
+  for (unsigned i = 0; i < 5; ++i) {
+    Start(50, TRUE);
+    In.PowerKeyDown = TRUE;
+    Run(370, 2370);
+    CHECK(!T70ChargerRestartDue(&State, &In));
+    In.Now = 2370;
+    In.PowerKeyDown = FALSE;
+    CHECK(!T70ChargerRestartDue(&State, &In));
+    In.PowerKeyDown = TRUE;
+    CHECK(T70ChargerRestartDue(&State, &In));
+    if (i == 0) In.Supply = T70ChargerSupplyOffline;
+    if (i == 1) In.Supply = T70ChargerSupplyUnknown;
+    if (i == 2) In.Level = 0;
+    if (i == 3) In.Level = T70_CHARGER_LEVEL_UNKNOWN;
+    T70ChargerStep(&State, &In, &Out);
+    CHECK(Out.Action == (i == 4 ? T70ChargerRestart : T70ChargerStay));
+    CHECK(!T70ChargerRestartDue(&State, &In));
+    In.Level = 50;
+    In.Supply = T70ChargerSupplyOnline;
+    Run(2380, 2500);
+  }
+}
+
 static void Unplug(void)
 {
   Start(50, TRUE);
@@ -216,6 +243,7 @@ int main(void)
   Levels();
   Charging();
   PowerKey();
+  RestartSampling();
   Unplug();
   UnreadableSupply();
   Unknown();

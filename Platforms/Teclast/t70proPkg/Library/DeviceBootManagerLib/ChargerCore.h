@@ -84,6 +84,12 @@ T70ChargerRequestAnimation (
   IN     INT64             Now
   );
 
+BOOLEAN
+T70ChargerRestartDue (
+  IN CONST T70_CHARGER_STATE *State,
+  IN CONST T70_CHARGER_INPUT *Input
+  );
+
 VOID
 T70ChargerStep (
   IN OUT T70_CHARGER_STATE       *State,

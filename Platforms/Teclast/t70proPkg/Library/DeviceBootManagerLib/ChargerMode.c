@@ -342,6 +342,7 @@ T70ChargerMode (
   BOOLEAN             CanLight;
   BOOLEAN             WasCanLight;
   BOOLEAN             Pressed;
+  BOOLEAN             RestartDue;
   BOOLEAN             PowerOffTried;
 
   if (!LkSwitchedOnByCharger ()) {
@@ -414,7 +415,13 @@ T70ChargerMode (
       PanelReadySince = T70_CHARGER_NEVER;
       SetBacklight (&Io, FALSE);
     }
-    if (Input.Now - LastLevel >= T70_CHARGER_LEVEL_EVERY_MS) {
+    Pressed = FALSE;
+    Io.Pmic->PowerButtonPressed (&Pressed);
+    Input.PowerKeyDown = Pressed;
+    // A long press can expire between polls. Revalidate both measurements
+    // before allowing the restart, including when a read fails.
+    RestartDue = T70ChargerRestartDue (&State, &Input);
+    if (RestartDue || (Input.Now - LastLevel >= T70_CHARGER_LEVEL_EVERY_MS)) {
       if (Io.Adc == NULL) {
         (VOID)gBS->LocateProtocol (&gMediaTekPmicBatteryAdcProtocolGuid, NULL, (VOID **)&Io.Adc);
       }
@@ -422,7 +429,7 @@ T70ChargerMode (
       LastLevel = Input.Now;
     }
     // Recheck the supply at the deadline even if the next poll is later.
-    if ((Input.Now - LastSupply >= T70_CHARGER_SUPPLY_EVERY_MS) ||
+    if (RestartDue || (Input.Now - LastSupply >= T70_CHARGER_SUPPLY_EVERY_MS) ||
         (!PowerOffTried && (State.NextPowerCheck != T70_CHARGER_NEVER) &&
          (Input.Now >= State.NextPowerCheck))) {
       if (Io.Supply == NULL) {
@@ -431,9 +438,6 @@ T70ChargerMode (
       Input.Supply = ReadSupply (&Io);
       LastSupply = Input.Now;
     }
-    Pressed = FALSE;
-    Io.Pmic->PowerButtonPressed (&Pressed);
-    Input.PowerKeyDown = Pressed;
     // A valid charging input and a measured battery are required before
     // adding display load. This is only a UI gate, not a boot-safety proof.
     CanLight = (Io.Gop != NULL) && Io.BacklightOwned &&

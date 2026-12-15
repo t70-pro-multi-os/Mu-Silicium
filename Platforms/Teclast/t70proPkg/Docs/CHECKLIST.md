@@ -115,7 +115,7 @@
 
 - [ ] **V01 카메라 RT5133 전원 참조** — 활성 AF 노드 하나와 GPIO 고정 레귤레이터 노드 세 개가 비활성 RT5133에 의존한다. `fragment@40`은 AF 레일을 LDO3과 GPIO1에 연결하며 `fragment@45`는 `rt5133-eint`를 활성화한다. 유효 트리에서는 RT5133 본체가 비활성이고, 활성화 핀 GPIO15는 선택된 panel1의 백라이트 전원과 겹친다. 보드에서 핀 소유권과 카메라 레일 전압·순서를 확인해야 Windows 전원 경로를 구현할 수 있다.
 - [ ] **V02 IR 송신기 속성·실장** — 순정 `mtk_irtx_pwm.ko`의 `mtk_pwm_ir_probe`가 `pwm-supply` 문자열을 읽어 `devm_regulator_get`에 넘긴다. DT의 `vio28`은 MT6366의 `ldo-vio28`과 이름으로 연결된다. 모듈은 `pwm-ch`와 `pwm-data-invert`를 읽지만 DT는 밑줄 표기를 사용한다. 실제 송신 LED와 PWM 핀 경로를 확인해야 한다.
-- [ ] **V03 CPU 전압·클록 자원 이름** — cpuhvfs의 reg 자원 4개에 이름은 3개. 현재 UEFI/ACPI는 이 속성을 사용하지 않음. 다음: 누락 이름을 추측하지 말고 소비 코드/런타임 근거로 필요 수정 확정.
+- [x] **V03 CPU 전압·클록 자원 이름** — `cpuhvfs`의 네 번째 `reg` 구간은 `0x114f40`부터 `0xc0`바이트다. 순정 `cpudvfs`의 `mtk_devinfo_init`은 이 구간을 인덱스 3으로 열어 `lkginfo` 유래 데이터를 쓴다. Windows CPFM은 별도의 성능 제어 구간 두 개와 네 번째 `reg` 안에 있는 `0x114ffc` 버전 값 4바이트를 사용한다. 순정 `cpudvfs`의 실기 로드 여부는 미확인이다.
 - [ ] **V04 SIM 감지 인터럽트 형식** — 순정 CCCI SIM1/SIM2 설정 소비자 실제 ARM64 명령 35가지를 재실행해 통과. 이름/속성 소비는 확인됐지만 실제 트레이 IRQ→CCCI→모뎀/OS 이벤트는 미실행. 다음: 이름/형식 연결은 확인됨. CCCI 모뎀 전송·양쪽 슬롯 제거/재삽입 이벤트를 구현·실행 확인.
 - [ ] **V05 실제 패널 선택** — 패널 후보 2개가 DSI를 참조하며 되돌아가는 연결은 panel1만 선택. 다음: 실제 선택 근거 확보 후 필요한 endpoint/status 수정. 임의 후보 제거 금지.
 - [ ] **V06 SCP 스피커 처리** — 순정 `/scp_audio_mbox@107ff000`과 `/snd_scp_audio`는 비활성이다. 처리 설정 `scp-spk-process-enable`의 첫 값은 0이고, 대응 커널 소스는 밑줄 이름을 읽는다. 스피커 처리를 활성화하려면 SCP 오디오 태스크 응답과 코덱 경로 확인이 필요하다. 현재 Windows 스피커 경로는 AFE0을 사용한다.

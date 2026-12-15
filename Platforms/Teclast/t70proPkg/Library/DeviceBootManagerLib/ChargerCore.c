@@ -94,6 +94,7 @@ T70ChargerInit (
   State->Level = T70_CHARGER_LEVEL_UNKNOWN;
   // The screen starts blank and the first frame turns it on.
   State->ScreenOn = FALSE;
+  State->RestartRequested = FALSE;
   State->ChargerOnline = TRUE;
   State->NextTransition = Now - 1;
   State->NextPowerCheck = T70_CHARGER_NEVER;
@@ -133,19 +134,23 @@ T70ChargerStep (
     State->Level = Input->Level;
   }
 
-  // ProcessKey(KEY_POWER). Stock boot_min_cap is 0, so any known level may
-  // restart; an unreadable level must not keep the tablet in this mode.
+  // Consume the long press once, even if the firmware reset returns.
+  // A zero or unreadable estimate requires a fresh press after recovery.
   if (Input->PowerKeyDown) {
     if (State->KeyDownAt == T70_CHARGER_NEVER) {
       State->KeyDownAt = Now;
     }
-    if (Now >= State->KeyDownAt + T70_CHARGER_POWER_ON_KEY_MS) {
-      Output->Action = T70ChargerRestart;
-      goto Done;
+    if (!State->RestartRequested && Now >= State->KeyDownAt + T70_CHARGER_POWER_ON_KEY_MS) {
+      State->RestartRequested = TRUE;
+      if (Input->Level > 0 && Input->Level <= 100 && Input->Supply == T70ChargerSupplyOnline) {
+        Output->Action = T70ChargerRestart;
+        goto Done;
+      }
     }
     State->Run = TRUE;
   } else if (State->KeyDownAt != T70_CHARGER_NEVER) {
     State->KeyDownAt = T70_CHARGER_NEVER;
+    State->RestartRequested = FALSE;
     State->Run = TRUE;
   }
 

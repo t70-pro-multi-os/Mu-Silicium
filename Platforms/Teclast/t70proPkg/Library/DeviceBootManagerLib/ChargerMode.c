@@ -290,9 +290,13 @@ ReadSupply (
   IN T70_CHARGER_IO *Io
   )
 {
-  SP_SC8989X_STATUS Status;
+  SP_SC8989X_CHARGE_STATE Status;
 
-  if ((Io->Supply == NULL) || EFI_ERROR (Io->Supply->GetSc8989xStatus (Io->Supply, &Status))) {
+  // Supply classification needs REG0B only. Do not consume fault status.
+  if ((Io->Supply == NULL) ||
+      (Io->Supply->Revision < STOCK_POWER_READ_ONLY_CHARGE_STATE_REVISION) ||
+      (Io->Supply->GetSc8989xChargeState == NULL) ||
+      EFI_ERROR (Io->Supply->GetSc8989xChargeState (Io->Supply, &Status))) {
     return T70ChargerSupplyUnknown;
   }
   return T70ChargerSupplyFromStatus (Status.PowerGood != 0, Status.VbusStateCode);
@@ -411,6 +415,9 @@ T70ChargerMode (
       SetBacklight (&Io, FALSE);
     }
     if (Input.Now - LastLevel >= T70_CHARGER_LEVEL_EVERY_MS) {
+      if (Io.Adc == NULL) {
+        (VOID)gBS->LocateProtocol (&gMediaTekPmicBatteryAdcProtocolGuid, NULL, (VOID **)&Io.Adc);
+      }
       Input.Level = ReadLevel (&Io);
       LastLevel = Input.Now;
     }
@@ -418,6 +425,9 @@ T70ChargerMode (
     if ((Input.Now - LastSupply >= T70_CHARGER_SUPPLY_EVERY_MS) ||
         (!PowerOffTried && (State.NextPowerCheck != T70_CHARGER_NEVER) &&
          (Input.Now >= State.NextPowerCheck))) {
+      if (Io.Supply == NULL) {
+        (VOID)gBS->LocateProtocol (&gStockPowerReadOnlyProtocolGuid, NULL, (VOID **)&Io.Supply);
+      }
       Input.Supply = ReadSupply (&Io);
       LastSupply = Input.Now;
     }

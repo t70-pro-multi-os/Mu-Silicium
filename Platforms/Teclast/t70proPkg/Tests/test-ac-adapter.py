@@ -3,6 +3,7 @@
 """Run the real AC adapter methods against read-only charger samples."""
 from pathlib import Path
 import argparse
+from itertools import count
 import re
 import subprocess
 import tempfile
@@ -89,7 +90,7 @@ def test(source):
                     "ACAD.ASET 0 0 0 32 0","BAT0.ACST","BAT0.ACST","ACAD._PSR"],
             [0,1,1,1,0,0,0], 3)
         run(base + ["ACAD.ASET 4 0 0 32 0","ACAD._PSR","ACAD._REG 9 0",
-                    "BAT0.ACST","ACAD._PSR"], [1,2,0], 1)
+                    "ACAD._REG 9 0","BAT0.ACST","ACAD._PSR"], [1,2,0], 2)
         invalid = "ACAD.ASET 0 128 0 32 1"
         connected = "ACAD.ASET 4 0 0 32 0"
         disconnected = "ACAD.ASET 0 0 0 32 0"
@@ -120,7 +121,11 @@ def test(source):
                     "GPO0._EVT 12", "ACAD.ABUS 2", invalid, "BAT0.ACST", "ACAD._PSR"],
             [1, 2, 0], 2)
 
+        variants = count()
         def split_sample(sample, transition, request, expected, notifications=1):
+            nonlocal path
+            # Keep each compiled variant distinct across the shared filesystem.
+            path = Path(tmp) / f"split-{next(variants)}.asl"
             assert effective.count(sample) == 1
             modified = effective.replace(sample, sample + "\n                " + transition)
             path.write_text(modified)

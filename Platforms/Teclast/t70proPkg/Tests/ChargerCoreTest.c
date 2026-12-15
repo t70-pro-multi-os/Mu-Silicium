@@ -98,13 +98,29 @@ static void PowerKey(void)
   In.Now = 22000;
   T70ChargerStep(&State, &In, &Out);
   CHECK(Out.Action == T70ChargerRestart);
-  // An unreadable level must not keep the tablet in this mode.
-  Start(T70_CHARGER_LEVEL_UNKNOWN, TRUE);
+  Run(22010, 22500); // A returned reset must not repeat.
+  Start(0, TRUE);
   In.PowerKeyDown = TRUE;
-  Run(0, 2000);
-  In.Now = 2000;
+  Run(0, 2200);
+  In.Level = 50;
+  Run(2200, 2600);
+  In.PowerKeyDown = FALSE;
+  Run(2600, 2700);
+  In.PowerKeyDown = TRUE;
+  Run(2700, 4700);
+  In.Now = 4700;
   T70ChargerStep(&State, &In, &Out);
   CHECK(Out.Action == T70ChargerRestart);
+  Start(T70_CHARGER_LEVEL_UNKNOWN, TRUE);
+  In.PowerKeyDown = TRUE;
+  Run(0, 2500);
+  Start(50, TRUE);
+  In.Supply = T70ChargerSupplyUnknown;
+  In.PowerKeyDown = TRUE;
+  Run(0, 2500);
+  In.Now = 2500;
+  T70ChargerStep(&State, &In, &Out);
+  CHECK(Out.Action == T70ChargerStay);
 }
 
 static void Unplug(void)

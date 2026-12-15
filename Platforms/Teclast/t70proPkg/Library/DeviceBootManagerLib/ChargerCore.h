@@ -62,6 +62,7 @@ typedef struct {
   UINT8   CurCycle;
   UINT8   CurLevel;
   BOOLEAN ScreenOn;
+  BOOLEAN RestartRequested;
   BOOLEAN ChargerOnline;  // last known supply state for the animation
   INT64   NextTransition;
   INT64   NextPowerCheck;

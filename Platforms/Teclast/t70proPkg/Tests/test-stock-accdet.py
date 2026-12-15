@@ -155,8 +155,31 @@ def adc_evidence(module, image, nodes, adc, channel):
         cpu.mem_map(addr, 0x10000)
     cpu.mem_write(BASE, image[0x1000:0x5ea0])
     cpu.reg_write(UC_ARM64_REG_SP, STACK + 0x8000)
-    cpu.reg_write(UC_ARM64_REG_X20, DATA + 0x10)
     cpu.mem_write(DATA + 0x10, struct.pack('<Q', DATA + 0x1000))
+    # The pinned module chooses between two 5-word tables before its first
+    # nvmem_device_read. Feed the actual DT selector into that branch.
+    props = nodes['/soc/pwrap@10026000/mt6366/accdet']['properties']
+    selector, = struct.unpack('>I', props['mediatek,accdet-pmic'])
+    assert selector == 0x66
+    table = 0x5fd0 + 0x4f0
+    cpu.mem_write(DATA + 0x3000, image[table:table + 40])
+    refs = {0x2b60: (UC_ARM64_REG_X10, 0x3000), 0x2b6c: (UC_ARM64_REG_X20, 0x10),
+            0x2b7c: (UC_ARM64_REG_X8, 0x114)}
+
+    def relocate(uc, address, size, _):
+        if address - BASE in refs:
+            reg, target = refs[address - BASE]
+            uc.reg_write(reg, DATA + target)
+            uc.reg_write(UC_ARM64_REG_PC, address + size)
+
+    cpu.hook_add(UC_HOOK_CODE, relocate, begin=BASE + 0x2b5c, end=BASE + 0x2ba4)
+    for variant, expected in ((0, 220), (selector, 230)):
+        cpu.reg_write(UC_ARM64_REG_X8, DATA + 0x4000)
+        cpu.mem_write(DATA + 0x114, struct.pack('<I', variant))
+        cpu.emu_start(BASE + 0x2b5c, BASE + 0x2ba4, count=32)
+        assert cpu.reg_read(UC_ARM64_REG_PC) == BASE + 0x2ba4
+        assert cpu.reg_read(UC_ARM64_REG_X1) == expected and cpu.reg_read(UC_ARM64_REG_X2) == 2
+    trim_offset = cpu.reg_read(UC_ARM64_REG_X1)
     for trim in range(256):
         cpu.mem_write(STACK + 0x8004, bytes([trim]))
         cpu.emu_start(BASE + 0x2ba8, BASE + 0x2bd0, count=16)
@@ -164,7 +187,7 @@ def adc_evidence(module, image, nodes, adc, channel):
         correction, = struct.unpack('<i', cpu.mem_read(DATA + 0x14ac, 4))
         assert correction == (trim if trim <= 128 else trim - 256) // 2
     return dict(sha256=digest, physical=physical, bits=bits, request=hex(request),
-                bit=shift, output=hex(output), trim_cases=256)
+                bit=shift, output=hex(output), pmic=hex(selector), trim_offset=trim_offset, trim_cases=256)
 
 
 def main():

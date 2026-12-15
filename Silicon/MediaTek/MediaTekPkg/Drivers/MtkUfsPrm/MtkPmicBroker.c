@@ -221,6 +221,9 @@ static uint32_t GaugeAliasDesired(const MTK_PMIC_BROKER *Core,
 static int GaugeWriteAllowed(const MTK_PMIC_BROKER *Core)
 {
   const PMIC_GAUGE_ALIAS *Alias;
+  if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM)
+    return Core->GaugeLeaseToken && Core->Mask==0xFFFFU && Core->Address==PMIC_OTP_ROW &&
+           Core->RequestedValue==MTK_PMIC_ACCDET_TRIM_ROW;
   if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET)
     return Core->GaugeLeaseToken && Core->Mask==0xFFFFU &&
            AdcRequestAllowed(Core->ProtocolVersion,Core->Address,Core->RequestedValue);
@@ -813,6 +816,9 @@ static int WireOperationSupported(uint32_t Version,uint32_t Operation)
     case MTK_PMIC_BROKER_VERSION_GAUGE:
       return (Operation>=MtkPmicBrokerAcquireConnRails && Operation<=MtkPmicBrokerBeginGaugeWrite) ||
              Operation==MtkPmicBrokerQuery || Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
+    case MTK_PMIC_BROKER_VERSION_ACCDET_TRIM:
+      return Operation==MtkPmicBrokerBeginGaugeWrite || Operation==MtkPmicBrokerQuery ||
+             Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
     case MTK_PMIC_BROKER_VERSION_ACCDET:
       return Operation==MtkPmicBrokerBeginGaugeRead || Operation==MtkPmicBrokerBeginGaugeWrite ||
              Operation==MtkPmicBrokerQuery || Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
@@ -856,6 +862,8 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Request->Flags=MTK_PMIC_BROKER_CAP_SD_POWER_LEASE;
     else if (Version==MTK_PMIC_BROKER_VERSION_CONN_RAILS)
       Request->Flags=MTK_PMIC_BROKER_CAP_CONN_RAIL_LEASE;
+    else if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM)
+      Request->Flags=MTK_PMIC_BROKER_CAP_ACCDET_TRIM;
     else if (Version==MTK_PMIC_BROKER_VERSION_ACCDET)
       Request->Flags=MTK_PMIC_BROKER_CAP_ACCDET_ADC;
     else if (Version==MTK_PMIC_BROKER_VERSION_AUDIO)
@@ -1030,14 +1038,21 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       StartsHardware=0;
     } else if (Operation==MtkPmicBrokerBeginGaugeRead ||
                Operation==MtkPmicBrokerBeginGaugeWrite) {
-      if ((Version!=MTK_PMIC_BROKER_VERSION_GAUGE && Version!=MTK_PMIC_BROKER_VERSION_ACCDET) ||
+      if ((Version!=MTK_PMIC_BROKER_VERSION_GAUGE && Version!=MTK_PMIC_BROKER_VERSION_ACCDET &&
+           Version!=MTK_PMIC_BROKER_VERSION_ACCDET_TRIM) ||
           !Core->GaugeLeaseToken)
         return Finish(Core,Request,MtkPmicBrokerResultWrongState);
       if (InputGeneration!=Core->GaugeLeaseToken)
         return Finish(Core,Request,MtkPmicBrokerResultStaleGeneration);
       Address=Request->Address;
       Value=Request->Value;
-      if (Version==MTK_PMIC_BROKER_VERSION_ACCDET) {
+      if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM) {
+        if (Operation!=MtkPmicBrokerBeginGaugeWrite || Address!=PMIC_OTP_ROW ||
+            Value!=MTK_PMIC_ACCDET_TRIM_ROW)
+          return Finish(Core,Request,MtkPmicBrokerResultInvalid);
+        Mask=0xFFFFU;
+        Core->GaugeWriteData=Value;
+      } else if (Version==MTK_PMIC_BROKER_VERSION_ACCDET) {
         if (Operation==MtkPmicBrokerBeginGaugeRead) {
           if (Value || Address!=MTK_PMIC_ACCDET_ADC_ADDRESS)
             return Finish(Core,Request,MtkPmicBrokerResultInvalid);
@@ -1335,7 +1350,10 @@ int MtkPmicBrokerWacsWriteAllowed(
     if (Core->Operation==MtkPmicBrokerBeginGaugeRead ||
         Core->Operation==MtkPmicBrokerBeginGaugeWrite) {
       if (!Core->GaugeLeaseToken) return 0;
-      if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET) {
+      if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM) {
+        if (Core->Operation!=MtkPmicBrokerBeginGaugeWrite || Address!=PMIC_OTP_ROW ||
+            Core->RequestedValue!=MTK_PMIC_ACCDET_TRIM_ROW) return 0;
+      } else if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET) {
         /* A trigger job reads the request word before issuing W1T. */
         if (Address!=(Core->Operation==MtkPmicBrokerBeginGaugeRead ?
                      MTK_PMIC_ACCDET_ADC_ADDRESS : MTK_PMIC_ACCDET_REQUEST_ADDRESS)) return 0;

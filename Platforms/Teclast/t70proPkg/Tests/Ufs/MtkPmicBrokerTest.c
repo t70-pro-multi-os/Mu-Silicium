@@ -1471,6 +1471,31 @@ GaugeJob(MTK_PMIC_BROKER_OPERATION Operation,uint64_t Lease,uint32_t Address,
 }
 
 static void
+TestAccdetTrim(void)
+{
+  const uint16_t V=MTK_PMIC_BROKER_VERSION_ACCDET_TRIM;
+  MTK_PMIC_BROKER_REQUEST Reply;
+  ResetHarness();
+  CHECK(SendVersion(V,MtkPmicBrokerQuery,0,0,0,0,&Reply)==MtkPmicBrokerResultSuccess);
+  CHECK(Reply.Flags==MTK_PMIC_BROKER_CAP_ACCDET_TRIM);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeWrite,0,0x38a,230,0,NULL)==MtkPmicBrokerResultWrongState);
+  uint64_t Lease=AcquireGaugeLease();
+  CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeWrite,Lease+1,0x38a,230,0,NULL)==MtkPmicBrokerResultStaleGeneration);
+  CHECK(SendVersion(GaugeVersion,MtkPmicBrokerBeginGaugeWrite,Lease,0x38a,230,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(MTK_PMIC_BROKER_VERSION_ACCDET,MtkPmicBrokerBeginGaugeWrite,Lease,0x38a,230,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeRead,Lease,0x38a,0,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeWrite,Lease,0x1108,32,0,NULL)==MtkPmicBrokerResultInvalid);
+  for (unsigned Row=0;Row<256;++Row)
+    if (Row!=230) CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeWrite,Lease,0x38a,Row,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeWrite,Lease,0x38a,230,0,&Reply)==MtkPmicBrokerResultInProgress);
+  uint64_t Job=Reply.Generation;
+  CHECK(DriveVersionToTerminal(V,Job,&Reply)==MtkPmicBrokerResultSuccess);
+  CHECK(Reply.Value==230 && Model.Pmic[0x38a]==230 && Model.WriteCommandEffects==1);
+  CHECK(AckVersion(V,Job)==MtkPmicBrokerResultSuccess);
+  CHECK(SendVersion(GaugeVersion,MtkPmicBrokerReleaseGaugeLease,Lease,0,0,0,NULL)==MtkPmicBrokerResultSuccess);
+}
+
+static void
 TestAccdetAdc(void)
 {
   const uint16_t V=MTK_PMIC_BROKER_VERSION_ACCDET;
@@ -1873,6 +1898,7 @@ main(void)
 {
   TestGaugeLeaseBesideKeyLease();
   TestLateStepIsNotTimeout();
+  TestAccdetTrim();
   TestAccdetAdc();
   TestGaugeLeaseAndRegisterScope();
   TestAudioLeaseAndFieldScope();

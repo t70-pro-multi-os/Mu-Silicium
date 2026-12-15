@@ -77,9 +77,16 @@ UINT32 EFIAPI MmioRead32(UINTN Address) {
 }
 
 UINT64 EFIAPI MmioWrite64(UINTN Address, UINT64 Value) {
-  CHECK(!AfterExit && Address==MTK_RTC_ACPI_HANDOFF_ADDRESS + 8);
-  CHECK(!AcpiHandoff.Signature && AcpiHandoff.Length==sizeof(mRtcAcpiBuffer));
-  AcpiHandoff.BufferAddress=Value;
+  CHECK(!AfterExit && !AcpiHandoff.Signature);
+  if (Address==MTK_RTC_ACPI_HANDOFF_ADDRESS+OFFSET_OF(MTK_RTC_ACPI_HANDOFF,PmicRoute)) {
+    CHECK(Value==0 || (Value==MTK_RTC_ACPI_PMIC_ROUTE_READY &&
+                      AcpiHandoff.BufferAddress==(UINTN)&mRtcAcpiBuffer));
+    AcpiHandoff.PmicRoute=Value;
+  } else {
+    CHECK(Address==MTK_RTC_ACPI_HANDOFF_ADDRESS+OFFSET_OF(MTK_RTC_ACPI_HANDOFF,BufferAddress));
+    CHECK(AcpiHandoff.Length==sizeof(mRtcAcpiBuffer));
+    AcpiHandoff.BufferAddress=Value;
+  }
   return Value;
 }
 
@@ -303,10 +310,12 @@ static VOID Boot(VOID *Fdt, UINT32 Supported) {
   SckEnable=SckPending=PscPending=OtherSummary=DropAlarmWrite=0;
   FireOnArm=FALSE;
   ChildStatusReads=SckAcks=0;
-  AcpiHandoff=(MTK_RTC_ACPI_HANDOFF){.Signature=MTK_RTC_ACPI_HANDOFF_SIGNATURE};
+  AcpiHandoff=(MTK_RTC_ACPI_HANDOFF){
+    .Signature=MTK_RTC_ACPI_HANDOFF_SIGNATURE,.PmicRoute=MTK_RTC_ACPI_PMIC_ROUTE_READY
+  };
   AcpiHandoffFlushes=0;
   CHECK(MtkUfsPrmInitialize(NULL,&System)==EFI_SUCCESS && Provider);
-  CHECK(!AcpiHandoff.Signature && AcpiHandoffFlushes==1 && !mRtcAcpiEnabled);
+  CHECK(!AcpiHandoff.Signature && !AcpiHandoff.PmicRoute && AcpiHandoffFlushes==1 && !mRtcAcpiEnabled);
   CHECK(mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptorCount==1);
   CHECK(mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptors==&mRtcParamDescriptor);
   CHECK(mRtcParamDescriptor.AcpiParameterBufferAddress==(UINTN)&mRtcAcpiBuffer);
@@ -536,7 +545,7 @@ static VOID PmicRtcEvents(VOID *Fdt) {
   CHECK(RtcPmicEventRoute(Fdt));
   Boot(Fdt,ALL_SERVICES);
   EnterRuntime(TRUE);
-  CHECK(mRtcPmicEventRoute);
+  CHECK(mRtcPmicEventRoute && AcpiHandoff.PmicRoute==MTK_RTC_ACPI_PMIC_ROUTE_READY);
   CHECK(PmicEventRequest(MtkRtcAcpiAcquireEventRoute,0,&Events)==EFI_SUCCESS);
   RouteToken=Events.Generation;
   CHECK(RouteToken&MTK_RTC_ROUTE_TOKEN);
@@ -593,7 +602,8 @@ static VOID PmicRtcEvents(VOID *Fdt) {
   Interrupts[7]=1;
   Boot(Fdt,ALL_SERVICES);
   EnterRuntime(TRUE);
-  CHECK(mRtcAcpiEnabled && !mRtcPmicEventRoute);
+  CHECK(mRtcAcpiEnabled && !mRtcPmicEventRoute && !AcpiHandoff.PmicRoute);
+  CHECK(AcpiHandoff.Signature==MTK_RTC_ACPI_HANDOFF_SIGNATURE);
   CHECK(PmicEventRequest(MtkRtcAcpiReadPmicEvents,0,&Events)==EFI_UNSUPPORTED && !Commands);
   ReadCalendar();
   Interrupts[7]=4;

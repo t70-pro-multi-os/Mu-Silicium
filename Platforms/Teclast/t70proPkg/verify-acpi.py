@@ -45,6 +45,75 @@ def verify_rtc_aml(acpiexec, iasl, rtc_aml):
             "disconnected_get_valid": 0, "invalid_or_disconnected_set": values[5:]}
 
 
+def verify_pmic_wake_aml(acpiexec, iasl, dsdt, rtc_aml, wake_aml):
+    """Run the compiled consumer against the actual GPIO and RTC providers."""
+    group = r"\_SB.PWK0"
+    fixtures = Path(__file__).resolve().parent / "Tests"
+    expected_resource = bytes.fromhex(
+        "8c20000100010010000000000000170000190023000000bc005c5f53422e47504f30007900"
+    )
+    cases = []
+    with tempfile.TemporaryDirectory(prefix="acpi-pmic-wake-") as temp:
+        overlays = []
+        for fixture in ("RtcAcpiTest", "GpioAcpiTest"):
+            output = Path(temp) / fixture
+            subprocess.run([iasl, "-p", str(output), str(fixtures / (fixture + ".asl"))],
+                           capture_output=True, text=True, check=True)
+            overlays.append(output.with_suffix(".aml"))
+
+        def run(steps):
+            return subprocess.check_output(
+                [acpiexec, "-b", ";".join(steps), str(dsdt), str(rtc_aml), str(wake_aml),
+                 *[str(p) for p in overlays]], text=True, stderr=subprocess.STDOUT)
+
+        def integers(output):
+            return [int(value, 16) for value in re.findall(r"\[Integer\] = ([0-9A-F]+)", output)]
+
+        identity = run([f"evaluate {group}.{name}" for name in ("_HID", "_UID", "_DEP", "_S0W", "_CRS")])
+        assert not re.search(r"\bAE_[A-Z_]+\b", identity), identity
+        assert re.findall(r'\[String\].* = "([^"]+)"', identity) == ["HANA67C9"], identity
+        assert re.findall(r"Name (\w+) Device", identity) == ["GPO0", "KPD0"], identity
+        assert integers(identity) == [0, 3], identity
+        rows = re.findall(r"^\s*[0-9A-F]{4}: ((?:[0-9A-F]{2} )+)", identity, re.M)
+        assert bytes.fromhex("".join(rows)) == expected_resource, identity
+
+        no_sx = run([f"evaluate {group}._PRW"])
+        assert re.findall(r"\bAE_[A-Z_]+\b", no_sx) == ["AE_NOT_FOUND"], no_sx
+
+        for rtc_signature, gpio_pin, route, expected in (
+            (0, 188, 1, 0),
+            (0x54523754, 187, 1, 0),
+            (0x54523754, 188, 0, 0),
+            (0x54523754, 188, 2, 0),
+            (0x54523754, 188, 1, 15),
+        ):
+            output = run([
+                rf"evaluate \_SB.RCFG {rtc_signature:#x} 0x20 0x48000000",
+                rf"evaluate \_SB.RTIR {route}",
+                rf"evaluate \_SB.GSET 1 {gpio_pin} 126 1",
+                f"evaluate {group}._STA", f"evaluate {group}.PNTF 1",
+            ])
+            assert not re.search(r"\bAE_[A-Z_]+\b", output), output
+            assert integers(output) == [expected, 0 if expected else 0xFFFFFFFF], output
+            notifications = re.findall(r"Received a System Notify on \[RTC0\].*Value 0x0?2", output)
+            assert len(notifications) == int(bool(expected)), output
+            cases.append({"rtc_signature": rtc_signature, "gpio_handoff_pin": gpio_pin, "route": route,
+                          "sta": expected, "rtc_device_wake_notifications": len(notifications)})
+
+        duplicate = run([
+            r"evaluate \_SB.RCFG 0x54523754 0x20 0x48000000",
+            r"evaluate \_SB.RTIR 1", r"evaluate \_SB.GSET 1 188 126 1",
+            *[f"evaluate {group}.PNTF {generation:#x}" for generation in (1, 1, 0, 0x80000000, 2, 1)],
+        ])
+        assert not re.search(r"\bAE_[A-Z_]+\b", duplicate), duplicate
+        assert integers(duplicate) == [0, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0], duplicate
+        assert len(re.findall(r"Received a System Notify on \[RTC0\].*Value 0x0?2", duplicate)) == 2, duplicate
+
+    return {"hid": "HANA67C9", "consumer": "\\_SB.PWK0", "gpio": 188, "s0w": 3,
+            "resource_bytes": expected_resource.hex(), "readiness_cases": cases,
+            "scope": "actual AML namespace and notifications under ACPICA; no device wake execution"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dtb", type=Path, required=True)
@@ -283,6 +352,17 @@ def main():
     assert fadt[45] == 8 and fadt[131] == 6
     assert fadt[116:129] == bytes(13), "No unverified reset register"
     rtc_acpi = verify_rtc_aml(acpiexec, iasl, paths["T70RTC"])
+    pmic_node = "/soc/pwrap@10026000/mt6366"
+    gpio_node = "/soc/pinctrl"
+    pmic_eint = "/soc/apirq@1000b000"
+    assert b"mediatek,mt6366" in raw_property(pmic_node, "compatible").split(b"\0")
+    assert cells(pmic_node, "interrupt-parent") == cells(gpio_node, "phandle")
+    assert cells(pmic_node, "interrupts")[:4] == [137, 4, 137, 0]
+    assert cells(gpio_node, "mediatek,eint") == cells(pmic_eint, "phandle")
+    assert cells(pmic_eint, "reg") == [0, 0x1000B000, 0, 0x1000]
+    assert irq(pmic_eint) == 276
+    pmic_wake_acpi = verify_pmic_wake_aml(acpiexec, iasl, paths["DSDT"], paths["T70RTC"], paths["T70PWK"])
+    pmic_wake_acpi.update({"stock_pmic": pmic_node, "stock_eint": 137, "parent_gsiv": 276})
 
     # WDAT drives the stock TOPRGU watchdog exactly as stock mtk_wdt does:
     # start = LENGTH(31 s)+key, reload, then MODE with IRQ/dual mode cleared
@@ -2429,7 +2509,7 @@ def main():
                            "scp_share_offsets":{"data":[hex(x) for x in scp_data],"aux":[hex(x) for x in scp_aux]},
                            "record":[hex(x) for x in scp_record],"resource_bytes":sensor_full_resource.hex(),
                            "readiness_cases":sensor_cases},
-        "rtc_acpi": rtc_acpi,
+        "rtc_acpi": rtc_acpi, "pmic_wake_acpi": pmic_wake_acpi,
         "touch_readiness_cases": touch_cases, "touch_resume_cases": touch_resume_cases,
         "touch_resource_bytes":resource.hex(),
         "charger_acpi_cases": power_cases, "speaker_i2c_resource_cases": audio_cases,

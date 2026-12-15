@@ -8,11 +8,13 @@
 // Reserved boot handoff slot, read by the T70 Pro RTC0 AML.
 #define MTK_RTC_ACPI_HANDOFF_ADDRESS  0x43F7F880U
 #define MTK_RTC_ACPI_HANDOFF_SIGNATURE SIGNATURE_32('T', '7', 'R', 'T')
+#define MTK_RTC_ACPI_PMIC_ROUTE_READY 1U
 
 typedef struct {
   UINT32 Signature;
   UINT32 Length;
   UINT64 BufferAddress;
+  UINT64 PmicRoute;
 } MTK_RTC_ACPI_HANDOFF;
 
 typedef struct {
@@ -39,7 +41,9 @@ typedef struct {
 
 STATIC_ASSERT (sizeof (MTK_RTC_PMIC_EVENTS) == 16, "PMIC event payload");
 STATIC_ASSERT (sizeof (MTK_RTC_EVENT_REQUEST) == 32, "PMIC event request");
-STATIC_ASSERT (sizeof (MTK_RTC_ACPI_HANDOFF) == 16, "RTC handoff layout");
+STATIC_ASSERT (OFFSET_OF (MTK_RTC_ACPI_HANDOFF, BufferAddress) == 8, "RTC handoff address");
+STATIC_ASSERT (OFFSET_OF (MTK_RTC_ACPI_HANDOFF, PmicRoute) == 16, "RTC handoff PMIC route");
+STATIC_ASSERT (sizeof (MTK_RTC_ACPI_HANDOFF) == 24, "RTC handoff layout");
 STATIC_ASSERT (sizeof (MTK_RTC_ACPI_TIME) == 16, "ACPI clock layout");
 STATIC_ASSERT (OFFSET_OF (MTK_RTC_ACPI_TIME, Milliseconds) == 8, "ACPI clock precision");
 STATIC_ASSERT (OFFSET_OF (MTK_RTC_ACPI_BUFFER, Time) == 16, "RTC parameter layout");

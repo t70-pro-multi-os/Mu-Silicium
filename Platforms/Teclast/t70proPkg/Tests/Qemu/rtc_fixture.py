@@ -77,7 +77,8 @@ def exercise_calendar(p, report):
     handlers = report["installed_acpi"]["tables"]["PRMT"]["handlers"]
     [rtc] = [handler for handler in handlers if handler["name"] == "MtkRtcPrmHandler"]
     parameter = int(rtc["acpi_parameter_buffer"], 16)
-    assert struct.unpack("<4sIQ", p.r.memory(HANDOFF, 16)) == (b"T7RT", 32, parameter)
+    assert struct.unpack("<4sIQQ", p.r.memory(HANDOFF, 24)) == (b"T7RT", 32, parameter, 1)
+    report["rtc_pmic_route_handoff"] = {"address": hex(HANDOFF + 16), "ready": 1}
     assert p.r.memory(parameter, 8) == struct.pack("<4sI", b"PRMP", 32)
     scratch = p.scratch + 0x900
     ranges = scratch + 0x40

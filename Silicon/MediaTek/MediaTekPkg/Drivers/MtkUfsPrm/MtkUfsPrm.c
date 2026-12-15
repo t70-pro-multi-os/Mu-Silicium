@@ -296,6 +296,8 @@ STATIC VOID EFIAPI PublishRtcAcpi(BOOLEAN PmicEventRoute)
   mRtcPmicEventRoute = PmicEventRoute;
   MmioWrite32(Base + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, Length), sizeof(mRtcAcpiBuffer));
   MmioWrite64(Base + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, BufferAddress), (UINTN)&mRtcAcpiBuffer);
+  MmioWrite64(Base + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, PmicRoute),
+      PmicEventRoute ? MTK_RTC_ACPI_PMIC_ROUTE_READY : 0);
   MemoryFence();
   MmioWrite32(Base, MTK_RTC_ACPI_HANDOFF_SIGNATURE);
   WriteBackDataCacheRange((VOID *)Base, sizeof(MTK_RTC_ACPI_HANDOFF));
@@ -740,6 +742,7 @@ EFI_STATUS EFIAPI MtkUfsPrmInitialize(
   mRtcLastRouteRelease = 0;
   mRtcOwnsSckEnable = FALSE;
   MmioWrite32(MTK_RTC_ACPI_HANDOFF_ADDRESS, 0);
+  MmioWrite64(MTK_RTC_ACPI_HANDOFF_ADDRESS + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, PmicRoute), 0);
   WriteBackDataCacheRange((VOID *)MTK_RTC_ACPI_HANDOFF_ADDRESS, sizeof(MTK_RTC_ACPI_HANDOFF));
   MtkUfsPowerCoreInitialize(&mPowerCore);
   MtkPmicBrokerInitialize(&mPmicBroker);

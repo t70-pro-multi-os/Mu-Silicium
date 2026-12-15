@@ -56,7 +56,8 @@ def main():
     assert {"MADT", "GTDT", "FADT", "PPTT", "WDAT"} <= {p.stem for p in c_sources} and all(p.is_file() for p in c_sources), c_sources
     assert len({p.stem for p in c_sources}) == len(c_sources), c_sources
     inputs = asl_include_files(asl_sources) + c_sources + [manifest, autogen, dtb, Path(__file__).resolve(), package/"verify-acpi.py",
-              package/"Drivers/DevinfoAcpiDxe/DevinfoSsdt.asl"]
+              package/"Drivers/DevinfoAcpiDxe/DevinfoSsdt.asl",
+              package/"Tests/RtcAcpiTest.asl", package/"Tests/GpioAcpiTest.asl"]
     def hashes():
         return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     before = hashes()

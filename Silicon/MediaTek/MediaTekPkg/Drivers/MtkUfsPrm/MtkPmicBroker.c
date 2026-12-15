@@ -287,6 +287,11 @@ static uint32_t AudioRegisterIndex(uint32_t Address)
   }
   return Index;
 }
+int MtkPmicBrokerAccdetStateAddressAllowed(uint32_t Address)
+{
+  return Address==MTK_PMIC_ACCDET_ENABLE_ADDRESS ||
+         Address==MTK_PMIC_ACCDET_IRQ_ADDRESS || Address==MTK_PMIC_ACCDET_AB_ADDRESS;
+}
 int MtkPmicBrokerAudioAddressAllowed(uint32_t Address)
 {
   return AudioRegisterIndex(Address)<AUDIO_REGISTER_COUNT;
@@ -816,6 +821,9 @@ static int WireOperationSupported(uint32_t Version,uint32_t Operation)
     case MTK_PMIC_BROKER_VERSION_GAUGE:
       return (Operation>=MtkPmicBrokerAcquireConnRails && Operation<=MtkPmicBrokerBeginGaugeWrite) ||
              Operation==MtkPmicBrokerQuery || Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
+    case MTK_PMIC_BROKER_VERSION_ACCDET_STATE:
+      return Operation==MtkPmicBrokerBeginGaugeRead || Operation==MtkPmicBrokerQuery ||
+             Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
     case MTK_PMIC_BROKER_VERSION_ACCDET_TRIM:
       return Operation==MtkPmicBrokerBeginGaugeWrite || Operation==MtkPmicBrokerQuery ||
              Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
@@ -862,6 +870,8 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Request->Flags=MTK_PMIC_BROKER_CAP_SD_POWER_LEASE;
     else if (Version==MTK_PMIC_BROKER_VERSION_CONN_RAILS)
       Request->Flags=MTK_PMIC_BROKER_CAP_CONN_RAIL_LEASE;
+    else if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_STATE)
+      Request->Flags=MTK_PMIC_BROKER_CAP_ACCDET_STATE;
     else if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM)
       Request->Flags=MTK_PMIC_BROKER_CAP_ACCDET_TRIM;
     else if (Version==MTK_PMIC_BROKER_VERSION_ACCDET)
@@ -1039,6 +1049,7 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     } else if (Operation==MtkPmicBrokerBeginGaugeRead ||
                Operation==MtkPmicBrokerBeginGaugeWrite) {
       if ((Version!=MTK_PMIC_BROKER_VERSION_GAUGE && Version!=MTK_PMIC_BROKER_VERSION_ACCDET &&
+           Version!=MTK_PMIC_BROKER_VERSION_ACCDET_STATE &&
            Version!=MTK_PMIC_BROKER_VERSION_ACCDET_TRIM) ||
           !Core->GaugeLeaseToken)
         return Finish(Core,Request,MtkPmicBrokerResultWrongState);
@@ -1046,7 +1057,11 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
         return Finish(Core,Request,MtkPmicBrokerResultStaleGeneration);
       Address=Request->Address;
       Value=Request->Value;
-      if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM) {
+      if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_STATE) {
+        if (Operation!=MtkPmicBrokerBeginGaugeRead || Value ||
+            !MtkPmicBrokerAccdetStateAddressAllowed(Address))
+          return Finish(Core,Request,MtkPmicBrokerResultInvalid);
+      } else if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM) {
         if (Operation!=MtkPmicBrokerBeginGaugeWrite || Address!=PMIC_OTP_ROW ||
             Value!=MTK_PMIC_ACCDET_TRIM_ROW)
           return Finish(Core,Request,MtkPmicBrokerResultInvalid);
@@ -1350,7 +1365,10 @@ int MtkPmicBrokerWacsWriteAllowed(
     if (Core->Operation==MtkPmicBrokerBeginGaugeRead ||
         Core->Operation==MtkPmicBrokerBeginGaugeWrite) {
       if (!Core->GaugeLeaseToken) return 0;
-      if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM) {
+      if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET_STATE) {
+        if (Core->Operation!=MtkPmicBrokerBeginGaugeRead ||
+            !MtkPmicBrokerAccdetStateAddressAllowed(Address)) return 0;
+      } else if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM) {
         if (Core->Operation!=MtkPmicBrokerBeginGaugeWrite || Address!=PMIC_OTP_ROW ||
             Core->RequestedValue!=MTK_PMIC_ACCDET_TRIM_ROW) return 0;
       } else if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET) {

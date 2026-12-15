@@ -15,6 +15,11 @@
 /* v8 selects the MT6366 ACCDET calibration word for reading under the
  * existing gauge lease. The row selector is a byte offset, not fuse data. */
 #define MTK_PMIC_BROKER_VERSION_ACCDET_TRIM 8U
+/* v9 reads ACCDET enable, interrupt and AB status under a gauge lease. */
+#define MTK_PMIC_BROKER_VERSION_ACCDET_STATE 9U
+#define MTK_PMIC_ACCDET_ENABLE_ADDRESS 0x250AU
+#define MTK_PMIC_ACCDET_IRQ_ADDRESS 0x2520U
+#define MTK_PMIC_ACCDET_AB_ADDRESS 0x2524U
 #define MTK_PMIC_ACCDET_TRIM_ROW 0x00E6U
 #define MTK_PMIC_ACCDET_REQUEST_ADDRESS 0x1108U
 #define MTK_PMIC_ACCDET_REQUEST_BIT 0x0020U
@@ -27,6 +32,7 @@
 #define MTK_PMIC_BROKER_CAP_GAUGE_LEASE (1U << 4)
 #define MTK_PMIC_BROKER_CAP_AUDIO_LEASE (1U << 5)
 #define MTK_PMIC_BROKER_CAP_ACCDET_ADC (1U << 6)
+#define MTK_PMIC_BROKER_CAP_ACCDET_STATE (1U << 8)
 #define MTK_PMIC_BROKER_CAP_ACCDET_TRIM (1U << 7)
 #define MTK_PMIC_PRM_HANDLER_GUID \
   {0x9f58ca73,0x6bc4,0x45b8,{0xb6,0x9c,0xf3,0x3c,0x62,0x61,0xd0,0x81}}
@@ -165,5 +171,6 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
 int MtkPmicBrokerWacsWriteAllowed(const MTK_PMIC_BROKER *,uint32_t Offset,uint32_t Value);
 int MtkPmicBrokerConnAddressAllowed(uint32_t Address);
 int MtkPmicBrokerGaugeAddressAllowed(uint32_t Address);
+int MtkPmicBrokerAccdetStateAddressAllowed(uint32_t Address);
 int MtkPmicBrokerAudioAddressAllowed(uint32_t Address);
 #endif

@@ -65,7 +65,7 @@ REASONS = {1: "Prepare", 2: "D0Entry", 3: "FirstFailure", 4: "Probe", 5: "Valid"
            6: "TagDropped", 7: "Charger", 8: "Heartbeat", 9: "D0Exit", 10: "Release", 11: "PowerChanged"}
 FLAGS = ["battery valid", "degraded (voltage only)", "charger resources", "charger active",
          "USB client bound", "boost on", "in D0", "port input reported"]
-STATE_FLAGS = ["degraded", "temperature valid", "low voltage", "anchored"]
+STATE_FLAGS = ["degraded", "temperature valid", "low voltage", "anchored", "charge completion contradicted by gauge"]
 MALI = ["Ok", "Invalid", "Unsupported", "Busy", "Timeout", "Fault", "Offline"]
 AC = ["unknown", "offline", "online"]
 CHARGER_STATE = ["offline", "charging", "done", "not charging", "boosting", "fault"]

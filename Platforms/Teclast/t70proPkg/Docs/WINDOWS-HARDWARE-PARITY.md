@@ -118,9 +118,9 @@
 | G2 | OTG 전원 공급 | ◐ | USB0 | MtkUsb `TypecSource` | woa/usb-fix |
 | G3 | USB 장치 모드(PC 연결) | ○ | 없음 | 없음 | 다음 묶음 |
 | G4 | Type-C 역할 전환·PD 협상 | ◐ | USB0 | MtkUsb | woa/power |
-| G5 | 배터리 잔량·상태 | ◐ | BAT0 `HANA67AE` | MtkBattery 0.1.6.0 소스 | woa/power |
+| G5 | 배터리 잔량·상태 | ◐ | BAT0 `HANA67AE` | MtkBattery 0.1.6.1 소스 | woa/power |
 | G6 | 충전기 연결 표시 | ● | ACAD `ACPI0003` | 기본 CmBatt (설치, 실행) | — |
-| G7 | 충전 제어·온도 보호 | ◐ | BAT0·SKN0 | MtkBattery 0.1.6.0 | woa/power |
+| G7 | 충전 제어·온도 보호 | ◐ | BAT0·SKN0 | MtkBattery 0.1.6.1 | woa/power |
 | G8 | 고속 충전(PD 9 V) | ◐ | USB0·BAT0 | MtkUsb·MtkBattery | woa/power |
 | G9 | 꺼진 상태 충전 화면 | ● | — | UEFI 충전 모드 (펌웨어) | — |
 | H1 | 내장 UFS | ● | UFS0 `HANA678B` | MtkUfs 0.3.4.1 (설치, 실행) | — |
@@ -391,7 +391,8 @@
 - 순정: `mtk-gauge` (DT:3952)에 온도별 배터리 곡선, `mt6358_battery`(VB), 사용자 공간 게이지 `fuelgauged` (V `etc/init/fuelgauged_init.rc`), health HAL.
 - ACPI: BAT0 `HANA67AE`.
 - Windows: W `MtkBattery` 0.1.4.1 실행. 정적 곡선으로 시작해 소프트웨어로 적산한다. 순정 게이지 알고리즘과 다르다(`../WORKLIST.md:49`).
-- 빠진 것: 순정 수준 잔량 정확도, 장기 보정, 배터리 부재 판별.
+- MtkBattery 0.1.6.1은 충전 완료 신호가 측정 전압·방전 전류와 충돌할 때 완충 보정을 건너뛰고 진단 StateFlags에 0x10을 기록한다. 절전 직전 충전기 상태는 첫 정상 복귀 측정에서만 사용한다.
+- 실제 잔량 정확도와 장기 보정은 실기 검증이 남아 있다.
 - 모델: [배터리 미니포트][battery].
 - 규모: M.
 - 담당: 다음 묶음.
@@ -403,7 +404,7 @@
 
 #### G7 충전 제어·온도 보호 ◐
 - 순정: `charger` (DT:7889), `mtk_charger_framework`·`sc8989x_charger` (VB), 충전 냉각 `charger-cooler` (DT:542). 온도별 충전 전류 제한과 완충 처리를 소프트웨어가 한다.
-- Windows에서 MtkBattery 0.1.6.0은 SC89890H의 충전 전압과 전류, 온도별 제한, 과전압 중지와 상태 보고를 처리한다. SKN0의 _TZD에 BAT0를 포함해 표면 온도에 따른 Windows 수동 냉각 요청을 받는다.
+- Windows에서 MtkBattery 0.1.6.1은 SC89890H의 충전 전압과 전류, 온도별 제한, 과전압 중지와 상태 보고를 처리한다. SKN0의 _TZD에 BAT0를 포함해 표면 온도에 따른 Windows 수동 냉각 요청을 받는다.
 - 배터리 충전 전류에만 제한을 적용한다. Windows 허용 성능 100%에서 추가 제한이 없고 0%에서는 충전을 멈춘다. 중간 값은 허용 비율과 순정 충전 냉각 단계의 상한 중 낮은 값을 사용한다. 실제 제한 전환과 전류는 실기 확인이 남아 있다.
 - 모델: [UcmCx][ucm] 충전 보고 + [배터리 미니포트][battery] 충전 상태.
 - 규모·의존: L. G4, H3.

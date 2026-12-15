@@ -643,14 +643,12 @@ static HM_STATUS HmWaitBroadcastLine(const HM_IO *Io) {
         return Status;
       }
       if (!Data[0]) break;
-      if (BusyPolls==100U) {
-        if (!Phase) HmWriteFirmwareWord(Io,0x8007008cU,0);
-        return HmTimeout;
-      }
-      BusyPolls++;
+      /* Stock shares the busy count across both edges and always
+       * samples the cleared line, even after the first phase expires. */
+      if (BusyPolls++>=100U) break;
     }
   }
-  return HmOk;
+  return BusyPolls>=100U?HmTimeout:HmOk;
 }
 
 HM_STATUS HmSenseOff(const HM_IO *Io,const HM_FIRMWARE_INFO *Firmware,

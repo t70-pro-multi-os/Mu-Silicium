@@ -25,13 +25,20 @@ SENSORS = ["accelerometer", "gyrometer", "magnetometer", "ambient light", "proxi
            "orientation", "relative orientation", "geomagnetic orientation", "gravity", "linear acceleration",
            "simple device orientation", "Euler angles", "uncalibrated magnetic field",
            "uncalibrated gyroscope", "significant motion", "step detector", "tilt",
-           "wake gesture", "uncalibrated acceleration"]
+           "wake gesture", "uncalibrated acceleration", "glance gesture", "pick-up gesture",
+           "stationary detection", "motion detection", "RGBW", "gyroscope temperature",
+           "SAR proximity", "barometer", "hinge angle"]
+# Diagnostic bit order is stable across the 12-, 20- and 29-type drivers.
+HUB_BY_KIND = [1, 4, 2, 5, 8, 19, 11, 15, 20, 9, 10, 27, 3, 14, 16, 17, 18, 22, 23, 35,
+               24, 25, 29, 30, 55, 56, 57, 6, 36]
 HUB_TYPES = {1: "accelerometer", 2: "magnetometer", 3: "orientation", 4: "gyroscope", 5: "light",
              8: "proximity", 9: "gravity", 10: "linear acceleration", 11: "rotation vector",
              14: "magnetometer (uncalibrated)", 15: "game rotation vector", 16: "gyroscope (uncalibrated)",
              17: "significant motion", 18: "step detector", 19: "step counter",
              20: "geomagnetic rotation vector", 22: "tilt", 23: "wake gesture", 27: "device orientation",
-             35: "accelerometer (uncalibrated)"}
+             6: "pressure", 24: "glance gesture", 25: "pick-up gesture", 29: "stationary detection",
+             30: "motion detection", 35: "accelerometer (uncalibrated)", 36: "hinge angle",
+             55: "RGBW (T70)", 56: "gyroscope temperature (T70)", 57: "SAR (T70)"}
 COMMANDS = {0: "DISABLE", 1: "ENABLE", 2: "FLUSH", 3: "CALI", 4: "CONFIG", 5: "SELFTEST",
             8: "MASK_NOTIFY", 9: "UNMASK_NOTIFY", 10: "TIMESYNC", 11: "SHARE_MEMORY"}
 NOTIFIES = {0: "DATA", 1: "FULL", 2: "SUPER_DATA", 3: "SUPER_FULL", 4: "READY", 5: "LIST"}
@@ -88,6 +95,11 @@ def decode(d):
     listed = [t for t in range(96) if u32(0x1c + 4 * (t // 32)) >> (t % 32) & 1]
     print(f"hub list ({u32(0x74)} entries):", ", ".join(f"{t} {HUB_TYPES.get(t, '?')}" for t in listed) or "none")
     print("created:", sensors(u32(0x28)))
+    created = {t for i, t in enumerate(HUB_BY_KIND) if u32(0x28) & (1 << i)}
+    for label, types in (("listed without a Windows object", set(listed) - created),
+                         ("existing objects absent from latest list", created - set(listed))):
+        if types:
+            print(label + ":", ", ".join(f"{t} {HUB_TYPES.get(t, '?')}" for t in sorted(types)))
     print("started:", sensors(u32(0x2c)))
     print("enabled on the hub:", sensors(u32(0x30)))
     print(f"interrupts {u32(0x34)}, acks {u32(0x38)}, ack timeouts {u32(0x3c)}, refused {u32(0x40)} "

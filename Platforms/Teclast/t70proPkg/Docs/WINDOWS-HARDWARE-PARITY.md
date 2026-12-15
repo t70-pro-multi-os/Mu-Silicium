@@ -84,14 +84,14 @@
 | A11 | 덮개(Hall) | ◐ | LID0 `PNP0C0D` | 기본 ACPI 덮개 (설치, 동작 없음) | woa/input-fix |
 | A12 | 키보드 커버 키 | ◐ | USB0 | MtkUsb + 기본 HID (열거됨) | woa/usb-fix |
 | A13 | 키보드 커버 터치패드 | ◐ | USB0 | 같음 | woa/pen (확인) |
-| B1 | 가속도 센서 | ○ | 없음 | MtkSensors 코어만 (INF 없음, 미설치) | woa/sensors |
-| B2 | 자이로 | ○ | 없음 | 같음 | woa/sensors |
-| B3 | 지자기(나침반) | ○ | 없음 | 같음 | woa/sensors |
-| B4 | 조도·자동 밝기 | ○ | 없음 | 같음 | woa/sensors |
-| B5 | 근접 | ○ | 없음 | 같음 | woa/sensors |
-| B6 | 걸음 수·걸음 감지 | ○ | 없음 | 같음 | woa/sensors |
-| B7 | 방향·회전 벡터·중력(융합) | ○ | 없음 | 같음 | woa/sensors |
-| B8 | 움직임·기울기 감지(깨우기 센서) | ○ | 없음 | 같음 | woa/sensors |
+| B1 | 가속도 센서 | ◐ | SNS0 | MtkSensors 0.2.4.0, 실기 확인 전 | woa/sensors |
+| B2 | 자이로 | ◐ | SNS0 | MtkSensors 0.2.4.0, 실기 확인 전 | woa/sensors |
+| B3 | 지자기(나침반) | ◐ | SNS0 | MtkSensors 0.2.4.0, 실기 확인 전 | woa/sensors |
+| B4 | 조도·자동 밝기 | ◐ | SNS0 | MtkSensors 0.2.4.0, 실기 확인 전 | woa/sensors |
+| B5 | 근접 | ◐ | SNS0 | MtkSensors 0.2.4.0, 실기 확인 전 | woa/sensors |
+| B6 | 걸음 수·걸음 감지 | ◐ | SNS0 | MtkSensors 0.2.4.0, 실기 확인 전 | woa/sensors |
+| B7 | 방향·회전 벡터·중력(융합) | ◐ | SNS0 | MtkSensors 0.2.4.0, 실기 확인 전 | woa/sensors |
+| B8 | 움직임·기울기 감지(깨우기 센서) | ◐ | SNS0 | MtkSensors 0.2.4.0, 실기 확인 전 | woa/sensors |
 | C1 | 후면 주 카메라 | ○ | CAMS `HANA67AB`, CAM0 `HANA67A9` | MtkCameraHub 0.1.0.0 + MtkCamera 0.1.0.0 (빌드만, 미설치) | woa/camera |
 | C2 | 후면 보조 카메라 | ○ | 없음 | 없음 (`cam2` 후보만, 순정 HAL 메타데이터에 없음) | woa/camera |
 | C3 | 전면 카메라 | ○ | CAMS, CAM1 `HANA67AA` | C1과 같음 | woa/camera |
@@ -247,19 +247,21 @@
 - 순정 센서는 SCP(센서 허브)가 돌린다. `scp@10500000` (DT:5304), `scp.ko`(VD:125), `hf_manager.ko`(VD:135), `sensorhub.ko`(VD:136), K `mindone/modules/hf_manager`·`mindone/modules/include/drivers/misc/mediatek/sensor/2.0/sensorhub`.
 - HAL: `android.hardware.sensors` multihal (V `etc/vintf/manifest/android.hardware.sensors-multihal.xml`), 하위 HAL `sensors.mt6789.so`, `ro.vendor.mtk.sensor.support=yes` (V `build.prop:756`).
 - SCP 펌웨어의 부품 드라이버: `icm4n607` (`detect ICM42607-P id`, 가속·자이로), `qmi8658` (가속·자이로, 다른 부품 후보), `qmc6308` (지자기), `stk3x1x` (`[ALS/PS]`, 조도·근접). 가상 센서: `STEP_RECOGNITION`, `tilt_detector`, `motion`(any/no motion), `dev_ori`, `fusion`, `uncali`, `wakeup`. 실제 실장 부품은 SCP 탐지 결과로 정한다.
-- ACPI: SCP 장치가 없다. Windows: W `MtkSensors` (`ScpSensors.c` 전송 코어, INF 없음, 미설치). README가 SCP 메일박스·공유 메모리 소유자를 앞으로 할 일로 적고 있다.
+- ACPI 장치 SNS0(HANA67A0)는 SCP 인계가 확인될 때 표시된다. MtkSensors 0.2.4.0은 순정 HAL의 29개 유형을 지원하며 현재 SCP 목록에서 확인한 센서만 생성한다. 실제 인식 여부는 MtkSensorsDiag와 Windows 장치 기록에서 확인해야 한다.
 - 모델: [센서 드라이버(SensorsCx)][sensors]. 규모: SCP 소유자 L, 센서마다 S. 담당: woa/sensors.
 
 | ID | 기능 | 순정 근거 | 빠진 것 |
 |---|---|---|---|
-| B1 | 가속도 | `android.hardware.sensor.accelerometer.prebuilt.xml`, `icm4n607`/`qmi8658`, `Cal#\|Accel` | SCP 소유자, 가속도 센서 클래스, 장착 방향 |
-| B2 | 자이로 | `android.hardware.sensor.gyroscope.prebuilt.xml`, `GYRO_CAL` 온라인 보정 | 자이로 클래스, 보정값 유지 |
-| B3 | 지자기(나침반) | `android.hardware.sensor.compass.prebuilt.xml`, `qmc6308`, `Cal#\|Mag` | 자력계 클래스, 보정 |
-| B4 | 조도·자동 밝기 | `android.hardware.sensor.light.prebuilt.xml`, `stk3x1x` `als report data` | 조도 클래스, A2와 묶어 [자동 밝기][als] |
-| B5 | 근접 | `android.hardware.sensor.proximity.prebuilt.xml`, `stk3x1x` `prox_raw_data` | 근접 클래스 |
-| B6 | 걸음 수·걸음 감지 | `android.hardware.sensor.stepcounter/stepdetector.prebuilt.xml`, `STEP_RECOGNITION` | 보행계 클래스 |
-| B7 | 방향·회전 벡터·중력 | SCP `fusion`, `dev_ori`, `uncali` | 방향 센서(SCP 융합 출력 또는 Windows 융합) |
-| B8 | 움직임·기울기 감지 | SCP `motion`, `tilt_detector`, `wakeup` | 활동·움직임 감지(선택), 깨우기 연결(H7) |
+| B1 | 가속도 | `android.hardware.sensor.accelerometer.prebuilt.xml`, `icm4n607`/`qmi8658`, `Cal#\|Accel` | 장착 축과 중력 방향 실측 |
+| B2 | 자이로 | `android.hardware.sensor.gyroscope.prebuilt.xml`, `GYRO_CAL` 온라인 보정 | 회전 방향과 보정값 유지 확인 |
+| B3 | 지자기(나침반) | `android.hardware.sensor.compass.prebuilt.xml`, `qmc6308`, `Cal#\|Mag` | 정확도·보정 확인 |
+| B4 | 조도·자동 밝기 | `android.hardware.sensor.light.prebuilt.xml`, `stk3x1x` `als report data` | A2 자동 밝기 연동 |
+| B5 | 근접 | `android.hardware.sensor.proximity.prebuilt.xml`, `stk3x1x` `prox_raw_data` | 근접·이탈 전환 확인 |
+| B6 | 걸음 수·걸음 감지 | `android.hardware.sensor.stepcounter/stepdetector.prebuilt.xml`, `STEP_RECOGNITION` | 걸음 수와 이벤트 대조 |
+| B7 | 방향·회전 벡터·중력 | SCP `fusion`, `dev_ori`, `uncali` | 화면 자동 회전 확인 |
+| B8 | 움직임·기울기 감지 | SCP `motion`, `tilt_detector`, `wakeup` | D0 이벤트 확인 및 절전 해제 경로 검증(H7) |
+
+추가 후보는 기압·힌지 각도·글랜스·집어 들기·정지·움직임·RGBW·자이로 온도·SAR이다. 순정 HAL 기록과 센서 허브의 실시간 목록을 구분한다. 덮개 홀 센서는 힌지 각도와 별개다.
 
 ### C. 카메라
 

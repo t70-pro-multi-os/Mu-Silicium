@@ -125,7 +125,7 @@
 | G9 | 꺼진 상태 충전 화면 | ● | — | UEFI 충전 모드 (펌웨어) | — |
 | H1 | 내장 UFS | ● | UFS0 `HANA678B` | MtkUfs 0.3.4.1 (설치, 실행) | — |
 | H2 | microSD | ● | SDC1 `HANA6792` | MtkSd 0.2.14.1 (설치, 실행) | — |
-| H3 | 온도 관리·냉각 | ◐ | NTC0 `HANA6794`, 측정 지점 `HANA679C` | MtkThermal 0.1.4.0 소스, 이전 실기 0.1.2.0 | woa/power |
+| H3 | 온도 관리·냉각 | ◐ | NTC0 `HANA6794`, 측정 지점 `HANA679C` | MtkThermal 0.1.5.0 소스, 이전 실기 0.1.2.0 | woa/power |
 | H4 | CPU 주파수 조절 | ◐ | CPFM `HANA6799` | MtkCpu 0.1.3.1 (설치, 실행) | woa/power (확인) |
 | H5 | CPU 유휴 상태 | ◐ | CPU0–7 `_LPI` | 기본 (WFI만) | woa/power |
 | H6 | 절전·대기 | ○ | SPM0 `HANA679A` | MtkSpm 0.1.0.0 (설치, 실행) | woa/power |
@@ -436,6 +436,8 @@
 - `NTC0` (`HANA6794`)가 온도 레지스터를 관리한다. `SOC0`은 13개 지점의 최고 온도를 사용한다. `TSKN`과 `TPA1`은 각각 보드와 LTE 전력 증폭기의 온도를 `SKN0`과 `LTPA`에 제공한다.
 - `MtkThermal` 0.1.3.0부터 `HANA679C`의 `CHAN` 값 0과 1은 기존 AUXADC 채널을, 0x101~0x10D는 DT의 LVTS ID 1~13을 선택한다. `LV01`~`LV13`과 `TZ01`~`TZ13` 순서는 CPU little 1~4, CPU big 1~4, GPU 2, GPU 1, SoC 1, SoC 2, 모뎀이다. 개별 열 구역은 측정 전용이며 기존 `SOC0`과 `SKN0`의 냉각 정책을 유지한다.
 - 0.1.4.0은 MT6366의 PMU·VCORE·VPROC·VGPU를 `PT00`~`PT03`과 `TP00`~`TP03`에 연결한다. `CHAN` 0x200~0x203을 사용한다. 펌웨어 PRM의 배터리 측정과 같은 잠금으로 보정용 셀과 ADC를 읽는다. 측정 실패 시 가상의 온도를 반환하지 않는다. `Tests/test-mt6366-temperature.py`의 인수는 순서대로 pmic_temp.ko, mt635x-auxadc.ko, 병합 DTB다.
+- 0.1.5.0은 `/thermal-zones/consys`를 `CNTS`와 `TCNS`로 연결한다. `MtkBtif` 1.0.9.0과 활성 공유 무선 세션이 필요하다. 무선 장치를 깨우거나 별도로 전원을 켜지는 않는다.
+- 순정 `imgsensor_isp6s.ko`의 카메라 기능 3063은 7개 구현 중 5개에서 측정 없이 끝나고 2개에서 20°C로 고정된다. 카메라 3개 열 구역은 실제 온도를 얻을 경로가 확인될 때까지 Windows에 등록하지 않는다. `Tests/test-stock-radio-thermal.py`로 두 순정 모듈과 DT를 대조한다.
 - 새 ACPI 적용 전에 드라이버를 갱신한다. 이전 버전은 추가 채널을 거부한다. 실제 Windows에서 열 구역 열거와 온도 응답 확인이 남아 있다.
 - 빠진 것: GPU·충전·모뎀·백라이트 냉각 장치. 백라이트 냉각은 GPU 세션이 내는 밝기 상한 항목(A2)을 쓴다.
 - 모델: [Windows 열 관리][thermal].

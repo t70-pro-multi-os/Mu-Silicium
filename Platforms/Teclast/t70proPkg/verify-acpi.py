@@ -1033,6 +1033,16 @@ def main():
             out = acpi(r"evaluate \_SB.BTI0._DEP")
             assert re.findall(r"Name (\w+) Device", out) == ["WCN0"], out
             connectivity_acpi["BTI0"]["dependencies"] = ["WCN0"]
+            assert cells("/thermal-zones/consys", "thermal-sensors") == cells("/soc/consys@18002000", "phandle")
+            info = acpi(r"evaluate \_SB.CNTS._HID;evaluate \_SB.CNTS._UID;evaluate \_SB.CNTS.CHAN;"
+                        r"evaluate \_SB.CNTS._DEP;evaluate \_TZ.TCNS._DEP")
+            assert '"HANA679C"' in info and integer_results(info) == [19, 0x300], info
+            assert re.findall(r"Name (\w+) Device", info) == ["BTI0", "CNTS"], info
+            dsm = r"evaluate \_TZ.TCNS._DSM " + thermal_uuid
+            assert resource_bytes(acpi(dsm + " 0 0 [0]")) == b"\x05"
+            assert json.dumps(r"\_SB.CNTS") in acpi(dsm + " 0 2 [0]")
+            assert resource_bytes(acpi(dsm + " 1 2 [0]")) == b"\x00"
+            connectivity_acpi["BTI0"]["thermal"] = dict(sensor="CNTS", zone="TCNS", channel=0x300)
         if "T70WLAN" in ssdts:
             assert "T70WCON" in ssdts
             out = acpi(";".join(r"evaluate \_SB.WLN0." + field

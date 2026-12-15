@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Run the stock T70 ACCDET attachment routine in memory. No hardware I/O."""
+"""Run the stock T70 ACCDET attachment and button routines in memory. No hardware I/O."""
 import argparse
 import hashlib
 import json
@@ -9,7 +9,8 @@ import runpy
 import struct
 
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE
-from unicorn.arm64_const import (UC_ARM64_REG_SP, UC_ARM64_REG_PC, UC_ARM64_REG_X0,
+from unicorn.arm64_const import (UC_ARM64_REG_X23, UC_ARM64_REG_X10, UC_ARM64_REG_X11,
+                                UC_ARM64_REG_SP, UC_ARM64_REG_PC, UC_ARM64_REG_X0,
                                 UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3,
                                 UC_ARM64_REG_X8, UC_ARM64_REG_X9, UC_ARM64_REG_X20)
 
@@ -70,6 +71,72 @@ def attach(code, lr, mic, sample, offset):
     return events
 
 
+def button_cases(image, props):
+    # In this exact module a missing headset-key-mode selects cap bit 8.
+    # The comparison table is copied from three-key-threshold[1:4].
+    assert 'headset-key-mode' not in props
+    cells = struct.unpack('>4I', props['headset-three-key-threshold'])
+    assert cells == (0, 80, 220, 400)
+    cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    for addr in (BASE, DATA, STACK):
+        cpu.mem_map(addr, 0x10000)
+    cpu.mem_write(BASE, image[0x1000:0x5ea0])
+    cpu.reg_write(UC_ARM64_REG_SP, STACK + 0x8000)
+    cpu.reg_write(UC_ARM64_REG_X8, DATA + 0x4000)
+    cpu.mem_write(DATA + 0x10, struct.pack('<Q', DATA + 0x1000))
+    cpu.mem_write(DATA + 0x1400, struct.pack('<Q', DATA + 0x2000))
+    cpu.mem_write(DATA + 0xc4, struct.pack('<III', *cells[1:]))
+    cpu.mem_write(DATA + 0x3000, image[0x7544:0x7564])  # .rodata.cst32
+    # Emulate the probe's missing-property return (-EINVAL).
+    cpu.reg_write(UC_ARM64_REG_X23, DATA + 0x10)
+    cpu.reg_write(UC_ARM64_REG_X0, 0xffffffea)
+    cpu.emu_start(BASE + 0x23a4, BASE + 0x23ec, count=16)
+    assert cpu.reg_read(UC_ARM64_REG_PC) == BASE + 0x23ec
+    assert struct.unpack('<I', cpu.mem_read(DATA + 0x2000, 4))[0] == 0x100
+    refs = {0x3bd4: (UC_ARM64_REG_X20, 0x10), 0x3bf8: (UC_ARM64_REG_X10, 0xc8),
+            0x3c14: (UC_ARM64_REG_X11, 0xc4), 0x3d2c: (UC_ARM64_REG_X10, 0x3000)}
+    reports = []
+    waits = []
+
+    def hook(uc, address, size, _):
+        pc = address - BASE
+        if pc in refs:
+            reg, target = refs[pc]
+            uc.reg_write(reg, DATA + target)
+        elif pc == 0x3ccc:
+            waits.append((uc.reg_read(UC_ARM64_REG_X0), uc.reg_read(UC_ARM64_REG_X1)))
+        elif pc == 0x3cf0:
+            assert uc.reg_read(UC_ARM64_REG_X1) == 0x2520
+            uc.mem_write(uc.reg_read(UC_ARM64_REG_X2), struct.pack('<I', irq))
+            uc.reg_write(UC_ARM64_REG_X0, 0)
+        elif pc == 0x3d44:
+            reports.append((uc.reg_read(UC_ARM64_REG_X1), uc.reg_read(UC_ARM64_REG_X2)))
+        else:
+            return
+        uc.reg_write(UC_ARM64_REG_PC, address + size)
+
+    cpu.hook_add(UC_HOOK_CODE, hook)
+    selected = []
+    cases = [(v, 0, 1) for v in range(601)] + [(100, 4, 1), (100, 8, 1), (100, 0, 0)]
+    for value, irq, attached in cases:
+        cpu.mem_write(DATA + 0x1490, struct.pack('<I', attached))
+        cpu.mem_write(DATA + 0x14a8, struct.pack('<I', value))
+        reports.clear()
+        waits.clear()
+        for ab in (0, 1):
+            cpu.reg_write(UC_ARM64_REG_X0, ab)
+            cpu.reg_write(UC_ARM64_REG_X8, DATA + 0x4000)
+            cpu.emu_start(BASE + 0x3bd0, BASE + 0x3d5c, count=100)
+            assert cpu.reg_read(UC_ARM64_REG_PC) == BASE + 0x3d5c
+        assert waits == [(10000, 12000)] * 2
+        mask = 0x4000 if value < 80 else 0x1000 if value < 220 else 0x2000 if value < 400 else 0
+        expected = [(mask, mask), (0, mask)] if mask and attached and not irq else []
+        assert reports == expected, (value, irq, attached, reports, expected)
+        if value in (0, 79, 80, 219, 220, 399, 400, 600) or irq or not attached:
+            selected.append(dict(value=value, irq=irq, attached=attached, reports=list(reports)))
+    return dict(mode=0, thresholds=cells, samples=len(cases), boundaries=selected)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('dtb', type=Path)
@@ -101,8 +168,8 @@ def main():
         assert trace == expected, (raw, correction, trace)
         traces.append(dict(raw=raw, correction=correction, events=trace))
     print(json.dumps(dict(status='pass', dtb_sha256=DT, module_sha256=MODULE, tcpc=tcpc,
-                          adc=adc, channel=channel, cases=traces,
-                          scope='Stock attachment path only. GPIO, PMIC, clock and ADC mocked.'), indent=2))
+                          adc=adc, channel=channel, cases=traces, buttons=button_cases(image, props),
+                          scope='Stock attachment and key paths. GPIO, PMIC, clock and ADC mocked.'), indent=2))
 
 
 if __name__ == '__main__':

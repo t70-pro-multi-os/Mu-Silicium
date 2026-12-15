@@ -2059,9 +2059,9 @@ def main():
         wrap_phandle, = cells(wrap, "phandle")
         # SCL/SDA mux function 1 per the stock MT6789 pinctrl table; the stock
         # tree carries no pin state for these buses.
-        bus_pins = {"I2C4": [138, 139], "I2C8": [146, 147]}
+        bus_pins = {"I2C2": [134, 135], "I2C4": [138, 139], "I2C8": [146, 147]}
         camera_buses = {}
-        for name, alias, slot in (("I2C4", "i2c4", "camera_sub_mtk"), ("I2C8", "i2c8", "camera_main_mtk")):
+        for name, alias, slot in (("I2C2", "i2c2", "camera_main_two_mtk"), ("I2C4", "i2c4", "camera_sub_mtk"), ("I2C8", "i2c8", "camera_main_mtk")):
             node = dt_string("/aliases", alias)
             reg = cells(node, "reg")
             assert len(reg) == 8 and reg[0] == reg[2] == reg[4] == reg[6] == 0 and reg[3] == 0x1000 and reg[7] == 0x80
@@ -2073,14 +2073,14 @@ def main():
             assert dt_string("/__symbols__", slot).rsplit("/", 1)[0] == node
             camera_buses[name] = {"node": node, "base": reg[1], "dma": reg[5], "gsiv": gsiv, "gate": gate,
                                   "pins": bus_pins[name]}
-        assert [camera_buses[n]["gate"] for n in ("I2C4", "I2C8")] == [2, 4]
+        assert [camera_buses[n]["gate"] for n in ("I2C2", "I2C4", "I2C8")] == [1, 2, 4]
         # The AML reads exactly these registers: wrapper STA/CLR, controller
         # START and APDMA EN.
         ssdt = tables["T70CAM"]
         def region(name, address, length):
             return b"\x5b\x80" + name + b"\x00\x0c" + struct.pack("<I", address) + b"\x0a" + bytes([length])
         assert ssdt.count(region(b"CWEN", wrap_reg[1] + 0xe00, 8)) == 1
-        for suffix, name in ((b"4", "I2C4"), (b"8", "I2C8")):
+        for suffix, name in ((b"2", "I2C2"), (b"4", "I2C4"), (b"8", "I2C8")):
             bus = camera_buses[name]
             assert ssdt.count(region(b"CST" + suffix, bus["base"] + 0x24, 2)) == 1
             assert ssdt.count(region(b"CDM" + suffix, bus["dma"] + 8, 4)) == 1
@@ -2096,13 +2096,13 @@ def main():
                                capture_output=True, text=True, check=True)
                 overlays.append(stem + ".aml")
             rate = 124800000
-            for index, name in enumerate(("I2C4", "I2C8")):
+            for index, name in enumerate(("I2C4", "I2C8", "I2C2")):
                 gate = camera_buses[name]["gate"]
                 other = camera_buses["I2C8" if index == 0 else "I2C4"]["gate"]
-                # (case, i2c fixture changes, [CWGT, CIS4, CIS8, CID4, CID8] changes,
+                # (case, i2c fixture changes, wrapper and bus register changes,
                 #  expected [IRDY, IRCK own, IRCK other, IRRS own, clear written, _STA own])
-                busy_start = {"CIS4" if index == 0 else "CIS8": 1}
-                busy_dma = {"CID4" if index == 0 else "CID8": 1}
+                busy_start = {"CIS" + name[-1]: 1}
+                busy_dma = {"CID" + name[-1]: 1}
                 for case, changes, camera, expected in [
                         ("live", {}, {}, [1, rate, rate, rate, 0, 15]),
                         ("other_gate_closed", {}, {"CWGT": other}, [1, rate, 0, rate, 0, 15]),
@@ -2116,12 +2116,13 @@ def main():
                     state = list(i2c_valid)
                     for field, value in changes.items():
                         state[i2c_fields.index(field)] = value
-                    registers = {"CWGT": 0, "CIS4": 0, "CIS8": 0, "CID4": 0, "CID8": 0}
+                    registers = {"CWGT": 0, "CIS2": 0, "CID2": 0, "CIS4": 0, "CIS8": 0, "CID4": 0, "CID8": 0}
                     registers.update(camera)
                     other_name = "I2C8" if index == 0 else "I2C4"
                     command = ";".join("evaluate \\_SB.TLIV %d 0x%x" % (i, value) for i, value in enumerate(state))
                     command += ";evaluate \\_SB.CSET 0x%x 0 0x%x 0x%x 0x%x 0x%x" % tuple(
                         registers[k] for k in ("CWGT", "CIS4", "CIS8", "CID4", "CID8"))
+                    command += ";evaluate \\_SB.CS2T %d %d" % (registers["CIS2"], registers["CID2"])
                     command += (";evaluate \\_SB.%s.IRDY;evaluate \\_SB.%s.IRCK;evaluate \\_SB.%s.IRCK;"
                                 "evaluate \\_SB.%s.IRRS;evaluate \\_SB.CWRT;evaluate \\_SB.%s._STA") % (
                                     name, name, other_name, name, name)
@@ -2131,7 +2132,7 @@ def main():
 
         # Bus devices: identity, dependency and the complete resource template.
         bus_acpi = {}
-        for uid, name in ((4, "I2C4"), (8, "I2C8")):
+        for uid, name in ((2, "I2C2"), (4, "I2C4"), (8, "I2C8")):
             bus = camera_buses[name]
             out = camera_run(r"evaluate \_SB.%s._HID;evaluate \_SB.%s._UID;evaluate \_SB.%s._CCA;evaluate \_SB.%s._CRS"
                              % (name, name, name, name))
@@ -2236,10 +2237,10 @@ def main():
                             uses.setdefault(struct.unpack_from("<H", data, body + p)[0], []).append((table_id, "function"))
             return uses
         census = pin_census()
-        camera_pins = rails + slot_pins + [hwen] + [pin for pin, _, _ in clocks] + bus_pins["I2C4"] + bus_pins["I2C8"]
+        camera_pins = rails + slot_pins + [hwen] + [pin for pin, _, _ in clocks] + sum(bus_pins.values(), [])
         assert len(set(camera_pins)) == len(camera_pins)
         for pin in camera_pins:
-            assert census.get(pin) == [("T70CAM", "function" if pin in [c[0] for c in clocks] + bus_pins["I2C4"] + bus_pins["I2C8"] else "gpio")], (pin, census.get(pin))
+            assert census.get(pin) == [("T70CAM", "function" if pin in [c[0] for c in clocks] + sum(bus_pins.values(), []) else "gpio")], (pin, census.get(pin))
 
         # Capture endpoints. Windows _PLD Rotation is the clockwise angle of
         # the delivered frame against the scene with the display in its native

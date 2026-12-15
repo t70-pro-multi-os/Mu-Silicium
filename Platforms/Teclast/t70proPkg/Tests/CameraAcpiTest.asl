@@ -8,8 +8,15 @@ DefinitionBlock ("", "SSDT", 2, "TECLST", "CAMTEST ", 1)
     External (\_SB.CIS8, FieldUnitObj)
     External (\_SB.CID4, FieldUnitObj)
     External (\_SB.CID8, FieldUnitObj)
+    External (\_SB.CIS2, FieldUnitObj)
+    External (\_SB.CID2, FieldUnitObj)
     Scope (\_SB)
     {
+        Method (CS2T, 2, NotSerialized)
+        {
+            Store (Arg0, CIS2)
+            Store (Arg1, CID2)
+        }
         // Wrapper status, wrapper clear, START of I2C4/I2C8, APDMA EN of I2C4/I2C8.
         Method (CSET, 6, NotSerialized)
         {

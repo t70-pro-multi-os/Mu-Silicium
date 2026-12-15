@@ -9,11 +9,15 @@
 //  - six battery frames of 750 ms, entered at the frame for the current
 //    level, the first one shown twice as long, three cycles, then the
 //    screen goes dark;
-//  - power pressed: the screen comes back; held 2 s: restart normally;
+//  - power pressed: wake the screen; held 2 s: restart if power allows;
 //  - charger unplugged: the screen comes back, and the tablet switches off
 //    10 s later unless the charger returns.
 // This file is pure logic so the host tests can drive it with fake time.
 
+// Board policy: use the Windows low-voltage recovery point. The DT
+// battery-0 warm profile gives a 3496.4 mV open-circuit cutoff. A
+// voltage-derived display percentage alone is not a boot permission.
+#define T70_CHARGER_RESTART_MIN_MV    3500U
 #define T70_CHARGER_FRAMES            6U
 #define T70_CHARGER_FRAME_MS          750U
 #define T70_CHARGER_CYCLES            3U
@@ -44,6 +48,8 @@ typedef struct {
   INT64              Now;     // ms since charger mode started
   BOOLEAN            PowerKeyDown;
   T70_CHARGER_SUPPLY Supply;
+  BOOLEAN            Charging;  // charger phase, distinct from external power
+  UINT16             BatteryMillivolts; // zero on ADC failure
   UINT8              Level;   // 0..100 or T70_CHARGER_LEVEL_UNKNOWN
 } T70_CHARGER_INPUT;
 
@@ -63,7 +69,8 @@ typedef struct {
   UINT8   CurLevel;
   BOOLEAN ScreenOn;
   BOOLEAN RestartRequested;
-  BOOLEAN ChargerOnline;  // last known supply state for the animation
+  BOOLEAN ChargerOnline;
+  BOOLEAN Charging;       // advance the bars only during active charging
   INT64   NextTransition;
   INT64   NextPowerCheck;
   INT64   KeyDownAt;

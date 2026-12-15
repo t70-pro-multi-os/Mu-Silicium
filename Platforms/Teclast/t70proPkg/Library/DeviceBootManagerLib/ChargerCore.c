@@ -96,6 +96,7 @@ T70ChargerInit (
   State->ScreenOn = FALSE;
   State->RestartRequested = FALSE;
   State->ChargerOnline = TRUE;
+  State->Charging = FALSE;
   State->NextTransition = Now - 1;
   State->NextPowerCheck = T70_CHARGER_NEVER;
   State->KeyDownAt = T70_CHARGER_NEVER;
@@ -146,14 +147,17 @@ T70ChargerStep (
   }
 
   // Consume the long press once, even if the firmware reset returns.
-  // A zero or unreadable estimate requires a fresh press after recovery.
+  // A low or unreadable sample requires a fresh press after recovery.
   if (Input->PowerKeyDown) {
     if (State->KeyDownAt == T70_CHARGER_NEVER) {
       State->KeyDownAt = Now;
     }
     if (T70ChargerRestartDue (State, Input)) {
       State->RestartRequested = TRUE;
-      if (Input->Level > 0 && Input->Level <= 100 && Input->Supply == T70ChargerSupplyOnline) {
+      if (Input->Level > 0 && Input->Level <= 100 &&
+          Input->Supply == T70ChargerSupplyOnline &&
+          Input->BatteryMillivolts >= T70_CHARGER_RESTART_MIN_MV &&
+          Input->BatteryMillivolts <= 4600U) {
         Output->Action = T70ChargerRestart;
         goto Done;
       }
@@ -169,8 +173,10 @@ T70ChargerStep (
   if (Input->Supply != T70ChargerSupplyUnknown) {
     BOOLEAN Online = Input->Supply == T70ChargerSupplyOnline;
 
-    if (Online != State->ChargerOnline) {
+    BOOLEAN Charging = Online && Input->Charging;
+    if (Online != State->ChargerOnline || Charging != State->Charging) {
       State->ChargerOnline = Online;
+      State->Charging = Charging;
       State->NextTransition = Now - 1;
       ResetAnimation (State);
       State->Run = TRUE;
@@ -206,7 +212,7 @@ T70ChargerStep (
             break;
           }
         }
-        DisplayMs = State->ChargerOnline ?
+        DisplayMs = State->Charging ?
           T70_CHARGER_FRAME_MS * T70_CHARGER_FIRST_REPEATS :
           T70_CHARGER_UNPLUGGED_SHOW_MS / T70_CHARGER_CYCLES;
       }
@@ -222,7 +228,7 @@ T70ChargerStep (
     }
     Output->Frame = State->CurFrame;
     State->NextTransition = Now + DisplayMs;
-    if (State->ChargerOnline) {
+    if (State->Charging) {
       State->CurFrame++;
       while (State->CurFrame < T70_CHARGER_FRAMES &&
              !LevelInFrame (State->CurLevel, State->CurFrame)) {

@@ -287,11 +287,13 @@ ElapsedMs (
 STATIC
 T70_CHARGER_SUPPLY
 ReadSupply (
-  IN T70_CHARGER_IO *Io
+  IN  T70_CHARGER_IO *Io,
+  OUT BOOLEAN        *Charging
   )
 {
   SP_SC8989X_CHARGE_STATE Status;
 
+  *Charging = FALSE;
   // Supply classification needs REG0B only. Do not consume fault status.
   if ((Io->Supply == NULL) ||
       (Io->Supply->Revision < STOCK_POWER_READ_ONLY_CHARGE_STATE_REVISION) ||
@@ -299,6 +301,7 @@ ReadSupply (
       EFI_ERROR (Io->Supply->GetSc8989xChargeState (Io->Supply, &Status))) {
     return T70ChargerSupplyUnknown;
   }
+  *Charging = Status.ChargeStatus == SpPowerSupplyCharging;
   return T70ChargerSupplyFromStatus (Status.PowerGood != 0, Status.VbusStateCode);
 }
 
@@ -384,7 +387,9 @@ T70ChargerMode (
   Start = GetPerformanceCounter ();
   T70ChargerInit (&State, 0);
   Input.Supply = T70ChargerSupplyUnknown;
+  Input.Charging = FALSE;
   Input.Level = T70_CHARGER_LEVEL_UNKNOWN;
+  Input.BatteryMillivolts = 0;
   LastLevel = -(INT64)T70_CHARGER_LEVEL_EVERY_MS;
   LastSupply = -(INT64)T70_CHARGER_SUPPLY_EVERY_MS;
   LastGop = -1000;
@@ -426,6 +431,7 @@ T70ChargerMode (
         (VOID)gBS->LocateProtocol (&gMediaTekPmicBatteryAdcProtocolGuid, NULL, (VOID **)&Io.Adc);
       }
       Input.Level = ReadLevel (&Io);
+      Input.BatteryMillivolts = Io.BatteryMillivolts;
       LastLevel = Input.Now;
     }
     // Recheck the supply at the deadline even if the next poll is later.
@@ -435,7 +441,7 @@ T70ChargerMode (
       if (Io.Supply == NULL) {
         (VOID)gBS->LocateProtocol (&gStockPowerReadOnlyProtocolGuid, NULL, (VOID **)&Io.Supply);
       }
-      Input.Supply = ReadSupply (&Io);
+      Input.Supply = ReadSupply (&Io, &Input.Charging);
       LastSupply = Input.Now;
     }
     // A valid charging input and a measured battery are required before

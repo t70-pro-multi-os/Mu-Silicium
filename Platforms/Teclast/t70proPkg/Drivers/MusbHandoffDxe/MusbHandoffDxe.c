@@ -1514,7 +1514,7 @@ STATIC EFI_STATUS ReleaseOwnedPhy (VOID) {
   return EFI_SUCCESS;
 }
 
-STATIC int ColdControllerTimeUs (VOID *Context, UINT64 *Us) {
+STATIC int ColdControllerTimeUs (VOID *Context, uint64_t *Us) {
   if (Context != &mHandoff) return 0;
   *Us = GetTimeInNanoSecond(GetPerformanceCounter()) / 1000U;
   return 1;

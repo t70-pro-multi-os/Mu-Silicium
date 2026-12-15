@@ -29,6 +29,8 @@ static void Start(UINT8 Level, BOOLEAN Online)
   T70ChargerInit(&State, 0);
   memset(&In, 0, sizeof(In));
   In.Level = Level;
+  In.BatteryMillivolts = 3848;
+  In.Charging = Online;
   In.Supply = Online ? T70ChargerSupplyOnline : T70ChargerSupplyOffline;
   Draws = Blanks = 0;
 }
@@ -89,6 +91,22 @@ static void Charging(void)
   CHECK(Draws == 2 && Frames[0] == 0 && Frames[1] == 1);
 }
 
+static void ConnectedIdle(void)
+{
+  Start(50, TRUE);
+  In.Charging = FALSE;
+  Run(0, 11000);
+  CHECK(Draws == 3 && Frames[0] == 2 && Frames[1] == 2 && Frames[2] == 2);
+  CHECK(Blanks == 1 && State.NextPowerCheck == T70_CHARGER_NEVER);
+  In.Charging = TRUE;
+  Run(11000, 12600);
+  CHECK(Draws == 5 && Frames[3] == 2 && Frames[4] == 3);
+  In.Charging = FALSE;
+  Run(12600, 14700);
+  CHECK(Draws == 8 && Frames[5] == 2 && Frames[6] == 2 && Frames[7] == 2);
+  CHECK(State.NextPowerCheck == T70_CHARGER_NEVER);
+}
+
 static void PowerKey(void)
 {
   Start(50, TRUE);
@@ -121,6 +139,29 @@ static void PowerKey(void)
   In.Now = 2500;
   T70ChargerStep(&State, &In, &Out);
   CHECK(Out.Action == T70ChargerStay);
+}
+
+static void RestartVoltage(void)
+{
+  static const UINT16 Values[] = {0, 3327, 3400, 3450, 3499, 3500, 3501, 4342, 4600, 4601};
+  for (unsigned i = 0; i < ARRAY_SIZE(Values); ++i) {
+    Start(50, TRUE);
+    In.PowerKeyDown = TRUE;
+    Run(0, 2000);
+    In.Now = 2000;
+    In.BatteryMillivolts = Values[i]; // stale positive percentage cannot override low voltage
+    T70ChargerStep(&State, &In, &Out);
+    CHECK(Out.Action == ((Values[i] >= 3500 && Values[i] <= 4600) ? T70ChargerRestart : T70ChargerStay));
+    In.BatteryMillivolts = 3800;
+    Run(2010, 2200); // require a fresh key press even after voltage recovers
+    In.PowerKeyDown = FALSE;
+    Run(2200, 2250);
+    In.PowerKeyDown = TRUE;
+    Run(2250, 4250);
+    In.Now = 4250;
+    T70ChargerStep(&State, &In, &Out);
+    CHECK(Out.Action == T70ChargerRestart);
+  }
 }
 
 static void RestartSampling(void)
@@ -242,8 +283,10 @@ int main(void)
   SupplyStatus();
   Levels();
   Charging();
+  ConnectedIdle();
   PowerKey();
   RestartSampling();
+  RestartVoltage();
   Unplug();
   UnreadableSupply();
   Unknown();

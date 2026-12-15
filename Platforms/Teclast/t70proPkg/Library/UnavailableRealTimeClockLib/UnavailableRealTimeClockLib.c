@@ -9,18 +9,19 @@
 #include <Library/RealTimeClockLib.h>
 #include "StockRtcRead.h"
 
-// Advertise calendar services once the shared PWRAP runtime owner is available.
+// Advertise time services once the shared PWRAP runtime owner is available.
 static EFI_RT_PROPERTIES_TABLE mProperties;
 static EFI_RUNTIME_SERVICES *mRtcRuntimeServices;
 static MTK_PMIC_RTC_ACCESS mRtcRuntimeAccess;
+static MTK_PMIC_RTC_WAKE_ACCESS mRtcRuntimeWakeAccess;
 static EFI_EVENT mRtcVirtualEvent;
 static UINTN mRtcRuntimeBase;
 static UINT32 mRtcAllowed;
 #define RTC_PW_BASE 0x10026000U
 #define RTC_PW_SIZE 0x1000U
 #define CALENDAR_SERVICES (EFI_RT_SUPPORTED_GET_TIME | EFI_RT_SUPPORTED_SET_TIME)
-#define TIME_SERVICES (EFI_RT_SUPPORTED_GET_TIME | EFI_RT_SUPPORTED_SET_TIME | \
-                       EFI_RT_SUPPORTED_GET_WAKEUP_TIME | EFI_RT_SUPPORTED_SET_WAKEUP_TIME)
+#define WAKE_SERVICES (EFI_RT_SUPPORTED_GET_WAKEUP_TIME | EFI_RT_SUPPORTED_SET_WAKEUP_TIME)
+#define TIME_SERVICES (CALENDAR_SERVICES | WAKE_SERVICES)
 #define ALL_SERVICES (TIME_SERVICES | EFI_RT_SUPPORTED_GET_VARIABLE | \
   EFI_RT_SUPPORTED_GET_NEXT_VARIABLE_NAME | EFI_RT_SUPPORTED_SET_VARIABLE | \
   EFI_RT_SUPPORTED_SET_VIRTUAL_ADDRESS_MAP | EFI_RT_SUPPORTED_CONVERT_POINTER | \
@@ -34,7 +35,8 @@ static MTK_PMIC_RTC_RUNTIME_PROTOCOL *StockRtcQualifyRuntime(VOID *Context) {
   if (mRtcEnded) return NULL;
   StockRtcFdtChanged(NULL,Context);
   mRtcRuntimeAccess=NULL;
-  mProperties.RuntimeServicesSupported&=~CALENDAR_SERVICES;
+  mRtcRuntimeWakeAccess=NULL;
+  mProperties.RuntimeServicesSupported&=~TIME_SERVICES;
   if (!mRtcFdtValid || mRtcWriteFault ||
       EFI_ERROR(gDS->GetMemorySpaceDescriptor(RTC_PW_BASE,&Range)) ||
       (Range.GcdMemoryType!=EfiGcdMemoryTypeMemoryMappedIo &&
@@ -42,10 +44,16 @@ static MTK_PMIC_RTC_RUNTIME_PROTOCOL *StockRtcQualifyRuntime(VOID *Context) {
       !(Range.Attributes&EFI_MEMORY_RUNTIME) ||
       Range.BaseAddress>RTC_PW_BASE || Range.Length<RTC_PW_BASE-Range.BaseAddress+RTC_PW_SIZE) return NULL;
   if (EFI_ERROR(mRtcBoot->LocateProtocol(&gMtkPmicRtcRuntimeProtocolGuid,NULL,(VOID **)&Provider)) ||
-      !Provider || !Provider->Access) return NULL;
+      !Provider) return NULL;
   mRtcRuntimeBase=RTC_PW_BASE;
-  mRtcRuntimeAccess=Provider->Access;
-  mProperties.RuntimeServicesSupported|=mRtcAllowed;
+  if (Provider->Access && (mRtcAllowed&CALENDAR_SERVICES)) {
+    mRtcRuntimeAccess=Provider->Access;
+    mProperties.RuntimeServicesSupported|=mRtcAllowed&CALENDAR_SERVICES;
+  }
+  if (Provider->WakeAccess && (mRtcAllowed&WAKE_SERVICES)) {
+    mRtcRuntimeWakeAccess=Provider->WakeAccess;
+    mProperties.RuntimeServicesSupported|=mRtcAllowed&WAKE_SERVICES;
+  }
   return Provider;
 }
 
@@ -58,26 +66,36 @@ static VOID EFIAPI StockRtcBeforeExit(EFI_EVENT Event,VOID *Context) {
   MTK_PMIC_RTC_RUNTIME_PROTOCOL *Provider;
   (VOID)Event;
   Provider=StockRtcQualifyRuntime(Context);
-  if (Provider && Provider->PublishAcpi && mRtcAllowed==CALENDAR_SERVICES) {
+  if (Provider && Provider->PublishAcpi && mRtcRuntimeAccess &&
+      (mRtcAllowed&CALENDAR_SERVICES)==CALENDAR_SERVICES) {
     Provider->PublishAcpi();
   }
 }
 
 static VOID EFIAPI StockRtcVirtual(EFI_EVENT Event,VOID *Context) {
   VOID *Base=(VOID *)mRtcRuntimeBase;
-  MTK_PMIC_RTC_ACCESS Access=mRtcRuntimeAccess;
   (VOID)Event; (VOID)Context;
-  if (!Access) return;
+  if (!mRtcRuntimeAccess && !mRtcRuntimeWakeAccess) return;
   if (EFI_ERROR(mRtcRuntimeServices->ConvertPointer(0,&Base)) ||
-      !Base || ((UINTN)Base&EFI_PAGE_MASK) ||
-      EFI_ERROR(mRtcRuntimeServices->ConvertPointer(0,(VOID **)&Access)) || !Access) {
+      !Base || ((UINTN)Base&EFI_PAGE_MASK)) {
     mRtcRuntimeAccess=NULL;
+    mRtcRuntimeWakeAccess=NULL;
     mRtcRuntimeBase=0;
-    mProperties.RuntimeServicesSupported&=~CALENDAR_SERVICES;
+    mProperties.RuntimeServicesSupported&=~TIME_SERVICES;
     return;
   }
   mRtcRuntimeBase=(UINTN)Base;
-  mRtcRuntimeAccess=Access;
+  if (mRtcRuntimeAccess &&
+      (EFI_ERROR(mRtcRuntimeServices->ConvertPointer(0,(VOID **)&mRtcRuntimeAccess)) || !mRtcRuntimeAccess)) {
+    mRtcRuntimeAccess=NULL;
+    mProperties.RuntimeServicesSupported&=~CALENDAR_SERVICES;
+  }
+  if (mRtcRuntimeWakeAccess &&
+      (EFI_ERROR(mRtcRuntimeServices->ConvertPointer(0,(VOID **)&mRtcRuntimeWakeAccess)) ||
+       !mRtcRuntimeWakeAccess)) {
+    mRtcRuntimeWakeAccess=NULL;
+    mProperties.RuntimeServicesSupported&=~WAKE_SERVICES;
+  }
 }
 
 static VOID StockRtcEnableRuntime(EFI_SYSTEM_TABLE *SystemTable) {
@@ -153,11 +171,44 @@ EFI_STATUS EFIAPI LibSetTime (IN EFI_TIME *Time) {
   if (mRtcWriteFault) return EFI_DEVICE_ERROR;
   return mRtcRuntimeAccess(mRtcRuntimeBase,TRUE,RtcUtcRequest(Time,&Utc));
 }
-EFI_STATUS EFIAPI LibGetWakeupTime (OUT BOOLEAN *Enabled, OUT BOOLEAN *Pending, OUT EFI_TIME *Time) {
-  (VOID)Enabled; (VOID)Pending; (VOID)Time; return EFI_UNSUPPORTED;
+static EFI_STATUS RtcWakeAccess(MTK_RTC_WAKE_ALARM *Alarm,BOOLEAN Write,UINT32 Service) {
+  if (!mRtcEnded) {
+    if (!mRtcBoot || !mRtcFdtValid) return EFI_UNSUPPORTED;
+    return StockRtcAccess(NULL,Write,NULL,Alarm);
+  }
+  if (!mRtcRuntimeWakeAccess || !(mRtcAllowed&Service)) return EFI_UNSUPPORTED;
+  if (mRtcWriteFault) return EFI_DEVICE_ERROR;
+  return mRtcRuntimeWakeAccess(mRtcRuntimeBase,Write,Alarm);
 }
+
+EFI_STATUS EFIAPI LibGetWakeupTime (OUT BOOLEAN *Enabled, OUT BOOLEAN *Pending, OUT EFI_TIME *Time) {
+  MTK_RTC_WAKE_ALARM Alarm={0};
+  EFI_STATUS Status;
+
+  if (!Enabled || !Pending || !Time) return EFI_INVALID_PARAMETER;
+  Status=RtcWakeAccess(&Alarm,FALSE,EFI_RT_SUPPORTED_GET_WAKEUP_TIME);
+  if (EFI_ERROR(Status)) return Status;
+  Alarm.Time.TimeZone=Time->TimeZone;
+  Alarm.Time.Daylight=Time->Daylight;
+  RtcReportZone(&Alarm.Time);
+  *Time=Alarm.Time;
+  *Enabled=Alarm.Enabled;
+  *Pending=Alarm.Pending;
+  return EFI_SUCCESS;
+}
+
 EFI_STATUS EFIAPI LibSetWakeupTime (IN BOOLEAN Enabled, IN EFI_TIME *Time) {
-  (VOID)Enabled; (VOID)Time; return EFI_UNSUPPORTED;
+  MTK_RTC_WAKE_ALARM Alarm={.Enabled=Enabled};
+  EFI_TIME Utc;
+  UINT16 Values[MTK_RTC_FIELDS];
+  EFI_STATUS Status;
+
+  if (Enabled) {
+    Status=MtkRtcEncodeCalendar(Time,Values);
+    if (EFI_ERROR(Status)) return Status;
+    Alarm.Time=*RtcUtcRequest(Time,&Utc);
+  }
+  return RtcWakeAccess(&Alarm,TRUE,EFI_RT_SUPPORTED_SET_WAKEUP_TIME);
 }
 EFI_STATUS EFIAPI LibRtcInitialize (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable) {
   UINTN Index;
@@ -182,7 +233,7 @@ EFI_STATUS EFIAPI LibRtcInitialize (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TAB
       break;
     }
   }
-  mRtcAllowed=Properties.RuntimeServicesSupported&CALENDAR_SERVICES;
+  mRtcAllowed=Properties.RuntimeServicesSupported&TIME_SERVICES;
   Properties.RuntimeServicesSupported &= ~TIME_SERVICES;
   mProperties = Properties;
   // Failure stops the parent RTC driver from publishing an inconsistent service.

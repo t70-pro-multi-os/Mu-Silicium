@@ -6,7 +6,9 @@ import uuid
 
 INITIAL = (2026, 1, 2, 3, 4, 5)
 HANDOFF = 0x43F7F880
+BOOT_ALARM = (2026, 1, 3, 6, 4, 5)
 TIME_FORMAT = "<H6BHh4B"
+EFI_TIME_FORMAT = "<H6BIhBB"
 
 
 def add_rtc_nodes(dtb, stock):
@@ -29,7 +31,47 @@ def initial_words():
     return zip(range(0x592, 0x5a0, 2), (second, minute, hour, day, 0, month, year - 1968))
 
 
+class WakeAlarm:
+    def __init__(self, probe):
+        self.probe = probe
+        system = probe.read64(probe.address("DxeCore", "gDxeCoreST"))
+        self.runtime = probe.read64(system + 88)
+        self.get = probe.read64(self.runtime + 40)
+        self.set = probe.read64(self.runtime + 48)
+        self.time = probe.scratch + 0x9C0
+        self.flags = probe.scratch + 0x9D0
+
+    def arm(self, date, zone):
+        self.probe.write(self.time, struct.pack(EFI_TIME_FORMAT, *date, 0, 0, zone, 0, 0))
+        status = self.probe.call_address(self.set, "RealTimeClockRuntimeDxe", "SetWakeupTime", 1, self.time)
+        assert status == 0, ("UEFI SetWakeupTime", hex(status))
+
+    def query(self):
+        self.probe.write(self.flags, bytes(2))
+        status = self.probe.call_address(self.get, "RealTimeClockRuntimeDxe", "GetWakeupTime",
+                                         self.flags, self.flags + 1, self.time)
+        assert status == 0, ("UEFI GetWakeupTime", hex(status))
+        return (tuple(self.probe.r.memory(self.flags, 2)),
+                struct.unpack(EFI_TIME_FORMAT, self.probe.r.memory(self.time, 16))[:6])
+
+    def disarm(self):
+        status = self.probe.call_address(self.set, "RealTimeClockRuntimeDxe", "SetWakeupTime", 0, 0)
+        assert status == 0, ("UEFI clear wakeup time", hex(status))
+
+
+def exercise_boot_alarm(p, report):
+    alarm = WakeAlarm(p)
+    alarm.arm(BOOT_ALARM, 0)
+    programmed = alarm.query()
+    assert programmed == ((1, 0), BOOT_ALARM), programmed
+    report["rtc_boot_alarm"] = dict(armed_flags=programmed[0], alarm_utc=programmed[1])
+
+
 def exercise_calendar(p, report):
+    alarm = WakeAlarm(p)
+    carried_alarm = alarm.query()
+    assert carried_alarm == ((1, 0), BOOT_ALARM), carried_alarm
+    alarm.disarm()
     handlers = report["installed_acpi"]["tables"]["PRMT"]["handlers"]
     [rtc] = [handler for handler in handlers if handler["name"] == "MtkRtcPrmHandler"]
     parameter = int(rtc["acpi_parameter_buffer"], 16)
@@ -59,12 +101,24 @@ def exercise_calendar(p, report):
 
     system = p.read64(p.address("DxeCore", "gDxeCoreST"))
     assert p.read64(system + 96) == 0, "boot services still active"
-    get_time = p.read64(p.read64(system + 88) + 24)
+    get_time = p.read64(alarm.runtime + 24)
     efi_time = scratch + 0xC0
     p.write(efi_time, bytes(16))
     status = p.call_address(get_time, "RealTimeClockRuntimeDxe", "GetTime", efi_time, 0)
     assert status == 0, ("UEFI GetTime", hex(status))
-    read_efi = struct.unpack("<H6BIhBB", p.r.memory(efi_time, 16))[:6]
+    read_efi = struct.unpack(EFI_TIME_FORMAT, p.r.memory(efi_time, 16))[:6]
     assert read_efi == expected, read_efi
     report["rtc_calendar"] = dict(initial_utc=before[:6], acpi_parameter_buffer=hex(parameter),
                                   set_local=local, set_time_zone=-540, prm_utc=after[:6], uefi_utc=read_efi)
+
+    alarm_local = (2028, 2, 29, 15, 4, 5)
+    alarm.arm(alarm_local, -540)
+    expected_alarm = (2028, 2, 29, 6, 4, 5)
+    armed = alarm.query()
+    assert armed == ((1, 0), expected_alarm), armed
+    alarm.disarm()
+    disarmed = alarm.query()
+    assert disarmed == ((0, 0), expected_alarm), disarmed
+    report["rtc_alarm"] = dict(carried_boot_alarm_utc=carried_alarm[1],
+                               set_local=alarm_local, set_time_zone=-540,
+                               armed_flags=armed[0], alarm_utc=armed[1], disarmed_flags=disarmed[0])

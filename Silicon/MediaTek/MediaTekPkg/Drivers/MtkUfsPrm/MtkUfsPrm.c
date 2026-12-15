@@ -168,12 +168,28 @@ STATIC BOOLEAN RtcCalendarRegister(UINT16 Address)
   return Address>=MTK_RTC_SECONDS && Address<MTK_RTC_SECONDS+2*MTK_RTC_FIELDS && !(Address&1U);
 }
 
+STATIC BOOLEAN RtcAlarmRegister(UINT16 Address)
+{
+  return Address>=MTK_RTC_ALARM_SECONDS &&
+         Address<MTK_RTC_ALARM_SECONDS+2*MTK_RTC_FIELDS && !(Address&1U);
+}
+
+STATIC BOOLEAN RtcAlarmDataRegister(UINT16 Address)
+{
+  return RtcAlarmRegister(Address) ||
+         Address==MTK_RTC_IRQ_ENABLE || Address==MTK_RTC_ALARM_MASK ||
+         Address==MTK_RTC_POWERON_FLAGS || Address==MTK_RTC_POWERON_YEAR_MONTH ||
+         Address==MTK_RTC_POWERON_SECONDS || Address==MTK_RTC_POWERON_DAY_TIME;
+}
+
 STATIC EFI_STATUS RtcReadRegister(VOID *Context,UINT16 Address,UINT16 *Value)
 {
   UINTN Base=*(UINTN *)Context;
   EFI_STATUS Status;
   UINT16 Sample;
-  if (Address!=MTK_RTC_BBPU && !RtcCalendarRegister(Address)) return EFI_INVALID_PARAMETER;
+  if (Address!=MTK_RTC_BBPU && Address!=MTK_RTC_IRQ_STATUS &&
+      Address!=MTK_RTC_SCK_IRQ_STATUS && !RtcCalendarRegister(Address) &&
+      !RtcAlarmDataRegister(Address)) return EFI_INVALID_PARAMETER;
   if (RtcWacsState(Base)!=0U) return EFI_NOT_READY;
   mRtcWacs=RtcWacsRead;
   RtcWacsWrite32(Base,0x880U,Address);
@@ -193,8 +209,9 @@ STATIC EFI_STATUS RtcWriteRegister(VOID *Context,UINT16 Address,UINT16 Value)
 {
   UINTN Base=*(UINTN *)Context;
   EFI_STATUS Status;
-  if (!RtcCalendarRegister(Address) && (Address!=MTK_RTC_TRIGGER || Value!=1U))
-    return EFI_INVALID_PARAMETER;
+  if (!RtcCalendarRegister(Address) && !RtcAlarmDataRegister(Address) &&
+      !(Address==MTK_RTC_SCK_IRQ_STATUS && Value==MTK_RTC_SCK_ALARM) &&
+      !(Address==MTK_RTC_TRIGGER && Value==1U)) return EFI_INVALID_PARAMETER;
   if (RtcWacsState(Base)!=0U) return EFI_NOT_READY;
   mRtcWacs=RtcWacsWrite;
   RtcWacsWrite32(Base,0x884U,Value);
@@ -204,17 +221,12 @@ STATIC EFI_STATUS RtcWriteRegister(VOID *Context,UINT16 Address,UINT16 Value)
   return Status;
 }
 
-STATIC EFI_STATUS EFIAPI RuntimeRtcAccess(UINTN Base,BOOLEAN SetTime,EFI_TIME *Time)
+STATIC EFI_STATUS RtcAcquireRuntime(UINTN Base)
 {
-  MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister};
-  EFI_STATUS Status;
-  UINT16 Values[MTK_RTC_FIELDS];
+  EFI_STATUS Status=EFI_SUCCESS;
   UINT32 Initial;
-  if (!Time || !PointerSpanValid(Base,0x1000U) || (Base&0xFFFU)) return EFI_INVALID_PARAMETER;
-  if (SetTime) {
-    Status=MtkRtcEncodeCalendar(Time,Values);
-    if (EFI_ERROR(Status)) return Status;
-  }
+
+  if (!PointerSpanValid(Base,0x1000U) || (Base&0xFFFU)) return EFI_INVALID_PARAMETER;
   if (InterlockedCompareExchange32(&mPowerLock,0U,1U)!=0U) return EFI_NOT_READY;
   if (mPowerCore.WacsStage || MtkPmicBrokerBlocksUfs(&mPmicBroker) || !RtcWacsRetire(Base)) {
     Status=EFI_NOT_READY;
@@ -223,9 +235,39 @@ STATIC EFI_STATUS EFIAPI RuntimeRtcAccess(UINTN Base,BOOLEAN SetTime,EFI_TIME *T
   } else {
     Initial=MmioRead32(Base);
     if (Initial==MAX_UINT32 || !(Initial&1U)) Status=EFI_NOT_READY;
-    else if (SetTime) Status=MtkRtcWriteCalendar(&Io,Values,&mRuntimeRtcWriteFault);
-    else Status=MtkRtcReadCalendar(&Io,Time);
   }
+  if (EFI_ERROR(Status)) (VOID)InterlockedCompareExchange32(&mPowerLock,1U,0U);
+  return Status;
+}
+
+STATIC EFI_STATUS EFIAPI RuntimeRtcAccess(UINTN Base,BOOLEAN SetTime,EFI_TIME *Time)
+{
+  MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister};
+  EFI_STATUS Status;
+  UINT16 Values[MTK_RTC_FIELDS];
+
+  if (!Time) return EFI_INVALID_PARAMETER;
+  if (SetTime) {
+    Status=MtkRtcEncodeCalendar(Time,Values);
+    if (EFI_ERROR(Status)) return Status;
+  }
+  Status=RtcAcquireRuntime(Base);
+  if (EFI_ERROR(Status)) return Status;
+  Status=SetTime?MtkRtcWriteCalendar(&Io,Values,&mRuntimeRtcWriteFault):MtkRtcReadCalendar(&Io,Time);
+  (VOID)InterlockedCompareExchange32(&mPowerLock,1U,0U);
+  return Status;
+}
+
+STATIC EFI_STATUS EFIAPI RuntimeRtcWakeAccess(UINTN Base,BOOLEAN SetAlarm,MTK_RTC_WAKE_ALARM *Alarm)
+{
+  MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister};
+  EFI_STATUS Status;
+
+  if (!Alarm) return EFI_INVALID_PARAMETER;
+  Status=RtcAcquireRuntime(Base);
+  if (EFI_ERROR(Status)) return Status;
+  Status=SetAlarm?MtkRtcSetWakeAlarm(&Io,Alarm->Enabled,&Alarm->Time,&mRuntimeRtcWriteFault):
+                   MtkRtcReadWakeAlarm(&Io,Alarm);
   (VOID)InterlockedCompareExchange32(&mPowerLock,1U,0U);
   return Status;
 }
@@ -243,7 +285,7 @@ STATIC VOID EFIAPI PublishRtcAcpi(VOID)
   WriteBackDataCacheRange((VOID *)Base, sizeof(MTK_RTC_ACPI_HANDOFF));
 }
 
-STATIC MTK_PMIC_RTC_RUNTIME_PROTOCOL mRtcAccess={RuntimeRtcAccess, PublishRtcAcpi};
+STATIC MTK_PMIC_RTC_RUNTIME_PROTOCOL mRtcAccess={RuntimeRtcAccess, RuntimeRtcWakeAccess, PublishRtcAcpi};
 
 PRM_HANDLER_EXPORT(MtkRtcPrmHandler)
 {

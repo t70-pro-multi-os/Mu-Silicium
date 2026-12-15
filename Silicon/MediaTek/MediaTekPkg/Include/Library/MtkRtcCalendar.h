@@ -27,9 +27,22 @@ static inline UINT8 MtkRtcDaysInMonth(UINT16 Year,UINT8 Month) {
   return mMtkRtcMonthDays[Month-1] + (Month==2 && MtkRtcLeapYear(Year));
 }
 
+static inline EFI_STATUS MtkRtcDecodeCalendar(const UINT16 Values[MTK_RTC_FIELDS],EFI_TIME *Time) {
+  EFI_TIME T;
+
+  ZeroMem(&T,sizeof(T));
+  T.Second=Values[0]&63; T.Minute=Values[1]&63;
+  T.Hour=Values[2]&31; T.Day=Values[3]&31;
+  T.Month=Values[5]&15; T.Year=1968+(Values[6]&127);
+  if (T.Second>59 || T.Minute>59 || T.Hour>23 || !T.Month ||
+      T.Month>12 || !T.Day || T.Day>MtkRtcDaysInMonth(T.Year,T.Month)) return EFI_DEVICE_ERROR;
+  // RealTimeClockRuntimeDxe keeps timezone and daylight in its own variable.
+  T.TimeZone=Time->TimeZone; T.Daylight=Time->Daylight; *Time=T;
+  return EFI_SUCCESS;
+}
+
 // MT6366 uses the MT6358 calendar layout in rtc-mt6397.
 static inline EFI_STATUS MtkRtcReadCalendar(const MTK_RTC_IO *Io,EFI_TIME *Time) {
-  EFI_TIME T;
   EFI_STATUS Status;
   UINT16 Values[MTK_RTC_FIELDS],Seconds;
   UINTN Attempt,Index;
@@ -44,16 +57,7 @@ static inline EFI_STATUS MtkRtcReadCalendar(const MTK_RTC_IO *Io,EFI_TIME *Time)
     if ((Seconds&63)==(Values[0]&63)) break;
   }
   if (Attempt==3) return EFI_NOT_READY;
-
-  ZeroMem(&T,sizeof(T));
-  T.Second=Values[0]&63; T.Minute=Values[1]&63;
-  T.Hour=Values[2]&31; T.Day=Values[3]&31;
-  T.Month=Values[5]&15; T.Year=1968+(Values[6]&127);
-  if (T.Second>59 || T.Minute>59 || T.Hour>23 || !T.Month ||
-      T.Month>12 || !T.Day || T.Day>MtkRtcDaysInMonth(T.Year,T.Month)) return EFI_DEVICE_ERROR;
-  // RealTimeClockRuntimeDxe keeps timezone and daylight in its own variable.
-  T.TimeZone=Time->TimeZone; T.Daylight=Time->Daylight; *Time=T;
-  return EFI_SUCCESS;
+  return MtkRtcDecodeCalendar(Values,Time);
 }
 
 static inline EFI_STATUS MtkRtcEncodeCalendar(const EFI_TIME *Time,UINT16 Values[MTK_RTC_FIELDS]) {
@@ -75,23 +79,19 @@ static inline EFI_STATUS MtkRtcEncodeCalendar(const EFI_TIME *Time,UINT16 Values
   return EFI_SUCCESS;
 }
 
-static inline EFI_STATUS MtkRtcWriteCalendar(const MTK_RTC_IO *Io,
-  const UINT16 Values[MTK_RTC_FIELDS],BOOLEAN *WriteFault) {
+static inline EFI_STATUS MtkRtcWriteReady(const MTK_RTC_IO *Io) {
+  UINT16 Busy;
+  EFI_STATUS Status=Io->Read(Io->Context,MTK_RTC_BBPU,&Busy);
+  if (EFI_ERROR(Status)) return Status;
+  return (Busy&MTK_RTC_BUSY)?EFI_NOT_READY:EFI_SUCCESS;
+}
+
+static inline EFI_STATUS MtkRtcCommit(const MTK_RTC_IO *Io,BOOLEAN *WriteFault) {
   EFI_STATUS Status;
   UINT16 Busy;
   UINTN Index;
   UINT64 Start,Now,Low,High,Delta;
 
-  Status=Io->Read(Io->Context,MTK_RTC_BBPU,&Busy);
-  if (EFI_ERROR(Status)) return Status;
-  if (Busy&MTK_RTC_BUSY) return EFI_NOT_READY;
-  // A fault after sending a shadow write or trigger may have affected RTC.
-  // Block subsequent calendar accesses until ownership starts afresh.
-  *WriteFault=TRUE;
-  for (Index=0;Index<MTK_RTC_FIELDS;Index++) {
-    Status=Io->Write(Io->Context,(UINT16)(MTK_RTC_SECONDS+2*Index),Values[Index]);
-    if (EFI_ERROR(Status)) return Status;
-  }
   Status=Io->Write(Io->Context,MTK_RTC_TRIGGER,1);
   if (EFI_ERROR(Status)) return Status;
   (VOID)GetPerformanceCounterProperties(&Low,&High);
@@ -106,6 +106,19 @@ static inline EFI_STATUS MtkRtcWriteCalendar(const MTK_RTC_IO *Io,
     MicroSecondDelay(1000);
   }
   return EFI_TIMEOUT;
+}
+
+static inline EFI_STATUS MtkRtcWriteCalendar(const MTK_RTC_IO *Io,
+  const UINT16 Values[MTK_RTC_FIELDS],BOOLEAN *WriteFault) {
+  EFI_STATUS Status=MtkRtcWriteReady(Io);
+  if (EFI_ERROR(Status)) return Status;
+  // A later commit could apply shadow writes from a failed transaction.
+  *WriteFault=TRUE;
+  for (UINTN Index=0;Index<MTK_RTC_FIELDS;Index++) {
+    Status=Io->Write(Io->Context,(UINT16)(MTK_RTC_SECONDS+2*Index),Values[Index]);
+    if (EFI_ERROR(Status)) return Status;
+  }
+  return MtkRtcCommit(Io,WriteFault);
 }
 
 // Shift a validated civil time across day and year boundaries.

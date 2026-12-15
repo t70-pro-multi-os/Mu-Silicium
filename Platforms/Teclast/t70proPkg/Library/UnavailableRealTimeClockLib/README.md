@@ -3,9 +3,8 @@
 Historical directory name retained to avoid rebasing unrelated board DSC changes.
 The selected RealTimeClockLib now supports best-effort `GetTime(Time, NULL)` before
 ExitBootServices when the verified DT and existing PMIC-wrapper protocol are present.
-It also supports validated boot-time SetTime through the same existing PWRAP
-protocol. It does not initialize power/clocks or invent wall time. Only the seven
-calendar halfwords and RTC write trigger are written; no PMIC setup is added.
+Boot-time SetTime and the UEFI wakeup alarm use the same PWRAP protocol.
+The calendar path writes its seven halfwords and commits them with WRTGR.
 
 ## Stock evidence
 
@@ -46,7 +45,27 @@ recorded zone. [ACPI time and alarm device](https://uefi.org/specs/ACPI/6.6/09_A
 
 The QEMU calendar probe seeds PMIC register values, then calls the published
 PRM handler and the UEFI clock after ExitBootServices. It checks that writing a
-zoned time through PRM produces the same UTC calendar on both paths.
+zoned time through PRM produces the same UTC calendar on both paths. It also
+programs, reads and cancels a UEFI alarm through the runtime table.
+
+## UEFI wakeup alarm
+
+GetWakeupTime checks the MT6366 alarm comparator, the PMIC SCK pending bit,
+and the power-on marker. It leaves the read-clear RTC interrupt register
+untouched. SetWakeupTime programs the comparator date and the PDN2/SPAR
+power-on date the stock driver writes for a scheduled start. Both dates
+are read back before the valid and one-shot enable bits are committed.
+Disabling first commits the alarm and power-on bits off, then acknowledges
+only the RTC's pending bit in the PMIC SCK bank. A separate RTC interrupt
+mode keeps ownership of the shared read-clear status.
+
+The Windows RTC0 capability still advertises the calendar methods. The
+stock RTC interrupt reaches PIO EINT137 through the MT6366 SCK domain.
+Windows MtkGpio exposes that shared PMIC line as virtual pin188. RTC wake
+notification in Modern Standby needs a consumer that dispatches the shared
+PMIC interrupt and acknowledges its RTC source before acknowledging EINT137.
+Scheduled cold power-on and wake remain hardware checks.
+[UEFI time services](https://uefi.org/specs/UEFI/2.11/08_Services_Runtime_Services.html#time-services).
 
 ## Limits
 
@@ -61,7 +80,7 @@ paths that skip ReadyToBoot. VirtualAddressChange converts the runtime base and
 callback. These paths have host coverage; actual ExitBootServices and virtual
 address transition on T70 remain unverified.
 
-Alarms remain unsupported. GetTime accepts an optional capabilities pointer
+GetTime accepts an optional capabilities pointer
 and fills resolution 1 count/second, accuracy MAX_UINT32, and SetsToZero=FALSE.
 The UEFI field is a numeric accuracy measure, not an unknown-value marker; the
 maximum value is returned because no calibrated oscillator measurement is
@@ -101,8 +120,7 @@ supported; it is the only Windows switch for a UTC hardware clock.
 The DT must be available before the pre-exit handoff. Missing/unqualified DT,
 failed event creation, absent provider, non-runtime PWRAP mapping or busy
 transport leaves runtime calendar services disabled rather than fabricating a
-clock. This does not claim alarm support, cross-CPU/secure-world ownership, or
-physical hardware validation.
+clock. Cross-CPU and secure-world ownership remain outside the EFI WACS2 lock.
 
 ## Host regression
 

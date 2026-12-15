@@ -190,6 +190,9 @@ def exercise_exit_boot_services(p, report):
     handle = int(report["external_EFI_boot"]["image_handle"], 16)
     record = 0x43f7f100
     assert p.read64(st+96) and p.r.memory(record,4) == bytes(4)
+    if report.get("rtc_calendar_fixture"):
+        from rtc_fixture import exercise_boot_alarm
+        exercise_boot_alarm(p, report)
     s = p.scratch+0x700
     exit_attempts = []
     for retry in range(2):

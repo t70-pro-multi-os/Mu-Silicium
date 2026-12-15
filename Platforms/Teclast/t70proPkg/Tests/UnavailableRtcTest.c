@@ -70,7 +70,7 @@ static void WrapperContract(void) {
   assert(Rt.SetTime(&T)==EFI_UNSUPPORTED && VariableWrites==0);
   T.Day=0;assert(Rt.SetTime(&T)==EFI_INVALID_PARAMETER && VariableWrites==0);
   assert(Rt.SetWakeupTime(FALSE,NULL)==EFI_UNSUPPORTED);
-  assert(Rt.SetWakeupTime(TRUE,&T)==EFI_UNSUPPORTED);
+  assert(Rt.SetWakeupTime(TRUE,&T)==EFI_INVALID_PARAMETER);
 }
 int main(void) {
   EFI_BOOT_SERVICES Bs={0}; EFI_SYSTEM_TABLE St={0}; EFI_CONFIGURATION_TABLE Ct={0};
@@ -83,8 +83,8 @@ int main(void) {
   assert(LibSetTime(&Time)==EFI_UNSUPPORTED && LibSetTime(NULL)==EFI_UNSUPPORTED);
   assert(LibGetWakeupTime(&Enabled,&Pending,&Time)==EFI_UNSUPPORTED && Enabled==1 && Pending==1);
   assert(!memcmp(&Time,&Before,sizeof(Time)));
-  assert(LibGetWakeupTime(NULL,NULL,NULL)==EFI_UNSUPPORTED);
-  assert(LibSetWakeupTime(0,NULL)==EFI_UNSUPPORTED && LibSetWakeupTime(1,&Time)==EFI_UNSUPPORTED);
+  assert(LibGetWakeupTime(NULL,NULL,NULL)==EFI_INVALID_PARAMETER);
+  assert(LibSetWakeupTime(0,NULL)==EFI_UNSUPPORTED && LibSetWakeupTime(1,&Time)==EFI_INVALID_PARAMETER);
   assert(LibRtcInitialize(NULL,NULL)==EFI_INVALID_PARAMETER);
   assert(LibRtcInitialize(NULL,&St)==EFI_INVALID_PARAMETER);
   St.BootServices=&Bs;Bs.InstallConfigurationTable=Install;

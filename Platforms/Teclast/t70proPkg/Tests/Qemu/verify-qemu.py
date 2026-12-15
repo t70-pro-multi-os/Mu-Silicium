@@ -131,7 +131,7 @@ def main():
     ap.add_argument("--charging-input-fixture",action="store_true",
                     help="simulate an attached adapter with SC8989x power-good and fast-charge status")
     ap.add_argument("--rtc-calendar",action="store_true",
-                    help="exercise the production RTC PRM and UEFI clock after the USB ExitBootServices probe")
+                    help="exercise the RTC PRM, UEFI clock and wake alarm after USB ExitBootServices")
     ap.add_argument("--low-battery-recovery",action="store_true",
                     help="normal boot with a synthetic 3350 mV PMIC sample, followed by recovery to 3650 mV")
     ap.add_argument("--ufs",action="store_true",help="execute the production LU2 path against QEMU UFS; inherited-power fixture")

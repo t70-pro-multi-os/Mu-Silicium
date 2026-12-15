@@ -131,7 +131,7 @@
 | H6 | 절전·대기 | ○ | SPM0 `HANA679A` | MtkSpm 0.1.0.0 (설치, 실행) | woa/power |
 | H7 | 깨우기 원인 | ○ | GPO0 `_AEI` | 덮개만 선언 | woa/power |
 | H8 | RTC 시계 | ◐ | RTC0 (ACPI000E) | 기본 ACPI 시계와 UEFI 런타임 서비스 | woa/power (실기 확인) |
-| H9 | RTC 알람·예약 켜짐 | ○ | RTC0의 시각 기능 | RTC 알람 경로 확인 필요 | woa/power |
+| H9 | RTC 알람·예약 켜짐 | ◐ | RTC0의 시각 기능 | UEFI 알람 설정·조회·해제, Windows 깨우기 경로 확인 필요 | woa/power |
 | H10 | 하드웨어 워치독 | ○ | 없음 | 없음 | woa/power |
 | H11 | 진동 | — | 없음 | 없음 | 해당 없음(부품 없음, 5절) |
 | H12 | 충전·알림 LED | — | 없음 | 없음 | 해당 없음(부품 없음, 5절) |
@@ -492,9 +492,10 @@
 - Windows: RTC0의 `_GRT`·`_SRT`가 UEFI 시간 서비스와 같은 MT6366 RTC를 사용한다. QEMU에서 부팅 서비스 종료 뒤 PRM으로 쓴 시각을 UEFI에서도 읽었다. 실기 Windows에서 시간 유지·동기화 확인이 남았다.
 - 담당: woa/power (확인).
 
-#### H9 RTC 알람·예약 켜짐 ○
-- 순정: `rtc_mt6397` 알람. 예약 깨우기와 꺼진 상태 알람에 쓴다.
-- Windows: RTC0은 시각을 제공한다. PMIC 알람을 Windows 깨우기 이벤트로 전달하는 경로 확인이 남았다.
+#### H9 RTC 알람·예약 켜짐 ◐
+- 순정: `rtc_mt6397`로 PMIC 비교기와 예약 켜짐 시각을 설정한다. 알람은 PMIC SCK 도메인과 EINT137을 통해 전달된다.
+- UEFI: 순정과 같은 레지스터로 알람을 설정하고 두 시각 기록을 읽어 확인한다. QEMU에서 부팅 서비스 종료 뒤 시각 설정·조회·해제를 확인했다. 실기 예약 켜짐 확인이 남았다.
+- Windows: RTC0은 시각을 제공한다. MtkGpio의 가상 핀188을 쓰는 PMIC 공용 인터럽트 처리와 RTC 깨우기 통지가 필요하다.
 - 모델: [ACPI 시간·알람 장치][acpidev].
 - 규모: M.
 - 담당: woa/power.

@@ -81,7 +81,8 @@ static EFI_STATUS StockRtcWriteRegister(VOID *Context,UINT16 Address,UINT16 Valu
   return mRtcEnded?EFI_UNSUPPORTED:Status;
 }
 
-static EFI_STATUS StockRtcAccess(EFI_TIME *Time,BOOLEAN SetTime,const UINT16 *Values) {
+static EFI_STATUS StockRtcAccess(EFI_TIME *Time,BOOLEAN Write,const UINT16 *Values,
+                                  MTK_RTC_WAKE_ALARM *Alarm) {
   EFI_BOOT_SERVICES *Bs=mRtcBoot;
   MTK_PMIC_WRAPPER_PROTOCOL *P=NULL;
   MTK_RTC_IO Io;
@@ -89,7 +90,7 @@ static EFI_STATUS StockRtcAccess(EFI_TIME *Time,BOOLEAN SetTime,const UINT16 *Va
   EFI_STATUS Status;
   Old=Bs->RaiseTPL(TPL_HIGH_LEVEL); Bs->RestoreTPL(Old);
   if (mRtcEnded) return EFI_UNSUPPORTED;
-  if (Old>TPL_CALLBACK || (SetTime && Old!=TPL_APPLICATION)) return EFI_NOT_READY;
+  if (Old>TPL_CALLBACK || (Write && Old!=TPL_APPLICATION)) return EFI_NOT_READY;
   Old=Bs->RaiseTPL(TPL_NOTIFY);
   if (mRtcEnded || mRtcReading) { Bs->RestoreTPL(Old); return EFI_NOT_READY; }
   if (mRtcWriteFault) { Bs->RestoreTPL(Old); return EFI_DEVICE_ERROR; }
@@ -97,10 +98,15 @@ static EFI_STATUS StockRtcAccess(EFI_TIME *Time,BOOLEAN SetTime,const UINT16 *Va
   Bs->RestoreTPL(Old);
   Status=Bs->LocateProtocol(&gMediaTekPmicWrapperProtocolGuid,NULL,(VOID **)&P);
   if (mRtcEnded) Status=EFI_UNSUPPORTED;
-  else if (EFI_ERROR(Status) || !P || !P->Read || (SetTime && !P->Write)) Status=EFI_NOT_READY;
+  else if (EFI_ERROR(Status) || !P || !P->Read || (Write && !P->Write)) Status=EFI_NOT_READY;
   else {
     Io=(MTK_RTC_IO){P,StockRtcReadRegister,StockRtcWriteRegister};
-    Status=SetTime?MtkRtcWriteCalendar(&Io,Values,&mRtcWriteFault):MtkRtcReadCalendar(&Io,Time);
+    if (Alarm) {
+      Status=Write?MtkRtcSetWakeAlarm(&Io,Alarm->Enabled,&Alarm->Time,&mRtcWriteFault):
+                   MtkRtcReadWakeAlarm(&Io,Alarm);
+    } else {
+      Status=Write?MtkRtcWriteCalendar(&Io,Values,&mRtcWriteFault):MtkRtcReadCalendar(&Io,Time);
+    }
   }
   if (mRtcEnded) { mRtcReading=FALSE; return EFI_UNSUPPORTED; }
   Old=Bs->RaiseTPL(TPL_NOTIFY);
@@ -111,7 +117,7 @@ static EFI_STATUS StockRtcAccess(EFI_TIME *Time,BOOLEAN SetTime,const UINT16 *Va
 static EFI_STATUS StockRtcGetTime(EFI_TIME *Time) {
   if (mRtcEnded || !mRtcBoot || !mRtcFdtValid) return EFI_UNSUPPORTED;
   if (!Time) return EFI_INVALID_PARAMETER;
-  return StockRtcAccess(Time,FALSE,NULL);
+  return StockRtcAccess(Time,FALSE,NULL,NULL);
 }
 
 static EFI_STATUS StockRtcSetTime(const EFI_TIME *Time) {
@@ -120,5 +126,5 @@ static EFI_STATUS StockRtcSetTime(const EFI_TIME *Time) {
   if (mRtcEnded || !mRtcBoot || !mRtcFdtValid) return EFI_UNSUPPORTED;
   Status=MtkRtcEncodeCalendar(Time,Values);
   if (EFI_ERROR(Status)) return Status;
-  return StockRtcAccess(NULL,TRUE,Values);
+  return StockRtcAccess(NULL,TRUE,Values,NULL);
 }

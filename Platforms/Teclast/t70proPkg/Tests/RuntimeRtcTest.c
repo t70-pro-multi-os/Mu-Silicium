@@ -26,6 +26,14 @@ static unsigned Commands, Writes, Clears, TriggerCount, BusyPolls, SecondsReads;
 static unsigned StallRead, StallWrite, Rollovers, BusyAfterTrigger;
 static BOOLEAN BusyAtEntry;
 static UINT16 Data, WriteData, Calendar[MTK_RTC_FIELDS], Shadow[MTK_RTC_FIELDS];
+static UINT16 AlarmRegisters[(MTK_RTC_TRIGGER-MTK_RTC_BBPU)/2];
+static UINT16 AlarmShadow[ARRAY_SIZE(AlarmRegisters)];
+static UINT16 SckPending, DropAlarmWrite;
+static BOOLEAN FireOnArm;
+static unsigned ChildStatusReads, SckAcks;
+
+#define ALARM_WORD(Reg) AlarmRegisters[((Reg)-MTK_RTC_BBPU)/2]
+#define ALARM_SHADOW(Reg) AlarmShadow[((Reg)-MTK_RTC_BBPU)/2]
 static UFS_RUNTIME_RANGES ConvertedRanges;
 static MTK_RTC_ACPI_HANDOFF AcpiHandoff;
 static unsigned AcpiHandoffFlushes;
@@ -116,23 +124,43 @@ UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
       CHECK(WriteData==1);
       TriggerCount++;
       CopyMem(Calendar,Shadow,sizeof(Calendar));
+      CopyMem(AlarmRegisters,AlarmShadow,sizeof(AlarmRegisters));
+      if (FireOnArm && (ALARM_WORD(MTK_RTC_IRQ_ENABLE)&MTK_RTC_ALARM_ENABLE)) {
+        ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)=0;
+        ALARM_SHADOW(MTK_RTC_IRQ_STATUS)=ALARM_WORD(MTK_RTC_IRQ_STATUS)=1;
+        SckPending|=MTK_RTC_SCK_ALARM;
+      }
       BusyPolls=BusyAfterTrigger;
-    } else {
-      CHECK(RtcCalendarRegister(Reg));
+    } else if (Reg==MTK_RTC_SCK_IRQ_STATUS) {
+      CHECK(WriteData==MTK_RTC_SCK_ALARM);
+      SckPending&=~WriteData;
+      SckAcks++;
+    } else if (RtcCalendarRegister(Reg)) {
       Shadow[(Reg-MTK_RTC_SECONDS)/2]=WriteData;
+    } else {
+      CHECK(RtcAlarmDataRegister(Reg));
+      if (Reg!=DropAlarmWrite) ALARM_SHADOW(Reg)=WriteData;
     }
     if (StallWrite==Writes) Machine=4;
   } else {
     if (Reg==MTK_RTC_BBPU) {
       Data=(BusyAtEntry || BusyPolls)?MTK_RTC_BUSY:0;
       if (BusyPolls) BusyPolls--;
-    } else {
-      CHECK(RtcCalendarRegister(Reg));
+    } else if (Reg==MTK_RTC_SCK_IRQ_STATUS) {
+      Data=SckPending;
+    } else if (RtcCalendarRegister(Reg)) {
       Data=Calendar[(Reg-MTK_RTC_SECONDS)/2];
       if (Reg==MTK_RTC_SECONDS && ++SecondsReads%2==0 && Rollovers) {
         Rollovers--;
         Calendar[0]=(Calendar[0]+1)%60;
         Data=Calendar[0];
+      }
+    } else {
+      CHECK(RtcAlarmDataRegister(Reg) || Reg==MTK_RTC_IRQ_STATUS);
+      Data=ALARM_WORD(Reg);
+      if (Reg==MTK_RTC_IRQ_STATUS) {
+        ALARM_WORD(Reg)=ALARM_SHADOW(Reg)=0;
+        ChildStatusReads++;
       }
     }
     Machine=StallRead==Commands?4:6;
@@ -176,13 +204,13 @@ static EFI_STATUS EFIAPI Descriptor(EFI_PHYSICAL_ADDRESS Address, EFI_GCD_MEMORY
 }
 
 static EFI_STATUS EFIAPI Convert(UINTN Flags, VOID **Address) {
-  CHECK(!Flags && AfterExit && Conversions<2);
+  CHECK(!Flags && AfterExit && Conversions<3);
   Conversions++;
   if (Conversions==FailConversion) return EFI_NOT_FOUND;
   if (*Address==(VOID *)RTC_PW_BASE) {
     *Address=(VOID *)TEST_VIRTUAL_BASE;
   } else {
-    CHECK(*Address==(VOID *)RuntimeRtcAccess);
+    CHECK(*Address==(VOID *)RuntimeRtcAccess || *Address==(VOID *)RuntimeRtcWakeAccess);
     ConversionsToVirtual++;
   }
   return EFI_SUCCESS;
@@ -240,6 +268,7 @@ static VOID Boot(VOID *Fdt, UINT32 Supported) {
   mRtcExitEvent=mRtcVirtualEvent=NULL;
   mRtcBoot=NULL;
   mRtcRuntimeAccess=NULL;
+  mRtcRuntimeWakeAccess=NULL;
   mRtcRuntimeBase=0;
   mRtcWacs=RtcWacsIdle;
   ExitNotify=ReadyNotify=BeforeExitNotify=VirtualNotify=FdtNotify=NULL;
@@ -254,6 +283,17 @@ static VOID Boot(VOID *Fdt, UINT32 Supported) {
   const UINT16 Initial[]={59,58,23,29,5,2,56};
   CopyMem(Calendar,Initial,sizeof(Calendar));
   CopyMem(Shadow,Initial,sizeof(Shadow));
+  ZeroMem(AlarmRegisters,sizeof(AlarmRegisters));
+  for (UINTN Index=0;Index<MTK_RTC_FIELDS;Index++) {
+    ALARM_WORD(MTK_RTC_ALARM_SECONDS+2*Index)=Initial[Index]|BIT15;
+  }
+  ALARM_WORD(MTK_RTC_POWERON_FLAGS)=BIT10;
+  ALARM_WORD(MTK_RTC_POWERON_YEAR_MONTH)=BIT15;
+  ALARM_WORD(MTK_RTC_POWERON_SECONDS)=BIT14;
+  CopyMem(AlarmShadow,AlarmRegisters,sizeof(AlarmShadow));
+  SckPending=DropAlarmWrite=0;
+  FireOnArm=FALSE;
+  ChildStatusReads=SckAcks=0;
   AcpiHandoff=(MTK_RTC_ACPI_HANDOFF){.Signature=MTK_RTC_ACPI_HANDOFF_SIGNATURE};
   AcpiHandoffFlushes=0;
   CHECK(MtkUfsPrmInitialize(NULL,&System)==EFI_SUCCESS && Provider);
@@ -356,6 +396,78 @@ static VOID AcpiCalendar(VOID *Fdt) {
   CHECK(MtkRtcPrmHandler(&Request,&mContextBuffers[2])==EFI_UNSUPPORTED && !Commands);
 }
 
+static VOID RuntimeWakeAlarm(VOID *Fdt) {
+  EFI_TIME Target={.Year=2026,.Month=1,.Day=2,.Hour=3,.Minute=4,.Second=5,.TimeZone=-540};
+  EFI_TIME Time={.TimeZone=-540};
+  BOOLEAN Enabled, Pending;
+  unsigned Before;
+
+  Boot(Fdt,ALL_SERVICES);
+  EnterRuntime(TRUE);
+  CHECK((Published->RuntimeServicesSupported&WAKE_SERVICES)==WAKE_SERVICES);
+  CHECK(LibGetWakeupTime(&Enabled,&Pending,&Time)==EFI_SUCCESS && !Enabled && !Pending);
+  CHECK(!ChildStatusReads && !Writes);
+  CHECK(LibSetWakeupTime(TRUE,&Target)==EFI_SUCCESS && TriggerCount==2);
+  CHECK(ALARM_WORD(MTK_RTC_IRQ_ENABLE)==MTK_RTC_ALARM_ONESHOT);
+  CHECK(ALARM_WORD(MTK_RTC_ALARM_MASK)==MTK_RTC_ALARM_IGNORE_DOW);
+  CHECK(ALARM_WORD(MTK_RTC_ALARM_SECONDS)==(BIT15|5));
+  CHECK(ALARM_WORD(MTK_RTC_ALARM_SECONDS+8)==(BIT15|5));  // Day of week preserved.
+  CHECK(ALARM_WORD(MTK_RTC_POWERON_FLAGS)==(BIT10|MTK_RTC_POWERON_VALID));
+  CHECK(ALARM_WORD(MTK_RTC_POWERON_SECONDS)==(BIT14|5));
+  CHECK(ALARM_WORD(MTK_RTC_POWERON_DAY_TIME)==(4|(18<<6)|(1<<11)));
+  CHECK(ALARM_WORD(MTK_RTC_POWERON_YEAR_MONTH)==(BIT15|(58<<8)|1));
+
+  ALARM_SHADOW(MTK_RTC_IRQ_STATUS)=ALARM_WORD(MTK_RTC_IRQ_STATUS)=1;
+  ALARM_SHADOW(MTK_RTC_POWERON_YEAR_MONTH)=ALARM_WORD(MTK_RTC_POWERON_YEAR_MONTH)|=MTK_RTC_POWERON_PENDING;
+  SckPending=BIT7|MTK_RTC_SCK_ALARM;
+  CHECK(LibGetWakeupTime(&Enabled,&Pending,&Time)==EFI_SUCCESS && Enabled && Pending);
+  CHECK(Time.Year==2026 && Time.Month==1 && Time.Day==2 &&
+        Time.Hour==3 && Time.Minute==4 && Time.Second==5 && Time.TimeZone==-540);
+  CHECK(!ChildStatusReads && !SckAcks);
+
+  ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)|=BIT3;
+  Before=Writes;
+  CHECK(LibSetWakeupTime(FALSE,NULL)==EFI_ACCESS_DENIED && Writes==Before);
+  CHECK(!ChildStatusReads && SckPending==(BIT7|MTK_RTC_SCK_ALARM));
+  ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)&=~BIT3;
+  CHECK(LibSetWakeupTime(FALSE,NULL)==EFI_SUCCESS && TriggerCount==3);
+  CHECK(ChildStatusReads==1 && SckAcks==1 && SckPending==BIT7);
+  CHECK(ALARM_WORD(MTK_RTC_POWERON_FLAGS)==BIT10);
+  CHECK(!(ALARM_WORD(MTK_RTC_POWERON_YEAR_MONTH)&MTK_RTC_POWERON_PENDING));
+  CHECK(LibGetWakeupTime(&Enabled,&Pending,&Time)==EFI_SUCCESS && !Enabled && !Pending);
+
+  Before=Writes;
+  EFI_TIME Past=Target;
+  Past.Year=2020;
+  CHECK(LibSetWakeupTime(TRUE,&Past)==EFI_INVALID_PARAMETER && Writes==Before);
+  StallWrite=Writes+2;
+  CHECK(LibSetWakeupTime(TRUE,&Target)==EFI_TIMEOUT && mRuntimeRtcWriteFault && TriggerCount==3);
+  Machine=0;
+  CHECK(LibSetTime(&Target)==EFI_DEVICE_ERROR && LibSetWakeupTime(TRUE,&Target)==EFI_DEVICE_ERROR);
+  CHECK(TriggerCount==3 && ALARM_WORD(MTK_RTC_IRQ_ENABLE)==0);
+
+  Boot(Fdt,ALL_SERVICES);
+  EnterRuntime(TRUE);
+  DropAlarmWrite=MTK_RTC_POWERON_DAY_TIME;
+  CHECK(LibSetWakeupTime(TRUE,&Target)==EFI_DEVICE_ERROR && TriggerCount==1);
+  CHECK(!ALARM_WORD(MTK_RTC_IRQ_ENABLE) && !(ALARM_WORD(MTK_RTC_POWERON_FLAGS)&MTK_RTC_POWERON_VALID));
+  DropAlarmWrite=0;
+  CHECK(LibSetWakeupTime(TRUE,&Target)==EFI_SUCCESS && TriggerCount==3);
+
+  Boot(Fdt,ALL_SERVICES);
+  EnterRuntime(TRUE);
+  DropAlarmWrite=MTK_RTC_POWERON_FLAGS;
+  CHECK(LibSetWakeupTime(TRUE,&Target)==EFI_DEVICE_ERROR && TriggerCount==3);
+  CHECK(!ALARM_WORD(MTK_RTC_IRQ_ENABLE) && !(ALARM_WORD(MTK_RTC_POWERON_FLAGS)&MTK_RTC_POWERON_VALID));
+
+  Boot(Fdt,ALL_SERVICES);
+  EnterRuntime(TRUE);
+  FireOnArm=TRUE;
+  CHECK(LibSetWakeupTime(TRUE,&Target)==EFI_SUCCESS && TriggerCount==2);
+  CHECK(LibGetWakeupTime(&Enabled,&Pending,&Time)==EFI_SUCCESS && !Enabled && Pending);
+  CHECK(!ChildStatusReads && !SckAcks);
+}
+
 int main(int argc, char **argv) {
   static const EFI_TIME Date={.Year=2026,.Month=1,.Day=2,.Hour=3,.Minute=4,.Second=5,
                              .TimeZone=EFI_UNSPECIFIED_TIMEZONE};
@@ -370,9 +482,10 @@ int main(int argc, char **argv) {
   CHECK(fclose(File)==0);
 
   AcpiCalendar(Fdt);
+  RuntimeWakeAlarm(Fdt);
   Boot(Fdt,ALL_SERVICES);
   EnterRuntime(FALSE);
-  CHECK(Published->RuntimeServicesSupported==(ALL_SERVICES&~(TIME_SERVICES&~CALENDAR_SERVICES)));
+  CHECK(Published->RuntimeServicesSupported==ALL_SERVICES);
   ReadCalendar();
   CHECK(Commands==8 && Clears==8 && !Writes);
   EFI_TIME_CAPABILITIES Capability;
@@ -382,7 +495,7 @@ int main(int argc, char **argv) {
 
   Boot(Fdt,ALL_SERVICES);
   EnterRuntime(TRUE);
-  CHECK(Conversions==2 && ConversionsToVirtual==1);
+  CHECK(Conversions==3 && ConversionsToVirtual==2);
   Rollovers=1;
   ReadCalendar();
   CHECK(Commands==16 && Clears==16 && SecondsReads==4);
@@ -408,8 +521,16 @@ int main(int argc, char **argv) {
     EnterRuntime(TRUE);
     CHECK(!(Published->RuntimeServicesSupported&CALENDAR_SERVICES));
     CHECK(LibGetTime(&Time,NULL)==EFI_UNSUPPORTED && LibSetTime(&Time)==EFI_UNSUPPORTED && !Commands);
-    CHECK(Conversions==(Case>=2?Case-1:0));
+    CHECK(Conversions==(Case==3?3:Case==2?1:0));
+    CHECK((Published->RuntimeServicesSupported&WAKE_SERVICES)==(Case==3?WAKE_SERVICES:0));
   }
+
+  Boot(Fdt,ALL_SERVICES);
+  FailConversion=3;
+  EnterRuntime(TRUE);
+  CHECK((Published->RuntimeServicesSupported&TIME_SERVICES)==CALENDAR_SERVICES);
+  CHECK(LibSetWakeupTime(FALSE,NULL)==EFI_UNSUPPORTED && !Commands);
+  ReadCalendar();
 
   Boot(Fdt,ALL_SERVICES&~EFI_RT_SUPPORTED_SET_TIME&~EFI_RT_SUPPORTED_SET_VARIABLE);
   EnterRuntime(TRUE);
@@ -461,6 +582,6 @@ int main(int argc, char **argv) {
   CHECK(mRuntimeRtcWriteFault && mRtcWacs==RtcWacsIdle);
   CheckPeers(FALSE);
   free(Fdt);
-  printf("Runtime RTC: %u checks passed (EFI events, mapped time, clock commit, WACS2 ownership)\n",Checks);
+  printf("Runtime RTC: %u checks passed (EFI events, mapped time, clock and alarm commits, WACS2 ownership)\n",Checks);
   return 0;
 }

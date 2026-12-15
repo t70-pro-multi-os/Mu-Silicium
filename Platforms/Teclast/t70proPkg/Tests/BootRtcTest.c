@@ -104,7 +104,7 @@ int main(int argc,char **argv) {
   }
   LocateStatus=EFI_NOT_FOUND;N=Reads;CHECK(LibGetTime(&T,NULL)==EFI_NOT_READY&&Reads==N);LocateStatus=0;
   T=Before;T.Year=2024;T.Month=2;T.Day=29;T.Hour=23;T.Minute=58;T.Second=59;T.Nanosecond=0;
-  CHECK(LibSetTime(&T)==EFI_NOT_READY);CHECK(LibSetWakeupTime(FALSE,NULL)==EFI_UNSUPPORTED);
+  CHECK(LibSetTime(&T)==EFI_NOT_READY);CHECK(LibSetWakeupTime(FALSE,NULL)==EFI_NOT_READY);
   Reads=0;ExitAt=1;T=Before;CHECK(LibGetTime(&T,NULL)==EFI_UNSUPPORTED&&Reads==1);
   CHECK(!memcmp(&T,&Before,sizeof(T)));CHECK(!mRtcBoot);
   CHECK(LibGetTime(&T,NULL)==EFI_UNSUPPORTED&&Reads==1);

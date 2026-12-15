@@ -84,6 +84,31 @@ int main(int argc, char **argv) {
   D=123; CHECK(!MtkThermalToAcpi(INT_MIN,&D) && D==123);
   CHECK(!MtkThermalToAcpi(INT_MAX,&D) && D==123);
   CHECK(!MtkThermalToAcpi(0,0));
+  unsigned short Trim[6] = {0};
+  int Pmic = 123;
+  CHECK(!MtkThermalPmicConvert(NULL, 0, 703, &Pmic) && Pmic == 123);
+  CHECK(!MtkThermalPmicConvert(Trim, 4, 703, &Pmic) && Pmic == 123);
+  CHECK(!MtkThermalPmicConvert(Trim, 0, UINT_MAX, &Pmic) && Pmic == 123);
+  CHECK(!MtkThermalPmicConvert(Trim, 0, 703, NULL));
+  for (unsigned Site = 0; Site < 4; ++Site) {
+    CHECK(MtkThermalPmicConvert(Trim, Site, 703, &Pmic) && Pmic == 25000);
+    int Previous = INT_MAX;
+    for (unsigned Mv = 0; Mv <= 1800; ++Mv) {
+      CHECK(MtkThermalPmicConvert(Trim, Site, Mv, &Pmic));
+      CHECK(Pmic < Previous);
+      Previous = Pmic;
+    }
+    CHECK(!MtkThermalToAcpi(Pmic, &D));
+  }
+  unsigned short Cal[6] = {0x100 | 58, 1600, 0x100 | 12, (1700 << 5) | 16, 1500, 1400};
+  const unsigned RefMv[4] = {703, 659, 615, 747};
+  for (unsigned Site = 0; Site < 4; ++Site) {
+    CHECK(MtkThermalPmicConvert(Cal, Site, RefMv[Site], &Pmic) && Pmic == 29000);
+    CHECK(MtkThermalPmicConvert(Cal, Site, RefMv[Site] + 1, &Pmic));
+    CHECK(Pmic == (Site ? 29000 + (int)RefMv[Site] * 1000000 / 1743 -
+                              (int)(RefMv[Site] + 1) * 1000000 / 1743 :
+                              29000 + 703000000 / 1561 - 704000000 / 1561));
+  }
   unsigned Words[MTK_LVTS_EFUSE_WORDS] = {0};
   MTK_LVTS_CALIBRATION Calibration;
   Words[0] = 0x12abcd;

@@ -15,6 +15,13 @@ typedef struct {
  * does, but expose that fact so callers need not treat them as valid sensors.
  */
 int MtkThermalApNtcConvert(int ProcessedAdc, MTK_THERMAL_SAMPLE *Sample);
+/* MT6366 PMU, VCORE, VPROC and VGPU in DT sensor order. The caller must
+ * supply a complete mt6366-e-data cell and the matching processed IIO mV.
+ * Validate the result with MtkThermalToAcpi before reporting to Windows. */
+#define MTK_PMIC_THERMAL_SITES 4U
+int MtkThermalPmicConvert(const unsigned short Trim[6], unsigned int Site,
+                          unsigned int Millivolts, int *MilliCelsius);
+
 #define MTK_LVTS_EFUSE_DATA1_WORDS 11U
 #define MTK_LVTS_EFUSE_WORDS (MTK_LVTS_EFUSE_DATA1_WORDS + 1U)
 

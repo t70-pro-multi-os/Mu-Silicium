@@ -74,6 +74,36 @@ int MtkThermalLvtsCalibration(const unsigned int Words[MTK_LVTS_EFUSE_WORDS],
 /* stock MT6789 lvts_raw_to_temp_v1. The signed shift rounds down, even
  * for a negative product that is not an exact multiple of 2^14.
  */
+/* Stock pmic_temp.ko mt6366_get_cali_data, pmic_temp_probe and
+ * pmic_get_temp. Preserve the two separate signed divisions because the
+ * offset and measured voltage are truncated independently. */
+int MtkThermalPmicConvert(const unsigned short Trim[6], unsigned int Site,
+                          unsigned int Millivolts, int *MilliCelsius)
+{
+  static const unsigned int RefWord[MTK_PMIC_THERMAL_SITES] = {1, 4, 5, 3};
+  int Golden = 50, Reference = 1600, Slope = 0;
+  int Denominator, ReferenceMv;
+
+  if (!Trim || !MilliCelsius || Site >= MTK_PMIC_THERMAL_SITES || Millivolts > 1800)
+    return 0;
+  if (Trim[0] & 0x100U) {
+    Golden = Trim[0] & 0x3fU;
+    if (Golden < 38 || Golden > 60)
+      Golden = 53;
+    Reference = Site == 3 ? Trim[3] >> 5 : Trim[RefWord[Site]] & 0x1fff;
+    if (Trim[3] & 0x10U) {
+      Slope = Trim[2] & 0x3fU;
+      if (Trim[2] & 0x100U)
+        Slope = -Slope;
+    }
+  }
+  Denominator = (Site ? 1863 : 1681) + 10 * Slope;
+  ReferenceMv = Reference * 1800 / 4096;
+  *MilliCelsius = Golden * 500 + (int)(ReferenceMv * 1000000LL / Denominator) -
+                  (int)(Millivolts * 1000000LL / Denominator);
+  return 1;
+}
+
 int MtkThermalLvtsConvert(unsigned int Code, unsigned int Golden, int *MilliCelsius)
 {
   if (!MilliCelsius || !Code || Code > 0xffff || Golden > 255)

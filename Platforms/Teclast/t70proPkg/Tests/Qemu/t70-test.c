@@ -51,7 +51,7 @@ typedef struct {
     uint32_t tcpc_vsafe0_clear_transitions, tcpc_vsafe0_reassert_transitions;
     uint32_t tcpc1e_safe_reads, tcpc1e_present_reads;
     uint32_t tcpc97_safe_reads, tcpc97_clear_reads, sc03_boost_on_reads;
-    uint32_t sc14_reads;
+    uint32_t sc0b_reads, sc14_reads;
     uint8_t tcpc98_first_event_value, tcpc98_last_ack_value;
     uint8_t tcpc98_last_confirm_value;
     uint8_t sc14_last_read;

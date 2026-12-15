@@ -7,6 +7,7 @@
  * only when guest code performs the real W1C I2C write. */
 #define T70_I2C 0x101a000
 #define T70_DMA 0x217480
+#define T70_CHARGE_INPUT_FIXTURE (T70_I2C + 0xf94)
 
 static uint32_t t70_reg(T70Test *s, hwaddr off)
 {
@@ -71,6 +72,11 @@ static bool t70_usb_board_read(T70Test *s, hwaddr off, unsigned size,
         };
         return t70_usb_board_stats_read(cold, ARRAY_SIZE(cold),
             T70_I2C + 0xf10, off, size, value);
+    }
+    if (off >= T70_CHARGE_INPUT_FIXTURE && off < T70_CHARGE_INPUT_FIXTURE + 8) {
+        const uint32_t input[] = {s->sc[0x0b], s->sc0b_reads};
+        return t70_usb_board_stats_read(input, ARRAY_SIZE(input),
+            T70_CHARGE_INPUT_FIXTURE, off, size, value);
     }
     return false;
 }
@@ -158,6 +164,9 @@ static void t70_i2c_start(T70Test *s, uint32_t start)
             unsigned reg = s->pointer[address]++;
             uint8_t data = chip[reg];
             s->i2c_fifo[s->fifo_n++] = data;
+            if (address == 0x6a && reg == 0x0b) {
+                s->sc0b_reads++;
+            }
             if (s->usb_board_cold_attach && address == 0x4e && reg == 0x98) {
                 if (s->tcpc98_ack_writes != 0U) {
                     s->tcpc98_confirm_reads++;
@@ -235,6 +244,12 @@ static bool t70_gpio_write(T70Test *s, hwaddr off, uint64_t value, unsigned size
 static bool t70_usb_board_write(T70Test *s, hwaddr off, uint64_t value,
                                  unsigned size)
 {
+    if (off == T70_CHARGE_INPUT_FIXTURE && size == 4 && value <= UINT8_MAX) {
+        /* Set the simulated adapter input without counting it as a guest
+         * I2C write. The firmware still has to read SC8989x REG0B. */
+        s->sc[0x0b] = value;
+        return true;
+    }
     if (off >= T70_I2C && off < T70_I2C + 0x100) {
         if (off == T70_I2C && size == 1) {
             if (s->fifo_n < sizeof(s->i2c_fifo)) {
@@ -279,7 +294,7 @@ static void t70_usb_board_reset(T70Test *s)
     s->tcpc_vsafe0_clear_transitions = s->tcpc_vsafe0_reassert_transitions = 0;
     s->tcpc1e_safe_reads = s->tcpc1e_present_reads = 0;
     s->tcpc97_safe_reads = s->tcpc97_clear_reads = s->sc03_boost_on_reads = 0;
-    s->sc14_reads = 0;
+    s->sc0b_reads = s->sc14_reads = 0;
     s->sc14_last_read = 0;
     s->tcpc98_first_event_value = s->tcpc98_last_ack_value = 0;
     s->tcpc98_last_confirm_value = 0;

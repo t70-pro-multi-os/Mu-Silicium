@@ -124,6 +124,8 @@ def main():
                     help="exit Boot Services after USB boot and verify the OS handoff record")
     ap.add_argument("--sd",action="store_true")
     ap.add_argument("--lk-boot-mode",type=int,choices=[0,8,9],help="add LK\'s /chosen atag,boot; 8 and 9 must hold BDS in power-off charging")
+    ap.add_argument("--charging-input-fixture",action="store_true",
+                    help="simulate an attached adapter with SC8989x power-good and fast-charge status")
     ap.add_argument("--low-battery-recovery",action="store_true",
                     help="normal boot with a synthetic 3350 mV PMIC sample, followed by recovery to 3650 mV")
     ap.add_argument("--ufs",action="store_true",help="execute the production LU2 path against QEMU UFS; inherited-power fixture")
@@ -141,6 +143,9 @@ def main():
         assert board_usb
     if args.usb_board_cold_attach:
         assert board_usb and not args.usb_board_active, "cold attach requires the production USB board path without active-controller rejection"
+    if args.charging_input_fixture:
+        assert args.usb_board_cold_attach and args.lk_boot_mode in (8, 9), (
+            "charging input requires the cold board fixture and LK charging mode 8 or 9")
     if args.usb_exit:
         assert args.usb == "hub" and board_usb and not args.usb_board_active
     if args.usb_exit == "id-changed":
@@ -265,6 +270,15 @@ def main():
         remote=Remote(gdb);monitor=Monitor(qmp)
         remote.send("qSupported");remote.setreg(0,0x47c80000);remote.setreg(33,0x3c0|(args.el<<2)|1,4)
         report["initial_registers"]=remote.regs()
+        if args.charging_input_fixture:
+            # SC8989x REG0B: dedicated adapter, fast charge, power good.
+            charge_fixture, charge_status = 0x1101af94, 0x74
+            value = struct.pack("<I", charge_status).hex()
+            assert remote.send(f"M{charge_fixture:x},4:{value}") == "OK"
+            assert struct.unpack("<2I", remote.memory(charge_fixture, 8)) == (charge_status, 0)
+            battery_mv = 3350 if args.lk_boot_mode == 9 else 3650
+            report["charging_input_fixture"] = dict(sc8989x_reg0b=charge_status,
+                battery_mv=battery_mv, adc_sample=set_virtual_battery(remote,battery_mv))
         if args.low_battery_recovery:
             report["battery_boot_fixture"]=dict(held_at_mv=3350,
                 held_raw=set_virtual_battery(remote,3350),recovery_mv=3650)
@@ -307,6 +321,10 @@ def main():
             assert stage==1,("BDS left charger mode",stage)
             if board_usb:
                 report["charger_mode"]["usb_hold"]=usb_power_hold_stats(remote)
+            if args.charging_input_fixture:
+                status, reads = struct.unpack("<2I", remote.memory(charge_fixture, 8))
+                assert status == charge_status and reads > 0, (status, reads)
+                report["charging_input_fixture"]["sc8989x_reg0b_reads"] = reads
             report["status"]="passed"
             (out/"probe.json").write_text(json.dumps(report,indent=2)+"\n")
             return

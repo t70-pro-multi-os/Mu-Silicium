@@ -95,7 +95,7 @@
 | C1 | 후면 주 카메라 | ○ | CAMS `HANA67AB`, CAM0 `HANA67A9` | MtkCameraHub 0.1.0.0 + MtkCamera 0.1.0.0 (빌드만, 미설치) | woa/camera |
 | C2 | 후면 보조 카메라 | ○ | 없음 | 없음 (`cam2` 후보만, 순정 HAL 메타데이터에 없음) | woa/camera |
 | C3 | 전면 카메라 | ○ | CAMS, CAM1 `HANA67AA` | C1과 같음 | woa/camera |
-| C4 | 후면 자동 초점 | ○ | 없음 | 없음 | woa/camera |
+| C4 | 후면 자동 초점 | ◐ | CAMS | MtkCameraHub 0.1.2.0, 시작 시 탐색과 초점 재조정 | woa/camera |
 | C5 | 플래시·손전등 | ○ | CAMS (GPIO154) | C1과 같음 (손전등·사진 플래시) | woa/camera |
 | C6 | 카메라 하드웨어 처리(ISP·JPEG·얼굴 검출) | ○ | 없음 | 없음 (MtkCamera 소프트웨어 ISP로 대신) | woa/camera |
 | D1 | 스피커 좌우 | ◐ | AFE0 `HANA6793` | MtkAudio 0.3.0.5 (설치, 재생됨) | woa/audio-diag |

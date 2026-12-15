@@ -73,7 +73,7 @@ CHARGER_RESULT = ["Ok", "Invalid", "IoError", "Unsupported", "VerifyError"]
 LIMITS = ["no input", "unclassified source", "temperature stop", "no temperature (500 mA)",
           "JEITA CV 4.288 V", "VBUS over-voltage", "PD hard reset", "PD contract",
           "PD above 90 %", "Type-C Rp", "BC1.2", "fallback after failed verify",
-          "held (PD request pending)"]
+          "held (PD request pending)", "skin passive cooling"]
 INPUT_KIND = ["none", "VBUS only", "Type-C", "PD fixed", "PD PPS"]
 RP = ["none", "default", "1.5 A", "3.0 A"]
 BC12 = ["unknown", "SDP", "CDP", "DCP", "non-standard"]

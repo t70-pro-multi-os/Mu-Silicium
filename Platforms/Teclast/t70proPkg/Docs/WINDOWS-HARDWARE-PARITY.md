@@ -117,11 +117,11 @@
 | G1 | USB-C 호스트(USB 2.0) | ◐ | USB0 `HANA678D` | MtkUsb 0.3.9.0 (설치, 실행) | woa/usb-fix |
 | G2 | OTG 전원 공급 | ◐ | USB0 | MtkUsb `TypecSource` | woa/usb-fix |
 | G3 | USB 장치 모드(PC 연결) | ○ | 없음 | 없음 | 다음 묶음 |
-| G4 | Type-C 역할 전환·PD 협상 | ○ | USB0 | 없음 | 다음 묶음 |
-| G5 | 배터리 잔량·상태 | ◐ | BAT0 `HANA679B` | MtkBattery 0.1.4.1 (설치, 실행) | 다음 묶음 |
+| G4 | Type-C 역할 전환·PD 협상 | ◐ | USB0 | MtkUsb | woa/power |
+| G5 | 배터리 잔량·상태 | ◐ | BAT0 `HANA67AE` | MtkBattery 0.1.6.0 소스 | woa/power |
 | G6 | 충전기 연결 표시 | ● | ACAD `ACPI0003` | 기본 CmBatt (설치, 실행) | — |
-| G7 | 충전 제어·온도 보호 | ○ | ACAD | 없음 | 다음 묶음 |
-| G8 | 고속 충전(PD 9 V) | ○ | 없음 | 없음 | 다음 묶음 |
+| G7 | 충전 제어·온도 보호 | ◐ | BAT0·SKN0 | MtkBattery 0.1.6.0 | woa/power |
+| G8 | 고속 충전(PD 9 V) | ◐ | USB0·BAT0 | MtkUsb·MtkBattery | woa/power |
 | G9 | 꺼진 상태 충전 화면 | ● | — | UEFI 충전 모드 (펌웨어) | — |
 | H1 | 내장 UFS | ● | UFS0 `HANA678B` | MtkUfs 0.3.4.1 (설치, 실행) | — |
 | H2 | microSD | ● | SDC1 `HANA6792` | MtkSd 0.2.14.1 (설치, 실행) | — |
@@ -379,16 +379,16 @@
 - 규모·의존: L. G4.
 - 담당: 다음 묶음.
 
-#### G4 Type-C 역할 전환·PD 협상 ○
+#### G4 Type-C 역할 전환·PD 협상 ◐
 - 순정: `husb311@4e` `dpm_caps` `local_dr_power`·`local_dr_data` (DT:5027), `tcpc_husb311`·`rt_pd_manager`·`tcpci_late_sync` (VB), USB HAL (V `etc/vintf/manifest/android.hardware.usb-aidl-service.mediatek.xml`).
-- Windows: MtkUsb는 공급 쪽만 한다. PD 공급·수전 협상과 장치 역할 전환을 하지 않는다(`../WORKLIST.md:41`).
+- Windows에서는 MtkUsb가 Type-C 역할 전환과 고정 PD 협상을 처리한다. USB 데이터 장치 역할은 별도 검증이 필요하다.
 - 모델: [UcmTcpciCx][ucmtcpci] 또는 [UcmCx][ucm].
 - 규모·의존: L. I2C6, GPO0.
 - 담당: 다음 묶음.
 
 #### G5 배터리 잔량·상태 ◐
 - 순정: `mtk-gauge` (DT:3952)에 온도별 배터리 곡선, `mt6358_battery`(VB), 사용자 공간 게이지 `fuelgauged` (V `etc/init/fuelgauged_init.rc`), health HAL.
-- ACPI: BAT0 `HANA679B` (`DSDT.asl:1382`).
+- ACPI: BAT0 `HANA67AE`.
 - Windows: W `MtkBattery` 0.1.4.1 실행. 정적 곡선으로 시작해 소프트웨어로 적산한다. 순정 게이지 알고리즘과 다르다(`../WORKLIST.md:49`).
 - 빠진 것: 순정 수준 잔량 정확도, 장기 보정, 배터리 부재 판별.
 - 모델: [배터리 미니포트][battery].
@@ -400,17 +400,17 @@
 - ACPI: ACAD `ACPI0003` (`DSDT.asl:1393`), I2C6 `0x6A`의 `PG_STAT`. GPIO12 알림(`DSDT.asl:1248`).
 - Windows: 기본 CmBatt 실행.
 
-#### G7 충전 제어·온도 보호 ○
+#### G7 충전 제어·온도 보호 ◐
 - 순정: `charger` (DT:7889), `mtk_charger_framework`·`sc8989x_charger` (VB), 충전 냉각 `charger-cooler` (DT:542). 온도별 충전 전류 제한과 완충 처리를 소프트웨어가 한다.
-- Windows: 충전 드라이버가 없다. SC89890H는 기본 설정으로만 충전한다.
-- 빠진 것: 충전 전류·전압 설정, 온도 구간 제한, 열 제한, 완충 처리.
+- Windows에서 MtkBattery 0.1.6.0은 SC89890H의 충전 전압과 전류, 온도별 제한, 과전압 중지와 상태 보고를 처리한다. SKN0의 _TZD에 BAT0를 포함해 표면 온도에 따른 Windows 수동 냉각 요청을 받는다.
+- 배터리 충전 전류에만 제한을 적용한다. Windows 허용 성능 100%에서 추가 제한이 없고 0%에서는 충전을 멈춘다. 중간 값은 허용 비율과 순정 충전 냉각 단계의 상한 중 낮은 값을 사용한다. 실제 제한 전환과 전류는 실기 확인이 남아 있다.
 - 모델: [UcmCx][ucm] 충전 보고 + [배터리 미니포트][battery] 충전 상태.
 - 규모·의존: L. G4, H3.
 - 담당: 다음 묶음.
 
-#### G8 고속 충전(PD 9 V) ○
+#### G8 고속 충전(PD 9 V) ◐
 - 순정: 수전 PDO 5 V/2 A·9 V/2 A (`pd-data` `0x190c8 0x2d0c8`, DT:5004), `pdc` (DT:7780), `pe5` (DT:7835) 켜짐. `pe`·`pe2`·`pe45`는 꺼짐. `ro.vendor.mtk_fast_charging_support=1` (`build.prop:755`), `mtk_pd_charging` (VB).
-- Windows: 없음.
+- MtkUsb가 고정 PD 계약을 전달하고 MtkBattery가 이를 적용한다. 5V·9V 수전 계약을 모의 시험했다. PPS와 Pump Express는 실기 호환성이 확인되지 않았다.
 - 규모·의존: M. G4, G7.
 - 담당: 다음 묶음.
 
@@ -441,7 +441,7 @@
 - 0.1.5.0은 `/thermal-zones/consys`를 `CNTS`와 `TCNS`로 연결한다. `MtkBtif` 1.0.9.0과 활성 공유 무선 세션이 필요하다. 무선 장치를 깨우거나 별도로 전원을 켜지는 않는다.
 - 순정 `imgsensor_isp6s.ko`의 카메라 기능 3063은 7개 구현 중 5개에서 측정 없이 끝나고 2개에서 20°C로 고정된다. 카메라 3개 열 구역은 실제 온도를 얻을 경로가 확인될 때까지 Windows에 등록하지 않는다. `Tests/test-stock-radio-thermal.py`로 두 순정 모듈과 DT를 대조한다.
 - 새 ACPI 적용 전에 드라이버를 갱신한다. 이전 버전은 추가 채널을 거부한다. 실제 Windows에서 열 구역 열거와 온도 응답 확인이 남아 있다.
-- 빠진 것: GPU·충전·모뎀·백라이트 냉각 장치. 백라이트 냉각은 GPU 세션이 내는 밝기 상한 항목(A2)을 쓴다.
+- SKN0에 GPU0과 BAT0를 연결했다. 실제 화면 밝기·충전 전류 제한과 모뎀의 냉각 동작은 실기 확인이 남아 있다.
 - 모델: [Windows 열 관리][thermal].
 - 담당: woa/power.
 

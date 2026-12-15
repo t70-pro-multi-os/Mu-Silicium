@@ -1770,10 +1770,12 @@ def main():
     assert sorted(p for n,_,p in dt_pin_users if n==panel_node)==sorted(panel_pins),dt_pin_users
     dt_other_pin_users=[u for u in dt_pin_users if u[0]!=panel_node]
     assert dt_enabled(panel_node) and not any(dt_enabled(n) for n,_,_ in dt_other_pin_users),dt_pin_users
-    # The backlight is capped through the miniport's thermal cooling
-    # interface by the skin zone: SKN0's _TZD is GPU0 alone, and no other
-    # zone in any table lists GPU0 in _TZD or _PSL (a device in several zones
-    # gets the lowest of their percentages).
+    # SKN0 controls the backlight and the primary charger. The cooler
+    # compatible names the shared MTK driver, not the SC89890H part ID.
+    assert dt_enabled("/charger-cooler")
+    assert raw_property("/charger-cooler", "compatible") == b"mediatek,mt6375-charger-cooler\0"
+    assert cells("/charger-cooler", "#cooling-cells") == [2]
+    assert raw_property("/mtk-ctd", "chg-name-port0") == b"primary_chg\0"
     zone_aml=[str(paths["DSDT"]),*ssdts.values()]
     out=subprocess.check_output([acpiexec,"-b","objects ThermalZone",*zone_aml],text=True,stderr=subprocess.STDOUT)
     zones=re.findall(r"^\s*(\\[\w.]+) Thermal\s",out,re.M)
@@ -1784,8 +1786,8 @@ def main():
             out=subprocess.check_output([acpiexec,"-b","evaluate %s.%s"%(zone,name),*zone_aml],text=True,stderr=subprocess.STDOUT)
             assert not set(re.findall(r"\bAE_[A-Z_]+\b",out))-{"AE_NOT_FOUND"},out
             zone_devices[zone+"."+name]=re.findall(r"Name (\w+) Device",out)
-    assert zone_devices.pop("\\_TZ.SKN0._TZD")==["GPU0"],zone_devices
-    assert not any("GPU0" in devices for devices in zone_devices.values()),zone_devices
+    assert zone_devices.pop("\\_TZ.SKN0._TZD")==["GPU0","BAT0"],zone_devices
+    assert not any({"GPU0","BAT0"}.intersection(devices) for devices in zone_devices.values()),zone_devices
     # The firmware handoff record is forwarded (checked with the display
     # cases above). EDID is the internal panel's base block, byte for byte the
     # one Tools/panel-edid.py builds from the stock timing.
@@ -2300,7 +2302,7 @@ def main():
             "panel_gpio":{"controller":"\\_SB.GPO0","roles":list(panel_roles),"pins":panel_pins,
                           "PNLG":list(pnlg),"other_acpi_users":False,
                           "other_stock_dt_users_disabled":["%s %s %d"%u for u in dt_other_pin_users]},
-            "skin_zone_TZD":["\\_SB.GPU0"],"thermal_zones":zones,
+            "skin_zone_TZD":["\\_SB.GPU0","\\_SB.BAT0"],"thermal_zones":zones,
             "DFBI_forwards_DISP":True,"edid_bytes":edid.hex(),"edid_refresh_hz":round(edid_refresh,4),
             "PWRAP_in_OS_resources":False,"PWRAP_runtime_broker_registers":pwrap_regs,"physical_execution":False},
         "soc_power_owner":{"device":"\\_SB.SPM0","hid":"HANA679A","registers":spm_regs,"resource_bytes":spm_resource.hex(),"dependents":["\\_SB.GPU0","\\_SB.VCU0","\\_SB.WCN0"]},

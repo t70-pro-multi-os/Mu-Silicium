@@ -129,7 +129,7 @@
 | H4 | CPU 주파수 조절 | ◐ | CPFM `HANA6799` | MtkCpu 0.1.3.1 (설치, 실행) | woa/power (확인) |
 | H5 | CPU 유휴 상태 | ◐ | CPU0–7 `_LPI` | 기본 (WFI만) | woa/power |
 | H6 | 절전·대기 | ○ | SPM0 `HANA679A` | MtkSpm 0.1.0.0 (설치, 실행) | woa/power |
-| H7 | 깨우기 원인 | ○ | GPO0 `_AEI` | 덮개만 선언 | woa/power |
+| H7 | 깨우기 원인 | ○ | GPO0 `_AEI` | 덮개·충전기 입력 선언, PMIC 공용 IRQ 처리 필요 | woa/power |
 | H8 | RTC 시계 | ◐ | RTC0 (ACPI000E) | 기본 ACPI 시계와 UEFI 런타임 서비스 | woa/power (실기 확인) |
 | H9 | RTC 알람·예약 켜짐 | ◐ | RTC0의 시각 기능 | UEFI 알람 설정·조회·해제, Windows 깨우기 경로 확인 필요 | woa/power |
 | H10 | 하드웨어 워치독 | ○ | 없음 | 없음 | woa/power |
@@ -482,8 +482,8 @@
 
 #### H7 깨우기 원인 ○
 - 순정: 전원 키 `wakeup-source` (DT:3441), 덮개 `wakeup-source` (DT:7276), RTC 알람, 충전기, 모뎀·Wi-Fi.
-- ACPI: 덮개 GPIO0 `ExclusiveAndWake`만 있다(`DSDT.asl:1243`). KPD0에는 일부러 `_PRW`를 두지 않았다(`DSDT.asl:280`).
-- 빠진 것: 전원 키, 충전기 꽂음, RTC 알람, 무선 깨우기.
+- ACPI: GPO0의 `_AEI`는 보드 준비 상태에 따라 덮개 GPIO0과 충전기 GPIO12를 깨우기 자원으로 제공한다.
+- PMIC 공용 IRQ는 물리 EINT137을 Windows 논리 GPIO188에 연결한다. RTC와 전원 키의 상태를 각 소유자에게 전달하는 Windows 처리 경로가 필요하다. 공유 입력은 수준·높음이므로 처리하지 못한 원인이 남을 때 인터럽트 반복을 제어해야 한다. 무선 깨우기와 실기 전원 전환 확인도 남았다.
 - 규모·의존: M. H6.
 - 담당: woa/power.
 

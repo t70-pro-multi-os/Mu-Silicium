@@ -137,10 +137,41 @@ def button_cases(image, props):
     return dict(mode=0, thresholds=cells, samples=len(cases), boundaries=selected)
 
 
+def adc_evidence(module, image, nodes, adc, channel):
+    # Pinned mt635x-auxadc.ko: auxadc_chans (64-byte records) and
+    # mt6358_auxadc_regs_tbl (three u32 fields per logical channel).
+    blob = module.read_bytes()
+    digest = hashlib.sha256(blob).hexdigest()
+    assert digest == '02c3afd41852241c4eaa0a0e304116d9887f0e69ca9dbd8cf88f01058ea6572d'
+    physical, bits = struct.unpack_from('<BB', blob, 0x40 + 64*channel + 24)
+    request, shift, output = struct.unpack_from('<III', blob, 0x4068 + 0x4c0 + 12*channel)
+    assert (physical, bits, request, shift, output) == (5, 12, 0x1108, 5, 0x1092)
+    node = nodes[adc + '/accdet']['properties']
+    assert node['channel'] == struct.pack('>I', channel)
+    assert 'resistance-ratio' not in node and 'avg-num' not in node
+    # Execute the stock byte-to-offset conversion after the nvmem call.
+    cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    for addr in (BASE, DATA, STACK):
+        cpu.mem_map(addr, 0x10000)
+    cpu.mem_write(BASE, image[0x1000:0x5ea0])
+    cpu.reg_write(UC_ARM64_REG_SP, STACK + 0x8000)
+    cpu.reg_write(UC_ARM64_REG_X20, DATA + 0x10)
+    cpu.mem_write(DATA + 0x10, struct.pack('<Q', DATA + 0x1000))
+    for trim in range(256):
+        cpu.mem_write(STACK + 0x8004, bytes([trim]))
+        cpu.emu_start(BASE + 0x2ba8, BASE + 0x2bd0, count=16)
+        assert cpu.reg_read(UC_ARM64_REG_PC) == BASE + 0x2bd0
+        correction, = struct.unpack('<i', cpu.mem_read(DATA + 0x14ac, 4))
+        assert correction == (trim if trim <= 128 else trim - 256) // 2
+    return dict(sha256=digest, physical=physical, bits=bits, request=hex(request),
+                bit=shift, output=hex(output), trim_cases=256)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('dtb', type=Path)
     parser.add_argument('module', type=Path)
+    parser.add_argument('--auxadc', type=Path, help='stock mt635x-auxadc.ko')
     args = parser.parse_args()
     dtb, image = args.dtb.read_bytes(), args.module.read_bytes()
     assert hashlib.sha256(image).hexdigest() == MODULE and hashlib.sha256(dtb).hexdigest() == DT
@@ -169,6 +200,7 @@ def main():
         traces.append(dict(raw=raw, correction=correction, events=trace))
     print(json.dumps(dict(status='pass', dtb_sha256=DT, module_sha256=MODULE, tcpc=tcpc,
                           adc=adc, channel=channel, cases=traces, buttons=button_cases(image, props),
+                          adc_evidence=adc_evidence(args.auxadc, image, nodes, adc, channel) if args.auxadc else None,
                           scope='Stock attachment and key paths. GPIO, PMIC, clock and ADC mocked.'), indent=2))
 
 

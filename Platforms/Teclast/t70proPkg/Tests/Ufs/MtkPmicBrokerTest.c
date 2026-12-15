@@ -1471,6 +1471,43 @@ GaugeJob(MTK_PMIC_BROKER_OPERATION Operation,uint64_t Lease,uint32_t Address,
 }
 
 static void
+TestAccdetAdc(void)
+{
+  const uint16_t V=MTK_PMIC_BROKER_VERSION_ACCDET;
+  MTK_PMIC_BROKER_REQUEST Reply;
+  ResetHarness();
+  CHECK(SendVersion(V,MtkPmicBrokerQuery,0,0,0,0,&Reply)==MtkPmicBrokerResultSuccess);
+  CHECK(Reply.Flags==MTK_PMIC_BROKER_CAP_ACCDET_ADC);
+  CHECK(SendVersion(V,MtkPmicBrokerAcquireGaugeLease,0,0,0,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeRead,0,0x1092,0,0,NULL)==MtkPmicBrokerResultWrongState);
+  uint64_t Lease=AcquireGaugeLease();
+  CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeWrite,Lease+1,0x1108,32,0,NULL)==MtkPmicBrokerResultStaleGeneration);
+  CHECK(SendVersion(GaugeVersion,MtkPmicBrokerBeginGaugeWrite,Lease,0x1108,32,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeRead,Lease,0x1088,0,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeRead,Lease,0x1108,0,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeWrite,Lease,0x1092,32,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeWrite,Lease,0x1108,33,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeWrite,Lease,0x1108,1,0,NULL)==MtkPmicBrokerResultInvalid);
+  for (unsigned Repeat=0;Repeat<2;++Repeat) {
+    uint32_t Before=Model.WriteCommandEffects;
+    CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeWrite,Lease,0x1108,32,0,&Reply)==MtkPmicBrokerResultInProgress);
+    uint64_t Job=Reply.Generation;
+    CHECK(MtkPmicBrokerBlocksUfs(&Core));
+    CHECK(DriveVersionToTerminal(V,Job,&Reply)==MtkPmicBrokerResultSuccess);
+    CHECK(Model.WriteCommandEffects==Before+1 && Model.Pmic[0x1108]==32);
+    CHECK(AckVersion(V,Job)==MtkPmicBrokerResultSuccess);
+    Model.Pmic[0x1092]=0x8123;
+    CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeRead,Lease,0x1092,0,0,&Reply)==MtkPmicBrokerResultInProgress);
+    Job=Reply.Generation;
+    CHECK(DriveVersionToTerminal(V,Job,&Reply)==MtkPmicBrokerResultSuccess && Reply.Value==0x8123);
+    CHECK(AckVersion(V,Job)==MtkPmicBrokerResultSuccess);
+    CHECK(Core.GaugeLeaseToken==Lease && !MtkPmicBrokerBlocksUfs(&Core));
+  }
+  CHECK(SendVersion(GaugeVersion,MtkPmicBrokerReleaseGaugeLease,Lease,0,0,0,NULL)==MtkPmicBrokerResultSuccess);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginGaugeRead,Lease,0x1092,0,0,NULL)==MtkPmicBrokerResultWrongState);
+}
+
+static void
 TestGaugeLeaseAndRegisterScope(void)
 {
   MTK_PMIC_BROKER_REQUEST Reply;
@@ -1836,6 +1873,7 @@ main(void)
 {
   TestGaugeLeaseBesideKeyLease();
   TestLateStepIsNotTimeout();
+  TestAccdetAdc();
   TestGaugeLeaseAndRegisterScope();
   TestAudioLeaseAndFieldScope();
   TestConnLease();

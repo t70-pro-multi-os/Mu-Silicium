@@ -21,6 +21,9 @@
  * lease. The request value selects a profile action, never a raw register
  * value. The broker saves each original masked field across gauge leases. */
 #define MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG 10U
+/* v11 reuses the exclusive audio lease for the MT6366 headphone
+ * downlink. The v6 uplink register allowlist is unchanged. */
+#define MTK_PMIC_BROKER_VERSION_HEADPHONE 11U
 #define MTK_PMIC_ACCDET_ENABLE_ADDRESS 0x250AU
 #define MTK_PMIC_ACCDET_IRQ_ADDRESS 0x2520U
 #define MTK_PMIC_ACCDET_AB_ADDRESS 0x2524U
@@ -36,6 +39,7 @@
 #define MTK_PMIC_BROKER_CAP_GAUGE_LEASE (1U << 4)
 #define MTK_PMIC_BROKER_CAP_AUDIO_LEASE (1U << 5)
 #define MTK_PMIC_BROKER_CAP_ACCDET_ADC (1U << 6)
+#define MTK_PMIC_BROKER_CAP_HEADPHONE (1U << 10)
 #define MTK_PMIC_BROKER_CAP_ACCDET_CONFIG (1U << 9)
 #define MTK_PMIC_BROKER_CAP_ACCDET_STATE (1U << 8)
 #define MTK_PMIC_BROKER_CAP_ACCDET_TRIM (1U << 7)
@@ -204,7 +208,7 @@ typedef struct {
   uint64_t GaugeLeaseToken,GaugeReleasedToken;
   uint32_t GaugeWriteData;
   uint64_t AudioLeaseToken,AudioReleasedToken;
-  uint32_t AudioWriteData;
+  uint32_t AudioWriteData,AudioLeaseVersion;
   uint64_t AccdetInitUs;
   uint32_t AccdetCaptured,AccdetPhase;
   uint16_t AccdetBaseline[MtkAccdetRegisterCount];
@@ -223,5 +227,6 @@ int MtkPmicBrokerConnAddressAllowed(uint32_t Address);
 int MtkPmicBrokerGaugeAddressAllowed(uint32_t Address);
 int MtkPmicBrokerAccdetConfigAddressAllowed(uint32_t Address);
 int MtkPmicBrokerAccdetStateAddressAllowed(uint32_t Address);
+int MtkPmicBrokerHeadphoneAddressAllowed(uint32_t Address);
 int MtkPmicBrokerAudioAddressAllowed(uint32_t Address);
 #endif

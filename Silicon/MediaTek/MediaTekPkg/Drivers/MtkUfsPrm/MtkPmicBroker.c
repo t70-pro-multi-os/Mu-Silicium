@@ -362,9 +362,93 @@ int MtkPmicBrokerAudioAddressAllowed(uint32_t Address)
 {
   return AudioRegisterIndex(Address)<AUDIO_REGISTER_COUNT;
 }
-/* Mask and data are the two halves of the v6 write value. */
-static int AudioWriteAllowed(uint32_t Address,uint32_t Mask,uint32_t Data)
+/* MT6366 HPL/HPR playback supplies and signal path from mt6358.c
+ * mt_aif_in_event, the DL supplies and mtk_hp_enable/disable. Protect
+ * the headphone short-circuit controls and factory/customer trim. */
+static const struct {
+  uint16_t Address,Mask;
+} HeadphoneRegisters[] = {
+  {0x0030U,0x0FF0U}, /* Audio pad Schmitt */
+  {0x0088U,0x0F00U}, /* MOSI boot-strap inputs */
+  {0x00D8U,0x0FFFU}, /* MOSI MTKAIF function */
+  {0x07ACU,0x2000U}, /* Audio DCXO buffer */
+  {0x1AC4U,0x0001U}, /* VAUD28 always on */
+  {0x220CU,0x0066U}, /* AUD, AUDIF, ZCD13M, AUDNCP clock gates */
+  {0x223AU,0x0001U}, /* NCP divider change */
+  {0x223CU,0x0001U}, /* NCP 600 kHz clock */
+  {0x223EU,0x01FFU}, /* NCP divider */
+  {0x2240U,0x0001U}, /* NCP power down */
+  {0x2242U,0x0003U}, /* NCP soft start */
+  {0x2288U,0x0001U}, /* AFE_ON */
+  {0x228AU,0x0001U}, /* DL SRC enable */
+  {0x2290U,0x0001U}, /* Normal DAC input, sine generator off */
+  {0x2292U,0x00C4U}, /* AFE_CTL, DAC_CTL, PWR_CLK_DIS */
+  {0x2296U,0xFFFFU}, /* SDM scrambler and L channel polarity */
+  {0x229AU,0x000FU}, /* SDM FIFO */
+  {0x22B4U,0x81E3U}, /* MTKAIF RX protocol 1, no inversion or test path */
+  {0x2394U,0x0003U}, /* CLKSQ, separate from ACCDET discharge */
+  {0x2408U,0x0FFFU}, /* DAC and HP output controls, preserve protection */
+  {0x240AU,0x3FFFU}, /* Main and auxiliary HP stages, feedback */
+  {0x240CU,0xC033U}, /* ESD reference and HP stability */
+  {0x2410U,0x0047U}, /* HP output pulldown ramp and CMFB reset */
+  {0x241AU,0xFE01U}, /* HP CMFB, aux gain and DAC low-noise mode */
+  {0x241EU,0xFF87U}, /* HP bias and ZCD mux */
+  {0x2420U,0x01FFU}, /* HP bias setting and IBIST power down */
+  {0x2422U,0x0011U}, /* AUDGLB and decoder reset/clock */
+  {0x2424U,0x1055U}, /* Headphone LDO supplies */
+  {0x2426U,0x0001U}, /* Headphone negative regulator */
+  {0x2488U,0x07FFU}, /* ZCD setup */
+  {0x248CU,0x0F9FU}  /* Headphone gain, L/R */
+};
+
+static uint32_t HeadphoneMask(uint32_t Address)
 {
+  for (unsigned Index=0;Index<sizeof(HeadphoneRegisters)/sizeof(*HeadphoneRegisters);++Index)
+    if (HeadphoneRegisters[Index].Address==Address) return HeadphoneRegisters[Index].Mask;
+  return 0;
+}
+
+int MtkPmicBrokerHeadphoneAddressAllowed(uint32_t Address)
+{
+  return HeadphoneMask(Address)!=0U;
+}
+
+static int HeadphoneWriteAllowed(uint32_t Address,uint32_t Mask,uint32_t Data)
+{
+  if (!Mask || (Mask&~HeadphoneMask(Address)) || (Data&~Mask)) return 0;
+  switch (Address) {
+    case 0x0030U: return Mask==0x0FF0U && Data==0x0FF0U;
+    case 0x0088U: return Data==0U;
+    case 0x00D8U: return (Mask==0x0FFFU && Data==0x0249U) || (Mask==0x01F8U && Data==0U);
+    case 0x1AC4U: return Data==1U;
+    case 0x223EU: return Mask==0x01FFU && Data==0x002CU;
+    case 0x2242U: return Mask==0x0003U && Data==2U;
+    case 0x2290U: case 0x22B4U: return Data==0U;
+    case 0x2296U:
+      return (Mask==0xFFFFU && (Data==0xCBA0U || Data==0xCBA1U)) ||
+             (Mask==0x0400U && Data==0U);
+    case 0x229AU: return Mask==0xFU && (Data==0U || Data==3U || Data==6U || Data==11U);
+    case 0x2408U: return !(Data&0x0500U); /* Only open or route each DAC. */
+    case 0x2410U: return (Data&7U)<=6U;
+    case 0x248CU:
+      /* The driver currently uses the stock low gain and mute values. */
+      return Mask==0x0F9FU && (Data==0x0912U || Data==0x0F9FU);
+    default: return 1;
+  }
+}
+
+static int AudioReadAllowed(uint32_t Version,uint32_t Address)
+{
+  if (Version==MTK_PMIC_BROKER_VERSION_HEADPHONE)
+    return MtkPmicBrokerHeadphoneAddressAllowed(Address);
+  return Version==MTK_PMIC_BROKER_VERSION_AUDIO && MtkPmicBrokerAudioAddressAllowed(Address);
+}
+
+/* Mask and data are the two halves of the v6 write value. */
+static int AudioWriteAllowed(uint32_t Version,uint32_t Address,uint32_t Mask,uint32_t Data)
+{
+  if (Version==MTK_PMIC_BROKER_VERSION_HEADPHONE) return HeadphoneWriteAllowed(Address,Mask,Data);
+  if (Version!=MTK_PMIC_BROKER_VERSION_AUDIO) return 0;
   uint32_t Index=AudioRegisterIndex(Address);
   if (Index>=AUDIO_REGISTER_COUNT || Mask==0U || Mask>0xFFFFU ||
       (Mask&~(uint32_t)AudioRegisters[Index].Mask)!=0U || (Data&~Mask)!=0U)
@@ -382,8 +466,8 @@ static int AudioWriteAllowed(uint32_t Address,uint32_t Mask,uint32_t Data)
 }
 static int AudioWriteAllowedCore(const MTK_PMIC_BROKER *Core)
 {
-  return Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_AUDIO && Core->AudioLeaseToken &&
-         AudioWriteAllowed(Core->Address,Core->Mask,Core->AudioWriteData) &&
+  return Core->ProtocolVersion==Core->AudioLeaseVersion && Core->AudioLeaseToken &&
+         AudioWriteAllowed(Core->ProtocolVersion,Core->Address,Core->Mask,Core->AudioWriteData) &&
          Core->RequestedValue==((Core->ReadValue&~Core->Mask)|Core->AudioWriteData);
 }
 static int AudioOperation(uint32_t Operation)
@@ -941,6 +1025,7 @@ static int WireOperationSupported(uint32_t Version,uint32_t Operation)
     case MTK_PMIC_BROKER_VERSION_ACCDET:
       return Operation==MtkPmicBrokerBeginGaugeRead || Operation==MtkPmicBrokerBeginGaugeWrite ||
              Operation==MtkPmicBrokerQuery || Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
+    case MTK_PMIC_BROKER_VERSION_HEADPHONE:
     case MTK_PMIC_BROKER_VERSION_AUDIO:
       return AudioOperation(Operation) || Operation==MtkPmicBrokerQuery ||
              Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
@@ -989,6 +1074,8 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Request->Flags=MTK_PMIC_BROKER_CAP_ACCDET_TRIM;
     else if (Version==MTK_PMIC_BROKER_VERSION_ACCDET)
       Request->Flags=MTK_PMIC_BROKER_CAP_ACCDET_ADC;
+    else if (Version==MTK_PMIC_BROKER_VERSION_HEADPHONE)
+      Request->Flags=MTK_PMIC_BROKER_CAP_HEADPHONE;
     else if (Version==MTK_PMIC_BROKER_VERSION_AUDIO)
       Request->Flags=MTK_PMIC_BROKER_CAP_AUDIO_LEASE;
     else
@@ -1053,6 +1140,8 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Request->Value=0U;
       return MtkPmicBrokerResultBusy;
     }
+    if (Version!=Core->AudioLeaseVersion)
+      return Finish(Core,Request,MtkPmicBrokerResultWrongState);
     if (!Core->AudioLeaseToken && InputGeneration==Core->AudioReleasedToken &&
         Core->AudioReleasedToken!=0U) {
       Request->State=MtkPmicBrokerStateIdle;
@@ -1225,22 +1314,24 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
           return Finish(Core,Request,MtkPmicBrokerResultInvalid);
       }
     } else if (Operation==MtkPmicBrokerAcquireAudioLease) {
-      if (InputGeneration) return Finish(Core,Request,MtkPmicBrokerResultInvalid);
-      /* The codec uplink fields belong to no other lease. */
+      if (InputGeneration || Request->Address || Request->Value)
+        return Finish(Core,Request,MtkPmicBrokerResultInvalid);
+      /* Capture and render share codec supplies and must serialize them. */
       if (Core->AudioLeaseToken) return Finish(Core,Request,MtkPmicBrokerResultBusy);
       StartsHardware=0;
     } else if (Operation==MtkPmicBrokerBeginAudioRead ||
                Operation==MtkPmicBrokerBeginAudioWrite) {
-      if (!Core->AudioLeaseToken) return Finish(Core,Request,MtkPmicBrokerResultWrongState);
+      if (!Core->AudioLeaseToken || Version!=Core->AudioLeaseVersion)
+        return Finish(Core,Request,MtkPmicBrokerResultWrongState);
       if (InputGeneration!=Core->AudioLeaseToken)
         return Finish(Core,Request,MtkPmicBrokerResultStaleGeneration);
       Address=Request->Address;
       if (Operation==MtkPmicBrokerBeginAudioRead) {
-        if (Request->Value || !MtkPmicBrokerAudioAddressAllowed(Address))
+        if (Request->Value || !AudioReadAllowed(Version,Address))
           return Finish(Core,Request,MtkPmicBrokerResultInvalid);
       } else {
         Mask=Request->Value>>16;
-        if (!AudioWriteAllowed(Address,Mask,Request->Value&0xFFFFU))
+        if (!AudioWriteAllowed(Version,Address,Mask,Request->Value&0xFFFFU))
           return Finish(Core,Request,MtkPmicBrokerResultInvalid);
         Core->AudioWriteData=Request->Value&0xFFFFU;
         Value=Request->Value;
@@ -1359,6 +1450,7 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Core->GaugeLeaseToken=NewGeneration;
       Core->GaugeReleasedToken=0U;
     } else if (Operation==MtkPmicBrokerAcquireAudioLease) {
+      Core->AudioLeaseVersion=Version;
       Core->AudioLeaseToken=NewGeneration;
       Core->AudioReleasedToken=0U;
     } else if (Operation==MtkPmicBrokerAcquireKeyLease) {
@@ -1504,8 +1596,8 @@ int MtkPmicBrokerWacsWriteAllowed(
     }
     if ((Core->Operation==MtkPmicBrokerBeginAudioRead ||
          Core->Operation==MtkPmicBrokerBeginAudioWrite) &&
-        (Core->ProtocolVersion!=MTK_PMIC_BROKER_VERSION_AUDIO ||
-         !Core->AudioLeaseToken || !MtkPmicBrokerAudioAddressAllowed(Address))) return 0;
+        (Core->ProtocolVersion!=Core->AudioLeaseVersion ||
+         !Core->AudioLeaseToken || !AudioReadAllowed(Core->ProtocolVersion,Address))) return 0;
     return (Core->Phase==PhaseReadWait || Core->Phase==PhaseVerifyWait) &&
            Address==ReadCommandAddress(Core);
   }

@@ -349,7 +349,7 @@ STATIC BOOLEAN BrokerPmicAddressAllowed(UINT32 Address)
          MtkPmicBrokerAccdetConfigAddressAllowed(Address) ||
          MtkPmicBrokerAccdetStateAddressAllowed(Address) ||
          Address == MTK_PMIC_ACCDET_ADC_ADDRESS ||
-         MtkPmicBrokerAudioAddressAllowed(Address);
+         MtkPmicBrokerAudioAddressAllowed(Address) || MtkPmicBrokerHeadphoneAddressAllowed(Address);
 }
 STATIC MTK_PMIC_BROKER_IO_STATUS RuntimePmicWrite32(
   void *Context, uint32_t Offset, uint32_t Value)

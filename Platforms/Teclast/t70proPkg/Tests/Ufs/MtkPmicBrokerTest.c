@@ -1826,6 +1826,39 @@ AudioUpdate(uint64_t Lease,uint32_t Address,uint32_t Mask,uint32_t Data)
 /* The codec uplink lease: field-scoped update_bits on an allowlist, stock
  * values only where the stock driver writes a fixed value. */
 static void
+TestHeadphoneFieldScope(void)
+{
+  const uint16_t V=MTK_PMIC_BROKER_VERSION_HEADPHONE;
+  MTK_PMIC_BROKER_REQUEST R;
+  ResetHarness();
+  CHECK(SendVersion(V,MtkPmicBrokerQuery,0,0,0,0,&R)==MtkPmicBrokerResultSuccess &&
+        R.Flags==MTK_PMIC_BROKER_CAP_HEADPHONE);
+  CHECK(SendVersion(V,MtkPmicBrokerAcquireAudioLease,0,0,0,0,&R)==MtkPmicBrokerResultSuccess);
+  uint64_t Lease=R.Generation;
+  CHECK(AckVersion(V,Lease)==MtkPmicBrokerResultSuccess && Core.AudioLeaseVersion==V);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerAcquireAudioLease,0,0,0,0,NULL)==MtkPmicBrokerResultBusy);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerReleaseAudioLease,Lease,0,0,0,NULL)==MtkPmicBrokerResultWrongState);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerBeginAudioWrite,Lease,0x2288,0x10001,0,NULL)==MtkPmicBrokerResultWrongState);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginAudioRead,Lease,0x239a,0,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginAudioWrite,Lease,0x2408,0x30003000,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginAudioWrite,Lease,0x223e,0x01ff002b,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(V,MtkPmicBrokerBeginAudioWrite,Lease,0x242a,0xffff0000,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(!Model.WriteCommandEffects);
+  Model.Pmic[0x2408]=0x4000;
+  CHECK(SendVersion(V,MtkPmicBrokerBeginAudioWrite,Lease,0x2408,0x0f000a00,0,&R)==MtkPmicBrokerResultInProgress);
+  uint64_t Job=R.Generation;
+  CHECK(DriveVersionToTerminal(V,Job,&R)==MtkPmicBrokerResultSuccess && R.Value==0x4a00);
+  CHECK(AckVersion(V,Job)==MtkPmicBrokerResultSuccess && Model.Pmic[0x2408]==0x4a00);
+  CHECK(SendVersion(V,MtkPmicBrokerReleaseAudioLease,Lease,0,0,0,NULL)==MtkPmicBrokerResultSuccess);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerReleaseAudioLease,Lease,0,0,0,NULL)==MtkPmicBrokerResultWrongState);
+  CHECK(SendVersion(V,MtkPmicBrokerReleaseAudioLease,Lease,0,0,0,NULL)==MtkPmicBrokerResultSuccess);
+  uint64_t Capture=AcquireAudioLease();
+  CHECK(Capture>Lease);
+  CHECK(SendVersion(V,MtkPmicBrokerAcquireAudioLease,0,0,0,0,NULL)==MtkPmicBrokerResultBusy);
+  CHECK(SendVersion(AudioVersion,MtkPmicBrokerReleaseAudioLease,Capture,0,0,0,NULL)==MtkPmicBrokerResultSuccess);
+}
+
+static void
 TestAudioLeaseAndFieldScope(void)
 {
   MTK_PMIC_BROKER_REQUEST Reply;
@@ -2020,6 +2053,7 @@ main(void)
   TestAccdetAdc();
   TestGaugeLeaseAndRegisterScope();
   TestAudioLeaseAndFieldScope();
+  TestHeadphoneFieldScope();
   TestConnLease();
   TestConnVs2VoteAndFault();
   TestConnVcn28();

@@ -173,7 +173,9 @@ UINT32 EFIAPI MmioWrite32(UINTN A, UINT32 V) {
     case 0x11E200F8: if (!FaultLmPd) M.LmPd &= ~V; return V;
     case 0x11E20134: M.LmPu |= V; return V;
     case 0x11E20138: M.LmPu &= ~V; return V;
-    case 0x11E201E4: if (!FaultLmSmt) M.LmSmt |= V; return V;
+    case 0x11E201E4:
+      if (!(FaultLmSmt == 1 || (FaultLmSmt == 2 && V == BIT24))) M.LmSmt |= V;
+      return V;
     case 0x11E201E8: M.LmSmt &= ~V; return V;
   }
   fprintf(stderr, "unexpected write 0x%llx = 0x%x\n", (unsigned long long)A, V);
@@ -229,7 +231,7 @@ static void Cold(void) {
   M.Mode6 = 0x71000011; M.Dir1 = 0xFFFFFFFF; M.Pd = 0xF; M.Pu = 0; M.Smt = 0;
   // MTKAIF pins in their "off" states (GPIO, input, pull-down); neighbours set.
   M.Mode21 = 0x05050505; M.Mode22 = 0x00000070; M.Dir5 = 0xFFFFFFFF;
-  M.LmPd = 0x1F; M.LmPu = 0x20; M.LmSmt = 0x00000001;
+  M.LmPd = 0x7F; M.LmPu = 0xA0; M.LmSmt = 0x00000001;
 }
 
 static void Reset(void) {
@@ -306,6 +308,11 @@ static void CheckRecord(UINT32 Result, UINT32 Steps, UINT32 Detail, UINT32 PreSt
 #define PINCTRL_MTKAIF_ON \
   MTKAIF_PIN(0x1000545C, 1, 0x4, 0x200), MTKAIF_PIN(0x1000545C, 5, 0x2, 0x2000), \
   MTKAIF_PIN(0x1000545C, 7, 0x8, 0x8000), MTKAIF_PIN(0x1000546C, 0, 0x10, 0x10000)
+#define PINCTRL_MTKAIF_MOSI_ON \
+  W(0x1000545C, 0x9000), W(0x11E20138, 0x20), W(0x11E200F8, 0x20), \
+  W(0x10005058, 0x800), W(0x11E201E4, 0x1000000), \
+  W(0x1000545C, 0x90000), W(0x11E20138, 0x40), W(0x11E200F8, 0x40), \
+  W(0x10005058, 0x1000), W(0x11E201E4, 0x1000000)
 
 static const EV ColdTrace[] = {
   // 1: init_clock: clk_set_rate(apll2, 196608001) then 196608000.
@@ -343,6 +350,7 @@ static const EV ColdTrace[] = {
   PINCTRL_I2S3_ON,
   // 12: the four MTKAIF "on" states (11 only reads).
   PINCTRL_MTKAIF_ON,
+  PINCTRL_MTKAIF_MOSI_ON,
 };
 
 // The same driver over hardware already in the target state: parents
@@ -363,6 +371,7 @@ static const EV WarmTrace[] = {
   W(0x100000D8, 0x8000), W(0x10000008, 0x40000),
   PINCTRL_I2S3_ON,
   PINCTRL_MTKAIF_ON,
+  PINCTRL_MTKAIF_MOSI_ON,
 };
 
 static void TestLayoutAndConstants(void) {
@@ -403,7 +412,7 @@ static void TestColdSuccess(void) {
   SmcResult[0] = (UINTN)-1; SmcResult[1] = 0;   // stock ignores x0
   Entry();
   Expect(ColdTrace, ARRAY_SIZE(ColdTrace));
-  CheckRecord(1U, 0x1FFEU, 0, 0x1E, 0x00201112, TRUE);
+  CheckRecord(1U, 0x3FFEU, 0, 0x1E, 0x00201112, TRUE);
   CHECK(Rec[5] == 0xFFFFFFFFU && Rec[6] == 0 && SmcCalls == 2);
   CHECK(Windows() == MtkAudioPlatformReady);
   // Unrelated fields survive; stock end values.
@@ -413,8 +422,8 @@ static void TestColdSuccess(void) {
   CHECK(M.C0 == 1 && M.C4 == 1 && M.C1 == 0x83000000 && M.C2 == 0x3C7EA932 && M.Tuner == 0x3C7EA933 &&
         M.Con3 == 0x31);
   CHECK(M.Mode6 == 0x71022211 && M.Dir1 == 0xFFE3FFFF && M.Pd == 0x8 && M.Pu == 0 && M.Smt == 1);
-  CHECK(M.Mode21 == 0x15150515 && M.Mode22 == 0x71 && M.Dir5 == 0xFFFE5DFF &&
-        M.LmPd == 0x01 && M.LmPu == 0x20 && M.LmSmt == 0x00800001);
+  CHECK(M.Mode21 == 0x15111515 && M.Mode22 == 0x71 && M.Dir5 == 0xFFFE45FF &&
+        M.LmPd == 0x01 && M.LmPu == 0x80 && M.LmSmt == 0x01800001);
   CHECK(TimeUs == 20 + 20 + 100 + 1 + 1 + 20);   // no poll had to wait
   // ReadyToBoot again (another boot option): nothing more.
   unsigned Before = Writes, F = Flushes;
@@ -429,7 +438,7 @@ static void TestWarmSuccess(void) {
   Reset(); M = Done;
   Entry();
   Expect(WarmTrace, ARRAY_SIZE(WarmTrace));
-  CheckRecord(1U, 0x1FFEU, 0, 0x1E | BIT22, 0x0020000D, TRUE);
+  CheckRecord(1U, 0x3FFEU, 0, 0x1E | BIT22, 0x0020000D, TRUE);
   CHECK(memcmp(&M, &Done, sizeof(M)) == 0 && Windows() == MtkAudioPlatformReady);
 }
 
@@ -483,7 +492,8 @@ static void TestMtkaifFailure(int *Fault, UINT32 Rule) {
   Reset(); Cold(); *Fault = 1;
   Entry();
   CHECK(SmcCalls == 2 && TraceLost == 0);
-  Expect(ColdTrace, ARRAY_SIZE(ColdTrace));     // same writes, no retry
+  const EV MosiTrace[] = { PINCTRL_MTKAIF_MOSI_ON };
+  Expect(ColdTrace, ARRAY_SIZE(ColdTrace)-ARRAY_SIZE(MosiTrace)); // step 13 not reached
   CheckRecord(0x8CU, 0xFFEU, Rule, 0x1E, 0x00201112, TRUE);
   CHECK(Windows() == MtkAudioPlatformReady);
 }
@@ -502,6 +512,10 @@ int main(void) {
   TestMtkaifFailure(&FaultMtkaifMode, 1);
   TestMtkaifFailure(&FaultLmPd, 7);
   TestMtkaifFailure(&FaultLmSmt, 8);
+  Reset(); Cold(); FaultLmSmt = 2; Entry();
+  Expect(ColdTrace, ARRAY_SIZE(ColdTrace));
+  CheckRecord(0x8DU, 0x1FFEU, 8, 0x1E, 0x00201112, TRUE);
+  CHECK(Windows() == MtkAudioPlatformReady);
   printf("AudioPowerDxe: %u checks: stock write order and values (cold and warm), "
          "power-ack and SRAM-ack 1 s bounds, MTKAIF pin states, record slot 0x200-0x25F, Windows rules met\n", Checks);
   return 0;

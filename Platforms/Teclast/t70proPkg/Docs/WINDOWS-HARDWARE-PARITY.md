@@ -298,7 +298,7 @@
 
 #### D2 내장 마이크 ○
 - 순정: 오디오 정책 `Built-In Mic` (V `etc/audio_policy_configuration.xml:207`), `Built-In Back Mic` (212). `mt6358codec` `mediatek,mic-type = 1` (DT:3916). 경로 `builtin_Mic_Mic1/Mic2/DualMic` (V `etc/audio_device.xml:85-163`). 기능 선언 `android.hardware.microphone.xml`.
-- Windows: MtkAudio에 녹음 끝점이 없다.
+- 후속 Windows 소스 MtkAudio 0.3.2.1은 내장 마이크와 FM의 녹음 끝점을 등록한다. PortCls 하위 장치 6개를 예약하며 ACPI가 스피커 앰프 연결 2개를 모두 생략하면 녹음만 시작한다. 모의 절전 복귀와 동시 녹음 시험을 통과했고 실기 녹음은 미확인이다.
 - 담당: woa/mic.
 
 #### D3 USB-C 아날로그 헤드셋 ○

@@ -13,8 +13,10 @@
 #define MTK_RTC_POWERON_YEAR_MONTH 0x5B6U
 #define MTK_RTC_POWERON_SECONDS   0x5B8U
 #define MTK_RTC_POWERON_DAY_TIME  0x5BAU
+#define MTK_RTC_SCK_IRQ_ENABLE    0x52EU
 #define MTK_RTC_SCK_IRQ_STATUS    0x53AU
 
+#define MTK_RTC_ALARM_STATUS      BIT0
 #define MTK_RTC_ALARM_ENABLE      BIT0
 #define MTK_RTC_ALARM_ONESHOT     (BIT0 | BIT2)
 #define MTK_RTC_ALARM_IGNORE_DOW  BIT4
@@ -66,14 +68,11 @@ static inline EFI_STATUS MtkRtcReadWakeAlarm(const MTK_RTC_IO *Io,MTK_RTC_WAKE_A
   return EFI_SUCCESS;
 }
 
-static inline EFI_STATUS MtkRtcDisarmWakeAlarm(const MTK_RTC_IO *Io,
+static inline EFI_STATUS MtkRtcDisableComparator(const MTK_RTC_IO *Io,
   UINT16 IrqEnable,UINT16 Flags,UINT16 PowerOn,BOOLEAN *WriteFault) {
   EFI_STATUS Status;
-  UINT16 Pending, Verify;
+  UINT16 Verify;
 
-  // RTC_IRQ_STATUS is a single read-clear register shared with the RTC
-  // low-power exception. Leave its state to the owner of that interrupt.
-  if ((IrqEnable&~MTK_RTC_ALARM_ONESHOT)!=0) return EFI_ACCESS_DENIED;
   if ((IrqEnable&MTK_RTC_ALARM_ONESHOT) || (Flags&MTK_RTC_POWERON_VALID) ||
       (PowerOn&MTK_RTC_POWERON_PENDING)) {
     *WriteFault=TRUE;
@@ -96,16 +95,37 @@ static inline EFI_STATUS MtkRtcDisarmWakeAlarm(const MTK_RTC_IO *Io,
     if (Verify&MTK_RTC_POWERON_PENDING) return EFI_DEVICE_ERROR;
   }
 
-  Status=Io->Read(Io->Context,MTK_RTC_SCK_IRQ_STATUS,&Pending);
-  if (EFI_ERROR(Status) || !(Pending&MTK_RTC_SCK_ALARM)) return Status;
-  Status=Io->Read(Io->Context,MTK_RTC_IRQ_STATUS,&Pending);
-  if (EFI_ERROR(Status)) return Status;
+  return EFI_SUCCESS;
+}
+
+static inline EFI_STATUS MtkRtcAckSck(const MTK_RTC_IO *Io) {
   // The SCK status is W1C. A write of only the RTC bit keeps any peers.
-  Status=Io->Write(Io->Context,MTK_RTC_SCK_IRQ_STATUS,MTK_RTC_SCK_ALARM);
+  UINT16 Verify;
+  EFI_STATUS Status=Io->Write(Io->Context,MTK_RTC_SCK_IRQ_STATUS,MTK_RTC_SCK_ALARM);
   if (EFI_ERROR(Status)) return Status;
   Status=Io->Read(Io->Context,MTK_RTC_SCK_IRQ_STATUS,&Verify);
   if (EFI_ERROR(Status)) return Status;
   return (Verify&MTK_RTC_SCK_ALARM)?EFI_DEVICE_ERROR:EFI_SUCCESS;
+}
+
+static inline EFI_STATUS MtkRtcDisarmWakeAlarm(const MTK_RTC_IO *Io,
+  UINT16 IrqEnable,UINT16 Flags,UINT16 PowerOn,BOOLEAN *WriteFault) {
+  EFI_STATUS Status;
+  UINT16 Before, After;
+
+  // RTC_IRQ_STATUS is a single read-clear register shared with the RTC
+  // low-power exception. Leave its state to the owner of that interrupt.
+  if ((IrqEnable&~MTK_RTC_ALARM_ONESHOT)!=0) return EFI_ACCESS_DENIED;
+  Status=Io->Read(Io->Context,MTK_RTC_SCK_IRQ_STATUS,&Before);
+  if (EFI_ERROR(Status)) return Status;
+  Status=MtkRtcDisableComparator(Io,IrqEnable,Flags,PowerOn,WriteFault);
+  if (EFI_ERROR(Status)) return Status;
+
+  Status=Io->Read(Io->Context,MTK_RTC_SCK_IRQ_STATUS,&After);
+  if (EFI_ERROR(Status) || !((Before|After)&MTK_RTC_SCK_ALARM)) return Status;
+  Status=Io->Read(Io->Context,MTK_RTC_IRQ_STATUS,&After);
+  if (EFI_ERROR(Status)) return Status;
+  return MtkRtcAckSck(Io);
 }
 
 static inline INT64 MtkRtcCalendarSeconds(const EFI_TIME *Time) {

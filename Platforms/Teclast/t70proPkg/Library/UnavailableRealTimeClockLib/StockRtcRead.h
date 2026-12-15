@@ -8,9 +8,9 @@
 
 static EFI_BOOT_SERVICES *mRtcBoot;
 static EFI_EVENT mRtcExitEvent;
-static BOOLEAN mRtcEnded, mRtcReading, mRtcWriteFault, mRtcFdtValid;
+static BOOLEAN mRtcEnded, mRtcReading, mRtcWriteFault, mRtcFdtValid, mRtcFdtEventRoute;
 static VOID EFIAPI StockRtcExit(EFI_EVENT Event, VOID *Context) {
-  (VOID)Event; (VOID)Context; mRtcEnded=TRUE; mRtcBoot=NULL; mRtcFdtValid=FALSE;
+  (VOID)Event; (VOID)Context; mRtcEnded=TRUE; mRtcBoot=NULL; mRtcFdtValid=FALSE; mRtcFdtEventRoute=FALSE;
 }
 static BOOLEAN RtcString(const VOID *Fdt, INT32 Node, const CHAR8 *Key,
                          const CHAR8 *Value, UINTN Size) {
@@ -39,14 +39,48 @@ static BOOLEAN RtcTree(const VOID *Fdt) {
   Reg=FdtGetProp(Fdt,Bus,"reg",&Length);
   return Reg && Length==sizeof(ExpectedReg) && CompareMem(Reg,ExpectedReg,sizeof(ExpectedReg))==0;
 }
+// The nested PMIC interrupt is PIO EINT137 at level high. PWRAP's
+// own GIC interrupt serves the transport and is independent of this route.
+static BOOLEAN RtcPmicEventRoute(const VOID *Fdt) {
+  static const UINT8 PmicIrq[] = {0,0,0,137, 0,0,0,4, 0,0,0,137, 0,0,0,0};
+  static const UINT8 EintIrq[] = {0,0,0,0, 0,0,0,244, 0,0,0,4, 0,0,0,0};
+  static const UINT8 EintReg[] = {0,0,0,0, 0x10,0,0xb0,0, 0,0,0,0, 0,0,0x10,0};
+  INT32 Gpio=FdtPathOffset(Fdt,"/soc/pinctrl");
+  INT32 Eint=FdtPathOffset(Fdt,"/soc/apirq@1000b000");
+  INT32 Pmic=FdtPathOffset(Fdt,"/soc/pwrap@10026000/mt6366");
+  INT32 Length, ProviderLength;
+  const VOID *Route, *Provider;
+
+  if (Gpio<0 || Eint<0 || Pmic<0 || !RtcEnabled(Fdt,Gpio) || !RtcEnabled(Fdt,Eint) ||
+      !RtcString(Fdt,Gpio,"compatible","mediatek,mt6789-pinctrl",sizeof("mediatek,mt6789-pinctrl")) ||
+      !RtcString(Fdt,Eint,"compatible","mediatek,mt6983-eint",sizeof("mediatek,mt6983-eint"))) return FALSE;
+
+  Route=FdtGetProp(Fdt,Pmic,"interrupt-parent",&Length);
+  Provider=FdtGetProp(Fdt,Gpio,"phandle",&ProviderLength);
+  if (!Route || !Provider || Length!=4 || ProviderLength!=4 || CompareMem(Route,Provider,4)!=0) return FALSE;
+  Route=FdtGetProp(Fdt,Gpio,"mediatek,eint",&Length);
+  Provider=FdtGetProp(Fdt,Eint,"phandle",&ProviderLength);
+  if (!Route || !Provider || Length!=4 || ProviderLength!=4 || CompareMem(Route,Provider,4)!=0) return FALSE;
+
+  Route=FdtGetProp(Fdt,Pmic,"interrupts",&Length);
+  if (!Route || Length<(INT32)sizeof(PmicIrq) || CompareMem(Route,PmicIrq,sizeof(PmicIrq))!=0) return FALSE;
+  Route=FdtGetProp(Fdt,Eint,"reg",&Length);
+  if (!Route || Length!=sizeof(EintReg) || CompareMem(Route,EintReg,sizeof(EintReg))!=0) return FALSE;
+  Route=FdtGetProp(Fdt,Eint,"interrupts",&Length);
+  return Route && Length==sizeof(EintIrq) && CompareMem(Route,EintIrq,sizeof(EintIrq))==0;
+}
+
 static VOID EFIAPI StockRtcFdtChanged(EFI_EVENT Event, VOID *Context) {
   EFI_SYSTEM_TABLE *St=Context;
   (VOID)Event;
   if (mRtcEnded) return;
   mRtcFdtValid=FALSE;
+  mRtcFdtEventRoute=FALSE;
   for (UINTN I=0;I<St->NumberOfTableEntries;I++) {
     if (CompareGuid(&St->ConfigurationTable[I].VendorGuid,&gFdtTableGuid)) {
-      mRtcFdtValid=RtcTree(St->ConfigurationTable[I].VendorTable);
+      const VOID *Tree=St->ConfigurationTable[I].VendorTable;
+      mRtcFdtValid=RtcTree(Tree);
+      mRtcFdtEventRoute=mRtcFdtValid && RtcPmicEventRoute(Tree);
       return;
     }
   }

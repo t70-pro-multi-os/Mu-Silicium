@@ -67,6 +67,29 @@ PMIC interrupt and acknowledges its RTC source before acknowledging EINT137.
 Scheduled cold power-on and wake remain hardware checks.
 [UEFI time services](https://uefi.org/specs/UEFI/2.11/08_Services_Runtime_Services.html#time-services).
 
+## PMIC interrupt service for Windows
+
+The RTC PRM handler provides the typed event requests in
+`MtkRtcEventWire.h`. The driver that claims virtual GPIO188 can lease the
+RTC bit in SCK_TOP_INT_CON0. Releasing the lease restores the bit if the
+handler enabled it. The route token identifies that lease. The firmware
+checks the stock PMIC interrupt parent and EINT route before accepting an
+interrupt request.
+
+Reading events samples the PMIC summary and asserted SCK/PSC status banks.
+RTC service requires the route token. It confirms the RTC child cause,
+disarms the comparator, acknowledges only the RTC bit in the SCK bank,
+and retains a notification generation. The Windows caller clears that
+generation after delivery. PSC stays with the Windows key owner.
+
+The Windows dispatcher uses the RTC PRM client and the key-owner callback.
+It quarantines a parent with an unserviced source or an unreadable summary.
+A recovery pass can release the quarantine after the summary is quiet. The
+simulator injects RTC and key causes together and checks that RTC service
+leaves the key latch set. Windows RTC0 currently advertises the calendar
+capability; a Windows driver for the shared GPIO188 interrupt is needed
+to deliver a platform wake notification.
+
 ## Limits
 
 Boot-time access uses the existing PmicWrapperDxe protocol. For runtime, the

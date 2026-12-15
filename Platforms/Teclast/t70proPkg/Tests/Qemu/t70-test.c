@@ -104,17 +104,41 @@ static void t70_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
         return;
     }
     memcpy(s->registers + off, &value, size);
-    if (off == 0x26884) {
+    if (off == 0x26ff0 && size == 4) {
+        /* Test-only injection into PMIC IRQ status. The high half holds PSC
+         * key flags, the low bit indicates an expired RTC alarm. */
+        s->pmic[0x91c] = value >> 16;
+        s->pmic[0x53a] = value & 1;
+        s->pmic[0x58a] = value & 1;
+        s->pmic[0x19e] = (s->pmic[0x91c] ? 4 : 0) |
+                         ((s->pmic[0x53a] & s->pmic[0x52e] & 1) ? 8 : 0);
+    } else if (off == 0x26884) {
         s->pwrap_write = value;
     } else if (off == 0x268a4) {
         s->pwrap_fsm = 0;
     } else if (off == 0x26880) {
         unsigned reg = value & 0xffff;
         if (value & (1U << 29)) {
-            s->pmic[reg] = s->pwrap_write;
+            if (reg == 0x53a) {
+                s->pmic[reg] &= ~s->pwrap_write; /* PMIC SCK status is W1C. */
+                if (!s->pmic[reg]) {
+                    s->pmic[0x19e] &= ~8U;
+                }
+            } else {
+                s->pmic[reg] = s->pwrap_write;
+                if (reg == 0x52e) {
+                    s->pmic[0x19e] &= ~8U;
+                    if (s->pmic[0x53a] & s->pmic[0x52e] & 1) {
+                        s->pmic[0x19e] |= 8U;
+                    }
+                }
+            }
             s->pwrap_fsm = 0;
         } else {
             s->pwrap_data = s->pmic[reg];
+            if (reg == 0x58a) {
+                s->pmic[reg] = 0; /* RTC child status is read-clear. */
+            }
             s->pwrap_fsm = 6;
         }
     }

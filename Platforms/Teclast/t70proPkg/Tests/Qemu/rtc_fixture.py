@@ -8,6 +8,7 @@ INITIAL = (2026, 1, 2, 3, 4, 5)
 HANDOFF = 0x43F7F880
 BOOT_ALARM = (2026, 1, 3, 6, 4, 5)
 TIME_FORMAT = "<H6BHh4B"
+PMIC_EVENTS_FORMAT = "<IHHII"
 EFI_TIME_FORMAT = "<H6BIhBB"
 
 
@@ -15,8 +16,9 @@ def add_rtc_nodes(dtb, stock):
     bus = "/soc/pwrap@10026000"
     for node, properties in (
         (bus, ("compatible", "reg")),
-        (bus + "/mt6366", ("compatible",)),
+        (bus + "/mt6366", ("compatible", "interrupt-parent", "interrupts")),
         (bus + "/mt6366/mt6358rtc", ("compatible",)),
+        ("/soc/apirq@1000b000", ("compatible", "reg", "interrupts", "phandle")),
     ):
         status = subprocess.run(["fdtget", str(stock), node, "status"], capture_output=True, text=True)
         assert not status.stdout.strip() or status.stdout.strip() in ("okay", "ok"), node
@@ -85,11 +87,11 @@ def exercise_calendar(p, report):
         for base, size in ((0x11270000, 0x3000), (0x10001000, 0x1000),
                            (0x10000000, 0x1000), (0x10026000, 0x1000))
     ))
-    def invoke(command, value=bytes(16)):
+    def invoke(command, value=bytes(16), result_format=TIME_FORMAT):
         p.write(parameter + 8, struct.pack("<II16s", command, 0, value))
         status = p.call_address(int(rtc["address"], 16), "MtkUfsPrm", "MtkRtcPrmHandler", parameter, scratch)
         assert status == 0, ("RTC PRM", command, hex(status))
-        return struct.unpack(TIME_FORMAT, p.r.memory(parameter + 16, 16))
+        return struct.unpack(result_format, p.r.memory(parameter + 16, 16))
 
     before = invoke(1)
     assert before[:6] == INITIAL and before[6:] == (1, 1, 0, 0, 0, 0, 0), before
@@ -122,3 +124,27 @@ def exercise_calendar(p, report):
     report["rtc_alarm"] = dict(carried_boot_alarm_utc=carried_alarm[1],
                                set_local=alarm_local, set_time_zone=-540,
                                armed_flags=armed[0], alarm_utc=armed[1], disarmed_flags=disarmed[0])
+
+    # Inject both latched PMIC causes. This checks source service after the
+    # firmware handoff without emulating AP interrupt delivery or OS wake.
+    alarm.arm(alarm_local, -540)
+    acquired = invoke(6, result_format=PMIC_EVENTS_FORMAT)
+    route_token = acquired[-1]
+    assert acquired == (0, 0, 0, 0, 0x80000001), acquired
+    p.write(0x10026FF0, struct.pack("<I", 0x00050001))
+    observed = invoke(3, result_format=PMIC_EVENTS_FORMAT)
+    assert observed == (0x0C, 1, 5, 1, 0), observed
+    serviced = invoke(4, struct.pack(PMIC_EVENTS_FORMAT, 0, 0, 0, 0, route_token), PMIC_EVENTS_FORMAT)
+    assert serviced == (4, 0, 5, 3, 1), serviced
+    assert alarm.query() == ((0, 1), expected_alarm)
+    cleared = invoke(5, struct.pack(PMIC_EVENTS_FORMAT, 0, 0, 0, 0, serviced[-1]), PMIC_EVENTS_FORMAT)
+    assert cleared == (4, 0, 5, 0, 0), cleared
+    assert alarm.query() == ((0, 0), expected_alarm)
+    released = invoke(7, struct.pack(PMIC_EVENTS_FORMAT, 0, 0, 0, 0, route_token), PMIC_EVENTS_FORMAT)
+    assert released == acquired, released
+    # The released RTC source stays gated even if another latch is injected.
+    p.write(0x10026FF0, struct.pack("<I", 0x00050001))
+    assert invoke(3, result_format=PMIC_EVENTS_FORMAT) == (4, 0, 5, 0, 0)
+    report["pmic_rtc_service"] = dict(observed=observed, serviced=serviced, cleared=cleared,
+                                      restored_route_token=route_token, key_latch_preserved=True,
+                                      platform_wake_emulated=False)

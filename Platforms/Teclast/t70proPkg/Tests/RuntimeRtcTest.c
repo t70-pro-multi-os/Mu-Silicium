@@ -28,7 +28,7 @@ static BOOLEAN BusyAtEntry;
 static UINT16 Data, WriteData, Calendar[MTK_RTC_FIELDS], Shadow[MTK_RTC_FIELDS];
 static UINT16 AlarmRegisters[(MTK_RTC_TRIGGER-MTK_RTC_BBPU)/2];
 static UINT16 AlarmShadow[ARRAY_SIZE(AlarmRegisters)];
-static UINT16 SckPending, DropAlarmWrite;
+static UINT16 SckEnable, SckPending, PscPending, OtherSummary, DropAlarmWrite;
 static BOOLEAN FireOnArm;
 static unsigned ChildStatusReads, SckAcks;
 
@@ -131,6 +131,9 @@ UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
         SckPending|=MTK_RTC_SCK_ALARM;
       }
       BusyPolls=BusyAfterTrigger;
+    } else if (Reg==MTK_RTC_SCK_IRQ_ENABLE) {
+      CHECK(((SckEnable^WriteData)&~MTK_RTC_SCK_ALARM)==0);
+      SckEnable=WriteData;
     } else if (Reg==MTK_RTC_SCK_IRQ_STATUS) {
       CHECK(WriteData==MTK_RTC_SCK_ALARM);
       SckPending&=~WriteData;
@@ -146,8 +149,14 @@ UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
     if (Reg==MTK_RTC_BBPU) {
       Data=(BusyAtEntry || BusyPolls)?MTK_RTC_BUSY:0;
       if (BusyPolls) BusyPolls--;
+    } else if (Reg==MTK_RTC_SCK_IRQ_ENABLE) {
+      Data=SckEnable;
     } else if (Reg==MTK_RTC_SCK_IRQ_STATUS) {
       Data=SckPending;
+    } else if (Reg==PMIC_IRQ_SUMMARY) {
+      Data=OtherSummary|(SckPending?PMIC_SCK_PENDING:0)|(PscPending?PMIC_PSC_PENDING:0);
+    } else if (Reg==PMIC_PSC_STATUS) {
+      Data=PscPending;
     } else if (RtcCalendarRegister(Reg)) {
       Data=Calendar[(Reg-MTK_RTC_SECONDS)/2];
       if (Reg==MTK_RTC_SECONDS && ++SecondsReads%2==0 && Rollovers) {
@@ -291,7 +300,7 @@ static VOID Boot(VOID *Fdt, UINT32 Supported) {
   ALARM_WORD(MTK_RTC_POWERON_YEAR_MONTH)=BIT15;
   ALARM_WORD(MTK_RTC_POWERON_SECONDS)=BIT14;
   CopyMem(AlarmShadow,AlarmRegisters,sizeof(AlarmShadow));
-  SckPending=DropAlarmWrite=0;
+  SckEnable=SckPending=PscPending=OtherSummary=DropAlarmWrite=0;
   FireOnArm=FALSE;
   ChildStatusReads=SckAcks=0;
   AcpiHandoff=(MTK_RTC_ACPI_HANDOFF){.Signature=MTK_RTC_ACPI_HANDOFF_SIGNATURE};
@@ -468,6 +477,128 @@ static VOID RuntimeWakeAlarm(VOID *Fdt) {
   CHECK(!ChildStatusReads && !SckAcks);
 }
 
+static EFI_STATUS PmicEventRequest(UINT32 Command,UINT32 Generation,MTK_RTC_PMIC_EVENTS *Events) {
+  MTK_RTC_ACPI_BUFFER Request={
+    .Signature=MTK_RTC_ACPI_BUFFER_SIGNATURE, .Length=sizeof(Request), .Command=Command
+  };
+  MTK_RTC_PMIC_EVENTS Input={.Generation=Generation};
+  EFI_STATUS Status;
+  CopyMem(&Request.Time,&Input,sizeof(Input));
+  Status=MtkRtcPrmHandler(&Request,&mContextBuffers[2]);
+  if (!EFI_ERROR(Status)) CopyMem(Events,&Request.Time,sizeof(*Events));
+  return Status;
+}
+
+static VOID PmicRtcRouteLease(VOID *Fdt) {
+  MTK_RTC_PMIC_EVENTS Events;
+  UINT32 Lease;
+  UINTN Before;
+
+  Boot(Fdt,ALL_SERVICES);
+  EnterRuntime(TRUE);
+  SckEnable=BIT7;
+  CHECK(PmicEventRequest(MtkRtcAcpiAcquireEventRoute,0,&Events)==EFI_SUCCESS);
+  Lease=Events.Generation;
+  CHECK((Lease&MTK_RTC_ROUTE_TOKEN) && SckEnable==(BIT7|MTK_RTC_SCK_ALARM));
+  Before=Writes;
+  CHECK(PmicEventRequest(MtkRtcAcpiAcquireEventRoute,0,&Events)==EFI_SUCCESS);
+  CHECK(Events.Generation==Lease && Writes==Before);
+  CHECK(PmicEventRequest(MtkRtcAcpiReleaseEventRoute,Lease+1,&Events)==EFI_NOT_FOUND);
+  CHECK(PmicEventRequest(MtkRtcAcpiReleaseEventRoute,Lease,&Events)==EFI_SUCCESS);
+  CHECK(Events.Generation==Lease && SckEnable==BIT7 && Writes==Before+1);
+  CHECK(PmicEventRequest(MtkRtcAcpiReleaseEventRoute,Lease,&Events)==EFI_SUCCESS && Writes==Before+1);
+
+  SckEnable=BIT7|MTK_RTC_SCK_ALARM;
+  Before=Writes;
+  CHECK(PmicEventRequest(MtkRtcAcpiAcquireEventRoute,0,&Events)==EFI_SUCCESS);
+  CHECK(Events.Generation!=Lease && Writes==Before);
+  CHECK(PmicEventRequest(MtkRtcAcpiReleaseEventRoute,Events.Generation,&Events)==EFI_SUCCESS);
+  CHECK(Writes==Before && SckEnable==(BIT7|MTK_RTC_SCK_ALARM));
+
+  SckEnable=BIT7;
+  StallWrite=Writes+1;
+  CHECK(PmicEventRequest(MtkRtcAcpiAcquireEventRoute,0,&Events)==EFI_TIMEOUT);
+  CHECK(SckEnable==(BIT7|MTK_RTC_SCK_ALARM));
+  Machine=0;
+  CHECK(PmicEventRequest(MtkRtcAcpiAcquireEventRoute,0,&Events)==EFI_SUCCESS);
+  CHECK(PmicEventRequest(MtkRtcAcpiReleaseEventRoute,Events.Generation,&Events)==EFI_SUCCESS);
+  CHECK(SckEnable==BIT7);
+}
+
+static VOID PmicRtcEvents(VOID *Fdt) {
+  MTK_RTC_PMIC_EVENTS Events;
+  EFI_TIME Target={.Year=2026,.Month=1,.Day=2,.Hour=3,.Minute=4,.Second=5,.TimeZone=-540};
+  EFI_TIME Time={0};
+  BOOLEAN Enabled,Pending;
+  UINT32 Generation, RouteToken;
+  UINTN Before;
+
+  CHECK(RtcPmicEventRoute(Fdt));
+  Boot(Fdt,ALL_SERVICES);
+  EnterRuntime(TRUE);
+  CHECK(mRtcPmicEventRoute);
+  CHECK(PmicEventRequest(MtkRtcAcpiAcquireEventRoute,0,&Events)==EFI_SUCCESS);
+  RouteToken=Events.Generation;
+  CHECK(RouteToken&MTK_RTC_ROUTE_TOKEN);
+  FireOnArm=TRUE;
+  CHECK(LibSetWakeupTime(TRUE,&Target)==EFI_SUCCESS);
+  PscPending=0x8005;
+  OtherSummary=BIT4;
+  Before=Writes;
+
+  CHECK(PmicEventRequest(MtkRtcAcpiServiceRtcEvent,0,&Events)==EFI_NOT_FOUND);
+  CHECK(PmicEventRequest(MtkRtcAcpiClearEvent,1,&Events)==EFI_NOT_FOUND);
+  CHECK(PmicEventRequest(MtkRtcAcpiReadPmicEvents,0,&Events)==EFI_SUCCESS);
+  CHECK(Events.Summary==(PMIC_SCK_PENDING|PMIC_PSC_PENDING|BIT4));
+  CHECK(Events.RtcStatus==1 && Events.KeyStatus==0x8005);
+  CHECK(Events.Flags==MTK_RTC_EVENT_PENDING && !Events.Generation);
+  CHECK(!ChildStatusReads && !SckAcks && Writes==Before);
+
+  ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)=BIT3;
+  CHECK(PmicEventRequest(MtkRtcAcpiServiceRtcEvent,RouteToken,&Events)==EFI_ACCESS_DENIED);
+  CHECK(!ChildStatusReads && !SckAcks && Writes==Before);
+
+  ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)=0;
+  CHECK(PmicEventRequest(MtkRtcAcpiServiceRtcEvent,RouteToken,&Events)==EFI_SUCCESS);
+  CHECK(Events.Summary==(PMIC_PSC_PENDING|BIT4) && Events.RtcStatus==0 && Events.KeyStatus==0x8005);
+  CHECK(Events.Flags==(MTK_RTC_EVENT_PENDING|MTK_RTC_EVENT_SERVICED));
+  Generation=Events.Generation;
+  CHECK(Generation && ChildStatusReads==1 && SckAcks==1 && PscPending==0x8005);
+  CHECK(LibGetWakeupTime(&Enabled,&Pending,&Time)==EFI_SUCCESS && !Enabled && Pending);
+  CHECK(PmicEventRequest(MtkRtcAcpiServiceRtcEvent,RouteToken,&Events)==EFI_SUCCESS);
+  CHECK(Events.Generation==Generation && Events.Flags==MTK_RTC_EVENT_PENDING && SckAcks==1);
+  CHECK(PmicEventRequest(MtkRtcAcpiClearEvent,Generation+1,&Events)==EFI_NOT_FOUND);
+  CHECK(PmicEventRequest(MtkRtcAcpiClearEvent,Generation,&Events)==EFI_SUCCESS);
+  CHECK(!Events.Generation && !Events.Flags && Events.KeyStatus==0x8005);
+  CHECK(LibGetWakeupTime(&Enabled,&Pending,&Time)==EFI_SUCCESS && !Enabled && !Pending);
+
+  // Clearing a stale SCK parent indication does not fabricate an alarm.
+  SckPending=MTK_RTC_SCK_ALARM;
+  CHECK(PmicEventRequest(MtkRtcAcpiServiceRtcEvent,RouteToken,&Events)==EFI_SUCCESS);
+  CHECK(!Events.Flags && !Events.Generation && Events.KeyStatus==0x8005);
+  CHECK(Events.Summary==(PMIC_PSC_PENDING|BIT4) && ChildStatusReads==2 && SckAcks==2);
+
+  FireOnArm=FALSE;
+  CHECK(LibSetWakeupTime(TRUE,&Target)==EFI_SUCCESS);
+  SckPending=MTK_RTC_SCK_ALARM;
+  CHECK(PmicEventRequest(MtkRtcAcpiServiceRtcEvent,RouteToken,&Events)==EFI_NOT_READY);
+  CHECK((ALARM_WORD(MTK_RTC_IRQ_ENABLE)&MTK_RTC_ALARM_ENABLE) &&
+         SckPending==MTK_RTC_SCK_ALARM && SckAcks==2);
+
+  // A wrong PMIC trigger disqualifies event servicing, not the RTC calendar.
+  INT32 Length;
+  INT32 Node=FdtPathOffset(Fdt,"/soc/pwrap@10026000/mt6366");
+  UINT8 *Interrupts=(UINT8 *)FdtGetProp(Fdt,Node,"interrupts",&Length);
+  CHECK(Interrupts && Length>=16 && Interrupts[7]==4);
+  Interrupts[7]=1;
+  Boot(Fdt,ALL_SERVICES);
+  EnterRuntime(TRUE);
+  CHECK(mRtcAcpiEnabled && !mRtcPmicEventRoute);
+  CHECK(PmicEventRequest(MtkRtcAcpiReadPmicEvents,0,&Events)==EFI_UNSUPPORTED && !Commands);
+  ReadCalendar();
+  Interrupts[7]=4;
+}
+
 int main(int argc, char **argv) {
   static const EFI_TIME Date={.Year=2026,.Month=1,.Day=2,.Hour=3,.Minute=4,.Second=5,
                              .TimeZone=EFI_UNSPECIFIED_TIMEZONE};
@@ -483,6 +614,8 @@ int main(int argc, char **argv) {
 
   AcpiCalendar(Fdt);
   RuntimeWakeAlarm(Fdt);
+  PmicRtcEvents(Fdt);
+  PmicRtcRouteLease(Fdt);
   Boot(Fdt,ALL_SERVICES);
   EnterRuntime(FALSE);
   CHECK(Published->RuntimeServicesSupported==ALL_SERVICES);

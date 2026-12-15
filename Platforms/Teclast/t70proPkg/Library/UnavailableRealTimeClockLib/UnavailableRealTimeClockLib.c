@@ -68,7 +68,7 @@ static VOID EFIAPI StockRtcBeforeExit(EFI_EVENT Event,VOID *Context) {
   Provider=StockRtcQualifyRuntime(Context);
   if (Provider && Provider->PublishAcpi && mRtcRuntimeAccess &&
       (mRtcAllowed&CALENDAR_SERVICES)==CALENDAR_SERVICES) {
-    Provider->PublishAcpi();
+    Provider->PublishAcpi(mRtcFdtEventRoute);
   }
 }
 

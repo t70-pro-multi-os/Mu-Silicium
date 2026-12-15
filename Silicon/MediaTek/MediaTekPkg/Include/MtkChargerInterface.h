@@ -199,7 +199,10 @@ typedef struct {
   uint8_t ScReg0C;         /* faults, as read (latched; read once per sample) */
   uint8_t Gpio48;
   uint8_t Gpio86;
-  uint8_t Reserved[2];
+  /* Formerly reserved, zero on older owners. QueryVbusSource requests
+   * a fresh port read and ReportInput even if the offer did not change. */
+  uint8_t InputRequired;
+  uint8_t Reserved[1];
 } MTK_CHARGER_VBUS_RESULT;
 
 /* Client callbacks, registered by Bind. Return 0 (STATUS_SUCCESS) or an

@@ -22,7 +22,10 @@ STAGES = ["none", "resources mapped", "interrupt created", "READY answered", "me
           "time synchronised", "sensor list read", "calibration restored", "sensors created",
           "D0", "left D0", "released"]
 SENSORS = ["accelerometer", "gyrometer", "magnetometer", "ambient light", "proximity", "pedometer",
-           "orientation", "relative orientation", "geomagnetic orientation", "gravity", "linear acceleration"]
+           "orientation", "relative orientation", "geomagnetic orientation", "gravity", "linear acceleration",
+           "simple device orientation", "Euler angles", "uncalibrated magnetic field",
+           "uncalibrated gyroscope", "significant motion", "step detector", "tilt",
+           "wake gesture", "uncalibrated acceleration"]
 HUB_TYPES = {1: "accelerometer", 2: "magnetometer", 3: "orientation", 4: "gyroscope", 5: "light",
              8: "proximity", 9: "gravity", 10: "linear acceleration", 11: "rotation vector",
              14: "magnetometer (uncalibrated)", 15: "game rotation vector", 16: "gyroscope (uncalibrated)",

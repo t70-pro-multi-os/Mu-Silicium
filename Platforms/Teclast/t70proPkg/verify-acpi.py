@@ -1023,7 +1023,17 @@ def main():
                                 for vector in vectors[:-1])
             irq_desc += b"\x89\x06\x00\x03\x01" + struct.pack("<I", vectors[-1])
             assert resource_bytes(out) == memory + irq_desc + b"\x79\x00", out
-            connectivity_acpi["MDM0"] = {"hid": "HANA67B8", "sta": 15, "cca": 0,
+            pa_trip = "/thermal-zones/ltepa_ntc/trips/ltepa-ntc-cri"
+            assert raw_property(pa_trip, "type") == b"passive\0"
+            assert raw_property("/md-cooler", "compatible") == b"mediatek,mt6295-md-cooler\0"
+            assert cells("/md-cooler/pa1/mutt-pa1", "#cooling-cells") == [2]
+            assert children("/md-cooler") == ["pa1"]
+            limit = deci_kelvin(cells(pa_trip, "temperature")[0])
+            pa = acpi(r"evaluate \_TZ.LTPA._PSV;evaluate \_TZ.LTPA._TC1;evaluate \_TZ.LTPA._TC2;"
+                      r"evaluate \_TZ.LTPA._TSP;evaluate \_TZ.LTPA._TZD")
+            assert integer_results(pa) == [limit, 2, 3, 50], pa
+            assert re.findall(r"Name (\w+) Device", pa) == ["MDM0"], pa
+            connectivity_acpi["MDM0"] = {"cooling_zone": "LTPA", "passive_dK": limit, "hid": "HANA67B8", "sta": 15, "cca": 0,
                                          "dependencies": ["SPM0"], "registers": windows,
                                          "handoff": handoff, "gsiv": vectors}
 
@@ -1787,7 +1797,8 @@ def main():
             assert not set(re.findall(r"\bAE_[A-Z_]+\b",out))-{"AE_NOT_FOUND"},out
             zone_devices[zone+"."+name]=re.findall(r"Name (\w+) Device",out)
     assert zone_devices.pop("\\_TZ.SKN0._TZD")==["GPU0","BAT0"],zone_devices
-    assert not any({"GPU0","BAT0"}.intersection(devices) for devices in zone_devices.values()),zone_devices
+    assert zone_devices.pop("\\_TZ.LTPA._TZD")==["MDM0"],zone_devices
+    assert not any({"GPU0","BAT0","MDM0"}.intersection(devices) for devices in zone_devices.values()),zone_devices
     # The firmware handoff record is forwarded (checked with the display
     # cases above). EDID is the internal panel's base block, byte for byte the
     # one Tools/panel-edid.py builds from the stock timing.

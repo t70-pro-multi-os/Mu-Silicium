@@ -303,8 +303,9 @@
 
 #### D3 USB-C 아날로그 헤드셋 ○
 - 순정: `accdet` (DT:3338)에 `tcpc = "type_c_port0"`, `headset-mic-sw-gpio` GPIO47, `headset-lr-en-gpio` GPIO46, 3키·4키 버튼 임계값. `mt6358-accdet.ko` (VD:54). 오디오 정책 `Wired Headset`(147), `Wired Headset Mic`(217). USB-C 오디오 액세서리 방식으로 헤드셋을 받는다.
-- ACPI·Windows: 없음.
-- 빠진 것: HUSB311의 오디오 액세서리 감지, 두 스위치 GPIO, MT6366 헤드폰 출력·헤드셋 마이크 경로, 꽂음 감지와 헤드셋 버튼.
+- 후속 소스 MtkUsb 0.3.14.3은 HUSB311로 오디오 액세서리와 외부 전원을 구분한다. Windows 시간 원본이 있으면 분리 대기 200ms를 실제 경과 시간으로 확인한다. D0 이탈 때 정리가 실패해도 감지 중단을 알린다.
+- 순정 mt6358-accdet 모듈의 연결 처리 구간을 Tests/test-stock-accdet.py에서 실행했다. type_c_port0, GPIO46·47, PMIC AUXADC 채널 9, 보정 후 399와 400의 전환 경계를 모의 확인했다.
+- Windows 쪽 스위치 GPIO 제어, PMIC ACCDET와 헤드폰 출력·헤드셋 마이크 경로, 잭 등록 및 버튼 처리는 아직 필요하다. USB 액세서리 감지만으로 오디오 장치가 생기지는 않는다.
 - 모델: [잭 설명·감지][jack], PortCls/[ACX][acx].
 - 규모·의존: M. D2(MT6366 입력), G4(Type-C).
 - 담당: 다음 묶음.

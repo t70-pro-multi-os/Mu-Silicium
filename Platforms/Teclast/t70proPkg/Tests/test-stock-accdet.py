@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Run the stock T70 ACCDET attachment routine in memory. No hardware I/O."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import struct
+
+from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE
+from unicorn.arm64_const import (UC_ARM64_REG_SP, UC_ARM64_REG_PC, UC_ARM64_REG_X0,
+                                UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3,
+                                UC_ARM64_REG_X8, UC_ARM64_REG_X9, UC_ARM64_REG_X20)
+
+BASE, DATA, STACK = 0x100000, 0x200000, 0x300000
+MODULE = '9970c71e2bc239bfd011e6001b7bd967082447eb1d85c0bfbb19cd50651aca8c'
+DT = 'a3dd45e28ee284f1995374091eca9634f68c88dfddc5ecd27a37cdcc877dd391'
+
+
+def attach(code, lr, mic, sample, offset):
+    cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    for addr in (BASE, DATA, STACK):
+        cpu.mem_map(addr, 0x10000)
+    cpu.mem_write(BASE, code)
+    cpu.reg_write(UC_ARM64_REG_SP, STACK + 0x8000)
+    cpu.reg_write(UC_ARM64_REG_X8, DATA + 0x4000)  # synthetic thread state for stack canary
+    cpu.mem_write(DATA + 0x10, struct.pack('<Q', DATA + 0x1000))
+    cpu.mem_write(DATA + 0x108, struct.pack('<II', lr, mic))
+    cpu.mem_write(DATA + 0x14ac, struct.pack('<i', offset))
+    events = []
+    # Resolve only the .bss references and external calls of the pinned
+    # routine. Leave calibration arithmetic, branches and GPIO levels to it.
+    refs = {0x1e50: (UC_ARM64_REG_X20, 0x10), 0x1e54: (UC_ARM64_REG_X9, 0x108),
+            0x1f90: (UC_ARM64_REG_X8, 0x10c)}
+
+    def hook(uc, address, size, _):
+        pc = address - BASE
+        if pc in refs:
+            reg, target = refs[pc]
+            uc.reg_write(reg, DATA + target)
+        elif pc in (0x1e70, 0x1f98):
+            pass  # gpio_to_desc: use the pin number as a mock descriptor
+        elif pc in (0x1e78, 0x1fa0):
+            events.append(('gpio', uc.reg_read(UC_ARM64_REG_X0), uc.reg_read(UC_ARM64_REG_X1)))
+        elif pc == 0x1e90:
+            events.append(('read', uc.reg_read(UC_ARM64_REG_X1)))
+            uc.reg_write(UC_ARM64_REG_X0, 0)
+        elif pc == 0x1eb4:
+            events.append(('update', uc.reg_read(UC_ARM64_REG_X1),
+                           uc.reg_read(UC_ARM64_REG_X2), uc.reg_read(UC_ARM64_REG_X3)))
+            uc.reg_write(UC_ARM64_REG_X0, 0)
+        elif pc == 0x1ec4:
+            events.append(('wait_us', uc.reg_read(UC_ARM64_REG_X0), uc.reg_read(UC_ARM64_REG_X1)))
+        elif pc == 0x1ee8:
+            events.append(('adc', sample))
+            if sample is not None:
+                uc.mem_write(uc.reg_read(UC_ARM64_REG_X1), struct.pack('<i', sample))
+            uc.reg_write(UC_ARM64_REG_X0, 0 if sample is not None else 0xfffffffb)
+        elif pc in (0x1f08, 0x1f20, 0x1f4c, 0x1f78, 0x1f84):
+            pass  # printk
+        else:
+            return
+        uc.reg_write(UC_ARM64_REG_PC, address + size)
+
+    cpu.hook_add(UC_HOOK_CODE, hook)
+    # Start after the SP_EL0 read and stop before the timer arm.
+    cpu.emu_start(BASE + 0x1e50, BASE + 0x1fa4, count=180)
+    assert cpu.reg_read(UC_ARM64_REG_PC) == BASE + 0x1fa4
+    return events
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('dtb', type=Path)
+    parser.add_argument('module', type=Path)
+    args = parser.parse_args()
+    dtb, image = args.dtb.read_bytes(), args.module.read_bytes()
+    assert hashlib.sha256(image).hexdigest() == MODULE and hashlib.sha256(dtb).hexdigest() == DT
+    reader = runpy.run_path(str(Path(__file__).resolve().parents[1]/'Linux/platform-modules.py'))
+    nodes, _ = reader['tree'](dtb)
+    path = '/soc/pwrap@10026000/mt6366/accdet'
+    tcpc = '/soc/i2c@1101a000/husb311@4e'
+    props = nodes[path]['properties']
+    assert nodes[path]['enabled'] and nodes[tcpc]['enabled']
+    assert props['tcpc'] == nodes[tcpc]['properties']['tcpc,name'] == b'type_c_port0\0'
+    assert props['io-channel-names'] == b'pmic_accdet\0'
+    pins = reader['cells'](nodes['/soc/pinctrl']['properties']['phandle'])[0]
+    lr, mic = [reader['cells'](props[name]) for name in ('headset-lr-en-gpio', 'headset-mic-sw-gpio')]
+    assert lr == [pins, 46, 0] and mic == [pins, 47, 0]
+    provider, channel = reader['cells'](props['io-channels'])
+    adc, = [p for p, n in nodes.items() if n['properties'].get('phandle') == struct.pack('>I', provider)]
+    assert channel == 9 and nodes[adc]['enabled']
+    traces = []
+    for raw, correction in [(0, 0), (399, 0), (400, 0), (410, 11), (410, 10), (0, 12), (420, -5), (None, 0)]:
+        trace = attach(image[0x1000:0x5ea0], lr[1], mic[1], raw, correction)
+        expected = [('gpio', 46, 1), ('read', 0x250a), ('update', 0x250a, 4, 0),
+                    ('wait_us', 2000, 3000), ('adc', raw)]
+        if raw is not None and max(raw - correction, 0) < 400:
+            expected.append(('gpio', 47, 1))
+        assert trace == expected, (raw, correction, trace)
+        traces.append(dict(raw=raw, correction=correction, events=trace))
+    print(json.dumps(dict(status='pass', dtb_sha256=DT, module_sha256=MODULE, tcpc=tcpc,
+                          adc=adc, channel=channel, cases=traces,
+                          scope='Stock attachment path only. GPIO, PMIC, clock and ADC mocked.'), indent=2))
+
+
+if __name__ == '__main__':
+    main()

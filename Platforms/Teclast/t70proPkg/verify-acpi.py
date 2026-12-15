@@ -848,6 +848,32 @@ def main():
             assert json.dumps(path) in acpi(dsm + " 0 2 [0]")
             assert resource_bytes(acpi(dsm + " 1 2 [0]")) == b"\x00"
             lvts_bindings[site] = dict(sensor=path, zone=zone_path, stock_id=index)
+        pmic_bindings = {}
+        pmic_temp = "/mt6366_temp"
+        pmic_bus = "/soc/pwrap@10026000/mt6366/"
+        pmic_adc = pmic_bus + "mt635x-auxadc"
+        pmic_cell = pmic_bus + "mt6358-efuse/mt6366-e-data"
+        assert cells(pmic_temp, "nvmem-cells") == cells(pmic_cell, "phandle")
+        assert cells(pmic_cell, "reg") == [0x40, 12]
+        pmic_channels = cells(pmic_temp, "io-channels")
+        assert len(pmic_channels) == 8
+        for index, adc_name in enumerate(("chip-temp", "vcore-temp", "vproc-temp", "vgpu-temp")):
+            site = "pmic6366_" + ("pmu", "bk1", "bk2", "bk3")[index]
+            assert cells("/thermal-zones/"+site, "thermal-sensors") == cells(pmic_temp, "phandle") + [index]
+            assert cells(pmic_adc+"/"+adc_name, "channel") == [5 + index]
+            assert pmic_channels[2*index:2*index+2] == cells(pmic_adc, "phandle") + [5 + index]
+            name = f"PT0{index}"
+            path = rf"\_SB.{name}"
+            zone_path = rf"\_TZ.TP0{index}"
+            site_info = acpi(f"evaluate {path}._HID;evaluate {path}._UID;evaluate {path}.CHAN;"
+                             f"evaluate {zone_path}._DEP")
+            assert '"HANA679C"' in site_info and integer_results(site_info) == [15 + index, 0x200 + index], site_info
+            assert re.findall(r"Name (\w+) Device", site_info) == [name], site_info
+            dsm = f"evaluate {zone_path}._DSM {thermal_uuid}"
+            assert resource_bytes(acpi(dsm + " 0 0 [0]")) == b"\x05"
+            assert json.dumps(path) in acpi(dsm + " 0 2 [0]")
+            assert resource_bytes(acpi(dsm + " 1 2 [0]")) == b"\x00"
+            pmic_bindings[site] = dict(sensor=path, zone=zone_path, input=adc_name, channel=5 + index)
         # Both zones throttle the same eight cores through the PEP.
         throttled = [re.findall(r"Name (\w+) Device", acpi(r"evaluate \_TZ.%s._PSL" % zone))
                      for zone in ("SOC0", "SKN0")]
@@ -2278,6 +2304,7 @@ def main():
         "ntc_acpi": {"hid": "HANA6794", "resources": ntc_resources, "gate_script": ntc_gate_checks,
                      "soc_critical_deci_kelvin": critical, "soc_passive_deci_kelvin": soc_passive,
                      "soc_zone_sensor": "NTC0"},
+        "pmic_sites_acpi": pmic_bindings,
         "lvts_sites_acpi": lvts_bindings,
         "ltepa_acpi": {"hid": "HANA679C", "uid": 1, "sensor": "\\_SB.TPA1", "auxadc_channel": pa_channel},
         "skin_acpi": {"hid": "HANA679C", "sensor": "\\_SB.TSKN", "auxadc_channel": skin_channel,

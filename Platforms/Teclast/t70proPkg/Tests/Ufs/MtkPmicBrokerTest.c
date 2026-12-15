@@ -1524,6 +1524,38 @@ TestGaugeLeaseAndRegisterScope(void)
            MtkPmicBrokerResultSuccess,&Reply);
   CHECK(Model.Pmic[0x0D0AU]==0U);
 
+  for (uint32_t Row=0x3EU;Row<0x50U;Row++) {
+    if (Row>=0x40U && Row<=0x4AU && !(Row&1U)) {
+      GaugeJob(MtkPmicBrokerBeginGaugeWrite,Lease,0x038AU,Row,MtkPmicBrokerResultSuccess,&Reply);
+      CHECK(Model.Pmic[0x038AU]==Row);
+    } else {
+      CHECK(SendVersion(GaugeVersion,MtkPmicBrokerBeginGaugeWrite,Lease,0x038AU,Row,0,NULL)==
+            MtkPmicBrokerResultInvalid);
+    }
+  }
+  for (uint32_t Bit=0;Bit<16;Bit++) {
+    uint32_t Trigger=1U<<Bit;
+    if (Bit>=8 && Bit<=10) {
+      uint32_t Output=0x10D4U+2U*(Bit-8U);
+      for (unsigned Repeat=0;Repeat<2;Repeat++) {
+        uint32_t Before=Model.WriteCommandEffects;
+        GaugeJob(MtkPmicBrokerBeginGaugeWrite,Lease,0x110AU,Trigger,MtkPmicBrokerResultSuccess,&Reply);
+        CHECK(Model.WriteCommandEffects>Before && Model.Pmic[0x110AU]==Trigger);
+      }
+      Model.Pmic[Output]=0x8000U|Bit;
+      GaugeJob(MtkPmicBrokerBeginGaugeRead,Lease,Output,0,MtkPmicBrokerResultSuccess,&Reply);
+      CHECK(Reply.Value==(0x8000U|Bit));
+      CHECK(SendVersion(GaugeVersion,MtkPmicBrokerBeginGaugeWrite,Lease,Output,Trigger,0,NULL)==
+            MtkPmicBrokerResultInvalid);
+    } else {
+      CHECK(SendVersion(GaugeVersion,MtkPmicBrokerBeginGaugeWrite,Lease,0x110AU,Trigger,0,NULL)==
+            MtkPmicBrokerResultInvalid);
+    }
+  }
+  CHECK(SendVersion(GaugeVersion,MtkPmicBrokerBeginGaugeWrite,Lease,0x110AU,0x300U,0,NULL)==
+        MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(GaugeVersion,MtkPmicBrokerBeginGaugeWrite,Lease,0x110AU,0U,0,NULL)==
+        MtkPmicBrokerResultInvalid);
   static const struct {uint32_t Output,Request,Raw;} Adc[]={
     {0x1088U,1U,0x9234U}, {0x108EU,8U,0x85ABU}, {0x1090U,16U,0x89CDU}
   };

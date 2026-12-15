@@ -441,6 +441,9 @@ static int AudioReadAllowed(uint32_t Version,uint32_t Address)
 {
   if (Version==MTK_PMIC_BROKER_VERSION_HEADPHONE)
     return MtkPmicBrokerHeadphoneAddressAllowed(Address);
+  if (Version==MTK_PMIC_BROKER_VERSION_AUDIO_DUPLEX)
+    return MtkPmicBrokerAudioAddressAllowed(Address) ||
+           MtkPmicBrokerHeadphoneAddressAllowed(Address);
   return Version==MTK_PMIC_BROKER_VERSION_AUDIO && MtkPmicBrokerAudioAddressAllowed(Address);
 }
 
@@ -448,6 +451,11 @@ static int AudioReadAllowed(uint32_t Version,uint32_t Address)
 static int AudioWriteAllowed(uint32_t Version,uint32_t Address,uint32_t Mask,uint32_t Data)
 {
   if (Version==MTK_PMIC_BROKER_VERSION_HEADPHONE) return HeadphoneWriteAllowed(Address,Mask,Data);
+  if (Version==MTK_PMIC_BROKER_VERSION_AUDIO_DUPLEX) {
+    if (Address==0x239CU && Mask==1U && Data==1U) return 1;
+    return AudioWriteAllowed(MTK_PMIC_BROKER_VERSION_AUDIO,Address,Mask,Data) ||
+           HeadphoneWriteAllowed(Address,Mask,Data);
+  }
   if (Version!=MTK_PMIC_BROKER_VERSION_AUDIO) return 0;
   uint32_t Index=AudioRegisterIndex(Address);
   if (Index>=AUDIO_REGISTER_COUNT || Mask==0U || Mask>0xFFFFU ||
@@ -1027,6 +1035,7 @@ static int WireOperationSupported(uint32_t Version,uint32_t Operation)
              Operation==MtkPmicBrokerQuery || Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
     case MTK_PMIC_BROKER_VERSION_HEADPHONE:
     case MTK_PMIC_BROKER_VERSION_AUDIO:
+    case MTK_PMIC_BROKER_VERSION_AUDIO_DUPLEX:
       return AudioOperation(Operation) || Operation==MtkPmicBrokerQuery ||
              Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
     default: return 0;
@@ -1078,6 +1087,8 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Request->Flags=MTK_PMIC_BROKER_CAP_HEADPHONE;
     else if (Version==MTK_PMIC_BROKER_VERSION_AUDIO)
       Request->Flags=MTK_PMIC_BROKER_CAP_AUDIO_LEASE;
+    else if (Version==MTK_PMIC_BROKER_VERSION_AUDIO_DUPLEX)
+      Request->Flags=MTK_PMIC_BROKER_CAP_AUDIO_DUPLEX;
     else
       Request->Flags=MTK_PMIC_BROKER_CAP_CONN_RAIL_LEASE|MTK_PMIC_BROKER_CAP_GAUGE_LEASE;
     return (MTK_PMIC_BROKER_RESULT)Request->Result;

@@ -24,6 +24,12 @@
 /* v11 reuses the exclusive audio lease for the MT6366 headphone
  * downlink. The v6 uplink register allowlist is unchanged. */
 #define MTK_PMIC_BROKER_VERSION_HEADPHONE 11U
+/* v12 gives the T70 adapter one duplex lease across the v6 capture and v11
+ * headphone fields. Windows is the sole v12 owner and refcounts shared
+ * physical fields across streams. Its field policy is exactly the v6/v11
+ * union, plus MICBIAS1 bit 0 on for wired capture; v10 retains VREF/low-power
+ * ownership. Reads return the physical register image. */
+#define MTK_PMIC_BROKER_VERSION_AUDIO_DUPLEX 12U
 #define MTK_PMIC_ACCDET_ENABLE_ADDRESS 0x250AU
 #define MTK_PMIC_ACCDET_IRQ_ADDRESS 0x2520U
 #define MTK_PMIC_ACCDET_AB_ADDRESS 0x2524U
@@ -40,6 +46,7 @@
 #define MTK_PMIC_BROKER_CAP_AUDIO_LEASE (1U << 5)
 #define MTK_PMIC_BROKER_CAP_ACCDET_ADC (1U << 6)
 #define MTK_PMIC_BROKER_CAP_HEADPHONE (1U << 10)
+#define MTK_PMIC_BROKER_CAP_AUDIO_DUPLEX (1U << 11)
 #define MTK_PMIC_BROKER_CAP_ACCDET_CONFIG (1U << 9)
 #define MTK_PMIC_BROKER_CAP_ACCDET_STATE (1U << 8)
 #define MTK_PMIC_BROKER_CAP_ACCDET_TRIM (1U << 7)

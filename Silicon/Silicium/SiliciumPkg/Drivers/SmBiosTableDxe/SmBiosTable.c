@@ -177,6 +177,8 @@ UpdateSmBiosType2 ()
 VOID
 UpdateSmBiosType3 ()
 {
+  mSmBiosType3.Table.Type = FixedPcdGet8 (PcdSmbiosSystemEnclosureType);
+
   // Update System Strings
   mSmBiosType3.Strings[0] = (CHAR8 *)FixedPcdGetPtr (PcdSmbiosSystemManufacturer);
 }

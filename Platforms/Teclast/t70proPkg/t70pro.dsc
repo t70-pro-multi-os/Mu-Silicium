@@ -75,6 +75,8 @@
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailModel|"T70Pro"
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailSku|"T70Pro_ROW"
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemBoardModel|"T70 Pro"
+  # SMBIOS Type 3: tablet with a physically detachable pogo-pin keyboard.
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemEnclosureType|0x20
 
   # Emulated TPM 2.0 (t70proPkg/EmuTpmPkg), reported to Tcg2Dxe as TPM 2.0.
   gEfiSecurityPkgTokenSpaceGuid.PcdTpmInstanceGuid|{GUID("286bf25a-c2c3-408c-b3b4-25e6758b7317")}

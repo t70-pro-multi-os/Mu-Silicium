@@ -57,6 +57,7 @@
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorMaxSpeed|0|UINT16|0x0000A208
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorCurrentSpeed|0|UINT16|0x0000A209
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorExternalClock|0|UINT16|0x0000A20A
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemEnclosureType|0x02|UINT8|0x0000A20B
 
   #
   # UFP Device

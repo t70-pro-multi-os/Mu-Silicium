@@ -45,6 +45,7 @@
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemModel
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailModel
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailSku
+  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemEnclosureType
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorManufacturer
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorMaxSpeed
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorCurrentSpeed

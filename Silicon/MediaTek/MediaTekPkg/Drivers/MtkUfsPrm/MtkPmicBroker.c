@@ -218,9 +218,75 @@ static uint32_t GaugeAliasDesired(const MTK_PMIC_BROKER *Core,
   return (Core->ReadValue&~Alias->Mask)|(Alias->Set?Alias->Mask:0U);
 }
 
+enum { AccdetDisabled, AccdetInitAsserted, AccdetInitCleared, AccdetEnabled };
+
+static unsigned AccdetConfigIndex(uint32_t Address)
+{
+  const MTK_PMIC_ACCDET_REGISTER *Profile=MtkPmicAccdetProfile();
+  unsigned Index;
+  for (Index=0;Index<MtkAccdetRegisterCount;++Index)
+    if (Profile[Index].Address==Address) break;
+  return Index;
+}
+
+int MtkPmicBrokerAccdetConfigAddressAllowed(uint32_t Address)
+{
+  return AccdetConfigIndex(Address)<MtkAccdetRegisterCount;
+}
+
+static uint32_t AccdetConfigTarget(const MTK_PMIC_BROKER *Core,unsigned Index)
+{
+  switch (Core->GaugeWriteData) {
+    case MtkAccdetRestore: return Core->AccdetBaseline[Index];
+    case MtkAccdetAssertInit: return 2U;
+    case MtkAccdetEnable: return 1U;
+    case MtkAccdetClearInit:
+    case MtkAccdetDisable: return 0U;
+    default: return MtkPmicAccdetProfile()[Index].Value;
+  }
+}
+
+static int AccdetConfigJobAllowed(const MTK_PMIC_BROKER *Core,unsigned Index,
+                                  uint32_t Action,uint64_t Now)
+{
+  if (Index>=MtkAccdetRegisterCount) return 0;
+  if (Action==MtkAccdetRestore)
+    return Core->AccdetPhase==AccdetDisabled &&
+           (Index!=MtkAccdetControlIndex || !(Core->AccdetCaptured&~1U));
+  if (Action==MtkAccdetDisable) return Index==MtkAccdetControlIndex;
+  int Settled=Now>=Core->AccdetInitUs && Now-Core->AccdetInitUs>=1000U;
+  if (Action==MtkAccdetApply) {
+    if (Index==MtkAccdetControlIndex) return Core->AccdetCaptured==0U;
+    if (!(Core->AccdetCaptured&1U)) return 0;
+    if (Index<MtkAccdetBeforeInitCount) return Core->AccdetPhase==AccdetDisabled;
+    return Core->AccdetPhase==AccdetInitCleared && Settled;
+  }
+  if (Index!=MtkAccdetControlIndex) return 0;
+  if (Action==MtkAccdetAssertInit)
+    return Core->AccdetPhase==AccdetDisabled &&
+           Core->AccdetCaptured==((1U<<MtkAccdetBeforeInitCount)-1U);
+  if (Action==MtkAccdetClearInit)
+    return Core->AccdetPhase==AccdetInitAsserted && Settled && Now-Core->AccdetInitUs>=2000U;
+  if (Action==MtkAccdetEnable)
+    return Core->AccdetPhase==AccdetInitCleared && Settled &&
+           Core->AccdetCaptured==((1U<<MtkAccdetRegisterCount)-1U);
+  return 0;
+}
+
+static int AccdetConfigWriteAllowed(const MTK_PMIC_BROKER *Core)
+{
+  unsigned Index=AccdetConfigIndex(Core->Address);
+  if (!Core->GaugeLeaseToken || Index>=MtkAccdetRegisterCount ||
+      !(Core->AccdetCaptured&(1U<<Index)) ||
+      Core->Mask!=MtkPmicAccdetProfile()[Index].Mask) return 0;
+  return Core->RequestedValue==((Core->ReadValue&~Core->Mask)|AccdetConfigTarget(Core,Index));
+}
+
 static int GaugeWriteAllowed(const MTK_PMIC_BROKER *Core)
 {
   const PMIC_GAUGE_ALIAS *Alias;
+  if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG)
+    return AccdetConfigWriteAllowed(Core);
   if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM)
     return Core->GaugeLeaseToken && Core->Mask==0xFFFFU && Core->Address==PMIC_OTP_ROW &&
            Core->RequestedValue==MTK_PMIC_ACCDET_TRIM_ROW;
@@ -502,6 +568,42 @@ static MTK_PMIC_BROKER_RESULT ReadConnWrite(
   return Done(Core,Live==Wanted?MtkPmicBrokerResultSuccess:MtkPmicBrokerResultIoError);
 }
 
+static MTK_PMIC_BROKER_RESULT ReadAccdetConfig(MTK_PMIC_BROKER *Core,
+                                                  const MTK_PMIC_BROKER_IO *Io,int Verify)
+{
+  unsigned Index=AccdetConfigIndex(Core->Address);
+  uint32_t Action=Core->GaugeWriteData;
+  if (Index>=MtkAccdetRegisterCount) return Fault(Core,MtkPmicBrokerResultIoError);
+  uint32_t Bit=1U<<Index;
+  uint32_t Live=Core->ReadValue&Core->Mask;
+  if (!Verify) {
+    if (!(Core->AccdetCaptured&Bit)) {
+      if (Action==MtkAccdetRestore || Action==MtkAccdetDisable)
+        return Done(Core,MtkPmicBrokerResultSuccess);
+      /* The stock detached state may have EINT0 enabled. Never take a live
+       * software detector, EINT1 or another owner's initialization pulse. */
+      if (Index==MtkAccdetControlIndex && (Core->ReadValue&0x003BU))
+        return Done(Core,MtkPmicBrokerResultInvalid);
+      Core->AccdetBaseline[Index]=(uint16_t)Live;
+      Core->AccdetCaptured|=Bit;
+    }
+    Core->RequestedValue=(Core->ReadValue&~Core->Mask)|AccdetConfigTarget(Core,Index);
+    if (Core->RequestedValue!=Core->ReadValue) {
+      Core->Phase=PhaseWriteData;
+      return MtkPmicBrokerResultInProgress;
+    }
+  }
+  if (Live!=(Core->RequestedValue&Core->Mask)) return Done(Core,MtkPmicBrokerResultIoError);
+  if (Action==MtkAccdetRestore) Core->AccdetCaptured&=~Bit;
+  if (Index==MtkAccdetControlIndex) {
+    Core->AccdetInitUs=Io->NowUs(Io->Context);
+    Core->AccdetPhase=Action==MtkAccdetEnable?AccdetEnabled:
+                      Action==MtkAccdetAssertInit?AccdetInitAsserted:
+                      Action==MtkAccdetClearInit?AccdetInitCleared:AccdetDisabled;
+  }
+  return Done(Core,MtkPmicBrokerResultSuccess);
+}
+
 static MTK_PMIC_BROKER_RESULT NextSdPowerStage(
   MTK_PMIC_BROKER *Core,const MTK_PMIC_BROKER_IO *Io)
 {
@@ -648,6 +750,9 @@ static MTK_PMIC_BROKER_RESULT Step(
     if (Fsm!=0U) return Pending(Core,Expired);
     if (SdPowerOperation(Core->Operation)) return ReadSdPower(Core,Io);
     if (Core->Operation==MtkPmicBrokerBeginConnWrite) return ReadConnWrite(Core,0);
+    if (Core->Operation==MtkPmicBrokerBeginGaugeWrite &&
+        Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG)
+      return ReadAccdetConfig(Core,Io,0);
     if (Core->Operation==MtkPmicBrokerBeginGaugeWrite && GaugeAlias(Core->Address)!=NULL)
       return ReadGaugeAliasWrite(Core,0);
     if (Core->Operation==MtkPmicBrokerBeginKeySnapshot) {
@@ -760,9 +865,12 @@ static MTK_PMIC_BROKER_RESULT Step(
       return Done(Core,((Core->ReadValue^Core->RequestedValue)&Core->Mask)==0U?
         MtkPmicBrokerResultSuccess:MtkPmicBrokerResultIoError);
     }
-    if (Core->Operation==MtkPmicBrokerBeginGaugeWrite)
+    if (Core->Operation==MtkPmicBrokerBeginGaugeWrite) {
+      if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG)
+        return ReadAccdetConfig(Core,Io,1);
       return Done(Core,((Core->ReadValue^Core->RequestedValue)&~0x8000U)==0U?
         MtkPmicBrokerResultSuccess:MtkPmicBrokerResultIoError);
+    }
     if (SdPowerOperation(Core->Operation)) {
       const SD_POWER_STEP *PowerStep=SdPowerStep(Core);
       if (PowerStep==NULL || ((Core->ReadValue^Core->RequestedValue)&Core->Mask)!=0U) {
@@ -821,6 +929,9 @@ static int WireOperationSupported(uint32_t Version,uint32_t Operation)
     case MTK_PMIC_BROKER_VERSION_GAUGE:
       return (Operation>=MtkPmicBrokerAcquireConnRails && Operation<=MtkPmicBrokerBeginGaugeWrite) ||
              Operation==MtkPmicBrokerQuery || Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
+    case MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG:
+      return Operation==MtkPmicBrokerBeginGaugeWrite || Operation==MtkPmicBrokerQuery ||
+             Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
     case MTK_PMIC_BROKER_VERSION_ACCDET_STATE:
       return Operation==MtkPmicBrokerBeginGaugeRead || Operation==MtkPmicBrokerQuery ||
              Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
@@ -870,6 +981,8 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Request->Flags=MTK_PMIC_BROKER_CAP_SD_POWER_LEASE;
     else if (Version==MTK_PMIC_BROKER_VERSION_CONN_RAILS)
       Request->Flags=MTK_PMIC_BROKER_CAP_CONN_RAIL_LEASE;
+    else if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG)
+      Request->Flags=MTK_PMIC_BROKER_CAP_ACCDET_CONFIG;
     else if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_STATE)
       Request->Flags=MTK_PMIC_BROKER_CAP_ACCDET_STATE;
     else if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM)
@@ -1049,6 +1162,7 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     } else if (Operation==MtkPmicBrokerBeginGaugeRead ||
                Operation==MtkPmicBrokerBeginGaugeWrite) {
       if ((Version!=MTK_PMIC_BROKER_VERSION_GAUGE && Version!=MTK_PMIC_BROKER_VERSION_ACCDET &&
+           Version!=MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG &&
            Version!=MTK_PMIC_BROKER_VERSION_ACCDET_STATE &&
            Version!=MTK_PMIC_BROKER_VERSION_ACCDET_TRIM) ||
           !Core->GaugeLeaseToken)
@@ -1057,7 +1171,14 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
         return Finish(Core,Request,MtkPmicBrokerResultStaleGeneration);
       Address=Request->Address;
       Value=Request->Value;
-      if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_STATE) {
+      if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG) {
+        unsigned Index=AccdetConfigIndex(Address);
+        if (Operation!=MtkPmicBrokerBeginGaugeWrite ||
+            !AccdetConfigJobAllowed(Core,Index,Value,Io->NowUs(Io->Context)))
+          return Finish(Core,Request,MtkPmicBrokerResultInvalid);
+        Mask=MtkPmicAccdetProfile()[Index].Mask;
+        Core->GaugeWriteData=Value;
+      } else if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_STATE) {
         if (Operation!=MtkPmicBrokerBeginGaugeRead || Value ||
             !MtkPmicBrokerAccdetStateAddressAllowed(Address))
           return Finish(Core,Request,MtkPmicBrokerResultInvalid);
@@ -1365,7 +1486,10 @@ int MtkPmicBrokerWacsWriteAllowed(
     if (Core->Operation==MtkPmicBrokerBeginGaugeRead ||
         Core->Operation==MtkPmicBrokerBeginGaugeWrite) {
       if (!Core->GaugeLeaseToken) return 0;
-      if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET_STATE) {
+      if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG) {
+        if (Core->Operation!=MtkPmicBrokerBeginGaugeWrite ||
+            !MtkPmicBrokerAccdetConfigAddressAllowed(Address)) return 0;
+      } else if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET_STATE) {
         if (Core->Operation!=MtkPmicBrokerBeginGaugeRead ||
             !MtkPmicBrokerAccdetStateAddressAllowed(Address)) return 0;
       } else if (Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM) {

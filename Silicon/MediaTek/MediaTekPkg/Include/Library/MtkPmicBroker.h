@@ -17,6 +17,10 @@
 #define MTK_PMIC_BROKER_VERSION_ACCDET_TRIM 8U
 /* v9 reads ACCDET enable, interrupt and AB status under a gauge lease. */
 #define MTK_PMIC_BROKER_VERSION_ACCDET_STATE 9U
+/* v10 applies or restores the T70 Pro ACCDET profile under the v5 gauge
+ * lease. The request value selects a profile action, never a raw register
+ * value. The broker saves each original masked field across gauge leases. */
+#define MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG 10U
 #define MTK_PMIC_ACCDET_ENABLE_ADDRESS 0x250AU
 #define MTK_PMIC_ACCDET_IRQ_ADDRESS 0x2520U
 #define MTK_PMIC_ACCDET_AB_ADDRESS 0x2524U
@@ -32,6 +36,7 @@
 #define MTK_PMIC_BROKER_CAP_GAUGE_LEASE (1U << 4)
 #define MTK_PMIC_BROKER_CAP_AUDIO_LEASE (1U << 5)
 #define MTK_PMIC_BROKER_CAP_ACCDET_ADC (1U << 6)
+#define MTK_PMIC_BROKER_CAP_ACCDET_CONFIG (1U << 9)
 #define MTK_PMIC_BROKER_CAP_ACCDET_STATE (1U << 8)
 #define MTK_PMIC_BROKER_CAP_ACCDET_TRIM (1U << 7)
 #define MTK_PMIC_PRM_HANDLER_GUID \
@@ -132,6 +137,48 @@ typedef struct {
 
 #define MTK_PMIC_CONN_REG_COUNT 15U
 
+typedef enum {
+  MtkAccdetRestore = 0, MtkAccdetApply, MtkAccdetAssertInit, MtkAccdetClearInit, MtkAccdetEnable, MtkAccdetDisable
+} MTK_PMIC_ACCDET_ACTION;
+
+enum {
+  MtkAccdetControlIndex = 0,
+  MtkAccdetClockIndex = 2,
+  MtkAccdetBeforeInitCount = 10,
+  MtkAccdetRegisterCount = 16
+};
+
+typedef struct {
+  uint16_t Address, Mask, Value;
+} MTK_PMIC_ACCDET_REGISTER;
+
+static inline const MTK_PMIC_ACCDET_REGISTER *MtkPmicAccdetProfile(void)
+{
+  /* Ordered from controller disable to comparator PWM setup. Timings are
+   * from the effective T70 Pro DT and the stock MT6366 ACCDET module.
+   * USB-C CC replaces the PMIC insertion IRQ during this session. */
+  static const MTK_PMIC_ACCDET_REGISTER Profile[MtkAccdetRegisterCount] = {
+    {MTK_PMIC_ACCDET_ENABLE_ADDRESS, 0x0007U, 0x0000U}, /* CON1 */
+    {0x2228U, 0x00E0U, 0x0000U}, /* AUD_TOP_INT_CON0, only ACCDET bits */
+    {0x220CU, 0x0001U, 0x0000U}, /* ACCDET clock, independent of AUD/AUDIF */
+    {0x239CU, 0x0074U, 0x0064U}, /* MICBIAS1 VREF=6 and low-power PWM */
+    {0x239EU, 0x1C07U, 0x1C07U}, /* Mode 1 and stock internal EINT resistor */
+    {0x2394U, 0x0060U, 0x0060U}, /* Analog fast discharge. ADC clocks are bits 0/1. */
+    {0x250EU, 0xFFFFU, 0x04FFU}, /* PWM width = DT value - 1 */
+    {0x2510U, 0xFFFFU, 0x04FFU}, /* PWM threshold = DT value - 1 */
+    {0x2512U, 0xFFFFU, 0x81F0U}, /* Falling and rising delay */
+    {0x2538U, 0x0014U, 0x0010U}, /* Software enable and fast discharge */
+    /* Apply the remaining fields after the INIT pulse and settling. */
+    {0x2514U, 0xFFFFU, 0x0800U}, /* AB=00 debounce */
+    {0x2516U, 0xFFFFU, 0x0800U}, /* AB=01 debounce */
+    {0x251AU, 0xFFFFU, 0x0020U}, /* AB=11 debounce */
+    {0x251CU, 0xFFFFU, 0x0044U}, /* AUXADC debounce */
+    {0x2522U, 0xF3FFU, 0x700EU}, /* Codec probe's ACCDET software control */
+    {0x250CU, 0x0707U, 0x0707U}  /* CMP, VTH and MICBIAS PWM enable/idle */
+  };
+  return Profile;
+}
+
 /* Scalar journal only. Firmware supplies converted MMIO callbacks each call.
  * One common firmware CAS lock encloses both this core and the UFS power core.
  * OtherOwned is the UFS WACS journal, including its unknown/faulted responses.
@@ -158,6 +205,9 @@ typedef struct {
   uint32_t GaugeWriteData;
   uint64_t AudioLeaseToken,AudioReleasedToken;
   uint32_t AudioWriteData;
+  uint64_t AccdetInitUs;
+  uint32_t AccdetCaptured,AccdetPhase;
+  uint16_t AccdetBaseline[MtkAccdetRegisterCount];
   uint16_t ConnBaseline[MTK_PMIC_CONN_REG_COUNT];
 } MTK_PMIC_BROKER;
 
@@ -171,6 +221,7 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
 int MtkPmicBrokerWacsWriteAllowed(const MTK_PMIC_BROKER *,uint32_t Offset,uint32_t Value);
 int MtkPmicBrokerConnAddressAllowed(uint32_t Address);
 int MtkPmicBrokerGaugeAddressAllowed(uint32_t Address);
+int MtkPmicBrokerAccdetConfigAddressAllowed(uint32_t Address);
 int MtkPmicBrokerAccdetStateAddressAllowed(uint32_t Address);
 int MtkPmicBrokerAudioAddressAllowed(uint32_t Address);
 #endif

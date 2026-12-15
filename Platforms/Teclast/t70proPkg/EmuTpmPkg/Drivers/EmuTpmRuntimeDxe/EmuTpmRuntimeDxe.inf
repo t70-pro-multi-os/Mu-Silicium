@@ -23,6 +23,7 @@
   MdePkg/MdePkg.dec
   ArmPkg/ArmPkg.dec
   PrmPkg/PrmPkg.dec
+  MediaTekPkg/MediaTekPkg.dec
   t70proPkg/EmuTpmPkg/EmuTpmPkg.dec
 
 [LibraryClasses]

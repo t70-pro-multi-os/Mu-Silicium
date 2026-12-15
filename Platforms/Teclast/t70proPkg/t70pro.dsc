@@ -229,6 +229,7 @@
       RngLib|MdePkg/Library/BaseRngLibNull/BaseRngLibNull.inf
   }
   t70pro/AcpiTables.inf
+  t70proPkg/Drivers/T70SecureRngDxe/T70SecureRngDxe.inf
   t70proPkg/Drivers/BootStatusDxe/BootStatusDxe.inf
   t70proPkg/Drivers/IdleRecordDxe/IdleRecordDxe.inf
   t70proPkg/Drivers/DriverDiskDxe/DriverDiskDxe.inf

@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = T70SecureRngDxe
+  FILE_GUID = 91EBCBF3-54E5-4D72-AEDE-8DD0D195FEBE
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT = T70SecureRngDxeEntry
+
+[Sources]
+  T70SecureRngDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ArmPkg/ArmPkg.dec
+  MediaTekPkg/MediaTekPkg.dec
+
+[LibraryClasses]
+  ArmSmcLib
+  BaseLib
+  BaseMemoryLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gEfiRngAlgorithmRaw
+
+[Protocols]
+  gEfiRngProtocolGuid ## SOMETIMES_PRODUCES
+
+[Depex]
+  TRUE

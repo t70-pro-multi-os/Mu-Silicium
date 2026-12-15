@@ -6,15 +6,12 @@
  * pointer it did not get from the caller.
  */
 #include <Uefi.h>
-#include <Library/ArmSmcLib.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/MtkSecureRandom.h>
 #include <EmuTpm/Engine.h>
 #include "EmuTpmHeap.h"
 #include "EmuTpmRuntime.h"
-
-/* MediaTek SiP call that returns four 32-bit words from the secure RNG. */
-#define MTK_SIP_GET_RANDOM  0x8200026AU
 
 STATIC BASE_LIBRARY_JUMP_BUFFER  *mTrap;
 
@@ -32,31 +29,6 @@ EmuTpmHookNowMs (
   }
 
   return (Count / Frequency) * 1000U + ((Count % Frequency) * 1000U) / Frequency;
-}
-
-STATIC
-BOOLEAN
-SecureRandom (
-  OUT UINT32  Words[4]
-  )
-{
-  ARM_SMC_ARGS  Args;
-
-  ZeroMem (&Args, sizeof (Args));
-  Args.Arg0 = MTK_SIP_GET_RANDOM;
-  ArmCallSmc (&Args);
-  Words[0] = (UINT32)Args.Arg0;
-  Words[1] = (UINT32)Args.Arg1;
-  Words[2] = (UINT32)Args.Arg2;
-  Words[3] = (UINT32)Args.Arg3;
-  /* An unknown call returns -1 in Arg0; all-zero output is also refused. */
-  if ((Args.Arg0 == (UINTN)-1) ||
-      ((Words[0] | Words[1] | Words[2] | Words[3]) == 0))
-  {
-    return FALSE;
-  }
-
-  return TRUE;
 }
 
 /*
@@ -103,7 +75,7 @@ EmuTpmHookEntropy (
 
   while (Done < Size) {
     UINT32  Take = MIN (Size - Done, (UINT32)sizeof (Words));
-    if (SecureRandom (Words)) {
+    if (!EFI_ERROR (MtkSecureRandom128 (Words))) {
       EmuTpmRuntimeNoteEntropy (TRUE);
     } else {
       JitterRandom (Words);

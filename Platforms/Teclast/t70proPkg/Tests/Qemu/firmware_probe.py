@@ -516,6 +516,10 @@ def exercise(remote,monitor,build,out,mode,report):
     p=Probe(remote,monitor,build,out);report["probe_calls"]=p.calls;p.refresh()
     report["loaded_modules"]={n:hex(a) for n,a in sorted(p.images.items())}
     report["installed_acpi"]=p.acpi_tables(report.get("devinfo_fixture") == "valid")
+    if (build/"AARCH64/T70SecureRngDxe.efi").is_file():
+        handles = p.handles("3152bca5-eade-433d-862e-c01cdc291f44")
+        assert not handles, ("RNG published without a secure source on the QEMU board", handles)
+        report["uefi_rng"] = dict(provider_handles=[], secure_monitor_rng_emulated=False)
     report["system_registers"]=p.sysregs()
     report["timer_interrupts"]=p.timer_check()
     p.idle()

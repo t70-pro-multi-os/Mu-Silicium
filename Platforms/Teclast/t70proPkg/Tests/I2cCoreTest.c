@@ -140,6 +140,20 @@ int main(void) {
   CHECK(MiCalculateTiming(0,400000,&T)==MiUnsupported);
   CHECK(MiCalculateTiming(26000000,1000000,&T)==MiUnsupported);
   CHECK(MiCalculateTiming(26000000,400000,0)==MiUnsupported);
+  /* Stock display bridge ID/version queries use two selector bytes, a
+   * repeated START and a two-byte read. No DMA or firmware update. */
+  for (I=0;I<2;I++) {
+    MI_U8 Selector[2]={0xff,(MI_U8)(I?0x3e:0x3c)},Value[2]={0};
+    Init(&M,&C);
+    CHECK(MiTransfer(&C,0x58,Selector,2,0,Value,2,0)==MiOk);
+    CHECK(M.Starts==1 && M.LastAddress==0xb0 && M.LastCount==2 && M.LastStart==1);
+    CHECK(M.LastTxLength==2 && M.LastRxLength==2 && (M.LastControl&0x316)==0x12);
+    CHECK(M.FifoWrite==2 && M.FifoBytes[0]==0xff && M.FifoBytes[1]==Selector[1]);
+    CHECK(M.FifoRead==2 && Value[0]==0xa0 && Value[1]==0xa1 && C.DmaSafe);
+    Init(&M,&C); M.Status=3; Value[0]=Value[1]=0x55;
+    CHECK(MiTransfer(&C,0x58,Selector,2,0,Value,2,0)==MiNack);
+    CHECK(!M.FifoRead && Value[0]==0x55 && Value[1]==0x55 && C.DmaSafe);
+  }
   Init(&M,&C); M.Reg[0x0c/2]=2; /* stale NACK must be acknowledged */
   CHECK(MiTransfer(&C,0x48,Tx,1,0,Rx,8,0)==MiOk);
   CHECK(M.Starts==1&&M.LastAddress==0x90&&M.LastCount==2&&M.LastStart==1);

@@ -584,6 +584,32 @@ def main():
                 assert values == expected and not re.search(r"\bAE_[A-Z_]+\b", out), (bus, name, expected, out)
                 i2c_restore_cases.append({"bus": bus, "case": name, "source_hz": values[0],
                                           "wrapper_clear_values": values[1:]})
+        # I2C5 and I2C6 share IMP_IIC_WRAP_C, never a DMA channel or gate.
+        display_bus_cases = []
+        hz = 124800000
+        for name, changes, start5, dma5, expected in [
+                ("live", {}, 0, 0, [15, hz, hz, hz, 0]),
+                ("charger_gated", {"IWG6": 4}, 0, 0, [15, hz, 0, hz, 0]),
+                ("charger_dma_busy", {"IDM6": 1}, 0, 0, [15, hz, 0, hz, 0]),
+                ("display_gated", {"IWG6": 2}, 0, 0, [15, 0, hz, 0, 2]),
+                ("both_gated", {"IWG6": 6}, 0, 0, [15, 0, 0, 0, 2]),
+                ("display_dma_busy", {"IWG6": 2}, 0, 1, [15, 0, hz, 0, 0]),
+                ("display_active", {}, 1, 0, [15, 0, hz, 0, 0]),
+                ("no_wrapper", {"IWG6": 0xffffffff}, 0, 0, [15, 0, 0, 0, 0]),
+                ("no_parent", {"IFG0": 0x800}, 0, 0, [0, 0, 0, 0, 0]),
+                ("no_apdma", {"IFG2": 0x80000000}, 0, 0, [0, 0, 0, 0, 0])]:
+            state = i2c_valid + [0, 0, start5, dma5]
+            for field, value in changes.items():
+                state[i2c_fields.index(field)] = value
+            command = r"evaluate \_SB.TSET 7 136000000 136000000 1;"
+            command += ";".join("evaluate \\_SB.TLIV %d 0x%x" % (i, v) for i, v in enumerate(state))
+            command += (r";evaluate \_SB.I2C5._STA;evaluate \_SB.I2C5.IRCK;evaluate \_SB.I2C6.IRCK"
+                        r";evaluate \_SB.I2C5.IRRS;evaluate \_SB.TWRP 1")
+            out = subprocess.check_output([acpiexec, "-b", command, str(paths["DSDT"]), stem + ".aml"],
+                                          text=True, stderr=subprocess.STDOUT)
+            values = [int(x, 16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)", out)]
+            assert values == expected and not re.search(r"\bAE_[A-Z_]+\b", out), (name, expected, out)
+            display_bus_cases.append({"case": name, "results": values})
     gpio_cases = []
     fixture = Path(__file__).resolve().parent / "Tests/GpioAcpiTest.asl"
     with tempfile.TemporaryDirectory(prefix="acpi-gpio-", dir=None if sys.platform == "darwin" else args.build_dir.parent) as temp:
@@ -1980,7 +2006,7 @@ def main():
         gsiv = irq(node)
         assert b"\x89\x06\x00\x01\x01"+struct.pack("<I",gsiv) in tables["DSDT"]
         resources.append({"node":node,"registers":reg,"gsiv":gsiv})
-    # Camera: the two sensor buses the boot firmware does not hand off, the
+    # Camera: the three sensor buses the boot firmware does not hand off, the
     # hub resource contract (consumed by position), and the two capture
     # endpoints. Expected bytes come from the stock tree, not from the ASL.
     camera_acpi = None
@@ -2050,6 +2076,26 @@ def main():
             pinmux, = cells(node + "/pins_cmd_dat", "pinmux")
             return pinmux >> 8, pinmux & 0xff, node + "/pins_cmd_dat"
 
+        # Display I2C5 uses the same Windows FunctionConfig format as the camera buses.
+        display_bus = dt_string("/aliases", "i2c5")
+        display_wrap = "/syscon@1101B000"
+        assert dt_strings(display_wrap, "compatible") == ["mediatek,mt6789-imp_iic_wrap_c", "syscon"]
+        assert dt_string(display_bus, "compatible") == "mediatek,mt6983-i2c"
+        assert dt_string(display_bus + "/it6151_edp@58", "compatible") == "mediatek,it6151_edp"
+        assert cells(display_bus + "/it6151_edp@58", "reg") == [0x58]
+        clocks5 = cells(display_bus, "clocks")
+        clocks6 = cells(dt_string("/aliases", "i2c6"), "clocks")
+        assert clocks5 == [cells(display_wrap, "phandle")[0], 1, *clocks6[2:]]
+        assert clocks6[:2] == [clocks5[0], 2]
+        assert dt_strings(display_bus, "clock-names") == ["main", "dma"]
+        reg5 = cells(display_bus, "reg")
+        assert reg5 == [0, 0x11017000, 0, 0x1000, 0, 0x10217400, 0, 0x80]
+        assert irq(display_bus) == 181
+        out = camera_run(r"evaluate \_SB.I2C5._HID;evaluate \_SB.I2C5._UID;evaluate \_SB.I2C5._CCA;evaluate \_SB.I2C5._CRS")
+        assert re.findall(r'\[String\].* = "([^"]+)"', out) == ["HANA6789"]
+        assert camera_integers(out) == [5, 0] and camera_dep("I2C5") == ["GPO0"]
+        assert camera_bytes(out) == (camera_memory(reg5[1], reg5[3]) + camera_memory(reg5[5], reg5[7]) +
+                                     camera_irq(irq(display_bus)) + function_config(0, 1, [140, 141]) + b"\x79\x00")
         # Sensor buses: alias, stock controller/APDMA tuple, GSIV and the
         # IMP_IIC_WRAP_EN gate (clk-mt6789-impen: gate shift equals clock id).
         wrap = "/syscon@11EB4000"
@@ -2079,6 +2125,9 @@ def main():
         ssdt = tables["T70CAM"]
         def region(name, address, length):
             return b"\x5b\x80" + name + b"\x00\x0c" + struct.pack("<I", address) + b"\x0a" + bytes([length])
+        for field, address, length in [(b"ICST", cells(display_wrap, "reg")[1] + 0xe00, 8),
+                                       (b"ICS5", reg5[1] + 0x24, 2), (b"IDS5", reg5[5] + 8, 4)]:
+            assert tables["DSDT"].count(region(field, address, length)) == 1
         assert ssdt.count(region(b"CWEN", wrap_reg[1] + 0xe00, 8)) == 1
         for suffix, name in ((b"2", "I2C2"), (b"4", "I2C4"), (b"8", "I2C8")):
             bus = camera_buses[name]
@@ -2237,6 +2286,8 @@ def main():
                             uses.setdefault(struct.unpack_from("<H", data, body + p)[0], []).append((table_id, "function"))
             return uses
         census = pin_census()
+        for pin in (140, 141):
+            assert census.get(pin) == [("DSDT", "function")], (pin, census.get(pin))
         camera_pins = rails + slot_pins + [hwen] + [pin for pin, _, _ in clocks] + sum(bus_pins.values(), [])
         assert len(set(camera_pins)) == len(camera_pins)
         for pin in camera_pins:
@@ -2351,6 +2402,7 @@ def main():
         "gpio_readiness_cases": gpio_cases, "gpio_resources_match_dtb": {"gpio":gpio_regs,"eint":eint_regs,"shared_gsiv":gpio_gsiv,"logical_banks":6},
         "i2c_readiness_cases": i2c_cases, "i2c_resources_match_dtb": resources,
         "i2c_retained_readiness_cases": i2c_retained_cases,
+        "display_i2c5_cases": display_bus_cases,
         "i2c_wrapper_restore_cases": i2c_restore_cases,
         "camera_acpi": camera_acpi,
         "i2c_retained_scope": "Actual AML with simulated memory. IRCK reads live state; IRRS restores only a dedicated wrapper gate under retained parents. No physical resume proof.",

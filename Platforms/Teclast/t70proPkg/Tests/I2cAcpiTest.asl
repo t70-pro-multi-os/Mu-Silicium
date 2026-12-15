@@ -30,6 +30,8 @@ DefinitionBlock ("", "SSDT", 2, "TECLST", "I2CTEST ", 1)
     External (\_SB.UPC0, FieldUnitObj)
     External (\_SB.UPC1, FieldUnitObj)
     External (\_SB.UPWR, FieldUnitObj)
+    External (\_SB.I2C5.IST5, FieldUnitObj)
+    External (\_SB.I2C5.IDM5, FieldUnitObj)
     Scope (\_SB)
     {
         Method (TLIV, 2, Serialized)
@@ -60,6 +62,8 @@ DefinitionBlock ("", "SSDT", 2, "TECLST", "I2CTEST ", 1)
                 Case (21) { Store (Arg1, IDM1) }
                 Case (22) { Store (Arg1, IWC0) }
                 Case (23) { Store (Arg1, IWC6) }
+                Case (24) { Store (Arg1, \_SB.I2C5.IST5) }
+                Case (25) { Store (Arg1, \_SB.I2C5.IDM5) }
             }
         }
         Method (TWRP, 1, NotSerialized)

@@ -149,7 +149,7 @@
 - 순정: DSI 패널 `dsi@14013000/panel1@0` `cyx,cv101wu_lh1038b` (DT:6350), DSI→eDP 다리 `i2c@11017000/it6151_edp@58` (DT:4788). 패널 모듈 `panel_along_cyx_cv101wu_lh1038b`·`lcm_it6151_i2c` (VB). 2240×1400, 60 Hz (`chosen` `atag,videolfb-fps = 0x1770`, DT:35). 밀도 280 (V `build.prop:90`), 패널 장착 방향 270° (V `build.prop:182`).
 - ACPI: DISP `HANA678C` (`DSDT.asl:694`). 펌웨어 인계 화면 기록(`0x43F7F0C0`)만 자원으로 준다.
 - Windows: W `MtkDisplay` 0.1.4.0, 설치됨, Code 43. 화면은 펌웨어가 넘긴 프레임버퍼로 나온다.
-- 빠진 것: 펌웨어 인계 없이 패널·DSI를 켜는 냉간 시작이 없다(W `MtkDisplay/README.md:50`). 그래서 펌웨어가 켠 화면만 쓴다. 수직 동기 알림이 없다. IT6151이 있는 `i2c@11017000`이 ACPI에 없다.
+- 빠진 것: 펌웨어 인계 없이 패널·DSI를 켜는 냉간 시작이 없다(W `MtkDisplay/README.md:50`). 그래서 펌웨어가 켠 화면만 쓴다. 수직 동기 알림이 없다. 후속 소스에서는 IT6151이 있는 `i2c@11017000`을 I2C5로 추가했다. 브리지 실물 식별과 화면 복구는 미확인이다.
 - 담당: GPU 세션(maliwddm). GPU0에서 MtkDisplay를 대신하는 디스플레이 드라이버가 화면 경로까지 맡는다.
 - 모델: WDDM 디스플레이 미니포트. 지금 MtkDisplay는 [KMDOD][kmdod]다.
 - 규모·의존: 냉간 시작은 L. GPO0, PMIC 중개(PRM), IT6151 I²C 버스.
@@ -545,7 +545,7 @@
 | 기반 | ACPI | Windows 드라이버 | 기기 상태 | 이 위의 기능 |
 |---|---|---|---|---|
 | I²C | I2T0·I2T1·I2C6 `HANA6789` (`DSDT.asl:1307`, `1464`, `1343`) | MtkI2c 0.1.4.1 | 실행 | A7, D1, G6, G7 |
-| ACPI에 없는 I²C | `i2c@11eb0000`·`i2c@11eb1000`·`i2c@11eb2000`(카메라·EEPROM·초점), `i2c@11017000`(IT6151, `rt5133@18`) | 없음 | — | C, A1 |
+| 후속 I²C 소스 | I2C2·4·8(카메라), I2C5(화면 브리지) | MtkI2c 0.1.4.4 | 버스 모의 시험 통과. 보조 센서·EEPROM·IT6151 실물 확인 필요. RT5133은 GPIO15 충돌 | C, A1 |
 | GPIO·EINT | GPO0 `HANA678A` (`DSDT.asl:1189`) | MtkGpio 0.1.5.0 | 실행 | A11, G6, D3, C5 |
 | SoC 전원 | SPM0 `HANA679A` | MtkSpm 0.1.0.0 | 실행 | E, H6, GPU |
 | PMIC 중개 | 펌웨어 PRM | 펌웨어 | — | A9, G5, GPU |

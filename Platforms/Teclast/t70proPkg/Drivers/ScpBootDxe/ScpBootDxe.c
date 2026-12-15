@@ -231,6 +231,41 @@ NowNs (VOID)
 
 // ---- LK share memory and scp-mem-tbl --------------------------------------
 
+// The stock SCP driver uses the complete set of named sizes when present.
+// LK can change scp-dram-size without changing the legacy memorydump array.
+STATIC BOOLEAN
+ReadDumpPrefix (CONST VOID *Fdt, INT32 Node, UINT64 *Bytes)
+{
+  STATIC CONST CHAR8 *CONST Names[] = {
+    "scp-sram-size", "scp-cache-dump-buf-size", "scp-reg-dump-buf-size",
+    "scp-tbuf-dump-buf-size", "scp-dram-size"
+  };
+  CONST UINT8 *Value;
+  INT32 Length;
+  UINTN Index;
+  UINT64 Total = 0;
+
+  for (Index = 0; Index < ARRAY_SIZE (Names); ++Index) {
+    Value = FdtGetProp (Fdt, Node, Names[Index], &Length);
+    if (Value == NULL) break;
+    if (Length != (INT32)sizeof (UINT32)) return FALSE;
+    Total += Be32 (Value);
+  }
+  if (Index != ARRAY_SIZE (Names)) {
+    Value = FdtGetProp (Fdt, Node, "memorydump", &Length);
+    if (Value == NULL || Length < (INT32)(ARRAY_SIZE (Names) * sizeof (UINT32)) ||
+        Length % (INT32)sizeof (UINT32) != 0) {
+      return FALSE;
+    }
+    Total = 0;
+    for (Index = 0; Index < ARRAY_SIZE (Names); ++Index) {
+      Total += Be32 (Value + Index * sizeof (UINT32));
+    }
+  }
+  *Bytes = Total;
+  return Total != 0;
+}
+
 STATIC INT32
 ReadTable (VOID)
 {
@@ -275,15 +310,12 @@ ReadTable (VOID)
       AsciiStrCmp ((CONST CHAR8 *)Value, "mediatek,reserve-memory-scp_share") != 0) {
     return E_TABLE;
   }
-  // Secure dump puts its area first (stock scp_reserve_memory_ioremap).
-  Offset = 0;
+  // Secure dump puts its calculated SCP area first. The T70 Pro has no SAP.
   Value = FdtGetProp (Fdt, Node, "secure-dump", &Length);
   if (Value == NULL || Length != (INT32)sizeof ("enable") || AsciiStrCmp ((CONST CHAR8 *)Value, "enable") != 0) {
     return E_TABLE;
   }
-  Value = FdtGetProp (Fdt, Node, "secure-dump-size", &Length);
-  if (Value == NULL || Length != 4) return E_TABLE;
-  Offset = Be32 (Value);
+  if (!ReadDumpPrefix (Fdt, Node, &Offset)) return E_TABLE;
 
   Value = FdtGetProp (Fdt, Node, "scp-mem-tbl", &Length);
   if (Value == NULL || Length <= 0 || Length % 12) return E_TABLE;

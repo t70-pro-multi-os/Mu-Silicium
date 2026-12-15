@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 
 
-def test(source):
+def test(source_path):
+    source = source_path.read_text()
     charger = source.index("        Device (ACAD)")
     start = source.index("            Field (SCIO,", charger)
     end = source.index("            Method (_REG", start)
@@ -52,7 +53,8 @@ def test(source):
         # Use a deterministic ACPI Timer value for the report's expiry tests.
         effective = effective.replace("Store (Timer (), Local2)", "Store (MNOW, Local2)")
         path.write_text(effective)
-        build = subprocess.run(["iasl", "-p", str(path.with_suffix("")), str(path)],
+        build = subprocess.run(["iasl", "-I", str(source_path.parent), "-p",
+                                str(path.with_suffix("")), str(path)],
                                capture_output=True, text=True)
         assert build.returncode == 0, build.stderr
         def run(steps, expected, notifications):
@@ -129,7 +131,8 @@ def test(source):
             assert effective.count(sample) == 1
             modified = effective.replace(sample, sample + "\n                " + transition)
             path.write_text(modified)
-            subprocess.run(["iasl", "-p", str(path.with_suffix("")), str(path)],
+            subprocess.run(["iasl", "-I", str(source_path.parent), "-p",
+                            str(path.with_suffix("")), str(path)],
                            capture_output=True, text=True, check=True)
             run(base + request, expected, notifications)
 
@@ -160,4 +163,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dsdt", type=Path, default=Path(__file__).resolve().parents[4] /
                         "Silicium-ACPI/Platforms/Teclast/t70pro/DSDT.asl")
-    test(parser.parse_args().dsdt.read_text())
+    test(parser.parse_args().dsdt)

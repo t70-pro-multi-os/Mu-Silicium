@@ -14,8 +14,9 @@ def run(*args):
     return proc.stdout + proc.stderr
 
 
-def compile_asl(source):
-    run("iasl", "-p", str(source.with_suffix("")), str(source))
+def compile_asl(source, include_dir=None):
+    includes = ["-I", str(include_dir)] if include_dir is not None else []
+    run("iasl", *includes, "-p", str(source.with_suffix("")), str(source))
     return source.with_suffix(".aml")
 
 
@@ -89,7 +90,7 @@ ATTACH_REGION = USB + "_REG 9 1"
 READ = USB + "MTCV"
 
 
-def test_route(directory, source, aml):
+def test_route(directory, source, aml, include_dir):
     pogo = {
         "UDR0": 0x80000010, "UDR2": 0x400000, "UDR3": 0x108,
         "UDI0": 0x80000010, "UDI2": 0, "UDI3": 0x108,
@@ -159,7 +160,7 @@ def test_route(directory, source, aml):
                 Return (UDI0)
             }
             Method (MRGP""", 1).replace("And (UDI0, 0x410)", "And (UUID (), 0x410)", 1))
-    changed_aml = compile_asl(changed)
+    changed_aml = compile_asl(changed, include_dir)
     check(changed_aml, 2, 2, {})
     check(changed_aml, 2, 2, {"UDI0": 0x410})
     check(changed_aml, 1, 1, {"UDI2": 0x400000})
@@ -168,11 +169,12 @@ def test_route(directory, source, aml):
 
 def test(path):
     source = path.read_text()
+    include_dir = path.parent
     with TemporaryDirectory(prefix="t70-typec-acpi-") as directory:
         directory = Path(directory)
         dsdt = directory / "DSDT.asl"
         dsdt.write_text(source)
-        aml = compile_asl(dsdt)
+        aml = compile_asl(dsdt, include_dir)
         fixture = directory / "fixture.asl"
         fixture.write_text(FIXTURE)
         ssdt = compile_asl(fixture)
@@ -222,7 +224,7 @@ def test(path):
 
         # The unmodified table must return unavailable with I2C6 stopped.
         assert integer_result(evaluate(aml, [READ], ssdt)) == 0
-        route_cases = test_route(directory, source, aml)
+        route_cases = test_route(directory, source, aml, include_dir)
 
         def pin_byte(direction, output, level, mode):
             return (mode << 4) | (output << 2) | (direction << 1) | level
@@ -283,7 +285,7 @@ def test(path):
         ]
         for name, override, changed_cc, setup, expected in cases:
             dsdt.write_text(mock_dsdt(source, good | override, changed_cc))
-            output = evaluate(compile_asl(dsdt), [*setup, READ], ssdt)
+            output = evaluate(compile_asl(dsdt, include_dir), [*setup, READ], ssdt)
             assert integer_result(output) == expected, (name, output)
         print(f"T70 Pro USB ACPI checks passed: {5 + len(cases)} Type-C, {len(pin_cases)} charger pin, and {route_cases} board route cases")
 

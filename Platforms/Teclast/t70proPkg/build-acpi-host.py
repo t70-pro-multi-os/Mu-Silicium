@@ -11,8 +11,23 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
+
+
+def asl_include_files(sources):
+    """Track source-relative ASL fragments in the build snapshot."""
+    tracked = set()
+    pending = [source.resolve() for source in sources]
+    while pending:
+        source = pending.pop()
+        if source in tracked:
+            continue
+        tracked.add(source)
+        includes = re.findall(r'^\s*#\s*include\s+"([^"\n]+)"', source.read_text(), re.M)
+        pending.extend((source.parent / name).resolve(strict=True) for name in includes)
+    return sorted(tracked)
 
 
 def main():
@@ -40,7 +55,7 @@ def main():
                  for name in names if name.endswith(".aslc")]
     assert {"MADT", "GTDT", "FADT", "PPTT", "WDAT"} <= {p.stem for p in c_sources} and all(p.is_file() for p in c_sources), c_sources
     assert len({p.stem for p in c_sources}) == len(c_sources), c_sources
-    inputs = asl_sources + c_sources + [manifest, autogen, dtb, Path(__file__).resolve(), package/"verify-acpi.py",
+    inputs = asl_include_files(asl_sources) + c_sources + [manifest, autogen, dtb, Path(__file__).resolve(), package/"verify-acpi.py",
               package/"Drivers/DevinfoAcpiDxe/DevinfoSsdt.asl"]
     def hashes():
         return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}

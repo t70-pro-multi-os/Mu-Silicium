@@ -766,9 +766,10 @@ def main():
         assert cells(lvts, "nvmem-cells") == [cells(node, "phandle")[0] for node in lvts_fuses]
         lvts_calibration = [cells(node, "reg") for node in lvts_fuses]
         assert [length for _, length in lvts_calibration] == [0x2c, 8]
-        for index, zone in enumerate(("soc_max", "cpu_little1", "cpu_little2", "cpu_little3",
-                                      "cpu_little4", "cpu_big1", "cpu_big2", "cpu_big3", "cpu_big4",
-                                      "gpu2", "gpu1", "soc1", "soc2", "md")):
+        lvts_sites = ("soc_max", "cpu_little1", "cpu_little2", "cpu_little3",
+                      "cpu_little4", "cpu_big1", "cpu_big2", "cpu_big3", "cpu_big4",
+                      "gpu2", "gpu1", "soc1", "soc2", "md")
+        for index, zone in enumerate(lvts_sites):
             assert cells("/thermal-zones/"+zone, "thermal-sensors") == [cells(lvts, "phandle")[0], index]
         soc_trip = "/thermal-zones/soc_max/trips/soc_max_crit@0"
         assert raw_property(soc_trip, "type") == b"critical\x00"
@@ -833,6 +834,20 @@ def main():
         for query in (thermal_uuid+" 1 2 [0]", thermal_uuid+" 0 1 [0]",
                       thermal_uuid+" 0 3 [0]", "(00) 0 2 [0]", "0 0 2 [0]"):
             assert resource_bytes(acpi(skin_dsm+query)) == b"\x00", query
+        lvts_bindings = {}
+        for index, site in enumerate(lvts_sites[1:], 1):
+            name = f"LV{index:02d}"
+            path = rf"\_SB.{name}"
+            zone_path = rf"\_TZ.TZ{index:02d}"
+            site_info = acpi(f"evaluate {path}._HID;evaluate {path}._UID;evaluate {path}.CHAN;"
+                             f"evaluate {path}._DEP;evaluate {zone_path}._DEP")
+            assert '"HANA679C"' in site_info and integer_results(site_info) == [index + 1, 0x100 + index], site_info
+            assert re.findall(r"Name (\w+) Device", site_info) == ["NTC0", name], site_info
+            dsm = f"evaluate {zone_path}._DSM {thermal_uuid}"
+            assert resource_bytes(acpi(dsm + " 0 0 [0]")) == b"\x05"
+            assert json.dumps(path) in acpi(dsm + " 0 2 [0]")
+            assert resource_bytes(acpi(dsm + " 1 2 [0]")) == b"\x00"
+            lvts_bindings[site] = dict(sensor=path, zone=zone_path, stock_id=index)
         # Both zones throttle the same eight cores through the PEP.
         throttled = [re.findall(r"Name (\w+) Device", acpi(r"evaluate \_TZ.%s._PSL" % zone))
                      for zone in ("SOC0", "SKN0")]
@@ -2263,6 +2278,7 @@ def main():
         "ntc_acpi": {"hid": "HANA6794", "resources": ntc_resources, "gate_script": ntc_gate_checks,
                      "soc_critical_deci_kelvin": critical, "soc_passive_deci_kelvin": soc_passive,
                      "soc_zone_sensor": "NTC0"},
+        "lvts_sites_acpi": lvts_bindings,
         "ltepa_acpi": {"hid": "HANA679C", "uid": 1, "sensor": "\\_SB.TPA1", "auxadc_channel": pa_channel},
         "skin_acpi": {"hid": "HANA679C", "sensor": "\\_SB.TSKN", "auxadc_channel": skin_channel,
                       "passive_hot_critical_deci_kelvin": skin_trips},

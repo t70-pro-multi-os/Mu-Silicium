@@ -433,8 +433,9 @@
 
 #### H3 온도 관리·냉각 ◐
 - 순정: `lvts@1100B000` (DT:5431), `thermal-ntc1/2` (DT:500, 509), `mt6366_temp` (DT:518). 냉각 장치 `md-cooler`(528), `charger-cooler`(542), `backlight-cooler`(548). HAL `thermal-mediatek`.
-- ACPI: NTC0 `HANA6794`, TSKN `HANA679C`, 열 구역 `SOC0` (`DSDT.asl:1700`)·`SKN0` (`DSDT.asl:1741`).
-- Windows: W `MtkThermal` 0.1.2.0 실행. 냉각은 CPU 성능 제한(PEP)뿐이다.
+- `NTC0` (`HANA6794`)가 온도 레지스터를 관리한다. `SOC0`은 13개 지점의 최고 온도를 사용한다. `TSKN`과 `TPA1`은 각각 보드와 LTE 전력 증폭기의 온도를 `SKN0`과 `LTPA`에 제공한다.
+- `MtkThermal` 0.1.3.0부터 `HANA679C`의 `CHAN` 값 0과 1은 기존 AUXADC 채널을, 0x101~0x10D는 DT의 LVTS ID 1~13을 선택한다. `LV01`~`LV13`과 `TZ01`~`TZ13` 순서는 CPU little 1~4, CPU big 1~4, GPU 2, GPU 1, SoC 1, SoC 2, 모뎀이다. 개별 열 구역은 측정 전용이며 기존 `SOC0`과 `SKN0`의 냉각 정책을 유지한다.
+- 새 ACPI 적용 전에 드라이버를 갱신한다. 이전 버전은 추가 채널을 거부한다. 실제 Windows에서 열 구역 열거와 온도 응답 확인이 남아 있다.
 - 빠진 것: GPU·충전·모뎀·백라이트 냉각 장치. 백라이트 냉각은 GPU 세션이 내는 밝기 상한 항목(A2)을 쓴다.
 - 모델: [Windows 열 관리][thermal].
 - 담당: woa/power.

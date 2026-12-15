@@ -275,11 +275,14 @@ static void TestSenseOff(void) {
   for (unsigned Phase=1;Phase<=2;Phase++) {
     ResetMock(&M,&Io); M.SenseOffMode=1; M.SenseOffBroadcastBusy=Phase;
     CHECK(HmSenseOff(&Io,&Firmware,&Profile)==HmTimeout);
-    CHECK(M.SenseOffControlWrites==2&&M.SenseOffBroadcastReads==100+Phase);
+    CHECK(M.SenseOffControlWrites==2&&M.SenseOffBroadcastReads==102);
     CHECK(M.SenseOff84Writes==0&&M.SenseOffConfigWrites==0);
   }
   ResetMock(&M,&Io); M.SenseOffMode=1; M.SenseOffBroadcastBusy=1; M.SenseOffBusyLimit=100;
-  CHECK(HmSenseOff(&Io,&Firmware,&Profile)==HmOk && M.SenseOffBroadcastReads==102);
+  CHECK(HmSenseOff(&Io,&Firmware,&Profile)==HmTimeout && M.SenseOffBroadcastReads==102);
+  CHECK(!M.SenseOff84Writes && !M.SenseOffConfigWrites);
+  ResetMock(&M,&Io); M.SenseOffMode=1; M.SenseOffBroadcastBusy=1; M.SenseOffBusyLimit=99;
+  CHECK(HmSenseOff(&Io,&Firmware,&Profile)==HmOk && M.SenseOffBroadcastReads==101);
   ResetMock(&M,&Io); M.SenseOffMode=1; M.FailReadAddress=0x80070034U;
   CHECK(HmSenseOff(&Io,&Firmware,&Profile)==HmIoError);
   CHECK(M.SenseOffControlWrites==2&&M.SenseOff84Writes==0);

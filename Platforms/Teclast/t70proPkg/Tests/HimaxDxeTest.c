@@ -29,7 +29,7 @@ static EFI_EVENT FailCloseEvent,LastCreatedEvent;
 static EFI_EVENT_NOTIFY SavedNotify[64],LastNotify;
 static VOID *SavedContext[64],*LastEventContext;
 static EFI_EVENT SavedEvent[64];
-static unsigned char Report[56];
+static unsigned char Report[HM_EVENT_BYTES];
 static EFI_TPL CurrentTpl=TPL_APPLICATION;
 static EFI_TPL EFIAPI Raise(EFI_TPL T) { EFI_TPL Old=CurrentTpl;CHECK(T>=Old);CurrentTpl=T;return Old; }
 static VOID EFIAPI Restore(EFI_TPL T) { CurrentTpl=T; }
@@ -71,8 +71,8 @@ static EFI_STATUS EFIAPI Read(CONST EFI_I2C_MASTER_PROTOCOL *This,UINTN Address,
     if (!P->Operation[1].Buffer) return EFI_INVALID_PARAMETER;
   }
   if (W[0]==0x30) {
-    Reads++; CHECK(N==1&&P->OperationCount==2&&P->Operation[1].LengthInBytes==56);
-    if (!EFI_ERROR(IoStatus)) memcpy(P->Operation[1].Buffer,Report,56);
+    Reads++; CHECK(N==1&&P->OperationCount==2&&P->Operation[1].LengthInBytes==sizeof(Report));
+    if (!EFI_ERROR(IoStatus)) memcpy(P->Operation[1].Buffer,Report,sizeof(Report));
   } else if (W[0]==0x13 || W[0]==0x0d) {
     UINT8 Value=W[0]==0x13?0x31:0x10;
     if (P->OperationCount==2) {
@@ -211,7 +211,7 @@ static EFI_STATUS EFIAPI Timer(EFI_EVENT E,EFI_TIMER_DELAY T,UINT64 N) {
 static EFI_STATUS EFIAPI Signal(EFI_EVENT E) {Signals++;ControlBoundary();return EFI_SUCCESS;}
 static EFI_STATUS EFIAPI InstallPointer(EFI_HANDLE *H,...) {va_list A;va_start(A,H);(void)va_arg(A,EFI_GUID *);if(!EFI_ERROR(InstallStatus))Installed=va_arg(A,VOID *);va_end(A);return InstallStatus;}
 static EFI_STATUS EFIAPI UninstallPointer(EFI_HANDLE H,...) {if(!EFI_ERROR(UninstallStatus))Installed=NULL;return UninstallStatus;}
-static void MakeReport(void) {unsigned I,S=0;memset(Report,255,40);memset(Report+40,0,16);Report[0]=0;Report[1]=123;Report[2]=1;Report[3]=200;Report[40]=80;Report[52]=1;for(I=0;I<55;I++)S+=Report[I];Report[55]=(UINT8)-S;}
+static void MakeReport(void) {unsigned I,S=0;memset(Report,255,40);memset(Report+40,0,sizeof(Report)-40);Report[0]=0;Report[1]=123;Report[2]=1;Report[3]=200;Report[40]=80;Report[52]=1;for(I=0;I<55;I++)S+=Report[I];Report[55]=(UINT8)-S;}
 static void SecondaryReport(void) {
   unsigned I,S=0;
   MakeReport();memset(Report,255,4);
@@ -431,6 +431,22 @@ int main(void) {
  CHECK(BoardGpioValidateCalls>0 && GpioValidateCalls>=BoardGpioValidateCalls);
  CHECK(GetState(Installed,&State)==EFI_SUCCESS&&State.ActiveButtons==EFI_ABSP_TouchActive&&State.CurrentX==123&&State.CurrentY==456&&State.CurrentZ==80);
  CHECK(GetState(Installed,&State)==EFI_NOT_READY);Tick(T);CHECK(Signals==1 && BoardState==HIMAX_TOUCH_REPORT_VALID);
+ /* A single checksum over all 68 bytes, with no finger contact. */
+ memset(Report,0,sizeof(Report));
+ Report[55]=1;
+ Report[56]=0x0c;Report[57]=0x80; /* 3200 */
+ Report[58]=0x19;Report[59]=0x00; /* 6400 */
+ Report[60]=8;Report[61]=0;
+ for(unsigned I=0;I<67;I++)Report[67]-=Report[I];
+ Tick(T);
+ CHECK(BoardState==HIMAX_TOUCH_REPORT_VALID);
+ CHECK(GetState(Installed,&State)==EFI_SUCCESS && State.ActiveButtons==EFI_ABSP_TouchActive &&
+       State.CurrentX==320 && State.CurrentY==640 && State.CurrentZ==128);
+ Report[64]=1;Report[67]--;Tick(T);
+ CHECK(GetState(Installed,&State)==EFI_SUCCESS && !State.ActiveButtons && State.CurrentX==320);
+ MakeReport();Report[56]=1; /* corrupt tail cannot suppress a valid finger */
+ Tick(T);CHECK(GetState(Installed,&State)==EFI_SUCCESS && State.ActiveButtons && State.CurrentX==123);
+ MakeReport();
  Report[3]^=1;Tick(T);Tick(T);CHECK(Signals==1);Tick(T);
  CHECK(Signals==1);Wait(Installed->WaitForInput,T);CHECK(Signals==2);
  CHECK(GetState(Installed,&State)==EFI_SUCCESS&&!State.ActiveButtons&&State.CurrentX==123);

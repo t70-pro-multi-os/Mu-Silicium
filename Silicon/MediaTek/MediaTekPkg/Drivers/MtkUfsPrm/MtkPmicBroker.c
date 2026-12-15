@@ -18,6 +18,7 @@
 #define PMIC_GAUGE_CURRENT 0x0D8AU
 #define PMIC_GAUGE_CONTROL_MASK 0x8009U
 #define PMIC_AUXADC_REQUEST 0x1108U
+#define PMIC_AUXADC_BUCK_REQUEST 0x110AU
 #define PMIC_AUXADC_BAT_VOLTAGE 0x1088U
 #define PMIC_AUXADC_BAT_TEMP 0x108EU
 #define PMIC_AUXADC_CHIP_TEMP 0x1090U
@@ -172,14 +173,26 @@ static const PMIC_GAUGE_ALIAS *GaugeAlias(uint32_t Address)
 
 static int OtpFuseRowAllowed(uint32_t Value)
 {
-  return Value>=PMIC_OTP_FUSE_ROW_FIRST && Value<=PMIC_OTP_FUSE_ROW_LAST &&
-         ((Value-PMIC_OTP_FUSE_ROW_FIRST)&1U)==0U;
+  /* mt6366-e-data at 0x40 is six words. Keep 0x4C and 0x4E inaccessible. */
+  return (Value&1U)==0U && ((Value>=0x40U && Value<=0x4AU) ||
+         (Value>=PMIC_OTP_FUSE_ROW_FIRST && Value<=PMIC_OTP_FUSE_ROW_LAST));
+}
+
+static int AdcRequestAllowed(uint32_t Address,uint32_t Value)
+{
+  /* mt6358_auxadc_regs_tbl: VCORE, VPROC, VGPU use RQST1 bits 8..10. */
+  if (Address==PMIC_AUXADC_BUCK_REQUEST)
+    return Value==0x100U || Value==0x200U || Value==0x400U;
+  return Address==PMIC_AUXADC_REQUEST && Value!=0U &&
+         (Value&~PMIC_AUXADC_REQUEST_MASK)==0U && (Value&(Value-1U))==0U;
 }
 
 static int GaugeReadable(uint32_t Address)
 {
   return Address==PMIC_GAUGE_CTRL || Address==PMIC_GAUGE_CURRENT ||
          Address==PMIC_AUXADC_REQUEST || Address==PMIC_AUXADC_BAT_VOLTAGE ||
+         Address==PMIC_AUXADC_BUCK_REQUEST || Address==0x10D4U ||
+         Address==0x10D6U || Address==0x10D8U ||
          Address==PMIC_AUXADC_BAT_TEMP || Address==PMIC_AUXADC_CHIP_TEMP ||
          Address==PMIC_AUXADC_BIF_VOLTAGE || Address==PMIC_AUXADC_BIF_CONTROL ||
          Address==0x012AU || Address==0x010CU ||
@@ -222,10 +235,7 @@ static int GaugeWriteAllowed(const MTK_PMIC_BROKER *Core)
     return Core->Mask==0xFFFFU && OtpFuseRowAllowed(Core->RequestedValue);
   if (Core->Address==PMIC_OTP_READ_TRIGGER || Core->Address==PMIC_OTP_READ_ENABLE)
     return Core->Mask==0xFFFFU && Core->RequestedValue<=1U;
-  return Core->Address==PMIC_AUXADC_REQUEST && Core->Mask==0xFFFFU &&
-         Core->RequestedValue!=0U &&
-         (Core->RequestedValue&~PMIC_AUXADC_REQUEST_MASK)==0U &&
-         (Core->RequestedValue&(Core->RequestedValue-1U))==0U;
+  return Core->Mask==0xFFFFU && AdcRequestAllowed(Core->Address,Core->RequestedValue);
 }
 /* MT6366 codec uplink fields used by the stock mt6358 driver for an analog
  * microphone (snd_soc_mt6366/mt6358.c: codec_init_reg, capture_gpio_set/
@@ -697,8 +707,8 @@ static MTK_PMIC_BROKER_RESULT Step(
       return MtkPmicBrokerResultInProgress;
     }
     if (Core->Operation==MtkPmicBrokerBeginGaugeWrite &&
-        Core->Address==PMIC_AUXADC_REQUEST) {
-      /* AUXADC_RQST0 is a self-clearing W1T trigger; always issue the write. */
+        AdcRequestAllowed(Core->Address,Core->RequestedValue)) {
+      /* AUXADC_RQST0/1 is a self-clearing W1T trigger; always issue the write. */
       Core->Phase=PhaseWriteData;
       return MtkPmicBrokerResultInProgress;
     }
@@ -712,8 +722,8 @@ static MTK_PMIC_BROKER_RESULT Step(
   if (Core->Phase==PhaseWriteWait) {
     if (Fsm!=0U) return Pending(Core,Expired);
     if (Core->Operation==MtkPmicBrokerBeginGaugeWrite &&
-        Core->Address==PMIC_AUXADC_REQUEST) {
-      /* AUXADC_RQST0 bits self-clear in hardware once conversion starts. */
+        AdcRequestAllowed(Core->Address,Core->RequestedValue)) {
+      /* AUXADC_RQST0/1 bits self-clear in hardware once conversion starts. */
       return Done(Core,MtkPmicBrokerResultSuccess);
     }
     Core->Phase=PhaseVerifyStart;
@@ -1021,8 +1031,7 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       } else {
         if (Address==PMIC_GAUGE_CTRL && GaugeControlValueAllowed(Value))
           Mask=PMIC_GAUGE_CONTROL_MASK;
-        else if (Address==PMIC_AUXADC_REQUEST && Value!=0U &&
-                 (Value&~PMIC_AUXADC_REQUEST_MASK)==0U && (Value&(Value-1U))==0U)
+        else if (AdcRequestAllowed(Address,Value))
           Mask=0xFFFFU;
         else if (Address==PMIC_AUXADC_BIF_CONTROL && Value<=0xFFFFU)
           Mask=PMIC_AUXADC_BIF_DISABLE;

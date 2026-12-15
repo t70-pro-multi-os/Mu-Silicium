@@ -214,10 +214,28 @@ STATIC VOID EFIAPI Wait(EFI_EVENT Event,VOID *Context) {
 }
 STATIC HM_STATUS ReadReport(TOUCH *T,HM_FRAME *Frame) {
   CONST UINT8 Command=HM_EVENT_COMMAND;
-  UINT8 Data[HM_REPORT_BYTES];
+  UINT8 Data[HM_EVENT_BYTES];
+  HM_PEN Pen;
+  HM_STATUS PenStatus;
   HM_STATUS Status=HimaxRequest(T,&Command,1,Data,sizeof(Data),TRUE);
   if (Status!=HmOk) return Status;
-  return HmDecode(Data,sizeof(Data),T->Board->Slots,T->Board->XMax,T->Board->YMax,Frame);
+  // The stock IC may checksum all 68 bytes. Keep a valid finger prefix
+  // when the pen tail is absent or damaged. EFI has one pointer, so a
+  // validated pen in range takes precedence and hover releases contact.
+  Status=HmDecodeEvent(Data,sizeof(Data),T->Board->Slots,T->Board->XMax,
+                       T->Board->YMax,Frame,&Pen,&PenStatus);
+  if (PenStatus==HmOk && Pen.Present) {
+    ZeroMem(Frame,sizeof(*Frame));
+    if (!Pen.Hover) {
+      HM_CONTACT *Tip=&Frame->Contacts[0];
+      Tip->X=(UINT16)(Pen.X/HM_PEN_RATIO);
+      Tip->Y=(UINT16)(Pen.Y/HM_PEN_RATIO);
+      Tip->Pressure=(UINT8)(Pen.Pressure>4095U?255U:(Pen.Pressure*255U+2047U)/4095U);
+      Tip->Active=Frame->DeclaredCount=Frame->Count=1;
+    }
+    return HmOk;
+  }
+  return Status;
 }
 enum { TouchResumeReadId=4, TouchResumeReadState=7, TouchResumeReport, TouchResumeDone };
 

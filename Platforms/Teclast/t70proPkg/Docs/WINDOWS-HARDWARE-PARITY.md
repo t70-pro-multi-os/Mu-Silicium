@@ -78,7 +78,7 @@
 | A5 | 화면 끄기(대기·덮개) | ○ | DISP | 없음 | GPU 세션 |
 | A6 | 자동 회전 | ○ | 없음 | 없음 | woa/sensors, GPU 세션 |
 | A7 | 터치스크린 | ○ | HXT0 `HANA8313` | HimaxTouch 0.1.10.0 (설치, 고장) | woa/input-fix |
-| A8 | 펜(능동 스타일러스) | ○ | HXT0 | 없음 | woa/pen |
+| A8 | 펜(능동 스타일러스) | ◐ | HXT0 | HimaxTouch 0.1.12.1 HID 보고서 3, 실기 미확인 | woa/pen |
 | A9 | 전원 키 | ○ | KPD0 `HANA6790`, BTN0 `PNP0C40` | MtkButtons 0.1.4.0 + msgpiowin32 (설치, 반응 없음) | woa/buttons |
 | A10 | 음량 +/− 키 | ○ | KPD0, BTN0 | 같음 | woa/buttons |
 | A11 | 덮개(Hall) | ◐ | LID0 `PNP0C0D` | 기본 ACPI 덮개 (설치, 동작 없음) | woa/input-fix |
@@ -125,7 +125,7 @@
 | G9 | 꺼진 상태 충전 화면 | ● | — | UEFI 충전 모드 (펌웨어) | — |
 | H1 | 내장 UFS | ● | UFS0 `HANA678B` | MtkUfs 0.3.4.1 (설치, 실행) | — |
 | H2 | microSD | ● | SDC1 `HANA6792` | MtkSd 0.2.14.1 (설치, 실행) | — |
-| H3 | 온도 관리·냉각 | ◐ | NTC0 `HANA6794`, TSKN `HANA679C` | MtkThermal 0.1.2.0 (설치, 실행) | woa/power |
+| H3 | 온도 관리·냉각 | ◐ | NTC0 `HANA6794`, 측정 지점 `HANA679C` | MtkThermal 0.1.4.0 소스, 이전 실기 0.1.2.0 | woa/power |
 | H4 | CPU 주파수 조절 | ◐ | CPFM `HANA6799` | MtkCpu 0.1.3.1 (설치, 실행) | woa/power (확인) |
 | H5 | CPU 유휴 상태 | ◐ | CPU0–7 `_LPI` | 기본 (WFI만) | woa/power |
 | H6 | 절전·대기 | ○ | SPM0 `HANA679A` | MtkSpm 0.1.0.0 (설치, 실행) | woa/power |
@@ -197,13 +197,13 @@
 - 모델: [VHF][vhf], [터치스크린][touch].
 - 담당: woa/input-fix.
 
-#### A8 펜(능동 스타일러스) ○
+#### A8 펜(능동 스타일러스) ◐
 - 순정: `ro.vendor.mtk_support_stylus=1` (V `build.prop:507`). 순정 `hxchipset_i2c.ko`에 펜 경로(근접·접촉·압력·기울기·옆 버튼, 따로 등록하는 `himax-stylus` 입력 장치)가 있다. 이 경로는 DT의 `himax,stylus-func` 값이 0이 아닐 때만 켜진다. 순정 DT 노드에는 이 값이 없다. 곧 순정 기본값에서는 스위치가 꺼져 있다. 패널의 펜 하드웨어와 펜 규격은 아직 확인되지 않았다(W `HimaxTouch/PEN-HANDOFF.md`).
-- Windows: W `HimaxTouch/Driver.c:12`는 손가락 56바이트와 펜 꼬리 12바이트를 함께 읽는다. 펜 꼬리는 해석하지 않고 손가락 컬렉션만 낸다.
-- 빠진 것: 스위치를 켠 상태(`himax,stylus-func = <1>`)에서 실제 펜 패킷 확인, 펜 꼬리 해석, HID 펜 컬렉션(접촉·근접·압력·기울기·버튼).
+- Windows의 `HimaxTouch` 0.1.12.1은 DT 선택 속성과 무관하게 68바이트 전체를 읽고 펜 접촉·근접·압력·기울기·측면 버튼·ID를 HID 보고서 3으로 전달한다. UEFI도 전체 체크섬을 검사하고 펜 접촉을 절대 포인터로 전달한다. 근접 상태에서는 누름을 해제한다.
+- 순정 DT를 사용하는 `hxchipset_i2c`에는 `Tools/build-himax-pen.py`로 단일 속성 오버레이를 생성한다. Windows에는 이 오버레이가 필요 없다. 실제 펜 호환성과 입력은 실기 확인이 남아 있다.
 - 모델: [Windows 펜][pen], [VHF][vhf].
 - 규모·의존: M. A7.
-- 담당: woa/pen. 펜 하드웨어는 확인되지 않았지만, 펜을 쓰면 동작하도록 드라이버를 만든다.
+- 담당: woa/pen.
 
 #### A9 전원 키 ○
 - 순정: PMIC `mt6366keys/power` `KEY_POWER(116)`, `wakeup-source` (DT:3441). `mtk_pmic_keys` (VB).
@@ -433,8 +433,10 @@
 
 #### H3 온도 관리·냉각 ◐
 - 순정: `lvts@1100B000` (DT:5431), `thermal-ntc1/2` (DT:500, 509), `mt6366_temp` (DT:518). 냉각 장치 `md-cooler`(528), `charger-cooler`(542), `backlight-cooler`(548). HAL `thermal-mediatek`.
-- ACPI: NTC0 `HANA6794`, TSKN `HANA679C`, 열 구역 `SOC0` (`DSDT.asl:1700`)·`SKN0` (`DSDT.asl:1741`).
-- Windows: W `MtkThermal` 0.1.2.0 실행. 냉각은 CPU 성능 제한(PEP)뿐이다.
+- `NTC0` (`HANA6794`)가 온도 레지스터를 관리한다. `SOC0`은 13개 지점의 최고 온도를 사용한다. `TSKN`과 `TPA1`은 각각 보드와 LTE 전력 증폭기의 온도를 `SKN0`과 `LTPA`에 제공한다.
+- `MtkThermal` 0.1.3.0부터 `HANA679C`의 `CHAN` 값 0과 1은 기존 AUXADC 채널을, 0x101~0x10D는 DT의 LVTS ID 1~13을 선택한다. `LV01`~`LV13`과 `TZ01`~`TZ13` 순서는 CPU little 1~4, CPU big 1~4, GPU 2, GPU 1, SoC 1, SoC 2, 모뎀이다. 개별 열 구역은 측정 전용이며 기존 `SOC0`과 `SKN0`의 냉각 정책을 유지한다.
+- 0.1.4.0은 MT6366의 PMU·VCORE·VPROC·VGPU를 `PT00`~`PT03`과 `TP00`~`TP03`에 연결한다. `CHAN` 0x200~0x203을 사용한다. 펌웨어 PRM의 배터리 측정과 같은 잠금으로 보정용 셀과 ADC를 읽는다. 측정 실패 시 가상의 온도를 반환하지 않는다. `Tests/test-mt6366-temperature.py`의 인수는 순서대로 pmic_temp.ko, mt635x-auxadc.ko, 병합 DTB다.
+- 새 ACPI 적용 전에 드라이버를 갱신한다. 이전 버전은 추가 채널을 거부한다. 실제 Windows에서 열 구역 열거와 온도 응답 확인이 남아 있다.
 - 빠진 것: GPU·충전·모뎀·백라이트 냉각 장치. 백라이트 냉각은 GPU 세션이 내는 밝기 상한 항목(A2)을 쓴다.
 - 모델: [Windows 열 관리][thermal].
 - 담당: woa/power.

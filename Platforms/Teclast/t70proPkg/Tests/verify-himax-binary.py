@@ -331,6 +331,7 @@ def compare_sense_off(core, raw, sections, content, symbol_tables, symbols, base
         ('broadcast_first_99_busy',{0x80070034:[1]*99+[0,0]},0,1),
         ('broadcast_shared_99_busy',{0x80070034:[1]*49+[0]+[1]*50+[0]},0,1),
         ('broadcast_first_100_busy',{0x80070034:[1]*100+[0,0]},HM_TIMEOUT,1),
+        ('broadcast_shared_100_busy',{0x80070034:[1]*50+[0]+[1]*50+[0]},HM_TIMEOUT,1),
         ('broadcast_first_expired',{0x80070034:[1]*101+[0]},HM_TIMEOUT,1),
         ('broadcast_second_expired',{0x80070034:[0]+[1]*101},HM_TIMEOUT,1),
     ]

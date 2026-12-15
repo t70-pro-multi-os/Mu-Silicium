@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+/dts-v1/;
+/plugin/;
+
+// Stock hxchipset_i2c only. Windows HimaxTouch always reads report 3.
+/ {
+    compatible = "mediatek,MT6789";
+    fragment@0 {
+        target-path = "/soc/i2c@11e00000/himax_ts@48";
+        __overlay__ {
+            himax,stylus-func = <1>;
+        };
+    };
+};

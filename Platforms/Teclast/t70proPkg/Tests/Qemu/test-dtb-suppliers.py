@@ -16,6 +16,12 @@ edges,errors=parse['graph'](ns,hs)
 usb='/soc/usb0@11200000';ufs='/soc/ufshci@11270000';ext='/soc/extcon_usb'
 paths=[usb,ufs,ext,'/soc/i2c@1101a000','/soc/i2c@1101a000/sc8989x@6A','/soc/i2c@1101a000/husb311@4e']
 assert all(ns[p]['enabled'] and not errors[p] for p in paths)
+irtx='/soc/irtx_pwm'
+vio28='/soc/pwrap@10026000/mt6366/mt6358regulator/ldo-vio28'
+assert parse['strings'](ns[irtx]['properties']['pwm-supply'])==['vio28']
+assert parse['strings'](ns[vio28]['properties']['regulator-name'])==['vio28']
+assert {'property':'pwm-supply','target':vio28,'device':vio28} in edges[irtx]
+assert not errors[irtx]
 assert parse['cells'](ns[usb]['properties']['reg'])==[0,0x11200000,0,0x10000,0,0x11f40000,0,0x10000]
 assert parse['cells'](ns[ufs]['properties']['reg'])==[0,0x11270000,0,0x2300]
 assert 'phys' not in ns[ufs]['properties']
@@ -27,7 +33,7 @@ vbus=hs[parse['cells'](ns[ext]['properties']['vbus-supply'])[0]]
 assert vbus=='/soc/i2c@1101a000/sc8989x@6A/usb-otg-vbus'
 vcc=hs[parse['cells'](ns[ufs]['properties']['vcc-supply'])[0]]
 assert parse['strings'](ns[vcc]['properties']['regulator-name'])==['vemc']
-report={'stock_dtb':{'path':str(stock),'sha256':hashlib.sha256(raw).hexdigest()},'original_supplier_links':{p:edges[p] for p in paths},'cases':[],
+report={'stock_dtb':{'path':str(stock),'sha256':hashlib.sha256(raw).hexdigest()},'original_supplier_links':{p:edges[p] for p in (*paths,irtx)},'cases':[],
         'limits':'Checks typed DT references and preserved original properties; does not prove electrical state, cold initialization or physical storage operation.',
         'physical_hardware_validated':False,'physical_upload_eligible':False}
 # Requiring only copied parents hid omitted graph endpoints and custom references.

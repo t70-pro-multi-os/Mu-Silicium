@@ -130,8 +130,8 @@
 | H5 | CPU 유휴 상태 | ◐ | CPU0–7 `_LPI` | 기본 (WFI만) | woa/power |
 | H6 | 절전·대기 | ○ | SPM0 `HANA679A` | MtkSpm 0.1.0.0 (설치, 실행) | woa/power |
 | H7 | 깨우기 원인 | ○ | GPO0 `_AEI` | 덮개만 선언 | woa/power |
-| H8 | RTC 시계 | ◐ | 없음 | UEFI 런타임 서비스 | woa/power (확인) |
-| H9 | RTC 알람·예약 켜짐 | ○ | 없음 | 없음 | woa/power |
+| H8 | RTC 시계 | ◐ | RTC0 (ACPI000E) | 기본 ACPI 시계와 UEFI 런타임 서비스 | woa/power (실기 확인) |
+| H9 | RTC 알람·예약 켜짐 | ○ | RTC0의 시각 기능 | RTC 알람 경로 확인 필요 | woa/power |
 | H10 | 하드웨어 워치독 | ○ | 없음 | 없음 | woa/power |
 | H11 | 진동 | — | 없음 | 없음 | 해당 없음(부품 없음, 5절) |
 | H12 | 충전·알림 LED | — | 없음 | 없음 | 해당 없음(부품 없음, 5절) |
@@ -489,12 +489,12 @@
 
 #### H8 RTC 시계 ◐
 - 순정: `mt6358rtc` (DT:3928), `rtc_mt6397` (VB, K `drivers/rtc/rtc-mt6397.c`).
-- Windows: UEFI 런타임 `GetTime`/`SetTime`을 펌웨어가 구현했다(`../WORKLIST.md:45`). Windows에서 확인한 기록이 없다.
+- Windows: RTC0의 `_GRT`·`_SRT`가 UEFI 시간 서비스와 같은 MT6366 RTC를 사용한다. QEMU에서 부팅 서비스 종료 뒤 PRM으로 쓴 시각을 UEFI에서도 읽었다. 실기 Windows에서 시간 유지·동기화 확인이 남았다.
 - 담당: woa/power (확인).
 
 #### H9 RTC 알람·예약 켜짐 ○
 - 순정: `rtc_mt6397` 알람. 예약 깨우기와 꺼진 상태 알람에 쓴다.
-- Windows: 펌웨어 RTC가 알람을 지원하지 않는다(`../WORKLIST.md:45`). ACPI 시간·알람 장치가 없다.
+- Windows: RTC0은 시각을 제공한다. PMIC 알람을 Windows 깨우기 이벤트로 전달하는 경로 확인이 남았다.
 - 모델: [ACPI 시간·알람 장치][acpidev].
 - 규모: M.
 - 담당: woa/power.
@@ -562,7 +562,7 @@
 | 모뎀 | DPM0·CCF0 | 없음 | 드라이버 없음 | F |
 | AFE | AFE0 `HANA6793` | MtkAudio 0.3.0.5 | 실행 | D1–D4 |
 
-지금 ACPI에는 CPU 8개를 빼고 25개 장치가 있다. 순정 DT에서 ACPI 장치가 없는 사용자 기능 부품: SCP, 카메라 경로 전체, 영상 코덱(VDEC·VENC·VCU, GPU0 가지에 넣을 예정)과 JPEG, HUSB311·SC8989x 전용 장치(USB0·ACAD 자원에만 있음), accdet, 플래시, RTC, 워치독, GNSS 자식, FM.
+최초 조사 빌드의 ACPI에는 CPU 8개를 빼고 25개 장치가 있었다. 당시 ACPI 장치가 빠진 순정 기능: SCP, 카메라 경로 전체, 영상 코덱(VDEC·VENC·VCU, GPU0 가지에 넣을 예정)과 JPEG, HUSB311·SC8989x 전용 장치(USB0·ACAD 자원에만 있음), accdet, 플래시, RTC, 워치독, GNSS 자식, FM.
 
 ## 5. 순정에도 사용자 기능이 없는 것
 
@@ -573,7 +573,7 @@
 | 지문 | `fingerprint` 노드(DT:4626)에 호환 문자열만 있고 자원이 없다. VINTF에 생체 HAL이 없고 기능 선언도 없다 | 해당 없음 |
 | 얼굴 인식 하드웨어 | 생체 얼굴 HAL이 없고 IR 카메라 후보도 없다 | 해당 없음 |
 | NFC | NFC HAL·기능 선언·컨트롤러 노드가 없다. 클록 버퍼 `XO-NFC`(DT:3881)와 공장 스크립트의 import(V `etc/init/hw/factory_init.rc:24-25`)만 있고, 가져오는 `init.stnfc.rc`는 vendor에 없다 | 해당 없음 |
-| 적외선 송신 | `irtx_pwm`(DT:4448)과 `mtk_irtx_pwm.ko`(VD:114)는 켜져 있다. `android.hardware.ir` HAL과 `consumerir` 기능 선언이 없다 | 사용자 기능 없음. 실장 확인 필요 |
+| 적외선 송신 | 유효 DT에 `irtx_pwm` 노드가 있고 순정 이미지에 `mtk_irtx_pwm.ko`가 있다. 순정 모듈 로드 목록과 `android.hardware.ir` HAL·`consumerir` 선언에는 없다 | 모듈이 사용하는 속성과 DT의 PWM 설정 이름이 다르다. 송신 LED 실장과 PWM 핀 연결 확인이 남았다 |
 | 기압·SAR·심박 | 기능 선언이 없고 SCP에 해당 부품 드라이버가 없다 | 해당 없음 |
 | 외부 화면(DP 대체 모드·HDMI) | `husb311` `attempt_enter_dp_mode`·`displayport`(DT:5027, 5040)는 공용 TCPC 설정이다. SoC DT에 DSI0 말고 DP·HDMI 송신기가 없다 | 해당 없음 |
 | USB 3 | `usb-phy` `mediatek,fpga-u3phy`가 꺼져 있다(DT:7425). 컨트롤러는 `mt6789-usb20` | 해당 없음 |

@@ -232,6 +232,17 @@ def of_matches(raw,issues=None):
 
 def graph(nodes,handles):
     edges={p:[] for p in nodes};errors={p:[] for p in nodes}
+
+    def add_supplier(path, key, target):
+        # Pin configurations, regulator containers and graph endpoints
+        # belong to the nearest compatible ancestor device.
+        device = target
+        while not nodes[device]['compatible'] and nodes[device]['parent'] is not None:
+            device = nodes[device]['parent']
+        if not nodes[target]['enabled'] or not nodes[device]['enabled']:
+            raise ValueError('disabled supplier')
+        edges[path].append({'property': key, 'target': target, 'device': device})
+
     for path,node in nodes.items():
         if not node['enabled'] or path in ('/__symbols__','/__fixups__'):continue
         props=node['properties']
@@ -250,6 +261,26 @@ def graph(nodes,handles):
                 bool(BOARD_SINGLES.get(key,set()).intersection(node['compatible'])))
             if not (countprop or fixed_count is not None or listed or single):continue
             try:
+                if key == 'pwm-supply' and 'mediatek,irtx-pwm' in node['compatible']:
+                    # mtk_pwm_ir_probe reads a string and uses it as the Linux
+                    # regulator ID. The regulator core first tries <ID>-supply,
+                    # then falls back to a regulator with the matching name.
+                    names = strings(raw)
+                    if len(names) != 1 or not names[0]:
+                        raise ValueError('expected one regulator name')
+                    alias = names[0] + '-supply'
+                    if alias != key and alias in props:
+                        continue
+                    matches = [n for n, supplier in nodes.items()
+                               if supplier['properties'].get('regulator-name') == raw]
+                    enabled = [n for n in matches if nodes[n]['enabled']]
+                    if not enabled:
+                        raise ValueError('disabled supplier' if matches else 'unknown regulator name')
+                    if len(enabled) != 1:
+                        raise ValueError('ambiguous regulator name')
+                    add_supplier(path, key, enabled[0])
+                    continue
+
                 values=cells(raw);pos=0
                 if single and len(values)!=1:raise ValueError('expected one phandle')
                 while pos<len(values):
@@ -269,12 +300,7 @@ def graph(nodes,handles):
                         if len(count)!=1 or count[0]>64:raise ValueError('missing/invalid '+countprop)
                         if pos+count[0]>len(values):raise ValueError('truncated supplier specifier')
                         pos+=count[0]
-                    # Pin configurations, regulator containers and graph endpoints
-                    # belong to the nearest compatible ancestor device.
-                    device=target
-                    while not nodes[device]['compatible'] and nodes[device]['parent'] is not None:device=nodes[device]['parent']
-                    if not nodes[target]['enabled'] or not nodes[device]['enabled']:raise ValueError('disabled supplier')
-                    edges[path].append({'property':key,'target':target,'device':device})
+                    add_supplier(path, key, target)
             except ValueError as e:errors[path].append({'property':key,'error':str(e)})
         parent=node['parent']
         while parent and not nodes[parent]['compatible']:parent=nodes[parent]['parent']

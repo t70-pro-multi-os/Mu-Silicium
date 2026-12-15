@@ -580,6 +580,31 @@ class PlatformSuppliers(unittest.TestCase):
         nodes['/rail']['properties']['gpio']=struct.pack('>II',next(iter(hs)),2)
         self.assertIn('truncated supplier specifier',str(platform.graph(nodes,hs)[1]['/rail']))
 
+    def test_irtx_uses_the_named_regulator_only_for_its_binding(self):
+        nodes, handles = self.compile_tree('/dts-v1/; / { '
+            'rail: rail { compatible="regulator-fixed"; regulator-name="vio28"; }; '
+            'other_rail: other-rail { compatible="regulator-fixed"; regulator-name="vio33"; }; '
+            'ir { compatible="mediatek,irtx-pwm"; pwm-supply="vio28"; }; '
+            'other { compatible="test,opaque"; pwm-supply="vio28"; }; };')
+        edges, errors = platform.graph(nodes, handles)
+        self.assertEqual(edges['/ir'], [{'property': 'pwm-supply', 'target': '/rail', 'device': '/rail'}])
+        self.assertEqual(errors['/ir'], [])
+        self.assertEqual(errors['/other'], [{'property': 'pwm-supply', 'error': 'non-cell DT property length'}])
+
+        nodes['/rail']['enabled'] = False
+        self.assertEqual(platform.graph(nodes, handles)[1]['/ir'],
+                         [{'property': 'pwm-supply', 'error': 'disabled supplier'}])
+        nodes['/rail']['enabled'] = True
+        nodes['/other-rail']['properties']['regulator-name'] = b'vio28\0'
+        self.assertEqual(platform.graph(nodes, handles)[1]['/ir'],
+                         [{'property': 'pwm-supply', 'error': 'ambiguous regulator name'}])
+
+        handles[999] = '/other-rail'
+        nodes['/ir']['properties']['vio28-supply'] = struct.pack('>I', 999)
+        edges, errors = platform.graph(nodes, handles)
+        self.assertEqual(errors['/ir'], [])
+        self.assertEqual(edges['/ir'], [{'property': 'vio28-supply', 'target': '/other-rail', 'device': '/other-rail'}])
+
     def test_gpio_property_is_not_inferred_for_unrelated_bindings(self):
         nodes,hs=self.compile_tree('/dts-v1/; / { '
           'other { compatible="test,opaque"; gpio="arbitrary label"; }; };')

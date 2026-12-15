@@ -79,8 +79,8 @@
 | A6 | 자동 회전 | ○ | 없음 | 없음 | woa/sensors, GPU 세션 |
 | A7 | 터치스크린 | ○ | HXT0 `HANA8313` | HimaxTouch 0.1.10.0 (설치, 고장) | woa/input-fix |
 | A8 | 펜(능동 스타일러스) | ◐ | HXT0 | HimaxTouch 0.1.12.1 HID 보고서 3, 실기 미확인 | woa/pen |
-| A9 | 전원 키 | ○ | KPD0 `HANA6790`, BTN0 `PNP0C40` | MtkButtons 0.1.4.0 + msgpiowin32 (설치, 반응 없음) | woa/buttons |
-| A10 | 음량 +/− 키 | ○ | KPD0, BTN0 | 같음 | woa/buttons |
+| A9 | 전원 키 | ◐ | KPD0 `HANA6790`, BTN0 `PNP0C40` | MtkButtons 0.1.5.1 + msgpiowin32, 실기 확인 전 | woa/buttons |
+| A10 | 음량 +/− 키 | ◐ | KPD0, BTN0 | 같음 | woa/buttons |
 | A11 | 덮개(Hall) | ◐ | LID0 `PNP0C0D` | 기본 ACPI 덮개 (설치, 동작 없음) | woa/input-fix |
 | A12 | 키보드 커버 키 | ◐ | USB0 | MtkUsb + 기본 HID (열거됨) | woa/usb-fix |
 | A13 | 키보드 커버 터치패드 | ◐ | USB0 | 같음 | woa/pen (확인) |
@@ -205,16 +205,17 @@
 - 규모·의존: M. A7.
 - 담당: woa/pen.
 
-#### A9 전원 키 ○
+#### A9 전원 키 ◐
 - 순정: PMIC `mt6366keys/power` `KEY_POWER(116)`, `wakeup-source` (DT:3441). `mtk_pmic_keys` (VB).
 - ACPI: KPD0 `HANA6790` (`DSDT.asl:265`), BTN0 `HANA6791`/`PNP0C40` (`DSDT.asl:257`).
 - Windows: W `MtkButtons` 0.1.4.0 실행, BTN0에 기본 msgpiowin32 실행. 키에 반응이 없다.
 - 모델: [하드웨어 버튼][gpiobtn], [ACPI 버튼 장치][buttons].
 - 담당: woa/buttons.
 
-#### A10 음량 +/− 키 ○
+#### A10 음량 +/− 키 ◐
 - 순정: `kp@10010000` `mediatek,hw-init-map = <0x73 0x72 …>` = `KEY_VOLUMEUP`·`KEY_VOLUMEDOWN` (DT:4070). `mtk_kpd` (VB, K `mindone/modules/mtk_kpd`).
-- ACPI·Windows: A9과 같다.
+- KPD0의 전용 인터럽트에서 KP_MEM1~5와 시각을 기록하고 작업자가 누름과 해제를 순서대로 처리한다. 대기열이 넘치면 현재 상태로 맞춘다. 읽기 전용 자원에는 쓰지 않는다. 폴링만 가능한 환경에서는 조회 사이의 짧은 입력이 누락될 수 있다.
+- 0.1.5.1의 ARM64 모의 시험에서 60ms 탭, 폴링 중 입력, 절전 경계와 인터럽트 폭주를 확인했다. 실제 장치의 신호 전달과 절전 해제는 확인 전이다.
 - 담당: woa/buttons.
 
 #### A11 덮개(Hall) ◐

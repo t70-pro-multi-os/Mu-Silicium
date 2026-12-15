@@ -64,6 +64,8 @@ static unsigned MpuCalls, RegionCalls, Done5, OffCalls;
 // Device tree knobs.
 static UINT32 TableData2 = 0x100000, TableAlign9 = 0, ShareOffset;
 static int NoShareNode, BadKey;
+static UINT32 ShareLength, DramDumpSize;
+static BOOLEAN UseNamedDump, IncompleteNamedDump, BadNamedDump, NoLegacyDump;
 static EFI_EVENT_NOTIFY Notify;
 static unsigned MapCalls, MapFail;
 
@@ -248,12 +250,18 @@ VOID EFIAPI ArmCallSmc (ARM_SMC_ARGS *Args) {
 }
 
 // Device tree: big-endian property buffers.
-static UINT8 RegProp[16], TblProp[14 * 12], DumpSize[4];
+static UINT8 RegProp[16], TblProp[14 * 12], DumpSize[4], LegacyDump[20], NamedDump[20];
 static void Put (UINT8 *P, UINT32 V) { P[0] = (UINT8)(V >> 24); P[1] = (UINT8)(V >> 16); P[2] = (UINT8)(V >> 8); P[3] = (UINT8)V; }
 static void BuildTree (void) {
   static CONST UINT32 Sizes[14] = { 0, 0xCA700, 0x100000, 0x180000, 0x200000, 0xA000, 0x100, 0x19000,
                                     0x10000, 0x1000, 0x2000, 0x100, 0x100, 0x19000 };
-  Put (RegProp, 0); Put (RegProp + 4, SHARE_BASE + ShareOffset); Put (RegProp + 8, 0); Put (RegProp + 12, SHARE_BYTES);
+  static CONST UINT32 DumpParts[] = { 0xC0000, 0x3C000, 0x3C00, 0x400, 0x100000 };
+  Put (RegProp, 0); Put (RegProp + 4, SHARE_BASE + ShareOffset); Put (RegProp + 8, 0); Put (RegProp + 12, ShareLength);
+  for (UINTN I = 0; I < ARRAY_SIZE (DumpParts); ++I) {
+    Put (LegacyDump + I * 4, DumpParts[I]);
+    Put (NamedDump + I * 4, DumpParts[I]);
+  }
+  Put (NamedDump + 16, DramDumpSize);
   for (UINT32 I = 0; I < 14; ++I) {
     Put (TblProp + I * 12, I);
     Put (TblProp + I * 12 + 4, I == 2 ? TableData2 : Sizes[I]);
@@ -281,6 +289,21 @@ CONST VOID *EFIAPI FdtGetProp (CONST VOID *Fdt, INT32 Node, CONST CHAR8 *Name, I
   }
   if (Node == 200 && !strcmp (Name, "secure-dump")) { *Length = 7; return "enable"; }
   if (Node == 200 && !strcmp (Name, "secure-dump-size")) { *Length = 4; return DumpSize; }
+  if (Node == 200 && !strcmp (Name, "memorydump") && !NoLegacyDump) {
+    *Length = sizeof (LegacyDump); return LegacyDump;
+  }
+  if (Node == 200 && UseNamedDump) {
+    static CONST CHAR8 *CONST Names[] = {
+      "scp-sram-size", "scp-cache-dump-buf-size", "scp-reg-dump-buf-size",
+      "scp-tbuf-dump-buf-size", "scp-dram-size"
+    };
+    for (UINTN I = 0; I < ARRAY_SIZE (Names); ++I) {
+      if (!strcmp (Name, Names[I]) && !(IncompleteNamedDump && I == 4)) {
+        *Length = BadNamedDump && I == 2 ? 3 : 4;
+        return NamedDump + I * 4;
+      }
+    }
+  }
   if (Node == 200 && !strcmp (Name, "scp-mem-tbl")) { *Length = sizeof (TblProp); return TblProp; }
   *Length = -1;
   return NULL;
@@ -313,6 +336,8 @@ static void Reset (void) {
   SleepSends = SyncSends = AckDrop = LockWrites = NoReadyAck = DropSleepAck = 0;
   FailMpu = FailRelease = FailReq = FailOp12 = 0; MpuCalls = RegionCalls = Done5 = OffCalls = 0;
   TableData2 = 0x100000; TableAlign9 = 0; ShareOffset = 0; NoShareNode = BadKey = 0;
+  ShareLength = SHARE_BYTES; DramDumpSize = 0x100000;
+  UseNamedDump = IncompleteNamedDump = BadNamedDump = NoLegacyDump = FALSE;
   Notify = NULL; MapCalls = MapFail = 0;
   mFlags = 0; mStarted = FALSE; memset (mCodes, 0, sizeof (mCodes));
   BuildTree ();
@@ -452,6 +477,41 @@ static void Failures (void) {
   ExpectFail (MTK_SCP_STEP_SYNC, E_TIMEOUT, TRUE);
 }
 
+static void RealTable (void) {
+  // LK's live T70 Pro tree has a smaller named DRAM dump size
+  // than either of the two nominal device-tree descriptions.
+  Reset ();
+  ShareOffset = 0x8F000000U - SHARE_BASE;
+  ShareLength = 0x6F0000;
+  DramDumpSize = 0x50000;
+  UseNamedDump = TRUE;
+  BuildTree ();
+  Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (0x0C) == MTK_SCP_STEP_DONE);
+  CHECK (R (0x14) == 0x8F000000U && R (0x18) == 0x6F0000);
+  CHECK (R (0x1C) == 0x8F21A700U && R (0x20) == MTK_SCP_DATA_BYTES);
+  CHECK (R (0x24) == 0x8F6BD800U && R (0x28) == MTK_SCP_AUX_BYTES);
+
+  // A partial named set must use every legacy size.
+  Reset ();
+  UseNamedDump = IncompleteNamedDump = TRUE;
+  Put (NamedDump, 0x700000);
+  Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (0x1C) == SHARE_BASE + 0x2CA700U);
+
+  Reset ();
+  UseNamedDump = IncompleteNamedDump = NoLegacyDump = TRUE;
+  Run ();
+  ExpectFail (MTK_SCP_STEP_TABLE, E_TABLE, FALSE);
+  CHECK (OrderCount == 0);
+
+  Reset ();
+  UseNamedDump = BadNamedDump = TRUE;
+  Run ();
+  ExpectFail (MTK_SCP_STEP_TABLE, E_TABLE, FALSE);
+  CHECK (OrderCount == 0);
+}
+
 int main (void) {
   Services.CreateEventEx = FakeCreate;
   Services.CloseEvent = FakeClose;
@@ -460,6 +520,7 @@ int main (void) {
   Dxe.SetMemorySpaceAttributes = FakeAttr;
   Success ();
   Failures ();
+  RealTable ();
   printf ("ScpBootDxeTest: %u checks passed\n", Checks);
   return 0;
 }

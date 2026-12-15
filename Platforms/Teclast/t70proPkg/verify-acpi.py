@@ -926,6 +926,10 @@ def main():
                 assert len(rgu) == 4 and rgu[0] == rgu[2] == 0 and rgu[3] >= 0x1c
                 windows.append((rgu[1] + 0x18, 4))
             vectors = extra_vectors + [irq(node, i) for i in range(len(interrupts) // 4)]
+            if name == "WCN0":
+                consys = "/soc/consys@18002000"
+                assert irq(consys, 0) == 442
+                vectors.append(irq(consys, 0))
             prefix = r"evaluate \_SB." + name
             out = acpi(";".join(prefix + "." + field for field in ("_HID", "_UID", "_STA", "_CRS")))
             assert re.findall(r'\[String\].* = "([^"]+)"', out) == [hid], out

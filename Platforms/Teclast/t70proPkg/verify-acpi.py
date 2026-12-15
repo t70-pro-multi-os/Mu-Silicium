@@ -797,6 +797,18 @@ def main():
         soc_passive, = integer_results(acpi(r"evaluate \_TZ.SOC0._PSV"))
         assert soc_passive == deci_kelvin(gpu_passive) < critical, (soc_passive, gpu_passive)
 
+        # The second thermistor shares NTC0 and has a distinct ACPI instance.
+        assert cells("/thermal-zones/ltepa_ntc", "thermal-sensors") == cells("/thermal-ntc2", "phandle")
+        pa_channel = cells("/thermal-ntc2", "io-channels")[1]
+        pa = acpi(r"evaluate \_SB.TPA1._HID;evaluate \_SB.TPA1._UID;evaluate \_SB.TPA1.CHAN;evaluate \_SB.TSKN._UID")
+        assert '"HANA679C"' in pa and integer_results(pa) == [1, pa_channel, 0], pa
+        assert re.findall(r"Name (\w+) Device", acpi(r"evaluate \_SB.TPA1._DEP")) == ["NTC0"]
+        assert re.findall(r"Name (\w+) Device", acpi(r"evaluate \_TZ.LTPA._DEP")) == ["TPA1"]
+        pa_dsm = r"evaluate \_TZ.LTPA._DSM " + thermal_uuid
+        assert resource_bytes(acpi(pa_dsm + " 0 0 [0]")) == b"\x05"
+        assert json.dumps(r"\_SB.TPA1") in acpi(pa_dsm + " 0 2 [0]")
+        assert resource_bytes(acpi(pa_dsm + " 1 2 [0]")) == b"\x00"
+
         # Skin zone: the stock ap_ntc zone reads /thermal-ntc1, the AUXADC
         # channel that TSKN names in CHAN and NTC0 owns. TSKN has no
         # resources of its own and starts after NTC0.
@@ -2244,6 +2256,7 @@ def main():
         "ntc_acpi": {"hid": "HANA6794", "resources": ntc_resources, "gate_script": ntc_gate_checks,
                      "soc_critical_deci_kelvin": critical, "soc_passive_deci_kelvin": soc_passive,
                      "soc_zone_sensor": "NTC0"},
+        "ltepa_acpi": {"hid": "HANA679C", "uid": 1, "sensor": "\\_SB.TPA1", "auxadc_channel": pa_channel},
         "skin_acpi": {"hid": "HANA679C", "sensor": "\\_SB.TSKN", "auxadc_channel": skin_channel,
                       "passive_hot_critical_deci_kelvin": skin_trips},
         "ufs_readiness_cases":ufs_cases,"ufs_resource_bytes":ufs_resource.hex(),

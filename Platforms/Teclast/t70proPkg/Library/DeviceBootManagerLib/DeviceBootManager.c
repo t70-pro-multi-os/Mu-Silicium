@@ -22,8 +22,12 @@
 #include <Protocol/UsbIo.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/GraphicsOutput.h>
+#include <Protocol/T70UsbBootReady.h>
 #include <Protocol/LoadedImage.h>
 
+STATIC BOOLEAN mBootPowerAdmitted;
+STATIC EFI_HANDLE mUsbBootReadyHandle;
+STATIC CONST UINT32 mUsbBootReadyRevision = T70_USB_BOOT_READY_REVISION;
 STATIC BOOLEAN mConnecting;
 STATIC BOOLEAN mInputRescanPending, mOutputRescanPending;
 STATIC EFI_EVENT mOutputNotifyEvents[2];
@@ -390,6 +394,14 @@ ConnectBoardDevices (VOID)
     mOutputRescanPending = TRUE;
     return;
   }
+  if (mBootPowerAdmitted && (mUsbBootReadyHandle == NULL)) {
+    EFI_HANDLE Handle = NULL;
+    EFI_STATUS Status = gBS->InstallProtocolInterface (&Handle, &gT70UsbBootReadyProtocolGuid,
+                        EFI_NATIVE_INTERFACE, (VOID *)&mUsbBootReadyRevision);
+    if (!EFI_ERROR (Status)) {
+      mUsbBootReadyHandle = Handle;
+    }
+  }
   StartInputConsoleNotify ();
   StartOutputConsoleNotify ();
   mConnecting = TRUE;
@@ -412,9 +424,10 @@ DeviceBootManagerBeforeConsole (
 {
   if (DevicePath != NULL) *DevicePath = NULL;
   if (PlatformConsoles != NULL) *PlatformConsoles = NULL;
-  // Switched on by the charger: charge like the stock tablet, before any
-  // boot device is connected. It leaves by restarting or switching off.
+  // Charge-only boots stay here. A normal boot with measured low battery
+  // waits for recovery before connection can add USB and OS load.
   T70ChargerMode ();
+  mBootPowerAdmitted = TRUE;
   RecordBdsProgress (2);
   ConnectBoardDevices ();
   RecordBdsProgress (3);

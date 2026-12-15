@@ -33,6 +33,7 @@ EFI_GUID gEfiSimpleFileSystemProtocolGuid = {6};
 EFI_GUID gEfiGraphicsOutputProtocolGuid = {7};
 EFI_GUID gEfiEventExitBootServicesGuid = {8};
 EFI_GUID gEfiLoadedImageProtocolGuid = {9};
+EFI_GUID gT70UsbBootReadyProtocolGuid = {10};
 EFI_HANDLE gImageHandle = (EFI_HANDLE)0x1122;
 static EFI_SYSTEM_TABLE TestSystemTable;
 static EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL TraceConsole;
@@ -385,6 +386,19 @@ VOID EFIAPI EfiBootManagerRefreshAllBootOption(VOID)
   CHECK(Ready && !mConnecting);
   Refreshes++;
 }
+static UINTN UsbAdmissionPublishes;
+static EFI_STATUS UsbAdmissionStatus;
+static EFI_STATUS EFIAPI PublishUsbAdmission(EFI_HANDLE *Handle,EFI_GUID *Guid,
+  EFI_INTERFACE_TYPE Type,VOID *Interface) {
+  CHECK(Handle && *Handle==NULL && Guid==&gT70UsbBootReadyProtocolGuid &&
+        Type==EFI_NATIVE_INTERFACE && Interface &&
+        *(CONST UINT32 *)Interface==T70_USB_BOOT_READY_REVISION);
+  CHECK(mBootPowerAdmitted && !mConnecting);
+  ++UsbAdmissionPublishes;
+  if(EFI_ERROR(UsbAdmissionStatus))return UsbAdmissionStatus;
+  *Handle=(EFI_HANDLE)0x7777;
+  return EFI_SUCCESS;
+}
 static VOID Reset(VOID)
 {
   CHECK(ShellLookupAllocation==NULL);
@@ -395,6 +409,9 @@ static VOID Reset(VOID)
   ShellLookups=ShellInitializations=ShellBoots=ShellOptionFrees=ShellLookupFrees=0;
   ShellReenter=mRecoveryShellActive=FALSE;
   Services.LocateHandleBuffer=LocateHandles;
+  Services.InstallProtocolInterface=PublishUsbAdmission;
+  UsbAdmissionPublishes=0;UsbAdmissionStatus=EFI_SUCCESS;
+  mBootPowerAdmitted=FALSE;mUsbBootReadyHandle=NULL;
   Services.CreateEventEx=TestInputExitCreate;Services.RegisterProtocolNotify=TestInputRegister;
   Services.ConnectController=TestInputConnect;
   InputCreates=InputExitCreates=InputRegisters=InputConnections=InputCloses=0;
@@ -749,13 +766,17 @@ int main(void)
   BDS_CONSOLE_CONNECT_ENTRY *Consoles=(VOID *)1;
   Reset(); Reenter=TRUE;
   CHECK(DeviceBootManagerBeforeConsole(&Device,&Consoles) == NULL);
-  CHECK(ChargerModeCalls >= 1 && !ChargerModeFirstConnecting);
+  CHECK(ChargerModeCalls >= 1 && !ChargerModeFirstConnecting && UsbAdmissionPublishes==1);
   CHECK(Device == NULL && Consoles == NULL && Connects == 1 && Lookups == 4);
   CHECK(Registrations == 5 && ConOutCount == 1 && ErrOutCount == 1 && ConInCount == 3);
   CHECK(DeviceBootManagerAfterConsole() == NULL && Connects == 2 && Refreshes == 1);
-  CHECK(Registrations == 10 && Lookups == 8);
+  CHECK(Registrations == 10 && Lookups == 8 && UsbAdmissionPublishes==1);
   CHECK(DeviceBootManagerOnDemandConInConnect() == NULL && Connects == 3 &&
         Registrations == 15 && Lookups == 12);
+  Reset();UsbAdmissionStatus=EFI_OUT_OF_RESOURCES;
+  CHECK(DeviceBootManagerBeforeConsole(NULL,NULL)==NULL && Connects==1 && !mUsbBootReadyHandle);
+  UsbAdmissionStatus=EFI_SUCCESS;
+  CHECK(DeviceBootManagerAfterConsole()==NULL && mUsbBootReadyHandle && UsbAdmissionPublishes==2);
   Reset(); Empty=TRUE;
   CHECK(DeviceBootManagerBeforeConsole(NULL,NULL) == NULL && Registrations == 0 && Lookups == 4);
   CHECK(DeviceBootManagerAfterConsole() == NULL && Refreshes == 1 && Lookups == 8);

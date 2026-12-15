@@ -11,6 +11,7 @@ EFI_GUID gMediaTekI2cControllerProtocolGuid, gMtkMusbHostPlatformReadyProtocolGu
 EFI_GUID gMediaTekI2cExclusiveProtocolGuid;
 EFI_GUID gStockPowerReadOnlyProtocolGuid = STOCK_POWER_READ_ONLY_PROTOCOL_GUID;
 EFI_GUID gStockPowerBoardReadyProtocolGuid = STOCK_POWER_BOARD_READY_PROTOCOL_GUID;
+EFI_GUID gT70UsbBootReadyProtocolGuid = {0x1234, 0, 0, { 0 }};
 EFI_GUID gEfiI2cMasterProtocolGuid = EFI_I2C_MASTER_PROTOCOL_GUID;
 EFI_GUID gEfiEventExitBootServicesGuid, gEfiEventReadyToBootGuid;
 EFI_GUID gEfiEndOfDxeEventGroupGuid, gEfiEventBeforeExitBootServicesGuid;
@@ -689,11 +690,14 @@ static EFI_STATUS EFIAPI GpioSet(UINT32 Pin,BOOLEAN State) {
 }
 static MTK_GPIO_PROTOCOL Gpio={.GetDir=GpioDir,.GetState=GpioState,.SetState=GpioSet,
   .SetDir=GpioSetDirection,.SetMode=GpioSetMode};
+static BOOLEAN BootAdmissionPublished;
 static EFI_STATUS EFIAPI Locate(EFI_GUID *G,VOID *R,VOID **P) {
+  STATIC CONST UINT32 BootAdmissionRevision=T70_USB_BOOT_READY_REVISION;
   CHECK(R==NULL);
   if(G==&gMediaTekClockProtocolGuid) { if(LocateFailure==1)return EFI_NOT_FOUND; *P=&Clock; }
   else if(G==&gMediaTekGpioProtocolGuid) { if(LocateFailure==2)return EFI_NOT_FOUND; *P=&Gpio; }
   else if(G==&gEfiDxeSmmReadyToLockProtocolGuid&&LateReadyToLock) { *P=NULL; }
+  else if(G==&gT70UsbBootReadyProtocolGuid&&BootAdmissionPublished) { *P=(VOID *)&BootAdmissionRevision; }
   else return EFI_NOT_FOUND;
   return EFI_SUCCESS;
 }
@@ -1091,7 +1095,7 @@ static VOID Reset(VOID) {
   HostDisconnects=HostReleases=ReadyUninstalls=0U;
   EventFail=CloseCalls=CloseFail=RegistrationCalls=RegistrationFail=0;
   ReadyInstalls=BoardInstalls=FailInstall=LocateFailure=ControllerCount=LiveBad=MapBad=0;
-  LateReadyToLock=FALSE; PogoDocked=TRUE;
+  LateReadyToLock=FALSE; PogoDocked=TRUE;BootAdmissionPublished=TRUE;
   BoostFailure=TcpcFailure=ClockFailure=CcFailure=0;
   ColdPllBlank=ColdPllSetFail=FALSE; ColdPllSetCalls=0U; ColdPllProgrammedHz=2496000000ULL;
   ColdUsbOffMask=0U; ColdClockWrites=ColdClockFailure=ColdClockIgnore=0U;
@@ -1240,6 +1244,19 @@ static VOID StartLateRoleTimer (VOID) {
   CHECK(MusbHandoffDxeEntryPoint(NULL, NULL) == EFI_SUCCESS);
   CHECK(EventCount == 5U && RetryTimers == 1U);
   CHECK(mHandoff.EndOfDxeObserved);
+}
+
+static VOID CheckBootPowerAdmission (VOID) {
+  ColdBootFixture();
+  BootAdmissionPublished=FALSE;
+  StartRoleTimer();
+  for (UINTN Count=0;Count<25;++Count) Tick();
+  CHECK(BoardInstalls==1 && InstalledBoard && mHandoff.EndOfDxeSeen);
+  CHECK(!mHandoff.UsbBootAdmitted && !mHandoff.ReadyInstalled && !mHandoff.HostBusConnected);
+  CHECK(!ColdClockWrites && !ColdPinWrites && !ColdTcpcWrites && !SourceWrites && !UsbHostConnects);
+  BootAdmissionPublished=TRUE;
+  Tick();
+  CHECK(mHandoff.UsbBootAdmitted);
 }
 
 static VOID TickUntilReady (VOID) {
@@ -2186,6 +2203,7 @@ int main(int argc,char **argv) {
   CHECK(ValidateBoardTree(Tree,TreeBytes)==EFI_SUCCESS);
   CHECK(ValidateBoardTree(Tree,TreeBytes-1)!=EFI_SUCCESS);
   CHECK(ValidateBoardTree(NULL,TreeBytes)!=EFI_SUCCESS);
+  CheckBootPowerAdmission();
   CheckLkQmuQuiesce();
   CheckLateColdDispatch();
   CheckDeferredHostStart();

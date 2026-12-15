@@ -17,6 +17,7 @@
 #include <Protocol/MtkI2cController.h>
 #include <Protocol/MtkI2cExclusive.h>
 #include <Protocol/MtkMusbHostPlatformReady.h>
+#include <Protocol/T70UsbBootReady.h>
 #include <Protocol/StockPowerReadOnly.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
@@ -167,6 +168,7 @@ typedef struct {
   UINT8 HusbPowerStatus;
   SP_HUSB311_CC_STATUS HusbCcStatus;
   BOOLEAN ConnectInProgress;
+  BOOLEAN UsbBootAdmitted;
   BOOLEAN EndOfDxeSeen;
   BOOLEAN EndOfDxeObserved;
   BOOLEAN ImageMustRemainResident;
@@ -3364,6 +3366,15 @@ STATIC VOID EFIAPI UsbRoleTick (EFI_EVENT Event, VOID *Context) {
         mHandoff.PowerBusRetryTicks = USB_RETRY_TICKS;
       }
     }
+  }
+  // Charge-only and low-voltage BDS waits need the I2C status path above.
+  // Once BDS admits boot, allow the hub load and Type-C source negotiation.
+  if (!mHandoff.UsbBootAdmitted) {
+    CONST UINT32 *Revision = NULL;
+    Status = gBS->LocateProtocol(&gT70UsbBootReadyProtocolGuid, NULL, (VOID **)&Revision);
+    if (EFI_ERROR(Status) || Revision == NULL || *Revision != T70_USB_BOOT_READY_REVISION)
+      return;
+    mHandoff.UsbBootAdmitted = TRUE;
   }
   if (EFI_ERROR(ReadBoardId(&Id))) Id = 1U;
   mHandoff.DiagnosticId = Id;

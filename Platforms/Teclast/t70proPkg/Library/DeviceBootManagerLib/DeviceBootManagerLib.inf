@@ -54,4 +54,5 @@
   gMediaTekPmicProtocolGuid
   gMediaTekPmicBatteryAdcProtocolGuid
   gMediaTekGpioProtocolGuid
+  gT70UsbBootReadyProtocolGuid ## PRODUCES
   gStockPowerReadOnlyProtocolGuid

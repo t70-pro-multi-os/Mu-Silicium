@@ -84,9 +84,38 @@ def probe_mode(args):
         return "ufs-no-lu"
     return args.usb
 
+def set_virtual_battery(remote, millivolts):
+    """Seed WACS ADC result words in the stopped QEMU MMIO fixture."""
+    raw = (millivolts * 32768 + 5399) // 5400
+    command, write_data, status = 0x10026880, 0x10026884, 0x100268A8
+    state, = struct.unpack("<I", remote.memory(status, 4))
+    assert (state >> 1) & 7 == 0, "QEMU PMIC fixture update needs idle WACS"
+    previous = remote.memory(write_data, 4)
+
+    def write(address, value):
+        data = struct.pack("<I", value)
+        assert remote.send(f"M{address:x},4:{data.hex()}") == "OK"
+
+    # Default die trim with a chip sample of 1600 makes the gain correction
+    # zero. The synthetic battery sample then follows raw*5400/32768 exactly.
+    for register, sample in ((0x1090, 1600), (0x1088, raw)):
+        write(write_data, 0x8000 | sample)
+        write(command, 0x20000000 | register)
+    assert remote.send(f"M{write_data:x},4:{previous.hex()}") == "OK"
+    return raw
+
+
+def usb_power_hold_stats(remote):
+    i2c, writes, nacks, bad = struct.unpack("<4I", remote.memory(0x1101af00, 16))
+    assert i2c > 0 and writes == 0 and nacks == 0 and bad == 0, (i2c, writes, nacks, bad)
+    return dict(i2c_transactions=i2c, charger_tcpc_writes=writes,
+                i2c_nacks=nacks, bad_control_widths=bad)
+
+
 def main():
     ap=argparse.ArgumentParser();ap.add_argument("--output",type=Path,required=True);ap.add_argument("--seconds",type=int,default=12);ap.add_argument("--el",type=int,choices=[1,2],default=2)
     ap.add_argument("--build-dir",type=Path,help="firmware build directory containing T70Pro-UEFI-Trial.Image")
+    ap.add_argument("--qemu",type=Path,help="use a separately built T70 test-board binary")
     ap.add_argument("--usb",choices=["none","keyboard","storage","hub"],default="none")
     ap.add_argument("--usb-power-path",choices=["typec-source","id-low-hub","typec-only","board-retained-source"],default="board-retained-source",help="default: actual readiness producer over retained-register fixtures; other paths explicitly inject readiness")
     ap.add_argument("--usb-board-active",action="store_true",help="negative case: hold USB interrupt enables set across takeover attempts and require host rejection")
@@ -95,6 +124,8 @@ def main():
                     help="exit Boot Services after USB boot and verify the OS handoff record")
     ap.add_argument("--sd",action="store_true")
     ap.add_argument("--lk-boot-mode",type=int,choices=[0,8,9],help="add LK\'s /chosen atag,boot; 8 and 9 must hold BDS in power-off charging")
+    ap.add_argument("--low-battery-recovery",action="store_true",
+                    help="normal boot with a synthetic 3350 mV PMIC sample, followed by recovery to 3650 mV")
     ap.add_argument("--ufs",action="store_true",help="execute the production LU2 path against QEMU UFS; inherited-power fixture")
     ap.add_argument("--ufs-boot-lus",action="store_true",help="add two synthetic read-only 4 MiB boot LUs at 0/1 alongside the main LU2")
     ap.add_argument("--ufs-no-lu",action="store_true",help="expose an empty UFS host and verify it publishes no disk")
@@ -103,6 +134,9 @@ def main():
                     help="test DevinfoAcpiDxe with a synthetic LK property or no property")
     args=ap.parse_args()
     board_usb=args.usb!="none" and args.usb_power_path=="board-retained-source"
+    if args.low_battery_recovery:
+        assert args.lk_boot_mode == 0 and board_usb and not args.usb_board_active, (
+            "low battery recovery requires normal boot and the production USB board fixture")
     if args.usb_board_active:
         assert board_usb
     if args.usb_board_cold_attach:
@@ -121,7 +155,7 @@ def main():
     out=args.output
     if (out/"execution.json").exists():raise SystemExit("Use a new output directory; prior evidence is immutable.")
     out.mkdir(parents=True,exist_ok=True)
-    qemu=p/"tools/t70-qemu/build/qemu-system-aarch64"
+    qemu=args.qemu.resolve() if args.qemu else p/"tools/t70-qemu/build/qemu-system-aarch64"
     image=b/"T70Pro-UEFI-Trial.Image"
     v=runpy.run_path(str(k/"verify-boot.py"))
     tree=v["runtime_fdt_fixture"](simple=True,console=True,ccci_base=0x4f000100)
@@ -231,6 +265,9 @@ def main():
         remote=Remote(gdb);monitor=Monitor(qmp)
         remote.send("qSupported");remote.setreg(0,0x47c80000);remote.setreg(33,0x3c0|(args.el<<2)|1,4)
         report["initial_registers"]=remote.regs()
+        if args.low_battery_recovery:
+            report["battery_boot_fixture"]=dict(held_at_mv=3350,
+                held_raw=set_virtual_battery(remote,3350),recovery_mv=3650)
         for name in ("SecEntry","PlatformInitialize","DecompressFirstFv","LoadDxeCoreFromFv"):
             address=0x44000000+sec[name];remote.breakpoint(address)
             response=remote.run_to_break();state=remote.regs()
@@ -238,6 +275,14 @@ def main():
             report["milestones"].append(dict(name=name,pc=address,registers=state))
             remote.breakpoint(address,False)
             print(json.dumps(report["milestones"][-1]),flush=True)
+        if args.low_battery_recovery:
+            remote.resume_for(6)
+            before = remote.memory(0x43f7f000,0x850)
+            stage, = struct.unpack_from("<I",before,0x810)
+            assert stage == 1, ("BDS left the low-battery wait",stage)
+            report["battery_boot_fixture"].update(bds_hold_stage=stage,
+                usb_hold=usb_power_hold_stats(remote))
+            report["battery_boot_fixture"]["recovery_raw"]=set_virtual_battery(remote,3650)
         step=1 if args.lk_boot_mode in (8, 9) else 3
         for index in range(args.seconds//step):
             remote.resume_for(step)
@@ -260,6 +305,8 @@ def main():
                                         framebuffer_sha256=hashlib.sha256(fb).hexdigest())
             report["cpu_state"]=monitor.hmp("info registers")
             assert stage==1,("BDS left charger mode",stage)
+            if board_usb:
+                report["charger_mode"]["usb_hold"]=usb_power_hold_stats(remote)
             report["status"]="passed"
             (out/"probe.json").write_text(json.dumps(report,indent=2)+"\n")
             return
@@ -269,7 +316,12 @@ def main():
         monitor.hmp(f'pmemsave 0x49000000 0xc08000 "{out}/framebuffer.raw"')
         fb=(out/"framebuffer.raw").read_bytes()
         report["framebuffer"]=dict(bytes=len(fb),sha256=hashlib.sha256(fb).hexdigest(),nonzero_bytes=sum(c!=0 for c in fb))
-        report["handoff_record"]=remote.memory(0x43f7f000,0x850).hex()
+        record = remote.memory(0x43f7f000,0x850)
+        report["handoff_record"]=record.hex()
+        if args.low_battery_recovery:
+            stage, = struct.unpack_from("<I",record,0x810)
+            assert stage >= 3, ("BDS did not recover from low-battery wait",stage)
+            report["battery_boot_fixture"]["bds_recovery_stage"]=stage
         monitor.hmp(f'pmemsave 0x44400000 0xbc00000 "{out}/dxe-memory.raw"')
         assert report["idle_framebuffer"]["unchanged"],"idle framebuffer changed"
         assert "UiApp" in report["loaded_modules"],"UI application did not load"

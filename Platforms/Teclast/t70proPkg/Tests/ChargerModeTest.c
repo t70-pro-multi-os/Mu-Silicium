@@ -20,7 +20,9 @@ static EFI_GRAPHICS_OUTPUT_MODE_INFORMATION Info;
 static EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE Mode;
 static jmp_buf End;
 static unsigned InitialMv, FinalMv, Reads, Samples, Bars, Lit, FrameBars, MaxBars;
-static unsigned Waits, Stalls;
+static unsigned Waits, Stalls, Closes;
+static UINT64 IntervalNs;
+static BOOLEAN SingleRecoverySample;
 static SP_POWER_SUPPLY_STATUS ChargeStatus = SpPowerSupplyCharging;
 static BOOLEAN Dark, Disconnect, MissingKey, FailedSupply;
 static UINT64 LastVoltage, LastSupply;
@@ -64,7 +66,10 @@ static EFI_STATUS EFIAPI GetState(UINT32 Pin, BOOLEAN *High) {
 }
 static EFI_STATUS EFIAPI SetState(UINT32 Pin, BOOLEAN High) {
   CHECK(Pin == T70_BACKLIGHT_PIN);
-  if (High) { CHECK(Bars && TimeNs >= 250000000ULL); ++Lit; }
+  if (High) {
+    if (Tag[2] != T70_LK_NORMAL_BOOT) CHECK(Bars && TimeNs >= 250000000ULL);
+    ++Lit;
+  }
   Dark = !High; return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI Blt(EFI_GRAPHICS_OUTPUT_PROTOCOL *This, EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Pixel,
@@ -83,7 +88,8 @@ static VOID EFIAPI PowerKey(BOOLEAN *Pressed) { *Pressed = TimeNs >= 350000000UL
 static EFI_STATUS EFIAPI Voltage(MTK_PMIC_BATTERY_ADC_CHANNEL Channel, UINT16 *Mv) {
   CHECK(Channel == MtkPmicBatteryAdcCalibratedVoltage);
   LastVoltage = TimeNs; ++Reads;
-  *Mv = (UINT16)(TimeNs >= 2350000000ULL ? FinalMv : InitialMv);
+  *Mv = (UINT16)((TimeNs >= 2350000000ULL && (!SingleRecoverySample || TimeNs < 3000000000ULL))
+                  ? FinalMv : InitialMv);
   return *Mv ? EFI_SUCCESS : EFI_DEVICE_ERROR;
 }
 static EFI_STATUS EFIAPI StatusRead(STOCK_POWER_READ_ONLY_PROTOCOL *This, SP_SC8989X_CHARGE_STATE *S) {
@@ -107,16 +113,20 @@ static EFI_STATUS EFIAPI Watchdog(UINTN Seconds, UINT64 Code, UINTN Size, CHAR16
   CHECK(!Seconds && !Code && !Size && !Data); return EFI_SUCCESS;
 }
 static void Advance(void) {
-  TimeNs += 50000000ULL;
-  if (TimeNs >= (Disconnect ? 11000000000ULL : 3000000000ULL)) longjmp(End,Timeout);
+  TimeNs += IntervalNs;
+  if (TimeNs >= ((Disconnect || Tag[2] == T70_LK_NORMAL_BOOT) ? 11000000000ULL : 3000000000ULL))
+    longjmp(End,Timeout);
 }
 static EFI_STATUS EFIAPI Stall(UINTN Us) {
-  CHECK(Us == 50000); ++Stalls;
+  CHECK(Us == (Tag[2] == T70_LK_NORMAL_BOOT ? 500000 : 50000));
+  IntervalNs=Us*1000ULL; ++Stalls;
   Advance();
   return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI ArmTimer(EFI_EVENT Event, EFI_TIMER_DELAY Type, UINT64 Trigger) {
-  CHECK(Event == (EFI_EVENT)&TimeNs && Type == TimerRelative && Trigger == 500000);
+  CHECK(Event == (EFI_EVENT)&TimeNs && Type == TimerRelative &&
+        Trigger == (Tag[2] == T70_LK_NORMAL_BOOT ? 5000000 : 500000));
+  IntervalNs=Trigger*100ULL;
   return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI Wait(UINTN Count, EFI_EVENT *Events, UINTN *Index) {
@@ -126,6 +136,10 @@ static EFI_STATUS EFIAPI Wait(UINTN Count, EFI_EVENT *Events, UINTN *Index) {
   Advance();
   return EFI_SUCCESS;
 }
+static EFI_STATUS EFIAPI Close(EFI_EVENT Event) {
+  CHECK(Event == (EFI_EVENT)&TimeNs && Tag[2] == T70_LK_NORMAL_BOOT);
+  ++Closes; return EFI_SUCCESS;
+}
 static VOID EFIAPI Reset(EFI_RESET_TYPE Type, EFI_STATUS Status, UINTN Size, VOID *Data) {
   CHECK(Dark && Status == EFI_SUCCESS && !Size && !Data);
   CHECK(Type == EfiResetCold || Type == EfiResetShutdown);
@@ -134,7 +148,7 @@ static VOID EFIAPI Reset(EFI_RESET_TYPE Type, EFI_STATUS Status, UINTN Size, VOI
 static int Run(UINT32 BootMode, unsigned Before, unsigned AtPress) {
   Tag[2]=BootMode; InitialMv=Before; FinalMv=AtPress;
   TimeNs=LastVoltage=LastSupply=0; Dark=FALSE; Reads=Samples=Bars=Lit=FrameBars=MaxBars=0;
-  Waits=Stalls=0;
+  Waits=Stalls=Closes=0; IntervalNs=0;
   int Outcome=setjmp(End);
   if (Outcome) return Outcome;
   T70ChargerMode();
@@ -142,13 +156,27 @@ static int Run(UINT32 BootMode, unsigned Before, unsigned AtPress) {
 }
 int main(void) {
   Services.LocateProtocol=Locate; Services.CreateEvent=Create; Services.Stall=Stall;
-  Services.SetTimer=ArmTimer; Services.WaitForEvent=Wait;
+  Services.SetTimer=ArmTimer; Services.WaitForEvent=Wait; Services.CloseEvent=Close;
   Services.SetWatchdogTimer=Watchdog; Runtime.ResetSystem=Reset;
   Gpio.GetDir=GetDir; Gpio.GetState=GetState; Gpio.SetState=SetState;
   Pmic.PowerButtonPressed=PowerKey; Adc.Read=Voltage;
   Supply.Revision=STOCK_POWER_READ_ONLY_PROTOCOL_REVISION; Supply.GetSc8989xChargeState=StatusRead;
   Info.HorizontalResolution=1400; Info.VerticalResolution=2240; Mode.Info=&Info; Gop.Mode=&Mode; Gop.Blt=Blt;
-  CHECK(Run(0,3800,3800)==Returned && !Reads && !Samples && !Lit);
+  CHECK(Run(0,3800,3800)==Returned && Reads==1 && !Samples && !Lit && !Waits);
+  CHECK(Run(0,3450,3450)==Returned && Reads==1 && !Waits && !Stalls);
+  CHECK(Run(0,0,0)==Returned && Reads==1 && !Samples && !Waits);
+  CHECK(Run(2,3300,3300)==Returned && !Reads && !Samples && !Waits);
+  CHECK(Run(99,3300,3300)==Returned && !Reads && !Samples && !Waits);
+  CHECK(Run(0,3400,3400)==Timeout && Dark && !Bars && !Lit);
+  CHECK(Run(0,3400,3500)==Returned && TimeNs==3000000000ULL && Closes==1 && !Dark && Lit==1);
+  CHECK(Run(0,3400,3499)==Timeout && Dark && !Closes);
+  SingleRecoverySample=TRUE;
+  CHECK(Run(0,3400,3550)==Timeout && Dark && !Closes);
+  SingleRecoverySample=FALSE; FailedSupply=TRUE;
+  CHECK(Run(0,3400,0)==Timeout && Dark && !Closes);
+  FailedSupply=FALSE; Disconnect=TRUE;
+  CHECK(Run(0,3400,3400)==Shutdown && Dark && TimeNs==10000000000ULL);
+  Disconnect=FALSE;
   for (unsigned M=8;M<=9;++M) {
     CHECK(Run(M,3400,3400)==Timeout && !Lit && !Bars);
     CHECK(Run(M,3800,3499)==Timeout && Lit && Dark);

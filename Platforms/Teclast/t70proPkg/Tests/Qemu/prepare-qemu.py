@@ -7,9 +7,11 @@ import argparse, hashlib, json, os, re, shutil, subprocess, tarfile, urllib.requ
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("--configure",action="store_true")
+    ap.add_argument("--work-dir",type=Path,help="use a separate directory for the pinned sources and build")
     args=ap.parse_args()
     tests=Path(__file__).resolve().parent;k=tests.parents[1];p=k.parents[3]
-    q=p/"tools/t70-qemu";q.mkdir(parents=True,exist_ok=True)
+    q=args.work_dir.resolve() if args.work_dir else p/"tools/t70-qemu"
+    q.mkdir(parents=True,exist_ok=True)
     manifest=json.loads((tests/"sources.json").read_text())
     sha=lambda f:hashlib.sha256(f.read_bytes()).hexdigest()
     for item in manifest["sources"]:

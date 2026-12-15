@@ -29,6 +29,7 @@
 #define T70_ATAG_BOOT_SIZE          0x10U
 #define T70_ATAG_BOOT_MAGIC         0x41000802U
 #define T70_ATAG_BOOT_TRAILER       2U
+#define T70_LK_NORMAL_BOOT          0U
 #define T70_LK_POWER_OFF_CHARGING   8U
 #define T70_LK_LOW_POWER_OFF_CHARGING 9U
 
@@ -43,6 +44,10 @@
 #define T70_CHARGER_SUPPLY_EVERY_MS 500U
 #define T70_CHARGER_PANEL_STABLE_MS 250U
 #define T70_CHARGER_MIN_UI_MV       3500U
+// Stock warm battery-0 g-pmic-min-vol is 34500 tenths of a mV.
+// Use the existing 3500 mV recovery point to resume a guarded normal boot.
+#define T70_NORMAL_BOOT_MIN_MV      3450U
+#define T70_NORMAL_BOOT_SAMPLE_MS  500U
 #define T70_CHARGER_MAX_DRAW_RETRY_MS 30000U
 
 typedef struct {
@@ -58,15 +63,14 @@ typedef struct {
 
 STATIC
 BOOLEAN
-LkSwitchedOnByCharger (
-  VOID
+ReadLkBootMode (
+  OUT UINT32 *Mode
   )
 {
   VOID         *Fdt;
   INT32        Node;
   INT32        Length;
   CONST UINT8  *Tag;
-  UINT32       Mode;
 
   if (EFI_ERROR (EfiGetSystemConfigurationTable (&gFdtTableGuid, &Fdt)) || (Fdt == NULL) ||
       (FdtCheckHeader (Fdt) != 0)) {
@@ -84,8 +88,8 @@ LkSwitchedOnByCharger (
     return FALSE;
   }
 
-  Mode = ReadUnaligned32 ((CONST UINT32 *)(Tag + 8));
-  return (Mode == T70_LK_POWER_OFF_CHARGING) || (Mode == T70_LK_LOW_POWER_OFF_CHARGING);
+  *Mode = ReadUnaligned32 ((CONST UINT32 *)(Tag + 8));
+  return TRUE;
 }
 
 // LK's panel suspend turns the backlight off *and* drops the panel rails.
@@ -323,6 +327,103 @@ ReadLevel (
   return T70ChargerLevelFromMillivolts (Millivolts);
 }
 
+STATIC VOID
+WaitPowerSample (
+  IN EFI_EVENT Tick OPTIONAL,
+  IN UINT32    Milliseconds
+  )
+{
+  UINTN Index;
+
+  if ((Tick != NULL) &&
+      !EFI_ERROR (gBS->SetTimer (Tick, TimerRelative, EFI_TIMER_PERIOD_MILLISECONDS (Milliseconds))) &&
+      !EFI_ERROR (gBS->WaitForEvent (1, &Tick, &Index))) {
+    return;
+  }
+  gBS->Stall (Milliseconds * 1000U);
+}
+
+STATIC VOID
+HoldLowBatteryNormalBoot (
+  VOID
+  )
+{
+  T70_CHARGER_IO     Io;
+  EFI_EVENT          Tick;
+  BOOLEAN            WasBacklightOn;
+  BOOLEAN            Charging;
+  BOOLEAN            PowerOffTried;
+  INT64              OfflineSince;
+  INT64              ReadySince;
+  INT64              Now;
+  UINT64             Start;
+  T70_CHARGER_SUPPLY Supply;
+
+  ZeroMem (&Io, sizeof (Io));
+  (VOID)gBS->LocateProtocol (&gMediaTekPmicBatteryAdcProtocolGuid, NULL, (VOID **)&Io.Adc);
+  (VOID)ReadLevel (&Io);
+  if ((Io.BatteryMillivolts == 0U) || (Io.BatteryMillivolts >= T70_NORMAL_BOOT_MIN_MV)) {
+    return;
+  }
+
+  DEBUG ((DEBUG_INFO, "T70 normal boot: waiting for battery at %u mV\n", Io.BatteryMillivolts));
+  (VOID)gBS->LocateProtocol (&gMediaTekGpioProtocolGuid, NULL, (VOID **)&Io.Gpio);
+  TakeBacklight (&Io);
+  WasBacklightOn = Io.BacklightOwned && Io.BacklightOn;
+  SetBacklight (&Io, FALSE);
+  Tick = NULL;
+  if (EFI_ERROR (gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Tick))) {
+    Tick = NULL;
+  }
+
+  Start = GetPerformanceCounter ();
+  OfflineSince = T70_CHARGER_NEVER;
+  ReadySince = T70_CHARGER_NEVER;
+  PowerOffTried = FALSE;
+  for ( ; ; ) {
+    Now = ElapsedMs (Start);
+    (VOID)ReadLevel (&Io);
+    if (Io.BatteryMillivolts >= T70_CHARGER_RESTART_MIN_MV) {
+      if (ReadySince == T70_CHARGER_NEVER) {
+        ReadySince = Now;
+      } else if (Now - ReadySince >= T70_NORMAL_BOOT_SAMPLE_MS) {
+        break;
+      }
+    } else {
+      ReadySince = T70_CHARGER_NEVER;
+    }
+
+    if (Io.Supply == NULL) {
+      (VOID)gBS->LocateProtocol (&gStockPowerReadOnlyProtocolGuid, NULL, (VOID **)&Io.Supply);
+    }
+    Supply = ReadSupply (&Io, &Charging);
+    if (Supply == T70ChargerSupplyOnline) {
+      PowerOffTried = FALSE;
+    }
+    if ((Supply != T70ChargerSupplyOffline) || (Io.BatteryMillivolts == 0U) ||
+        (Io.BatteryMillivolts >= T70_NORMAL_BOOT_MIN_MV)) {
+      OfflineSince = T70_CHARGER_NEVER;
+    } else if (OfflineSince == T70_CHARGER_NEVER) {
+      OfflineSince = Now;
+    } else if (!PowerOffTried && (Now - OfflineSince >= T70_CHARGER_UNPLUGGED_OFF_MS)) {
+      DEBUG ((DEBUG_INFO, "T70 normal boot: low battery with no input, switching off\n"));
+      SetBacklight (&Io, FALSE);
+      gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+      PowerOffTried = TRUE;
+    }
+    SetBacklight (&Io, FALSE);
+    WaitPowerSample (Tick, T70_NORMAL_BOOT_SAMPLE_MS);
+  }
+
+  if (Tick != NULL) {
+    (VOID)gBS->CloseEvent (Tick);
+  }
+  if (WasBacklightOn && LkPanelPowerIsOn (&Io)) {
+    SetBacklight (&Io, TRUE);
+  }
+  DEBUG ((DEBUG_INFO, "T70 normal boot: stable battery at %u mV, continuing\n", Io.BatteryMillivolts));
+}
+
 VOID
 T70ChargerMode (
   VOID
@@ -333,8 +434,7 @@ T70ChargerMode (
   T70_CHARGER_INPUT   Input;
   T70_CHARGER_OUTPUT  Output;
   EFI_EVENT           Tick;
-  EFI_STATUS          TimerStatus;
-  UINTN               Index;
+  UINT32              BootMode;
   UINT64              Start;
   INT64               LastLevel;
   INT64               LastSupply;
@@ -348,7 +448,14 @@ T70ChargerMode (
   BOOLEAN             RestartDue;
   BOOLEAN             PowerOffTried;
 
-  if (!LkSwitchedOnByCharger ()) {
+  if (!ReadLkBootMode (&BootMode)) {
+    return;
+  }
+  if (BootMode == T70_LK_NORMAL_BOOT) {
+    HoldLowBatteryNormalBoot ();
+    return;
+  }
+  if ((BootMode != T70_LK_POWER_OFF_CHARGING) && (BootMode != T70_LK_LOW_POWER_OFF_CHARGING)) {
     return;
   }
   ZeroMem (&Io, sizeof (Io));
@@ -495,15 +602,6 @@ T70ChargerMode (
     if (Input.Supply == T70ChargerSupplyOnline) {
       PowerOffTried = FALSE;
     }
-    if (Tick != NULL) {
-      TimerStatus = gBS->SetTimer (Tick, TimerRelative, EFI_TIMER_PERIOD_MILLISECONDS (T70_CHARGER_POLL_MS));
-      if (!EFI_ERROR (TimerStatus)) {
-        TimerStatus = gBS->WaitForEvent (1, &Tick, &Index);
-        if (!EFI_ERROR (TimerStatus)) {
-          continue;
-        }
-      }
-    }
-    gBS->Stall (T70_CHARGER_POLL_MS * 1000U);
+    WaitPowerSample (Tick, T70_CHARGER_POLL_MS);
   }
 }

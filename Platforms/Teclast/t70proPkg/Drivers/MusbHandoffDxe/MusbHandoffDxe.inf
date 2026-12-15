@@ -42,6 +42,7 @@
   gMediaTekGpioProtocolGuid ## CONSUMES
   gMediaTekI2cControllerProtocolGuid ## CONSUMES
   gStockPowerReadOnlyProtocolGuid ## CONSUMES
+  gT70UsbBootReadyProtocolGuid ## CONSUMES
   gStockPowerBoardReadyProtocolGuid ## PRODUCES
   gMtkMusbHostPlatformReadyProtocolGuid ## PRODUCES
 

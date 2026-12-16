@@ -120,7 +120,7 @@ Android에서 사용하는 기능, 비활성 노드, Android가 노출하지 않
 | G4 | Type-C 역할 전환·PD 협상 | ◐ | USB0 또는 TCPC·URS0 | MtkUsb와 MtkUsbConnector | woa/power |
 | G5 | 배터리 잔량·상태 | ◐ | BAT0 `HANA67AE` | MtkBattery 0.1.6.1 소스 | woa/power |
 | G6 | 충전기 연결 표시 | ● | ACAD `ACPI0003` | 기본 CmBatt (설치, 실행) | — |
-| G7 | 충전 제어·온도 보호 | ◐ | BAT0·SKN0 | MtkBattery 0.1.6.6 소스 | woa/power |
+| G7 | 충전 제어·온도 보호 | ◐ | BAT0·SKN0 | MtkBattery 0.1.6.7 소스 | woa/power |
 | G8 | 고속 충전(PD 9 V) | ◐ | USB0·BAT0 | MtkUsb·MtkBattery | woa/power |
 | G9 | 꺼진 상태 충전 화면 | ● | — | UEFI 충전 모드 (펌웨어) | — |
 | H1 | 내장 UFS | ● | UFS0 `HANA678B` | MtkUfs 0.3.4.4·MtkUfsPower 0.2.6.2 소스, 전원 전환 모의 확인 | woa/storage |
@@ -414,7 +414,7 @@ DT의 cam2 자원은 PDN GPIO21, RST GPIO22, MCLK GPIO129(CMMCLK3), AVDD GPIO150
 
 #### G7 충전 제어·온도 보호 ◐
 - 순정: `charger` (DT:7889), `mtk_charger_framework`·`sc8989x_charger` (VB), 충전 냉각 `charger-cooler` (DT:542). 온도별 충전 전류 제한과 완충 처리를 소프트웨어가 한다.
-- Windows에서 MtkBattery 0.1.6.1은 SC89890H의 충전 전압과 전류, 온도별 제한, 과전압 중지와 상태 보고를 처리한다. SKN0의 _TZD에 BAT0를 포함해 표면 온도에 따른 Windows 수동 냉각 요청을 받는다.
+- Windows에서 MtkBattery 0.1.6.7은 SC89890H의 충전 전압과 전류, 온도별 제한, 과전압 중지와 상태 보고를 처리한다. 입력 과전압이 확인되면 유효한 VBUS 측정값이 정상 범위로 돌아올 때까지 충전을 중지한다. SKN0의 _TZD에 BAT0를 포함해 표면 온도에 따른 Windows 수동 냉각 요청을 받는다.
 - 배터리 충전 전류에만 제한을 적용한다. Windows 허용 성능 100%에서 추가 제한이 없고 0%에서는 충전을 멈춘다. 중간 값은 허용 비율과 순정 충전 냉각 단계의 상한 중 낮은 값을 사용한다. 실제 제한 전환과 전류는 실기 확인이 남아 있다.
 - 모델: [UcmCx][ucm] 충전 보고 + [배터리 미니포트][battery] 충전 상태.
 - 규모·의존: L. G4, H3.

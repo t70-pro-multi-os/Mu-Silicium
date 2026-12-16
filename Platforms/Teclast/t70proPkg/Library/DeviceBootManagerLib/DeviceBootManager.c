@@ -11,6 +11,7 @@
 #include <Library/IoLib.h>
 #include "../PlatformSecLib/RamBootWatchdog.h"
 #include "ChargerMode.h"
+#include "DvfsrcStartup.h"
 #ifdef T70_WINDOWS_URS_AUTO
 #include <Library/PcdLib.h>
 #include "UsbBootProfile.h"
@@ -431,6 +432,7 @@ DeviceBootManagerBeforeConsole (
   // Charge-only boots stay here. A normal boot with measured low battery
   // waits for recovery before connection can add USB and OS load.
   T70ChargerMode ();
+  T70PrepareDvfsrc ();
   mBootPowerAdmitted = TRUE;
   RecordBdsProgress (2);
   ConnectBoardDevices ();

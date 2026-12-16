@@ -16,13 +16,16 @@ static VOID EFIAPI TrackFreePool(VOID *Ptr)
 }
 // Charger mode has its own test (ChargerCoreTest); here it only must run
 // first in BeforeConsole, before any board device is connected.
-static UINTN ChargerModeCalls;
+static UINTN ChargerModeCalls, DvfsrcCalls;
 static BOOLEAN ChargerModeFirstConnecting = TRUE;
 VOID T70ChargerMode(VOID);
 #define FreePool TrackFreePool
 #include "../Library/DeviceBootManagerLib/DeviceBootManager.c"
 #undef FreePool
 VOID T70ChargerMode(VOID) { if (ChargerModeCalls++ == 0) ChargerModeFirstConnecting = mConnecting; }
+VOID T70PrepareDvfsrc(VOID) {
+  if (DvfsrcCalls++ == 0) CHECK(ChargerModeCalls == 1 && !mConnecting);
+}
 
 EFI_GUID gEfiSimpleTextOutProtocolGuid = {1};
 EFI_GUID gEfiSimpleTextInProtocolGuid = {2};
@@ -766,7 +769,8 @@ int main(void)
   BDS_CONSOLE_CONNECT_ENTRY *Consoles=(VOID *)1;
   Reset(); Reenter=TRUE;
   CHECK(DeviceBootManagerBeforeConsole(&Device,&Consoles) == NULL);
-  CHECK(ChargerModeCalls >= 1 && !ChargerModeFirstConnecting && UsbAdmissionPublishes==1);
+  CHECK(ChargerModeCalls >= 1 && DvfsrcCalls==ChargerModeCalls &&
+        !ChargerModeFirstConnecting && UsbAdmissionPublishes==1);
   CHECK(Device == NULL && Consoles == NULL && Connects == 1 && Lookups == 4);
   CHECK(Registrations == 5 && ConOutCount == 1 && ErrOutCount == 1 && ConInCount == 3);
   CHECK(DeviceBootManagerAfterConsole() == NULL && Connects == 2 && Refreshes == 1);

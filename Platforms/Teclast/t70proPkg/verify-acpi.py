@@ -2163,8 +2163,10 @@ def main():
     # SPM0 owns the shared SPM, INFRACFG_AO, TOPCKGEN and APMIXED pages and
     # GPU0 depends on it alone. MFG0, the old separate MFG_TOP owner, is gone.
     spm_regs=[owner_regs[i] for i in (0,1,3,4)]
-    def owner_resource_of(device,regs):
-        out=subprocess.check_output([acpiexec,"-b","evaluate \\_SB.%s._CRS;evaluate \\_SB.%s._STA"%(device,device),str(paths["DSDT"])],text=True,stderr=subprocess.STDOUT)
+    def owner_resource_of(device,regs,prefix="",fixtures=()):
+        commands=prefix+"evaluate \\_SB.%s._CRS;evaluate \\_SB.%s._STA"%(device,device)
+        out=subprocess.check_output([acpiexec,"-b",commands,str(paths["DSDT"]),*map(str,fixtures)],
+                                    text=True,stderr=subprocess.STDOUT)
         assert "AE_ERROR" not in out and "AE_NOT_FOUND" not in out,out
         # acpiexec prints short buffers inline after the length.
         rows=re.findall(r"^\s*[0-9A-F]{4}: ((?:[0-9A-F]{2} )+)",out,re.M)
@@ -2174,6 +2176,31 @@ def main():
         assert re.findall(r"\[Integer\] = ([0-9A-F]+)",out)==["000000000000000F"],out
         return resource
     spm_resource=owner_resource_of("SPM0",spm_regs)
+    dvfs_node="/soc/dvfsrc@10012000"
+    dvfs_regs=cells(dvfs_node,"reg")
+    assert dvfs_regs==[0,0x10012000,0,0x1000,0,0x10006000,0,0x1000],dvfs_regs
+    assert raw_property(dvfs_node,"compatible")==b"mediatek,mt6789-dvfsrc\0"
+    vcore=cells(dvfs_node+"/dvfsrc-vcore","phandle")
+    for node in ("/soc/vdec@16000000","/soc/venc@17000000"):
+        assert cells(node,"mmdvfs-dvfsrc-vcore-supply")==vcore
+    assert len([f for f in fixed if f[1]<dvfs_regs[1]+dvfs_regs[3] and dvfs_regs[1]<f[1]+f[2]])==1
+    with tempfile.TemporaryDirectory(prefix="acpi-dvfsrc-") as temp:
+        fixture=Path(temp)/"DvfsrcProbe.asl"
+        fixture.write_text(r'''DefinitionBlock ("", "SSDT", 2, "T70", "DVFSTEST", 1)
+{
+    External (\_SB.SPM0.DVOK, FieldUnitObj)
+    Method (\_SB.DVTS, 1, Serialized)
+    {
+        Store (Arg0, \_SB.SPM0.DVOK)
+    }
+}
+''')
+        subprocess.run([iasl,str(fixture)],check=True,capture_output=True,text=True)
+        ready_regs=spm_regs+[dvfs_regs[:4]]
+        spm_dvfsrc_resource=owner_resource_of("SPM0",ready_regs,r"evaluate \_SB.DVTS 0x31534644;",
+                                            (fixture.with_suffix(".aml"),))
+        owner_resource_of("SPM0",spm_regs,r"evaluate \_SB.DVTS 0x31534645;",
+                          (fixture.with_suffix(".aml"),))
     for device,expected in (("SPM0",None),("GPU0",["SPM0"]),("VCU0",["SPM0"])):
         out=subprocess.check_output([acpiexec,"-b","evaluate \\_SB.%s._DEP"%device,str(paths["DSDT"])],text=True,stderr=subprocess.STDOUT)
         if expected is None:
@@ -2757,7 +2784,9 @@ def main():
             "skin_zone_TZD":["\\_SB.GPU0","\\_SB.BAT0"],"thermal_zones":zones,
             "DFBI_forwards_DISP":True,"edid_bytes":edid.hex(),"edid_refresh_hz":round(edid_refresh,4),
             "PWRAP_in_OS_resources":False,"PWRAP_runtime_broker_registers":pwrap_regs,"physical_execution":False},
-        "soc_power_owner":{"device":"\\_SB.SPM0","hid":"HANA679A","registers":spm_regs,"resource_bytes":spm_resource.hex(),"dependents":["\\_SB.GPU0","\\_SB.VCU0","\\_SB.WCN0"]},
+        "soc_power_owner":{"device":"\\_SB.SPM0","hid":"HANA679A","registers":spm_regs,"resource_bytes":spm_resource.hex(),
+                           "dvfsrc_ready_resource_bytes":spm_dvfsrc_resource.hex(),"dvfsrc_stock_registers":dvfs_regs,
+                           "dependents":["\\_SB.GPU0","\\_SB.VCU0","\\_SB.WCN0"]},
         "video_codec_acpi":{"device":"\\_SB.VCU0","hid":"HANA67C8","DEP":"\\_SB.SPM0","CCA":0,
             "memory_ranges":[[hex(b),hex(n)] for b,n in vcu_ranges],"gsiv":vcu_gsiv,"bank_gsiv_unassigned":bank_gsiv,
             "stock_nodes":["/soc/vcu@16000000","/soc/vdec@16000000","/soc/vdec-fmt@16080000","/soc/venc@17000000",

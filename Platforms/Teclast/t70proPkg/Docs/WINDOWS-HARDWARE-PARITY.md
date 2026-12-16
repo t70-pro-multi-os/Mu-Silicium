@@ -136,8 +136,8 @@ Android에서 사용하는 기능, 비활성 노드, Android가 노출하지 않
 | H11 | 진동 | — | 없음 | 없음 | 해당 없음(부품 없음, 5절) |
 | H12 | 충전·알림 LED | — | 없음 | 없음 | 해당 없음(부품 없음, 5절) |
 | H13 | GPU 가속 | (별도) | MFG0 `HANA678F`, GPU0 `HANA678E` | MtkMali* (GPU 세션) | GPU 세션 |
-| H14 | 하드웨어 영상 디코딩 | ○ | 없음 (GPU0 가지에 넣을 예정) | 없음 | GPU 세션 |
-| H15 | 하드웨어 영상 인코딩 | ○ | 없음 (GPU0 가지에 넣을 예정) | 없음 | GPU 세션 |
+| H14 | 하드웨어 영상 디코딩 | ◐ | VCU0 `HANA67C8`·SPM0 | mtkvcu 및 Vcore 요청 경로. 하드웨어 프레임 처리 검증 전 | GPU 세션 |
+| H15 | 하드웨어 영상 인코딩 | ◐ | VCU0 `HANA67C8`·SPM0 | mtkvcu 및 Vcore 요청 경로. Windows 인코더 MFT 미완 | GPU 세션 |
 | H16 | 보호 콘텐츠 재생 | ○ | 없음 | 없음 | 제외(사용자 결정) |
 | H17 | 하드웨어 키 저장소·TPM | ○ | 없음 (TPM2 표·`MSFT0101` 예정) | 없음 | woa/tpm |
 
@@ -528,17 +528,18 @@ DT의 cam2 자원은 PDN GPIO21, RST GPIO22, MCLK GPIO129(CMMCLK3), AVDD GPIO150
 - ACPI: MFG0 `HANA678F` (없앨 예정), GPU0 `HANA678E`. Windows: MtkMali*.
 - GPU 세션 담당이다. 개수에서 뺐다.
 
-#### H14 하드웨어 영상 디코딩 ○
+#### H14 하드웨어 영상 디코딩 ◐
 - 순정: `vdec@16000000` (DT:6978), `vcu@16000000` (6958), `vdec-fmt@16080000` (6689), `mtk-vcodec-dec` (VD:80). 코덱: H.264 (V `etc/media_codecs_c2.xml:138`), HEVC (171), VP9 (224), VP8 (210), MPEG-2 (256), MPEG-4 (117), H.263 (131), HEIF (203).
-- Windows: 없음. 영상은 CPU로만 푼다.
-- 담당: GPU 세션. maliwddm과 사용자 모드 드라이버가 D3D11 영상 디코딩 DDI(DXVA)를 낸다. `vdec`·`vcu` 자원은 GPU0 ACPI 가지에 넣는다.
+- ACPI VCU0 `HANA67C8`에 VDEC·VENC·공유 자원을 기재했다. 커널 패키지 mtkvcu가 이 ID에 바인딩된다.
+- 펌웨어가 순정 DT의 DVFSRC를 초기화해 활성 OPP를 확인하면 SPM0의 _CRS가 해당 페이지를 제공한다. MtkSpm 0.1.2.3은 코덱 전원 임대 중 순정 550·600·650·725mV 단계 중 요청을 충족하는 단계를 선택하고 하드웨어 적용을 확인한다. 전환 실패나 임대 반환 시 이전 요청을 복원한다.
+- 담당: GPU 세션. D3D11 영상 디코딩과 실제 프레임 제출·완료 처리가 남아 있다.
 - 모델: [D3D11 영상 디코더 DDI][d3d11vd].
 - 규모·의존: XL. GPU0 ACPI 자원.
 
-#### H15 하드웨어 영상 인코딩 ○
+#### H15 하드웨어 영상 인코딩 ◐
 - 순정: `venc@17000000` (DT:7013), `mtk-vcodec-enc` (VD:81), H.264 (`media_codecs_c2.xml:401`), HEVC (428).
-- Windows: 없음.
-- 담당: GPU 세션. 하드웨어 인코더 MFT로 낸다. `venc` 자원은 GPU0 ACPI 가지에 넣는다.
+- ACPI VCU0에 VENC 자원을 연결하고 SPM0에서 코덱의 Vcore 요청을 처리한다.
+- 담당: GPU 세션. 하드웨어 인코더 MFT와 실제 프레임 처리가 남아 있다.
 - 모델: [하드웨어 MFT][mft].
 - 규모·의존: L. H14와 같은 VCU 기반.
 

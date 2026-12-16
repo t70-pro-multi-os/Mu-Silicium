@@ -15,14 +15,18 @@
   ChargerMode.h
   UsbBootProfile.c
   UsbBootProfile.h
+  DvfsrcStartup.c
+  DvfsrcStartup.h
 
 [Packages]
+  ArmPkg/ArmPkg.dec
   MdePkg/MdePkg.dec
   MdeModulePkg/MdeModulePkg.dec
   MsCorePkg/MsCorePkg.dec
   MediaTekPkg/MediaTekPkg.dec
 
 [LibraryClasses]
+  ArmSmcLib
   BootLogoLib
   UefiBootManagerLib
   UefiBootServicesTableLib

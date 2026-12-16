@@ -116,10 +116,83 @@ def usb_power_hold_stats(remote):
                 i2c_nacks=nacks, bad_control_widths=bad)
 
 
+CHARGE_INPUT_FIXTURE = 0x1101AF94
+EXTERNAL_SINK_FIXTURE = 0x1101AF9C
+BDS_PROGRESS_STAGE = 0x43F7F810
+WEAK_INPUT_HOLD_SECONDS = 12
+# The held production loop reads REG0B every 500 ms. Twenty-one more polls
+# prove the guest ran in the hold beyond the 10-second unplug deadline.
+WEAK_INPUT_MIN_EXTRA_POLLS = 21
+
+
+def set_charger_fixture(remote, address, value):
+    data = struct.pack("<I", value).hex()
+    assert remote.send(f"M{address:x},4:{data}") == "OK"
+
+
+def weak_input_snapshot(remote):
+    status, reads = struct.unpack("<2I", remote.memory(CHARGE_INPUT_FIXTURE, 8))
+    tcpc, sc03, present_reads, boost_writes = struct.unpack(
+        "<4I", remote.memory(EXTERNAL_SINK_FIXTURE, 16))
+    stage, = struct.unpack("<I", remote.memory(BDS_PROGRESS_STAGE, 4))
+    return dict(bds_stage=stage, sc8989x_reg0b=status, sc8989x_reg0b_reads=reads,
+                sc8989x_reg03=sc03, sc8989x_boost_on_writes=boost_writes,
+                tcpc_power=tcpc & 0xff, tcpc_cc=(tcpc >> 8) & 0xff,
+                tcpc_role=(tcpc >> 16) & 0xff, tcpc_vendor97=tcpc >> 24,
+                tcpc_vbus_present_reads=present_reads)
+
+
+def verify_external_sink(sample, role, status):
+    assert (sample["sc8989x_reg0b"], sample["tcpc_power"], sample["tcpc_cc"],
+            sample["tcpc_role"], sample["tcpc_vendor97"]) == (status, 0x0c, 0x11, role, 0), sample
+    assert not (sample["sc8989x_reg03"] & 0x20) and not sample["sc8989x_boost_on_writes"], sample
+
+
+def exercise_weak_input_hold(remote, evidence):
+    role = evidence["role_control"]
+    for _ in range(20):
+        remote.resume_for(1)
+        start = weak_input_snapshot(remote)
+        assert start["bds_stage"] <= 1, ("BDS admitted boot before qualification", start)
+        if start["bds_stage"] == 1 and start["sc8989x_reg0b_reads"]:
+            break
+    else:
+        raise AssertionError(("BDS did not enter the weak-input hold", start))
+    verify_external_sink(start, role, 0)
+    evidence["hold_start"] = start
+    if "unavailable_adc_sample" in evidence:
+        evidence["held_adc_sample"] = set_virtual_battery(remote, evidence["held_at_mv"])
+
+    begin = time.monotonic()
+    remote.resume_for(WEAK_INPUT_HOLD_SECONDS)
+    held = weak_input_snapshot(remote)
+    extra_reads = held["sc8989x_reg0b_reads"] - start["sc8989x_reg0b_reads"]
+    evidence.update(hold_end=held, hold_elapsed_seconds=round(time.monotonic()-begin, 3),
+                    hold_additional_charger_polls=extra_reads)
+    assert held["bds_stage"] == 1 and extra_reads >= WEAK_INPUT_MIN_EXTRA_POLLS, (
+        "Weak input was not held past the unplug deadline", evidence)
+    assert held["tcpc_vbus_present_reads"] > start["tcpc_vbus_present_reads"], held
+    verify_external_sink(held, role, 0)
+    evidence["weak_input_bus"] = usb_power_hold_stats(remote)
+
+    # Qualifying VBUS alone cannot admit a low battery. Observe a new SC
+    # sample while the PMIC still supplies the same low-voltage reading.
+    set_charger_fixture(remote, CHARGE_INPUT_FIXTURE, 0x74)
+    remote.resume_for(1)
+    qualified = weak_input_snapshot(remote)
+    evidence["qualified_low_battery"] = qualified
+    verify_external_sink(qualified, role, 0x74)
+    assert qualified["bds_stage"] == 1 and (
+        qualified["sc8989x_reg0b_reads"] > held["sc8989x_reg0b_reads"]), qualified
+    evidence["qualified_low_battery_bus"] = usb_power_hold_stats(remote)
+    evidence["recovery_adc_sample"] = set_virtual_battery(remote, evidence["recovery_mv"])
+
+
 def main():
     ap=argparse.ArgumentParser();ap.add_argument("--output",type=Path,required=True);ap.add_argument("--seconds",type=int,default=12);ap.add_argument("--el",type=int,choices=[1,2],default=2)
     ap.add_argument("--build-dir",type=Path,help="firmware build directory containing T70Pro-UEFI-Trial.Image")
     ap.add_argument("--qemu",type=Path,help="use a separately built T70 test-board binary")
+    ap.add_argument("--stock-dtb",type=Path,help="stock effective DTB used by the board fixtures")
     ap.add_argument("--usb",choices=["none","keyboard","storage","hub"],default="none")
     ap.add_argument("--usb-power-path",choices=["typec-source","id-low-hub","typec-only","board-retained-source"],default="board-retained-source",help="default: actual readiness producer over retained-register fixtures; other paths explicitly inject readiness")
     ap.add_argument("--usb-board-active",action="store_true",help="negative case: hold USB interrupt enables set across takeover attempts and require host rejection")
@@ -127,13 +200,20 @@ def main():
     ap.add_argument("--usb-exit",choices=["ready","id-changed"],
                     help="exit Boot Services after USB boot and verify the OS handoff record")
     ap.add_argument("--sd",action="store_true")
-    ap.add_argument("--lk-boot-mode",type=int,choices=[0,8,9],help="add LK\'s /chosen atag,boot; 8 and 9 must hold BDS in power-off charging")
+    ap.add_argument("--lk-boot-mode",type=int,choices=[0,2,8,9],help="add LK\'s /chosen atag,boot. Modes 8 and 9 hold BDS in power-off charging")
     ap.add_argument("--charging-input-fixture",action="store_true",
                     help="simulate an attached adapter with SC8989x power-good and fast-charge status")
+    ap.add_argument("--weak-charging-input", nargs="?", const="fixed", choices=["fixed", "drp"],
+                    help="test low-battery boot with unqualified SC8989x and live Type-C sink VBUS; "
+                         "then qualify the charger and recover the battery")
+    ap.add_argument("--initial-adc-unavailable", action="store_true",
+                    help="start the weak-input test with a zero ADC result before supplying the low voltage")
     ap.add_argument("--rtc-calendar",action="store_true",
                     help="exercise the RTC PRM, UEFI clock and wake alarm after USB ExitBootServices")
+    ap.add_argument("--battery-trip",action="store_true",
+                    help="exercise the CAR comparator with a QEMU board that models the BAT1 registers")
     ap.add_argument("--low-battery-recovery",action="store_true",
-                    help="normal boot with a synthetic 3350 mV PMIC sample, followed by recovery to 3650 mV")
+                    help="normal or recovery boot with a synthetic 3350 mV PMIC sample, followed by recovery to 3650 mV")
     ap.add_argument("--ufs",action="store_true",help="execute the production LU2 path against QEMU UFS; inherited-power fixture")
     ap.add_argument("--ufs-boot-lus",action="store_true",help="add two synthetic read-only 4 MiB boot LUs at 0/1 alongside the main LU2")
     ap.add_argument("--ufs-no-lu",action="store_true",help="expose an empty UFS host and verify it publishes no disk")
@@ -141,10 +221,19 @@ def main():
     ap.add_argument("--devinfo-fixture",choices=["absent","valid","malformed"],default="absent",
                     help="test DevinfoAcpiDxe with a synthetic LK property or no property")
     args=ap.parse_args()
-    board_usb=args.usb!="none" and args.usb_power_path=="board-retained-source"
+    weak_input = args.weak_charging_input is not None
+    if args.initial_adc_unavailable and not weak_input:
+        ap.error("--initial-adc-unavailable requires --weak-charging-input")
+    if weak_input and (args.lk_boot_mode not in (0, 2) or args.usb != "none" or
+                       args.usb_board_active or args.usb_board_cold_attach or
+                       args.usb_power_path != "board-retained-source" or
+                       args.charging_input_fixture or args.low_battery_recovery):
+        ap.error("--weak-charging-input requires LK mode 0 or 2 and uses its own USB board fixture")
+    board_usb=weak_input or (args.usb!="none" and args.usb_power_path=="board-retained-source")
+    cold_board=weak_input or args.usb_board_cold_attach
     if args.low_battery_recovery:
-        assert args.lk_boot_mode == 0 and board_usb and not args.usb_board_active, (
-            "low battery recovery requires normal boot and the production USB board fixture")
+        assert args.lk_boot_mode in (0, 2) and board_usb and not args.usb_board_active, (
+            "low battery recovery requires LK normal or recovery boot and the production USB board fixture")
     if args.usb_board_active:
         assert board_usb
     if args.usb_board_cold_attach:
@@ -156,6 +245,8 @@ def main():
         assert args.usb == "hub" and board_usb and not args.usb_board_active
     if args.rtc_calendar:
         assert args.usb_exit == "ready", "the RTC calendar probe uses the ready USB ExitBootServices path"
+    if args.battery_trip:
+        assert args.rtc_calendar, "the battery trip probe uses the RTC PRM parameter buffer after ExitBootServices"
     if args.usb_exit == "id-changed":
         assert not args.usb_board_cold_attach, "the ID change test starts on the retained low-ID route"
     args.sd=args.sd or args.sdhc
@@ -164,6 +255,7 @@ def main():
     ufs_host = args.ufs or args.ufs_no_lu
     assert sum((args.sd,args.ufs,args.usb in ("storage","hub")))<=1,"Use one populated storage medium in a run"
     k=Path(__file__).resolve().parents[2];m=k.parents[2];p=m.parent
+    stock_dtb=(args.stock_dtb or p/"analysis/stock-fdt/effective.dtb").resolve()
     b=args.build_dir.resolve() if args.build_dir else m/"Build/t70proPkg/RELEASE_CLANGPDB"
     out=args.output
     if (out/"execution.json").exists():raise SystemExit("Use a new output directory; prior evidence is immutable.")
@@ -174,10 +266,11 @@ def main():
     tree=v["runtime_fdt_fixture"](simple=True,console=True,ccci_base=0x4f000100)
     if ufs_host:
         from ufs_fixture import runtime_tree
-        tree,ufs_fixture=runtime_tree(tree,k,p)
+        tree,ufs_fixture=runtime_tree(tree,k,p,stock_dtb=stock_dtb)
     if board_usb:
         from usb_board_fixture import runtime_tree
-        tree, usb_board_fixture = runtime_tree(tree,k,p,cold_attach=args.usb_board_cold_attach)
+        tree, usb_board_fixture = runtime_tree(tree,k,p,cold_attach=cold_board,
+                                              stock_dtb=stock_dtb)
     # Reserve probe scratch as normal mapped RAM, not allocatable DXE heap.
     hdr=list(struct.unpack(">10I",tree[:40]));at=hdr[2]
     tree=tree[:at-16]+struct.pack(">QQ",0x40100000,0x100000)+tree[at-16:]
@@ -186,7 +279,7 @@ def main():
     dtb=out/"explicit-runtime-fixture.dtb";dtb.write_bytes(tree)
     if args.rtc_calendar:
         from rtc_fixture import add_rtc_nodes
-        add_rtc_nodes(dtb, p/"analysis/stock-fdt/effective.dtb")
+        add_rtc_nodes(dtb, stock_dtb)
     if args.devinfo_fixture != "absent":
         from firmware_probe import synthetic_devinfo
         tag=synthetic_devinfo(args.devinfo_fixture == "malformed")
@@ -203,7 +296,7 @@ def main():
     machine="t70-test"
     if ufs_host:machine+=",ufs=on"
     if board_usb:machine+=",usb-board=on,usb-board-active="+("on" if args.usb_board_active else "off")
-    if args.usb_board_cold_attach:machine+=",usb-board-cold-attach=on"
+    if cold_board:machine+=",usb-board-cold-attach=on"
     cmd=[str(qemu),"-M",machine,"-accel","tcg,thread=single","-cpu","cortex-a76","-m","256M","-display","none","-nodefaults","-S","-gdb",f"unix:{gdb},server=on,wait=off","-qmp",f"unix:{qmp},server=on,wait=off","-device",f"loader,file={image},addr=0x40000000,force-raw=on,cpu-num=0","-device",f"loader,file={dtb},addr=0x47c80000,force-raw=on"]
     cmd+=["-device",f"loader,file={tags},addr=0x4f000100,force-raw=on"]
     if args.usb=="keyboard":cmd+=["-device","usb-kbd,id=kbd,bus=usb-bus.0,port=1"]
@@ -257,9 +350,10 @@ def main():
     if args.ufs_boot_lus:report["ufs_boot_lus"]=dict(logical_units=[0,1],bytes_each=4*1024*1024,synthetic_zero_filled=True,readonly=True)
     report["physical_upload_eligible"]=False
     report["usb_ready_protocol_injected"]=args.usb!="none" and not board_usb
-    report["usb_power_path_fixture"]="board-cold-attach" if args.usb_board_cold_attach else args.usb_power_path
+    report["usb_power_path_fixture"] = ("board-external-sink" if weak_input else
+                                        "board-cold-attach" if cold_board else args.usb_power_path)
     report["usb_expect_active_rejection"]=args.usb_board_active
-    report["usb_board_cold_attach"]=args.usb_board_cold_attach
+    report["usb_board_cold_attach"]=cold_board
     if args.usb_exit:report["usb_exit"]=args.usb_exit
     if board_usb:report["usb_board_fixture"]=usb_board_fixture
     report["qemu_binary"]=dict(path=str(qemu),sha256=hashlib.sha256(qemu.read_bytes()).hexdigest())
@@ -284,18 +378,30 @@ def main():
         if args.rtc_calendar:
             from rtc_fixture import INITIAL, initial_words
             seed_virtual_pmic(remote, initial_words())
-            report["rtc_calendar_fixture"] = {"initial_utc": INITIAL}
+            report["rtc_calendar_fixture"] = {"initial_utc": INITIAL, "battery_trip": args.battery_trip}
         if args.charging_input_fixture:
             # SC8989x REG0B: dedicated adapter, fast charge, power good.
-            charge_fixture, charge_status = 0x1101af94, 0x74
-            value = struct.pack("<I", charge_status).hex()
-            assert remote.send(f"M{charge_fixture:x},4:{value}") == "OK"
-            assert struct.unpack("<2I", remote.memory(charge_fixture, 8)) == (charge_status, 0)
+            charge_status = 0x74
+            set_charger_fixture(remote, CHARGE_INPUT_FIXTURE, charge_status)
+            assert struct.unpack("<2I", remote.memory(CHARGE_INPUT_FIXTURE, 8)) == (charge_status, 0)
             battery_mv = 3350 if args.lk_boot_mode == 9 else 3650
             report["charging_input_fixture"] = dict(sc8989x_reg0b=charge_status,
                 battery_mv=battery_mv, adc_sample=set_virtual_battery(remote,battery_mv))
+        if weak_input:
+            role = 0x4a if args.weak_charging_input == "drp" else 0x0a
+            set_charger_fixture(remote, EXTERNAL_SINK_FIXTURE, role)
+            seed = weak_input_snapshot(remote)
+            verify_external_sink(seed, role, 0)
+            assert seed["sc8989x_reg0b_reads"] == 0
+            evidence = dict(lk_boot_mode=args.lk_boot_mode, role_control=role,
+                            initial=seed, held_at_mv=3350, recovery_mv=3650)
+            if args.initial_adc_unavailable:
+                evidence["unavailable_adc_sample"] = set_virtual_battery(remote, 0)
+            else:
+                evidence["held_adc_sample"] = set_virtual_battery(remote, evidence["held_at_mv"])
+            report["weak_charging_input"] = evidence
         if args.low_battery_recovery:
-            report["battery_boot_fixture"]=dict(held_at_mv=3350,
+            report["battery_boot_fixture"]=dict(lk_boot_mode=args.lk_boot_mode,held_at_mv=3350,
                 held_raw=set_virtual_battery(remote,3350),recovery_mv=3650)
         for name in ("SecEntry","PlatformInitialize","DecompressFirstFv","LoadDxeCoreFromFv"):
             address=0x44000000+sec[name];remote.breakpoint(address)
@@ -304,6 +410,8 @@ def main():
             report["milestones"].append(dict(name=name,pc=address,registers=state))
             remote.breakpoint(address,False)
             print(json.dumps(report["milestones"][-1]),flush=True)
+        if weak_input:
+            exercise_weak_input_hold(remote, report["weak_charging_input"])
         if args.low_battery_recovery:
             remote.resume_for(6)
             before = remote.memory(0x43f7f000,0x850)
@@ -337,12 +445,18 @@ def main():
             if board_usb:
                 report["charger_mode"]["usb_hold"]=usb_power_hold_stats(remote)
             if args.charging_input_fixture:
-                status, reads = struct.unpack("<2I", remote.memory(charge_fixture, 8))
+                status, reads = struct.unpack("<2I", remote.memory(CHARGE_INPUT_FIXTURE, 8))
                 assert status == charge_status and reads > 0, (status, reads)
                 report["charging_input_fixture"]["sc8989x_reg0b_reads"] = reads
             report["status"]="passed"
             (out/"probe.json").write_text(json.dumps(report,indent=2)+"\n")
             return
+        if weak_input:
+            recovered = weak_input_snapshot(remote)
+            report["weak_charging_input"]["battery_recovery"] = recovered
+            assert recovered["bds_stage"] >= 3, ("BDS did not recover from weak input", recovered)
+            assert not (recovered["sc8989x_reg03"] & 0x20) and (
+                recovered["sc8989x_boost_on_writes"] == 0), recovered
         from firmware_probe import exercise
         exercise(remote,monitor,b,out,report["probe_mode"],report)
         report["cpu_state"]=monitor.hmp("info registers")

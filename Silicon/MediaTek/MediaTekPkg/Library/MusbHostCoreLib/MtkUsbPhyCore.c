@@ -695,9 +695,9 @@ MtkUsbPhyCoreBuildResumeProfile(
   if ((Snapshot == NULL) || (Config == NULL) || (HostTuning == NULL)) {
     return MtkUsbPhyInvalid;
   }
-  if (((Snapshot->Acr1 & ~0x00f87700U) != 0U) ||
-      ((Snapshot->Acr5 & ~0x00007000U) != 0U) ||
-      ((Snapshot->Acr6 & ~0xd01000ffU) != 0U)) {
+  if (((Snapshot->Acr1 & ~MTK_USB_TPHY_RESUME_ACR1_MASK) != 0U) ||
+      ((Snapshot->Acr5 & ~MTK_USB_TPHY_RESUME_ACR5_MASK) != 0U) ||
+      ((Snapshot->Acr6 & ~MTK_USB_TPHY_RESUME_ACR6_MASK) != 0U)) {
     return MtkUsbPhyInvalid;
   }
 
@@ -946,12 +946,15 @@ MtkUsbPhyCoreSetMusbSession(
   if ((Operation != MtkUsbPhyMusbInvalid) &&
       (Operation != MtkUsbPhyMusbHost) &&
       (Operation != MtkUsbPhyMusbRestore) &&
-      (Operation != MtkUsbPhyMusbAcquire)) return MtkUsbPhyUnsupported;
+      (Operation != MtkUsbPhyMusbAcquire) &&
+      (Operation != MtkUsbPhyMusbDevice) &&
+      (Operation != MtkUsbPhyMusbPark)) return MtkUsbPhyUnsupported;
   if (Core->State != MTK_USB_TPHY_STATE_POWERED) return MtkUsbPhyNotReady;
   if ((((Operation == MtkUsbPhyMusbInvalid) ||
         (Operation == MtkUsbPhyMusbAcquire)) && (Session->Owned != 0U)) ||
-      ((Operation == MtkUsbPhyMusbHost) && (Session->Owned != 1U)) ||
-      ((Operation == MtkUsbPhyMusbRestore) &&
+      (((Operation == MtkUsbPhyMusbHost) || (Operation == MtkUsbPhyMusbDevice)) &&
+       (Session->Owned != 1U)) ||
+      (((Operation == MtkUsbPhyMusbRestore) || (Operation == MtkUsbPhyMusbPark)) &&
        ((Session->Owned == 0U) || (Session->Owned > 2U)))) return MtkUsbPhyBusy;
 
   if (Operation == MtkUsbPhyMusbRestore) {
@@ -979,6 +982,8 @@ MtkUsbPhyCoreSetMusbSession(
     Status = ReadReg(Core, REG_U2PHYDTM1, &Value);
     if (Status != MtkUsbPhySuccess) goto Fault;
     Session->OriginalDtm1 = Value;
+  }
+  if ((Operation == MtkUsbPhyMusbInvalid) || (Operation == MtkUsbPhyMusbPark)) {
     Session->Owned = 1U; /* Own even a write callback that fails after effect. */
     /* Original set_usb_phy_mode(0): three distinct read/modify/write pairs. */
     Status = SetBits(Core, REG_U2PHYDTM1, 0x11U);
@@ -986,10 +991,13 @@ MtkUsbPhyCoreSetMusbSession(
     Status = ClearBits(Core, REG_U2PHYDTM1, 0x2eU);
   } else {
     Session->Owned = 2U;
-    /* Generic HOST tuning has already run; original helper follows it. */
-    Status = ClearBits(Core, REG_U2PHYDTM1, 0x12U);
+    /* Stock usb20_host.c set_usb_phy_mode follows generic PHY tuning.
+     * DEVICE keeps IDDIG high while forcing the three valid signals. */
+    Status = ClearBits(Core, REG_U2PHYDTM1,
+                       Operation == MtkUsbPhyMusbDevice ? 0x10U : 0x12U);
     if (Status != MtkUsbPhySuccess) goto Fault;
-    Status = SetBits(Core, REG_U2PHYDTM1, 0x2dU);
+    Status = SetBits(Core, REG_U2PHYDTM1,
+                     Operation == MtkUsbPhyMusbDevice ? 0x2fU : 0x2dU);
   }
   if (Status != MtkUsbPhySuccess) goto Fault;
   Status = SetBits(Core, REG_U2PHYDTM1, 0x3f00U);

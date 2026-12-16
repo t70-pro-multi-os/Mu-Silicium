@@ -15,6 +15,7 @@
 #include <Library/SynchronizationLib.h>
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include "MtkBatteryTrip.h"
 
 #define RUNTIME_BANK_COUNT 4U
 #define UFS_SMC_FID        0xC2000276U
@@ -42,21 +43,26 @@ STATIC CONST EFI_GUID mHandlerGuid = MTK_UFS_PRM_HANDLER_GUID;
 STATIC CONST EFI_GUID mModuleGuid = EFI_CALLER_ID_GUID;
 STATIC CONST EFI_GUID mPmicHandlerGuid = MTK_PMIC_PRM_HANDLER_GUID;
 STATIC CONST EFI_GUID mRtcHandlerGuid = MTK_RTC_ACPI_PRM_HANDLER_GUID;
+STATIC CONST EFI_GUID mRtcAmlHandlerGuid = MTK_RTC_AML_PRM_HANDLER_GUID;
 STATIC MTK_PMIC_BROKER mPmicBroker;
 STATIC MTK_UFS_POWER_CORE mPowerCore;
 STATIC volatile UINT32 mPowerLock;
 STATIC EFI_HANDLE mConfigHandle;
-STATIC PRM_CONTEXT_BUFFER mContextBuffers[3];
+STATIC PRM_CONTEXT_BUFFER mContextBuffers[4];
 STATIC ACPI_PARAMETER_BUFFER_DESCRIPTOR mRtcParamDescriptor;
-STATIC MTK_RTC_ACPI_BUFFER mRtcAcpiBuffer;
+STATIC EFI_PHYSICAL_ADDRESS mRtcAcpiBufferAddress;
 STATIC BOOLEAN mRtcAcpiEnabled;
 STATIC BOOLEAN mRtcPmicEventRoute;
 STATIC UINT32 mRtcEventEpoch;
 STATIC UINT32 mRtcLatchedEvent;
+STATIC UINT32 mRtcWakeGeneration;
+STATIC UINT32 mRtcTadPolicy;
+STATIC BOOLEAN mRtcTadOwnsAlarm;
 STATIC UINT32 mRtcRouteEpoch;
 STATIC UINT32 mRtcRouteLease;
 STATIC UINT32 mRtcLastRouteRelease;
 STATIC BOOLEAN mRtcOwnsSckEnable;
+STATIC MTK_PMIC_BATTERY_TRIP_CORE mBatteryTrip;
 STATIC UFS_RUNTIME_RANGES mRuntimeRanges;
 STATIC PRM_CONFIG_PROTOCOL mConfiguration;
 
@@ -189,16 +195,11 @@ STATIC BOOLEAN RtcAlarmDataRegister(UINT16 Address)
          Address==MTK_RTC_POWERON_SECONDS || Address==MTK_RTC_POWERON_DAY_TIME;
 }
 
-STATIC EFI_STATUS RtcReadRegister(VOID *Context,UINT16 Address,UINT16 *Value)
+STATIC EFI_STATUS ReadEventRegister(VOID *Context,UINT16 Address,UINT16 *Value)
 {
   UINTN Base=*(UINTN *)Context;
   EFI_STATUS Status;
   UINT16 Sample;
-  if (Address!=MTK_RTC_BBPU && Address!=MTK_RTC_IRQ_STATUS &&
-      Address!=MTK_RTC_SCK_IRQ_STATUS && Address!=MTK_RTC_SCK_IRQ_ENABLE &&
-      Address!=PMIC_IRQ_SUMMARY &&
-      Address!=PMIC_PSC_STATUS && !RtcCalendarRegister(Address) &&
-      !RtcAlarmDataRegister(Address)) return EFI_INVALID_PARAMETER;
   if (RtcWacsState(Base)!=0U) return EFI_NOT_READY;
   mRtcWacs=RtcWacsRead;
   RtcWacsWrite32(Base,0x880U,Address);
@@ -214,14 +215,10 @@ STATIC EFI_STATUS RtcReadRegister(VOID *Context,UINT16 Address,UINT16 *Value)
   return EFI_SUCCESS;
 }
 
-STATIC EFI_STATUS RtcWriteRegister(VOID *Context,UINT16 Address,UINT16 Value)
+STATIC EFI_STATUS WriteEventRegister(VOID *Context,UINT16 Address,UINT16 Value)
 {
   UINTN Base=*(UINTN *)Context;
   EFI_STATUS Status;
-  if (!RtcCalendarRegister(Address) && !RtcAlarmDataRegister(Address) &&
-      Address!=MTK_RTC_SCK_IRQ_ENABLE &&
-      !(Address==MTK_RTC_SCK_IRQ_STATUS && Value==MTK_RTC_SCK_ALARM) &&
-      !(Address==MTK_RTC_TRIGGER && Value==1U)) return EFI_INVALID_PARAMETER;
   if (RtcWacsState(Base)!=0U) return EFI_NOT_READY;
   mRtcWacs=RtcWacsWrite;
   RtcWacsWrite32(Base,0x884U,Value);
@@ -231,7 +228,26 @@ STATIC EFI_STATUS RtcWriteRegister(VOID *Context,UINT16 Address,UINT16 Value)
   return Status;
 }
 
-STATIC EFI_STATUS RtcAcquireRuntime(UINTN Base)
+STATIC EFI_STATUS RtcReadRegister(VOID *Context,UINT16 Address,UINT16 *Value)
+{
+  if (Address!=MTK_RTC_BBPU && Address!=MTK_RTC_IRQ_STATUS &&
+      Address!=MTK_RTC_SCK_IRQ_STATUS && Address!=MTK_RTC_SCK_IRQ_ENABLE &&
+      Address!=PMIC_IRQ_SUMMARY && Address!=PMIC_PSC_STATUS &&
+      !RtcCalendarRegister(Address) && !RtcAlarmDataRegister(Address))
+    return EFI_INVALID_PARAMETER;
+  return ReadEventRegister(Context,Address,Value);
+}
+
+STATIC EFI_STATUS RtcWriteRegister(VOID *Context,UINT16 Address,UINT16 Value)
+{
+  if (!RtcCalendarRegister(Address) && !RtcAlarmDataRegister(Address) &&
+      Address!=MTK_RTC_SCK_IRQ_ENABLE &&
+      !(Address==MTK_RTC_SCK_IRQ_STATUS && Value==MTK_RTC_SCK_ALARM) &&
+      !(Address==MTK_RTC_TRIGGER && Value==1U)) return EFI_INVALID_PARAMETER;
+  return WriteEventRegister(Context,Address,Value);
+}
+
+STATIC EFI_STATUS AcquirePmicEventRuntime(UINTN Base,BOOLEAN AccessRtc)
 {
   EFI_STATUS Status=EFI_SUCCESS;
   UINT32 Initial;
@@ -240,13 +256,67 @@ STATIC EFI_STATUS RtcAcquireRuntime(UINTN Base)
   if (InterlockedCompareExchange32(&mPowerLock,0U,1U)!=0U) return EFI_NOT_READY;
   if (mPowerCore.WacsStage || MtkPmicBrokerBlocksUfs(&mPmicBroker) || !RtcWacsRetire(Base)) {
     Status=EFI_NOT_READY;
-  } else if (mRuntimeRtcWriteFault) {
+  } else if (AccessRtc && mRuntimeRtcWriteFault) {
     Status=EFI_DEVICE_ERROR;
   } else {
     Initial=MmioRead32(Base);
     if (Initial==MAX_UINT32 || !(Initial&1U)) Status=EFI_NOT_READY;
   }
   if (EFI_ERROR(Status)) (VOID)InterlockedCompareExchange32(&mPowerLock,1U,0U);
+  return Status;
+}
+
+STATIC EFI_STATUS RtcAcquireRuntime(UINTN Base)
+{
+  return AcquirePmicEventRuntime(Base,TRUE);
+}
+
+/* Rebase a relative ACPI timer when either calendar interface moves the
+ * clock. UEFI alarms are absolute dates and retain that behavior. */
+STATIC EFI_STATUS WriteRuntimeCalendar(
+  CONST MTK_RTC_IO *Io, CONST EFI_TIME *Time, CONST UINT16 Values[MTK_RTC_FIELDS]
+  )
+{
+  BOOLEAN Enabled, Pending;
+  EFI_TIME Current={0}, OldDeadline={0}, NewDeadline;
+  INT64 Remaining;
+  EFI_STATUS Status, RestoreStatus;
+
+  if (!mRtcTadOwnsAlarm) return MtkRtcWriteCalendar(Io,Values,&mRuntimeRtcWriteFault);
+  Status=MtkRtcReadWakeState(Io,&Enabled,&Pending);
+  if (EFI_ERROR(Status)) return Status;
+  if (!Enabled || Pending) {
+    mRtcTadOwnsAlarm=FALSE;
+    return MtkRtcWriteCalendar(Io,Values,&mRuntimeRtcWriteFault);
+  }
+
+  Status=MtkRtcReadComparator(Io,&OldDeadline);
+  if (EFI_ERROR(Status)) return Status;
+  Status=MtkRtcReadCalendar(Io,&Current);
+  if (EFI_ERROR(Status)) return Status;
+  Remaining=MtkRtcCalendarSeconds(&OldDeadline)-MtkRtcCalendarSeconds(&Current);
+  // Allow an imminent one-shot to expire before moving its time base.
+  if (Remaining<=1) return EFI_NOT_READY;
+  if (Remaining>=MTK_RTC_TAD_DISABLED) return EFI_INVALID_PARAMETER;
+  Status=MtkRtcAddSeconds(Time,(UINT32)Remaining,&NewDeadline);
+  if (EFI_ERROR(Status)) return Status;
+
+  Status=MtkRtcProgramWakeAlarm(Io,FALSE,FALSE,NULL,&mRuntimeRtcWriteFault);
+  if (EFI_ERROR(Status)) return Status;
+  mRtcTadOwnsAlarm=FALSE;
+  Status=MtkRtcWriteCalendar(Io,Values,&mRuntimeRtcWriteFault);
+  if (EFI_ERROR(Status)) {
+    // A failed write that staged shadow registers cannot be followed by
+    // another commit. Otherwise restore the original deadline if still valid.
+    if (!mRuntimeRtcWriteFault) {
+      RestoreStatus=MtkRtcProgramWakeAlarm(Io,TRUE,FALSE,&OldDeadline,&mRuntimeRtcWriteFault);
+      mRtcTadOwnsAlarm=!EFI_ERROR(RestoreStatus);
+    }
+    return Status;
+  }
+
+  Status=MtkRtcProgramWakeAlarm(Io,TRUE,FALSE,&NewDeadline,&mRuntimeRtcWriteFault);
+  mRtcTadOwnsAlarm=!EFI_ERROR(Status);
   return Status;
 }
 
@@ -263,7 +333,7 @@ STATIC EFI_STATUS EFIAPI RuntimeRtcAccess(UINTN Base,BOOLEAN SetTime,EFI_TIME *T
   }
   Status=RtcAcquireRuntime(Base);
   if (EFI_ERROR(Status)) return Status;
-  Status=SetTime?MtkRtcWriteCalendar(&Io,Values,&mRuntimeRtcWriteFault):MtkRtcReadCalendar(&Io,Time);
+  Status=SetTime?WriteRuntimeCalendar(&Io,Time,Values):MtkRtcReadCalendar(&Io,Time);
   (VOID)InterlockedCompareExchange32(&mPowerLock,1U,0U);
   return Status;
 }
@@ -278,7 +348,11 @@ STATIC EFI_STATUS EFIAPI RuntimeRtcWakeAccess(UINTN Base,BOOLEAN SetAlarm,MTK_RT
   if (EFI_ERROR(Status)) return Status;
   if (SetAlarm) {
     Status=MtkRtcSetWakeAlarm(&Io,Alarm->Enabled,&Alarm->Time,&mRuntimeRtcWriteFault);
-    if (!EFI_ERROR(Status)) mRtcLatchedEvent=0;
+    if (!EFI_ERROR(Status)) {
+      mRtcLatchedEvent=0;
+      mRtcWakeGeneration=0;
+      mRtcTadOwnsAlarm=FALSE;
+    }
   } else {
     Status=MtkRtcReadWakeAlarm(&Io,Alarm);
     if (!EFI_ERROR(Status) && mRtcLatchedEvent) Alarm->Pending=TRUE;
@@ -292,12 +366,15 @@ STATIC VOID EFIAPI PublishRtcAcpi(BOOLEAN PmicEventRoute)
   UINTN Base = MTK_RTC_ACPI_HANDOFF_ADDRESS;
   // The RTC library calls this after checking the stock FDT and the runtime
   // PWRAP mapping at BeforeExitBootServices.
+  if (!mRtcAcpiBufferAddress) return;
   mRtcAcpiEnabled = TRUE;
   mRtcPmicEventRoute = PmicEventRoute;
-  MmioWrite32(Base + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, Length), sizeof(mRtcAcpiBuffer));
-  MmioWrite64(Base + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, BufferAddress), (UINTN)&mRtcAcpiBuffer);
+  MmioWrite32(Base + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, Length), sizeof(MTK_RTC_ACPI_BUFFER));
+  MmioWrite64(Base + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, BufferAddress), mRtcAcpiBufferAddress);
   MmioWrite64(Base + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, PmicRoute),
       PmicEventRoute ? MTK_RTC_ACPI_PMIC_ROUTE_READY : 0);
+  MmioWrite32(Base + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, TimerAbi),
+      PmicEventRoute ? MTK_RTC_ACPI_TIMER_ABI : 0);
   MemoryFence();
   MmioWrite32(Base, MTK_RTC_ACPI_HANDOFF_SIGNATURE);
   WriteBackDataCacheRange((VOID *)Base, sizeof(MTK_RTC_ACPI_HANDOFF));
@@ -367,6 +444,8 @@ STATIC EFI_STATUS ProcessPmicEvents(
       // Cache a confirmed alarm so querying it is independent of the
       // destructive status read and the hardware acknowledgement.
       if (!mRtcLatchedEvent) mRtcLatchedEvent=++mRtcEventEpoch;
+      mRtcTadOwnsAlarm=FALSE;
+      mRtcTadPolicy=MTK_RTC_TAD_DISABLED;
       Status=MtkRtcDisableComparator(Io,Enable,Flags,PowerOn,&mRuntimeRtcWriteFault);
       if (EFI_ERROR(Status)) return Status;
       Events->Flags=MTK_RTC_EVENT_SERVICED;
@@ -383,11 +462,105 @@ STATIC EFI_STATUS ProcessPmicEvents(
   } else if (Command==MtkRtcAcpiClearEvent) {
     if (Pending) return EFI_NOT_READY;
     mRtcLatchedEvent=0;
+    mRtcWakeGeneration=0;
   }
 
   if (Pending || mRtcLatchedEvent) Events->Flags|=MTK_RTC_EVENT_PENDING;
   Events->Generation=mRtcLatchedEvent;
   return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS SetTadTimer(CONST MTK_RTC_IO *Io, UINT32 Seconds)
+{
+  BOOLEAN Enable=Seconds!=MTK_RTC_TAD_DISABLED;
+  EFI_STATUS Status;
+
+  if (!Enable) {
+    Status=MtkRtcProgramWakeAlarm(Io,FALSE,FALSE,NULL,&mRuntimeRtcWriteFault);
+  } else {
+    EFI_TIME Current={0}, Deadline;
+    if (!mRtcRouteLease) return EFI_NOT_READY;
+    // Zero means expire as soon as the whole-second comparator permits.
+    Seconds=Seconds?Seconds:1U;
+    for (UINTN Attempt=0; Attempt<2; ++Attempt) {
+      Status=MtkRtcReadCalendar(Io,&Current);
+      if (EFI_ERROR(Status)) return Status;
+      Status=MtkRtcAddSeconds(&Current,Seconds,&Deadline);
+      if (EFI_ERROR(Status)) return Status;
+      Status=MtkRtcProgramWakeAlarm(Io,TRUE,FALSE,&Deadline,&mRuntimeRtcWriteFault);
+      if (Status!=EFI_INVALID_PARAMETER || Seconds!=1U) break;
+    }
+  }
+  if (!EFI_ERROR(Status)) {
+    mRtcTadOwnsAlarm=Enable;
+    mRtcLatchedEvent=0;
+    mRtcWakeGeneration=0;
+  }
+  return Status;
+}
+
+STATIC EFI_STATUS ReadTadTimer(CONST MTK_RTC_IO *Io, BOOLEAN Armed, UINT32 *Value)
+{
+  EFI_TIME Current={0}, Deadline={0};
+  INT64 Remaining;
+  EFI_STATUS Status;
+  if (!Armed) {
+    *Value=MTK_RTC_TAD_DISABLED;
+    return EFI_SUCCESS;
+  }
+  Status=MtkRtcReadComparator(Io,&Deadline);
+  if (EFI_ERROR(Status)) return Status;
+  Status=MtkRtcReadCalendar(Io,&Current);
+  if (EFI_ERROR(Status)) return Status;
+  Remaining=MtkRtcCalendarSeconds(&Deadline)-MtkRtcCalendarSeconds(&Current);
+  if (Remaining>=MTK_RTC_TAD_DISABLED) return EFI_DEVICE_ERROR;
+  *Value=Remaining>0?(UINT32)Remaining:0;
+  return EFI_SUCCESS;
+}
+
+/* Values are exchanged in one dword, with a zeroed tail in the PRM payload.
+ * The caller holds the WACS lock shared by calendar, RTC events and UFS. */
+STATIC EFI_STATUS ControlTad(CONST MTK_RTC_IO *Io, UINT32 Command, UINT32 *Value)
+{
+  EFI_STATUS Status;
+  BOOLEAN Enabled, Pending;
+  if (Command==MtkRtcTadSetTimer) return SetTadTimer(Io,*Value);
+  if (Command==MtkRtcTadSetPolicy) {
+    mRtcTadPolicy=*Value;
+    return EFI_SUCCESS;
+  }
+  if (Command==MtkRtcTadMarkWake) {
+    if (!mRtcLatchedEvent || *Value!=mRtcLatchedEvent) return EFI_NOT_FOUND;
+    mRtcWakeGeneration=*Value;
+    return EFI_SUCCESS;
+  }
+
+  Status=MtkRtcReadWakeState(Io,&Enabled,&Pending);
+  if (EFI_ERROR(Status)) return Status;
+  if (Pending) mRtcTadPolicy=MTK_RTC_TAD_DISABLED;
+  switch (Command) {
+  case MtkRtcTadGetTimer:
+    return ReadTadTimer(Io,Enabled && !Pending && !mRtcLatchedEvent,Value);
+  case MtkRtcTadGetPolicy:
+    *Value=mRtcTadPolicy;
+    return EFI_SUCCESS;
+  case MtkRtcTadGetWakeStatus:
+    *Value=(Pending || mRtcLatchedEvent)?MTK_RTC_TAD_EXPIRED:0;
+    if (mRtcLatchedEvent && mRtcLatchedEvent==mRtcWakeGeneration) *Value|=MTK_RTC_TAD_WOKE;
+    return EFI_SUCCESS;
+  case MtkRtcTadClearWakeStatus:
+    if (Pending) {
+      // Disarm the expired comparator and acknowledge only its RTC source.
+      Status=MtkRtcProgramWakeAlarm(Io,FALSE,FALSE,NULL,&mRuntimeRtcWriteFault);
+      if (EFI_ERROR(Status)) return Status;
+      mRtcTadOwnsAlarm=FALSE;
+    }
+    mRtcLatchedEvent=0;
+    mRtcWakeGeneration=0;
+    return EFI_SUCCESS;
+  default:
+    return EFI_INVALID_PARAMETER;
+  }
 }
 
 STATIC EFI_STATUS SetRtcSckEnable(CONST MTK_RTC_IO *Io, BOOLEAN Enable)
@@ -455,25 +628,25 @@ STATIC EFI_STATUS LeaseRtcEventRoute(
   return EFI_SUCCESS;
 }
 
-PRM_HANDLER_EXPORT(MtkRtcPrmHandler)
+STATIC VOID GaugeComparatorDelay(VOID)
 {
-  UFS_RUNTIME_IO_CONTEXT Context;
+  MicroSecondDelay(1000U);
+}
+
+STATIC EFI_STATUS HandleRtcPrmRequest(VOID *ParameterBuffer, CONST UFS_RUNTIME_IO_CONTEXT *Context)
+{
   MTK_RTC_ACPI_BUFFER Request;
   EFI_TIME Time = {0};
   EFI_STATUS Status;
   UINT16 Values[MTK_RTC_FIELDS];
 
-  if (!mRtcAcpiEnabled) return EFI_UNSUPPORTED;
-  if (!BuildRuntimeContext(ContextBuffer, ParameterBuffer, sizeof(Request), &mRtcHandlerGuid, &Context)) {
-    return EFI_INVALID_PARAMETER;
-  }
   CopyMem(&Request, ParameterBuffer, sizeof(Request));
   if (Request.Signature != MTK_RTC_ACPI_BUFFER_SIGNATURE ||
       Request.Length != sizeof(Request) || Request.Reserved != 0) return EFI_INVALID_PARAMETER;
 
   switch (Request.Command) {
   case MtkRtcAcpiGetTime:
-    Status = RuntimeRtcAccess(Context.Base[MtkUfsPowerBankPwrap], FALSE, &Time);
+    Status = RuntimeRtcAccess(Context->Base[MtkUfsPowerBankPwrap], FALSE, &Time);
     if (!EFI_ERROR(Status)) {
       // The platform calendar is UTC. Seconds are the supported resolution.
       MTK_RTC_ACPI_TIME Result = {
@@ -505,14 +678,14 @@ PRM_HANDLER_EXPORT(MtkRtcPrmHandler)
     }
     Time.TimeZone = 0;
     Time.Daylight = 0;
-    return RuntimeRtcAccess(Context.Base[MtkUfsPowerBankPwrap], TRUE, &Time);
+    return RuntimeRtcAccess(Context->Base[MtkUfsPowerBankPwrap], TRUE, &Time);
 
   case MtkRtcAcpiReadPmicEvents:
   case MtkRtcAcpiServiceRtcEvent:
   case MtkRtcAcpiClearEvent:
   case MtkRtcAcpiAcquireEventRoute:
   case MtkRtcAcpiReleaseEventRoute: {
-    UINTN Base=Context.Base[MtkUfsPowerBankPwrap];
+    UINTN Base=Context->Base[MtkUfsPowerBankPwrap];
     CONST MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister};
     MTK_RTC_PMIC_EVENTS Events;
 
@@ -531,6 +704,71 @@ PRM_HANDLER_EXPORT(MtkRtcPrmHandler)
     (VOID)InterlockedCompareExchange32(&mPowerLock,1U,0U);
     if (!EFI_ERROR(Status)) {
       CopyMem((UINT8 *)ParameterBuffer+OFFSET_OF(MTK_RTC_ACPI_BUFFER,Time),&Events,sizeof(Events));
+    }
+    return Status;
+  }
+
+  case MtkRtcTadSetTimer:
+  case MtkRtcTadGetTimer:
+  case MtkRtcTadSetPolicy:
+  case MtkRtcTadGetPolicy:
+  case MtkRtcTadGetWakeStatus:
+  case MtkRtcTadClearWakeStatus:
+  case MtkRtcTadMarkWake:
+  case MtkRtcTadGetAbi: {
+    UINTN Base=Context->Base[MtkUfsPowerBankPwrap];
+    CONST MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister};
+    MTK_RTC_TAD_PAYLOAD Timer;
+
+    if (!mRtcPmicEventRoute) return EFI_UNSUPPORTED;
+    CopyMem(&Timer,&Request.Time,sizeof(Timer));
+    if (Timer.Reserved[0] || Timer.Reserved[1] || Timer.Reserved[2] ||
+        (Request.Command!=MtkRtcTadSetTimer && Request.Command!=MtkRtcTadSetPolicy &&
+         Request.Command!=MtkRtcTadMarkWake && Timer.Value)) return EFI_INVALID_PARAMETER;
+    if (Request.Command==MtkRtcTadGetAbi) {
+      // Capability detection must not contend with RTC or UFS access.
+      Timer.Value=MTK_RTC_ACPI_TIMER_ABI;
+      Status=EFI_SUCCESS;
+    } else {
+      if (Request.Command==MtkRtcTadMarkWake || Request.Command==MtkRtcTadSetPolicy) {
+        // These requests only update state protected by the shared RTC lock.
+        Status=InterlockedCompareExchange32(&mPowerLock,0U,1U)==0U?EFI_SUCCESS:EFI_NOT_READY;
+      } else {
+        Status=RtcAcquireRuntime(Base);
+      }
+      if (EFI_ERROR(Status)) return Status;
+      Status=ControlTad(&Io,Request.Command,&Timer.Value);
+      (VOID)InterlockedCompareExchange32(&mPowerLock,1U,0U);
+    }
+    if (!EFI_ERROR(Status)) {
+      CopyMem((UINT8 *)ParameterBuffer+OFFSET_OF(MTK_RTC_ACPI_BUFFER,Time),&Timer,sizeof(Timer));
+    }
+    return Status;
+  }
+
+  case MtkPmicBatteryTripProgram:
+  case MtkPmicBatteryTripRelease:
+  case MtkPmicBatteryTripRead:
+  case MtkPmicBatteryTripService:
+  case MtkPmicBatteryTripAcknowledge: {
+    UINTN Base = Context->Base[MtkUfsPowerBankPwrap];
+    /* Only the battery trip core supplies PMIC addresses for these commands. */
+    CONST MTK_RTC_IO Io = {&Base, ReadEventRegister, WriteEventRegister};
+    MTK_PMIC_BATTERY_TRIP Trip;
+
+    if (!mRtcPmicEventRoute) return EFI_UNSUPPORTED;
+    CopyMem(&Trip, &Request.Time, sizeof(Trip));
+    Status = AcquirePmicEventRuntime(Base, FALSE);
+    if (EFI_ERROR(Status)) return Status;
+    if (mPmicBroker.GaugeLeaseToken &&
+        (Request.Command == MtkPmicBatteryTripProgram || Request.Command == MtkPmicBatteryTripRelease)) {
+      Status = EFI_NOT_READY;
+    } else {
+      Status = MtkPmicBatteryTripControl(&mBatteryTrip, &Io, Request.Command, &Trip, GaugeComparatorDelay);
+    }
+    (VOID)InterlockedCompareExchange32(&mPowerLock, 1U, 0U);
+    if (!EFI_ERROR(Status)) {
+      CopyMem((UINT8 *)ParameterBuffer + OFFSET_OF(MTK_RTC_ACPI_BUFFER, Time), &Trip, sizeof(Trip));
     }
     return Status;
   }
@@ -618,6 +856,35 @@ STATIC uint64_t RuntimeNowUs(void *Context)
 {
   (VOID)Context;
   return GetTimeInNanoSecond(GetPerformanceCounter()) / 1000U;
+}
+
+PRM_HANDLER_EXPORT(MtkRtcPrmHandler)
+{
+  UFS_RUNTIME_IO_CONTEXT Context;
+
+  if (!mRtcAcpiEnabled) return EFI_UNSUPPORTED;
+  if (!BuildRuntimeContext(ContextBuffer, ParameterBuffer, sizeof(MTK_RTC_ACPI_BUFFER),
+                           &mRtcHandlerGuid, &Context)) return EFI_INVALID_PARAMETER;
+  return HandleRtcPrmRequest(ParameterBuffer, &Context);
+}
+
+PRM_HANDLER_EXPORT(MtkRtcAmlPrmHandler)
+{
+  UFS_RUNTIME_IO_CONTEXT Context;
+  EFI_STATUS Status;
+
+  if (!mRtcAcpiEnabled) return EFI_UNSUPPORTED;
+  if (((UINTN)ParameterBuffer & EFI_PAGE_MASK) ||
+      !BuildRuntimeContext(ContextBuffer, ParameterBuffer, sizeof(MTK_RTC_ACPI_BUFFER),
+                           &mRtcAmlHandlerGuid, &Context)) return EFI_INVALID_PARAMETER;
+
+  /* RCAL serializes access to its dedicated page. Retire cache lines before
+   * reading AML writes and after publishing the reply. Kernel PRM callers
+   * use the original handler with their own cacheable buffers. */
+  WriteBackInvalidateDataCacheRange(ParameterBuffer, sizeof(MTK_RTC_ACPI_BUFFER));
+  Status = HandleRtcPrmRequest(ParameterBuffer, &Context);
+  WriteBackInvalidateDataCacheRange(ParameterBuffer, sizeof(MTK_RTC_ACPI_BUFFER));
+  return Status;
 }
 
 PRM_HANDLER_EXPORT(MtkUfsPrmHandler)
@@ -720,29 +987,40 @@ PRM_HANDLER_EXPORT(MtkPmicPrmHandler)
 PRM_MODULE_EXPORT(
   PRM_HANDLER_EXPORT_ENTRY(MTK_UFS_PRM_HANDLER_GUID, MtkUfsPrmHandler),
   PRM_HANDLER_EXPORT_ENTRY(MTK_PMIC_PRM_HANDLER_GUID, MtkPmicPrmHandler),
-  PRM_HANDLER_EXPORT_ENTRY(MTK_RTC_ACPI_PRM_HANDLER_GUID, MtkRtcPrmHandler)
+  PRM_HANDLER_EXPORT_ENTRY(MTK_RTC_ACPI_PRM_HANDLER_GUID, MtkRtcPrmHandler),
+  PRM_HANDLER_EXPORT_ENTRY(MTK_RTC_AML_PRM_HANDLER_GUID, MtkRtcAmlPrmHandler)
   );
 
 EFI_STATUS EFIAPI MtkUfsPrmInitialize(
   EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
   )
 {
-  STATIC CONST EFI_GUID *CONST Handlers[] = {&mHandlerGuid, &mPmicHandlerGuid, &mRtcHandlerGuid};
+  STATIC CONST EFI_GUID *CONST Handlers[] = {
+    &mHandlerGuid, &mPmicHandlerGuid, &mRtcHandlerGuid, &mRtcAmlHandlerGuid
+  };
+  EFI_PHYSICAL_ADDRESS AcpiPage = 0;
   EFI_STATUS Status;
   UINTN Index;
   (VOID)ImageHandle;
   (VOID)SystemTable;
   // Retire any previous boot's clock handoff before installing the PRM table.
   mRtcAcpiEnabled = FALSE;
+  mRtcAcpiBufferAddress = 0;
   mRtcPmicEventRoute = FALSE;
   mRtcEventEpoch = 0;
   mRtcLatchedEvent = 0;
+  mRtcWakeGeneration = 0;
+  mRtcTadPolicy = MTK_RTC_TAD_DISABLED;
+  mRtcTadOwnsAlarm = FALSE;
   mRtcRouteEpoch = 0;
   mRtcRouteLease = 0;
   mRtcLastRouteRelease = 0;
   mRtcOwnsSckEnable = FALSE;
+  ZeroMem(&mBatteryTrip, sizeof(mBatteryTrip));
   MmioWrite32(MTK_RTC_ACPI_HANDOFF_ADDRESS, 0);
   MmioWrite64(MTK_RTC_ACPI_HANDOFF_ADDRESS + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, PmicRoute), 0);
+  MmioWrite32(MTK_RTC_ACPI_HANDOFF_ADDRESS + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, TimerAbi), 0);
+  MmioWrite32(MTK_RTC_ACPI_HANDOFF_ADDRESS + OFFSET_OF(MTK_RTC_ACPI_HANDOFF, Reserved), 0);
   WriteBackDataCacheRange((VOID *)MTK_RTC_ACPI_HANDOFF_ADDRESS, sizeof(MTK_RTC_ACPI_HANDOFF));
   MtkUfsPowerCoreInitialize(&mPowerCore);
   MtkPmicBrokerInitialize(&mPmicBroker);
@@ -759,19 +1037,26 @@ EFI_STATUS EFIAPI MtkUfsPrmInitialize(
     mContextBuffers[Index].Version = PRM_CONTEXT_BUFFER_INTERFACE_VERSION;
     CopyGuid(&mContextBuffers[Index].HandlerGuid, Handlers[Index]);
   }
-  ZeroMem(&mRtcAcpiBuffer, sizeof(mRtcAcpiBuffer));
-  mRtcAcpiBuffer.Signature = MTK_RTC_ACPI_BUFFER_SIGNATURE;
-  mRtcAcpiBuffer.Length = sizeof(mRtcAcpiBuffer);
   ZeroMem(&mRtcParamDescriptor, sizeof(mRtcParamDescriptor));
-  CopyGuid(&mRtcParamDescriptor.HandlerGuid, &mRtcHandlerGuid);
-  mRtcParamDescriptor.AcpiParameterBufferAddress = (UINTN)&mRtcAcpiBuffer;
+  if (!EFI_ERROR(gBS->AllocatePages(AllocateAnyPages, EfiRuntimeServicesData, 1, &AcpiPage))) {
+    MTK_RTC_ACPI_BUFFER *Buffer = (MTK_RTC_ACPI_BUFFER *)(UINTN)AcpiPage;
+    ZeroMem(Buffer, EFI_PAGE_SIZE);
+    Buffer->Signature = MTK_RTC_ACPI_BUFFER_SIGNATURE;
+    Buffer->Length = sizeof(*Buffer);
+    WriteBackInvalidateDataCacheRange(Buffer, EFI_PAGE_SIZE);
+    mRtcAcpiBufferAddress = AcpiPage;
+    CopyGuid(&mRtcParamDescriptor.HandlerGuid, &mRtcAmlHandlerGuid);
+    mRtcParamDescriptor.AcpiParameterBufferAddress = AcpiPage;
+  }
 
   ZeroMem(&mConfiguration, sizeof(mConfiguration));
   CopyGuid(&mConfiguration.ModuleContextBuffers.ModuleGuid, &mModuleGuid);
   mConfiguration.ModuleContextBuffers.BufferCount = ARRAY_SIZE(mContextBuffers);
   mConfiguration.ModuleContextBuffers.Buffer = mContextBuffers;
-  mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptorCount = 1;
-  mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptors = &mRtcParamDescriptor;
+  if (mRtcAcpiBufferAddress) {
+    mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptorCount = 1;
+    mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptors = &mRtcParamDescriptor;
+  }
   mConfiguration.ModuleContextBuffers.RuntimeMmioRanges =
     (PRM_RUNTIME_MMIO_RANGES *)&mRuntimeRanges;
   Status=gBS->InstallProtocolInterface(
@@ -781,6 +1066,9 @@ EFI_STATUS EFIAPI MtkUfsPrmInitialize(
     // its time provider fails.
     (VOID)gBS->InstallProtocolInterface(
       &mConfigHandle, &gMtkPmicRtcRuntimeProtocolGuid, EFI_NATIVE_INTERFACE, &mRtcAccess);
+  } else if (mRtcAcpiBufferAddress) {
+    (VOID)gBS->FreePages(mRtcAcpiBufferAddress, 1);
+    mRtcAcpiBufferAddress = 0;
   }
   return Status;
 }

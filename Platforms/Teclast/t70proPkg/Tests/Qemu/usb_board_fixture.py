@@ -3,11 +3,11 @@
 import hashlib,json,runpy,struct
 
 
-def runtime_tree(base,k,p,cold_attach=False):
+def runtime_tree(base,k,p,cold_attach=False,stock_dtb=None):
     dt=runpy.run_path(str(k/'Linux/platform-modules.py'))
     parse=dt['tree']
     nodes,_=parse(base)
-    stock=(p/'analysis/stock-fdt/effective.dtb').read_bytes()
+    stock=(stock_dtb or p/'analysis/stock-fdt/effective.dtb').read_bytes()
     assert hashlib.sha256(stock).hexdigest()=='a3dd45e28ee284f1995374091eca9634f68c88dfddc5ecd27a37cdcc877dd391'
     src,ph=parse(stock)
     paths=['/soc','/soc/usb0@11200000','/soc/usb-phy@11f40000',

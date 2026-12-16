@@ -13,6 +13,8 @@
   ChargerCore.h
   ChargerMode.c
   ChargerMode.h
+  UsbBootProfile.c
+  UsbBootProfile.h
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -32,6 +34,7 @@
   BaseLib
   BaseMemoryLib
   IoLib
+  PcdLib
   CacheMaintenanceLib
   TimerLib
   FdtLib
@@ -39,10 +42,13 @@
 
 [Guids]
   gEfiEventExitBootServicesGuid
+  gEfiEventPreReadyToBootGuid
   gFdtTableGuid
 
 [Protocols]
   gEfiLoadedImageProtocolGuid
+  gEfiLoadedImageDevicePathProtocolGuid
+  gEfiFirmwareVolume2ProtocolGuid
   gEfiSimpleTextInProtocolGuid
   gEfiSimpleTextOutProtocolGuid
   gEfiGraphicsOutputProtocolGuid
@@ -56,3 +62,6 @@
   gMediaTekGpioProtocolGuid
   gT70UsbBootReadyProtocolGuid ## PRODUCES
   gStockPowerReadOnlyProtocolGuid
+
+[Pcd]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdBootManagerMenuFile

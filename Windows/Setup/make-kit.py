@@ -37,6 +37,19 @@ HERE = Path(__file__).resolve().parent
 WINPE = ['MtkUsb', 'MtkUfs', 'MtkGpio', 'MtkI2c', 'MtkSd', 'HimaxTouch']
 KIT_FILES = ['make-usb.py', 'reghive.py', 'make-usb.cmd', 'make-usb.ps1', 'README.md']
 PAYLOAD_SCRIPTS = ['WoaSetup.cmd', 'winpeshl.ini', 'ServiceSetupImage.cmd']
+USB_ROLE_IDS = {'HANA67B2', 'HANA67B3'}
+USB_ROLE_PACKAGES = {
+    'MtkUsbConnector': (r'ACPI\HANA67B2', 'MtkUsbConnector.sys'),
+    'MtkUsbRole': (r'ACPI\HANA67B3', 'MtkUsbRole.sys'),
+    'MtkUsbUrsHost': (r'URS\HANA67B3&HOST', 'MtkUsb.sys'),
+    'MtkUsbFunction': (r'URS\HANA67B3&FUNCTION', 'MtkUsbFunction.sys'),
+}
+MTP_FOLDERS = {'mtkusbmtp', 'mtkusbmtpfunction'}
+MTP_INF = 'mtkusbmtpfunction.inf'
+MTP_EXE = 't70usbmtp.exe'
+MTP_ID = r'USBFN\MTKUSBMTP'
+USB_PROFILE_FILE = 'T70USB.BIN'
+USB_PROFILE_MARKERS = {'auto-urs': b'T70URS1\n', 'auto-legacy': b'T70USB0\n'}
 
 
 def die(msg):
@@ -131,6 +144,44 @@ def hardware_ids(inf):
     return ids
 
 
+def check_sd_boot_gpio(src, packages):
+    """Reject an SD boot kit that would promote MtkGpio before GPIOClx0101."""
+    if not {"MtkSd", "MtkGpio"} <= packages.keys():
+        return
+
+    sections = inf_sections(src / "MtkGpio" / packages["MtkGpio"])
+    strings = {}
+    for line in sections.get("strings", []):
+        key, _, value = line.partition("=")
+        strings[f"%{key.strip().casefold()}%"] = value.strip().strip('"')
+
+    def resolve(value):
+        value = value.strip().strip('"')
+        return strings.get(value.casefold(), value)
+
+    for name, entries in sections.items():
+        if not name.endswith(".services"):
+            continue
+        for entry in entries:
+            directive, _, value = entry.partition("=")
+            fields = [resolve(field).casefold() for field in value.split(",", 3)]
+            if directive.strip().casefold() != "addservice" or len(fields) < 3 or fields[0] != "mtkgpio":
+                continue
+            settings = {}
+            for line in sections.get(fields[2], []):
+                key, _, value = line.partition("=")
+                settings[key.strip().casefold()] = resolve(value)
+            start_type = settings.get("starttype", "3")
+            boot_flags = settings.get("bootflags", "0")
+            try:
+                start_type = int(start_type, 16 if start_type.lower().startswith("0x") else 10)
+                boot_flags = int(boot_flags, 16 if boot_flags.lower().startswith("0x") else 10)
+            except ValueError:
+                die("Could not read the MtkGpio INF boot settings for an SD boot kit")
+            if start_type == 0 or boot_flags & 0x08:
+                die("MtkGpio cannot boot-start on SD because inbox GPIOClx0101 is demand-start")
+
+
 def winpe_packages(src, packages, *, require_battery=True):
     """The WINPE packages, each preceded by the extension packages for its
     devices, for the Setup image's driver store."""
@@ -169,11 +220,37 @@ def uses_modem_cooling(ssdt):
     return b'\x08_TZD\x12\x0c\x01\\._SB_MDM0' in ssdt
 
 
+def aml_device_hid(data, device, hid):
+    """Match a literal _HID on a named device in the selected ACPI table."""
+    return (device.encode('ascii') + b'\x08_HID\x0d' + hid.encode('ascii') + b'\0') in data
+
+
 def peripheral_features(table_id, data):
-    """Distinguish revisions that share a hardware ID in the T70 tables."""
+    """Identify peripheral contracts in the T70 ACPI tables."""
     found = set()
-    if table_id == 'T70SENS' and b'SNS0\x08_HID\x0dHANA67A0\0' in data:
+    if table_id == 'T70PWK' and aml_device_hid(data, 'PWK0', 'HANA67C9'):
+        found.add('pmic_wake')
+    if table_id == 'T70RTC' and aml_device_hid(data, 'RTC0', 'ACPI000E'):
+        if all(marker in data for marker in (b'RTMR', b'_STV', b'_CWS')):
+            found.add('rtc_timer')
+        elif b'\x08_GCP\x0a\x04' in data:
+            found.add('rtc_calendar')
+    if table_id == 'T70SENS' and aml_device_hid(data, 'SNS0', 'HANA67A0'):
         found.add('scp_sensors')
+        # This extended interrupt descriptor is SNS0._CRS in T70SENS:
+        # GSIV 502 with the wake bit. Do not classify matching IRQs elsewhere.
+        if b'\x89\x06\x00\x11\x01\xf6\x01\x00\x00' in data:
+            found.add('scp_sensor_wake')
+    if table_id == 'DSDT':
+        connector = aml_device_hid(data, 'TCPC', 'HANA67B2')
+        controller = aml_device_hid(data, 'URS0', 'HANA67B3')
+        if connector != controller:
+            die('USB roles require TCPC HANA67B2 and URS0 HANA67B3 together')
+        automatic = b'\x5b\x80UBHO\x00\x0c\xf0\xf8\xf7\x43\x0a\x04' in data
+        if automatic and not controller:
+            die('the automatic USB profile requires both role devices')
+        if controller:
+            found.add('usb_urs_auto' if automatic else 'usb_urs')
     if table_id == 'DSDT' and b'HXT0\x08_HID\x0dHANA8313\0' in data:
         found.add('himax_pen')
     if table_id == 'DSDT' and b'I2C5\x08_HID\x0dHANA6789\0' in data:
@@ -187,6 +264,12 @@ def peripheral_features(table_id, data):
             die('CAMS has only one of the two rear lens connections')
         if endpoints:
             found.add('rear_focus')
+        aux_hub = b'CAMS\x08_HID\x0dHANA67AF\0' in data
+        aux_endpoint = b'CAM2\x08_HID\x0dHANA67B1\0' in data
+        if aux_hub != aux_endpoint:
+            die('CAMS HANA67AF and CAM2 HANA67B1 must appear together')
+        if aux_hub:
+            found.add('rear_aux')
     if table_id == 'DSDT' and b'KPD0\x08_HID\x0dHANA6790\0' in data:
         found.add('physical_buttons')
     if table_id == 'T70BTIF' and b'CNTS\x08_HID\x0dHANA679C\0' in data:
@@ -281,7 +364,61 @@ def check_arm64(image):
         die(f'{image.name} is not an ARM64 driver')
 
 
+def check_mtp_package(inf):
+    folder = inf.parent
+    if (inf.name.casefold() != MTP_INF or folder.name.casefold() not in MTP_FOLDERS
+            or hardware_ids(inf) != {MTP_ID}):
+        die(f'Invalid MTP function binding in {inf.name}')
+    declared = {line.partition('=')[0].strip().casefold()
+                for line in inf_sections(inf).get('sourcedisksfiles', [])}
+    files = [p for p in folder.iterdir() if p.suffix.casefold() not in ('.inf', '.cat')]
+    if declared != {MTP_EXE} or len(files) != 1 or files[0].name.casefold() != MTP_EXE:
+        die(f'Invalid MTP payload for {inf.name}: expected only T70UsbMtp.exe')
+    if files[0].is_symlink() or not files[0].is_file():
+        die(f'Invalid MTP payload file {files[0].name}')
+    check_arm64(files[0])
+
+
+def usb_role_driver_report(src, packages, firmware_ids, features):
+    if not (USB_ROLE_IDS & firmware_ids or 'usb_urs' in features):
+        return [], {}
+    if not USB_ROLE_IDS <= firmware_ids:
+        die('full Windows USB requires TCPC HANA67B2 and URS0 HANA67B3')
+
+    for name, (device, binary) in USB_ROLE_PACKAGES.items():
+        folder = src / name
+        if name not in packages or hardware_ids(folder / packages[name]) != {device}:
+            die(f'full Windows USB requires {name} for {device}')
+        image = folder / binary
+        if not image.is_file():
+            die(f'{name} is missing {binary}')
+        check_arm64(image)
+    setup_usb = src / 'MtkUsb/MtkUsb.sys'
+    if not setup_usb.is_file():
+        die('MtkUsb is missing the Setup host controller binary')
+    if setup_usb.read_bytes() != (src / 'MtkUsbUrsHost/MtkUsb.sys').read_bytes():
+        die('Setup and URS host packages must carry the same MtkUsb.sys')
+
+    required = list(USB_ROLE_PACKAGES)
+    children = {name: device for name, (device, _) in USB_ROLE_PACKAGES.items()
+                if device.startswith('URS')}
+    mtp = [name for name, inf in packages.items() if inf.casefold() == MTP_INF]
+    if len(mtp) > 1:
+        die('expected only one signed MTP function package')
+    if mtp:
+        name = mtp[0]
+        check_mtp_package(src / name / packages[name])
+        required.append(name)
+        children[name] = MTP_ID
+    return required, children
+
+
 def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, features=()):
+    automatic_usb = 'usb_urs_auto' in features
+    if automatic_usb and not (USB_ROLE_PACKAGES.keys() & packages.keys()
+                             or any(inf.casefold() == MTP_INF for inf in packages.values())):
+        # This kit will select USB0 on its installed boot volume.
+        firmware_ids = firmware_ids - USB_ROLE_IDS
     missing = set(WINPE) - packages.keys()
     if missing:
         die('missing Setup drivers: ' + ', '.join(sorted(missing)))
@@ -289,13 +426,30 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
     conflicts = {'mtkdisplay.inf', 'mtkmali.inf', 'mtkmaliboard.inf', 'mtkmalisoc.inf', 'malikm.inf'}
     if 'maliwddm.inf' in names and (names & conflicts or 'mtkspm.inf' not in names):
         die('the Mali display driver needs MtkSpm and exclusive ownership of the display')
+    auxiliary_ids = {'HANA67AF', 'HANA67B1'}
+    auxiliary = bool(firmware_ids & auxiliary_ids) or 'rear_aux' in features
+    if auxiliary:
+        if not auxiliary_ids <= firmware_ids or 'HANA67AB' in firmware_ids:
+            die('CAM2 firmware requires CAMS HANA67AF and CAM2 HANA67B1')
+        features = set(features) | {'rear_aux', 'rear_focus', 'camera_i2c2'}
+    camera_hub_id = 'HANA67AF' if auxiliary else 'HANA67AB'
+    base_cameras = {'HANA67A9', 'HANA67AA'}
     bindings, providers = {}, {}
     for name, inf_name in packages.items():
         folder = src / name
         inf = folder / inf_name
         ids = {value[5:] for value in hardware_ids(inf) if re.fullmatch(r'ACPI\\HANA[0-9A-F]{4}', value)}
-        if ids - firmware_ids:
-            die(f'{name} advertises IDs absent from boot_b: {", ".join(sorted(ids - firmware_ids))}')
+        absent_ids = ids - firmware_ids
+        if name == 'MtkCameraHub':
+            if 'HANA67AF' in ids and 'HANA67AB' not in ids:
+                die('MtkCameraHub for HANA67AF must also bind HANA67AB')
+            if camera_hub_id in (ids & firmware_ids):
+                absent_ids -= {'HANA67AB', 'HANA67AF'}
+        elif name == 'MtkCamera' and base_cameras <= (ids & firmware_ids):
+            absent_ids.discard('HANA67B1')
+        if absent_ids:
+            die(f'{name} advertises IDs absent from boot_b: {", ".join(sorted(absent_ids))}')
+        ids &= firmware_ids
         if ids:
             bindings[name] = sorted(ids)
         if not is_extension(inf):
@@ -308,6 +462,8 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
     if 'HANA67AE' in firmware_ids and providers.get('HANA67AE') != 'MtkBattery':
         die('boot_b assigns the charger to BAT0, so its corresponding battery driver is required')
     revisions = {}
+    if 'HANA67C9' in firmware_ids:
+        features = set(features) | {'pmic_wake'}
     if 'HANA67AE' in firmware_ids:
         revisions.update(MtkBattery=(0, 1, 5, 4), MtkUsb=(0, 3, 11, 4), MtkGpio=(0, 1, 7, 2))
         # BAT0 0.1.6.3 expires the port offer across owner-only D0 cycles.
@@ -398,6 +554,7 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
         ('HANA6799', 'MtkCpu', 'MtkCpu.sys'),
         ('HANA67D0', 'MtkSystTimer', 'HalExtMtkSyst.dll'),
         ('HANA67C0', 'EmuTpmNv', 'EmuTpmNv.sys'),
+        ('HANA67C9', 'MtkPmicWake', 'MtkPmicWake.sys'),
     ):
         if hid not in firmware_ids:
             continue
@@ -412,15 +569,21 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
     # A device can retain its ID while the expected report format, child
     # endpoints or cooling callbacks change. Check the boot image in hand.
     peripheral_packages = []
+    # Wake-capable SNS0 requires the SensorsCx wake callbacks. Timer-capable
+    # RTC AML also requires the PMIC client's TAD wake-attribution command.
+    sensor_version = (0, 2, 4, 4) if 'scp_sensor_wake' in features else (0, 2, 4, 2)
+    pmic_wake_version = (0, 1, 0, 2) if 'rtc_timer' in features else (0, 1, 0, 0)
     for feature, device, name, minimum, binary in (
-        ('scp_sensors', 'HANA67A0', 'MtkSensors', (0, 2, 4, 2), 'MtkSensors.dll'),
+        ('pmic_wake', 'HANA67C9', 'MtkPmicWake', pmic_wake_version, 'MtkPmicWake.sys'),
+        ('scp_sensors', 'HANA67A0', 'MtkSensors', sensor_version, 'MtkSensors.dll'),
         ('himax_pen', 'HANA8313', 'HimaxTouch', (0, 1, 12, 1), 'HimaxTouch.sys'),
         ('physical_buttons', 'HANA6790', 'MtkButtons', (0, 1, 5, 0), 'MtkButtons.sys'),
         ('display_i2c5', 'HANA6789', 'MtkI2c', (0, 1, 4, 4), 'MtkI2c.sys'),
         ('camera_i2c2', 'HANA6789', 'MtkI2c', (0, 1, 4, 3), 'MtkI2c.sys'),
-        ('rear_focus', 'HANA67AB', 'MtkCameraHub', (0, 1, 1, 2), 'MtkCameraHub.sys'),
+        ('rear_focus', camera_hub_id, 'MtkCameraHub', (0, 1, 1, 2), 'MtkCameraHub.sys'),
         ('rear_focus', 'HANA67A9', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
         ('rear_focus', 'HANA67AA', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
+        ('rear_aux', 'HANA67B1', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
         ('radio_temperature', 'HANA6795', 'MtkBtif', (1, 0, 9, 0), 'MtkBtif.sys'),
         ('radio_temperature', 'HANA679C', 'MtkThermal', (0, 1, 5, 0), 'MtkThermal.sys'),
     ):
@@ -450,7 +613,15 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
         if name not in packages or driver_version(src / name / packages[name]) < minimum:
             version = '.'.join(map(str, minimum))
             die(f'boot_b requires {name} {version} or newer')
+    usb_required, usb_children = usb_role_driver_report(src, packages, firmware_ids, features)
+    if automatic_usb:
+        usb_profile = 'auto-urs' if usb_required else 'auto-legacy'
+    else:
+        usb_profile = 'urs' if usb_required else 'legacy'
     return {'driver_bindings': bindings,
+            'windows_usb_profile': usb_profile,
+            'windows_target_usb_drivers': usb_required,
+            'windows_usb_children': usb_children,
             'windows_target_platform': platform_packages,
             'windows_target_peripherals': peripheral_packages,
             'firmware_ids_without_a_package': sorted(firmware_ids - providers.keys()),
@@ -512,18 +683,61 @@ def add_apps(payload, apps):
     return names
 
 
+def mtp_setup_script():
+    composition = runpy.run_path(str(HERE.parent / 'MtkUsbMtp/configure.py'))
+    template = (HERE / 'WoaUsbMtp.cmd').read_text(encoding='ascii')
+    replacements = {
+        'CONFIGURATION': composition['CONFIGURATION'],
+        'INTERFACE': composition['INTERFACE'],
+        'INTERFACE_GUID': composition['INTERFACE_GUID'],
+        'INTERFACE_DESCRIPTOR': composition['interface_descriptor']().hex(),
+    }
+    for name, value in replacements.items():
+        template = template.replace(f'@MTP_{name}@', value)
+    return template.replace('\n', '\r\n').encode('ascii')
+
+
+def mtp_setup_acl():
+    # icacls /restore consumes the numeric service SID without resolving
+    # the offline service in the running (WinPE) system.
+    sid_parts = struct.unpack('<5I', hashlib.sha1('T70USBMTP'.encode('utf-16-le')).digest())
+    sid = 'S-1-5-80-' + '-'.join(map(str, sid_parts))
+    permissions = ('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+                   f'(A;OICI;0x1301bf;;;IU)(A;OICI;0x1301bf;;;{sid})')
+    return f'T70Transfer\r\n{permissions}\r\n'.encode('utf-16-le')
+
+
+def signed_packages(src):
+    packages = {}
+    for folder in sorted(p for p in src.iterdir() if p.is_dir()):
+        infs = list(folder.glob('*.inf'))
+        if len(infs) != 1 or not list(folder.glob('*.cat')):
+            die(f'{folder.name}: expected one .inf with its .cat')
+        inf = infs[0]
+        if inf.name.casefold() == MTP_INF:
+            check_mtp_package(inf)
+        elif not (list(folder.glob('*.sys')) or list(folder.glob('*.dll'))):
+            die(f'{folder.name}: expected a .sys or .dll payload')
+        packages[folder.name] = inf.name
+    return packages
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--drivers', required=True, type=Path)
     ap.add_argument('--apps', type=Path, help='programs for the new Windows, one NAME/NAME.exe folder each')
     ap.add_argument('--out', required=True, type=Path)
     ap.add_argument('--require-all', action='store_true', help='verify every selected driver in the installed Windows image')
-    ap.add_argument('--boot-b', type=Path, help='verify and include the matching T70 Pro boot_b image')
+    ap.add_argument('--boot-b', type=Path, help='verify and include the T70 boot_b image used for Setup')
+    ap.add_argument('--windows-boot-b', type=Path,
+                    help='verify and include a separate full-Windows URS boot_b image')
     ap.add_argument('--gpu-accelerated', action='store_true',
                     help='pair the display, VCU, GPIO, and SPM drivers with GPU firmware')
     a = ap.parse_args()
     if a.gpu_accelerated and a.boot_b is None:
         ap.error('--gpu-accelerated requires --boot-b')
+    if a.windows_boot_b and a.boot_b is None:
+        ap.error('--windows-boot-b requires a separate --boot-b for Setup')
     src = a.drivers.resolve()
     if a.out.exists():
         die(f'{a.out} exists; give a new folder')
@@ -531,21 +745,29 @@ def main():
     if apps_dir:
         app_names(apps_dir)
 
-    packages = {}
-    for d in sorted(p for p in src.iterdir() if p.is_dir()):
-        infs = list(d.glob('*.inf'))
-        if len(infs) != 1 or not list(d.glob('*.cat')) or not (list(d.glob('*.sys')) or list(d.glob('*.dll'))):
-            die(f'{d.name}: expected one .inf with its .cat and its .sys or .dll')
-        packages[d.name] = infs[0].name
+    packages = signed_packages(src)
     if 'MtkUsb' not in packages:
         die('no MtkUsb package; the stick cannot be read without it')
     require_battery = True
+    runtime_boot = None
     if a.boot_b:
         features = set()
-        boot, tables, ids = paired_firmware(a.boot_b, gpu_accelerated=a.gpu_accelerated, features=features)
+        boot, tables, ids = paired_firmware(
+            a.boot_b, gpu_accelerated=a.gpu_accelerated and not a.windows_boot_b, features=features)
+        if 'usb_urs' in features:
+            die('Setup needs legacy USB0 firmware in --boot-b; pass the URS image as --windows-boot-b')
         require_battery = 'HANA67AE' in ids
+        if a.windows_boot_b:
+            features = set()
+            runtime_boot, runtime_tables, ids = paired_firmware(
+                a.windows_boot_b, gpu_accelerated=a.gpu_accelerated, features=features)
+            if 'usb_urs' not in features:
+                die('--windows-boot-b must contain the full-Windows USB role profile')
+    check_sd_boot_gpio(src, packages)
     order = winpe_packages(src, packages, require_battery=require_battery)
     required = order.copy()
+    mtp_payload = None
+    usb_profile_marker = None
     if a.boot_b:
         pairing = paired_driver_report(src, packages, ids, gpu_accelerated=a.gpu_accelerated, features=features)
         if 'charger_cooling' in features:
@@ -556,6 +778,16 @@ def main():
             required.append('MtkThermal')
         pairing.update(boot_b_sha256=hashlib.sha256(boot).hexdigest(),
                        acpi_tables=tables, windows_setup_drivers=order)
+        if runtime_boot is not None:
+            pairing.update(windows_boot_b_sha256=hashlib.sha256(runtime_boot).hexdigest(),
+                           windows_acpi_tables=runtime_tables)
+        required.extend(name for name in pairing['windows_target_usb_drivers'] if name not in required)
+        usb_profile_marker = USB_PROFILE_MARKERS.get(pairing['windows_usb_profile'])
+        for name, child_id in pairing['windows_usb_children'].items():
+            if child_id == MTP_ID:
+                if driver_version(src / name / packages[name]) < (0, 1, 0, 1):
+                    die('automatic USB file transfer needs MtkUsbMtpFunction 0.1.0.1 for the installed Windows export path')
+                mtp_payload = mtp_setup_script()
         required.extend(name for name in pairing['windows_target_radio_drivers'] if name not in required)
         required.extend(name for name in pairing['windows_target_peripherals'] if name not in required)
         # Destination Windows only. Do not add platform packages to WinPE.
@@ -588,6 +820,11 @@ def main():
     (payload / 'trust-os.reg').write_bytes(reg_file('HKEY_LOCAL_MACHINE\\WOAOS', certs))
     for f in PAYLOAD_SCRIPTS:
         (payload / f).write_bytes(crlf(HERE / f))
+    if usb_profile_marker is not None:
+        (payload / USB_PROFILE_FILE).write_bytes(usb_profile_marker)
+    if mtp_payload is not None:
+        (payload / 'WoaUsbMtp.cmd').write_bytes(mtp_payload)
+        (payload / 'WoaUsbMtp.acl').write_bytes(mtp_setup_acl())
     apps = add_apps(payload, apps_dir) if apps_dir else []
     for f in KIT_FILES:
         if f.endswith(('.cmd', '.ps1')):
@@ -597,7 +834,14 @@ def main():
 
     if a.boot_b:
         (out / 'boot_b.img').write_bytes(boot)
+        if runtime_boot is not None:
+            (out / 'windows-boot_b.img').write_bytes(runtime_boot)
         (out / 'firmware-driver-pair.json').write_text(json.dumps(pairing, indent=2) + '\n')
+        if a.require_all and {'HANA67AC', 'HANA67AE'} <= ids:
+            update = runpy.run_path(str(HERE / 'index-update.py'))
+            _, count = update['write_update_files'](payload)
+            if count != len(packages):
+                die('update index package count differs from the release')
 
     sums = []
     for p in sorted(out.rglob('*')):

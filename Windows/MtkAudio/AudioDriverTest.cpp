@@ -109,6 +109,23 @@ NTSTATUS PcUnregisterAdapterPowerManagement(PDEVICE_OBJECT D){
 }
 LONG InterlockedExchange(volatile LONG *P,LONG V){return __atomic_exchange_n(P,V,__ATOMIC_SEQ_CST);}
 extern "C" BOOLEAN MtkAudioAmplifiersProfiled(const MTK_AUDIO_AMPLIFIERS *A){C(A==&AmpObject&&FrameworkLive==1);return AmpProfiled;}
+// Fail observer startup to exercise its independence from the on-board
+// endpoints. Inject a live observer when checking PortCls PnP ordering.
+struct MTK_HFP_ADAPTER { bool Busy, Stopped, Final; };
+static MTK_HFP_ADAPTER Hfp;
+static unsigned HfpReleases;
+NTSTATUS MtkHfpAudioStart(MTK_HFP_ADAPTER **Slot,PDEVICE_OBJECT D){C(Slot&&D==ExpectedDevice);return STATUS_NOT_SUPPORTED;}
+void MtkHfpAudioStop(MTK_HFP_ADAPTER **Slot,BOOLEAN Final){
+ C(Slot);if(!*Slot)return;
+ C(*Slot==&Hfp&&ExpectedDevice->DeviceExtension);
+ Hfp.Stopped=true;Hfp.Final=Final!=FALSE;
+}
+void MtkHfpAudioRelease(MTK_HFP_ADAPTER *Adapter){
+ C(Adapter==&Hfp&&Hfp.Stopped&&Hfp.Final&&!ExpectedDevice->DeviceExtension);++HfpReleases;
+}
+NTSTATUS MtkHfpAudioQueryStop(MTK_HFP_ADAPTER *Adapter){
+ C(!Adapter||Adapter==&Hfp);return Adapter&&Hfp.Busy?STATUS_DEVICE_BUSY:STATUS_SUCCESS;
+}
 static unsigned Records;static ULONG LastStage,LastValue;static NTSTATUS LastRecord;
 static ULONG LastLocation;static unsigned Interrupts;static NTSTATUS InterruptStatus;static ULONG InterruptLocation,InterruptValue;
 extern "C" void MtkAudioRecordStart(PDEVICE_OBJECT P,ULONG Stage,NTSTATUS S,ULONG L,ULONG V){
@@ -187,6 +204,29 @@ static std::atomic<ULONG> JackFlags{0},JackEpoch{1};
 static std::atomic<unsigned> HeadphoneOns{0},HeadphoneOffs{0},HeadphoneStarts{0};
 static std::atomic<unsigned> HeadphoneUnmutes{0},HeadphoneCloses{0};
 static NTSTATUS HeadphoneStartStatus=STATUS_SUCCESS;
+struct _MTK_AUDIO_JACK_MONITOR {void (*Signal)(void *);void *Context;};
+static MTK_AUDIO_JACK_MONITOR JackMonitorFixture;
+static bool JackMonitorAvailable=false,JackMonitorOpen=false;
+static NTSTATUS JackMonitorStopStatus=STATUS_SUCCESS;
+static std::atomic<unsigned> JackMonitorCloses{0};
+extern "C" NTSTATUS MtkAudioJackMonitorOpen(MTK_AUDIO_AMPLIFIERS *A,PDEVICE_OBJECT D,
+ void (*Signal)(void *),void *Context,MTK_AUDIO_JACK_MONITOR **Out){
+ C(A==&AmpObject&&D==ExpectedDevice&&Signal&&Context&&Out&&!JackMonitorOpen);
+ *Out=nullptr;
+ if(!JackMonitorAvailable)return STATUS_NOT_SUPPORTED;
+ JackMonitorFixture={Signal,Context};JackMonitorOpen=true;*Out=&JackMonitorFixture;
+ return STATUS_SUCCESS;
+}
+extern "C" void MtkAudioJackMonitorRead(MTK_AUDIO_JACK_MONITOR *M,MTK_AUDIO_JACK_STATE *State){
+ C(M==&JackMonitorFixture&&JackMonitorOpen&&State);
+ *State={JackEpoch,JackFlags};
+}
+extern "C" NTSTATUS MtkAudioJackMonitorClose(MTK_AUDIO_JACK_MONITOR *M){
+ C(M==&JackMonitorFixture&&JackMonitorOpen);
+ if(JackMonitorStopStatus!=STATUS_SUCCESS)return JackMonitorStopStatus;
+ JackMonitorOpen=false;JackMonitorFixture={};++JackMonitorCloses;
+ return STATUS_SUCCESS;
+}
 extern "C" NTSTATUS MtkAudioHeadsetQuery(MTK_AUDIO_AMPLIFIERS *A,MTK_AUDIO_JACK_STATE *Route){
  C(A==&AmpObject&&Route&&Irql==PASSIVE_LEVEL);
  Route->Sequence=JackEpoch;Route->Flags=JackFlags;return STATUS_SUCCESS;
@@ -265,12 +305,14 @@ NTSTATUS MtkAfeIrqRecoveryObserve(void *,NTSTATUS (*)(void *),void *){assert(fal
 // start without ever failing it, suspended when the adapter leaves D0,
 // quiesced before and closed after the speaker board.
 static int CaptureToken;static NTSTATUS CaptureOpenStatus;static bool CaptureLive;
+static std::atomic<bool> CaptureJackPresent{false};
 static unsigned CaptureOpens,CaptureSuspends,CaptureQuiesces,CaptureCloses,CaptureSeals,CaptureQuiescedAt;
 #define CAPTURE ((MtkAudioCapture *)&CaptureToken)
 NTSTATUS MtkAudioCaptureOpen(MtkAudioCapture **O,PIRP I,PUNKNOWN Parent,PRESOURCELIST R,const MTK_AUDIO_CAPTURE_PLATFORM &P){
  C(O&&I&&Parent&&R&&P.Device==ExpectedDevice&&P.Pdo==AssociatedPdo&&P.Irq==&LastBoard->Irq&&
    P.Afe.Read32==MtkAfeMappedRead32&&P.Afe.Write32==MtkAfeMappedWrite32&&P.Execute==MtkAfeIrqRecoveryExecute&&
-   P.Observe==MtkAfeIrqRecoveryObserve&&P.Interrupt==&LastBoard->Irq.Owner.Handler&&P.Access&&!CaptureLive);
+   P.Observe==MtkAfeIrqRecoveryObserve&&P.Interrupt==&LastBoard->Irq.Owner.Handler&&P.Access&&!CaptureLive&&
+   P.WithJack==JackMonitorOpen);
  CaptureOpens++;*O=nullptr;if(CaptureOpenStatus)return CaptureOpenStatus;
  CaptureLive=true;*O=CAPTURE;return STATUS_SUCCESS;
 }
@@ -280,6 +322,9 @@ NTSTATUS MtkAudioCaptureClose(MtkAudioCapture *M){
  C(M==CAPTURE&&CaptureLive&&Closes>CaptureQuiescedAt);CaptureCloses++;CaptureLive=false;return 0;
 }
 void MtkAudioCaptureSeal(MtkAudioCapture *M){C(M==CAPTURE&&CaptureLive);CaptureSeals++;}
+void MtkAudioCaptureJackConnected(MtkAudioCapture *M,bool Present){
+ if(M){C(M==CAPTURE&&CaptureLive&&JackMonitorOpen);CaptureJackPresent=Present;}
+}
 bool MtkAudioCaptureActive(MtkAudioCapture *M){return M&&CaptureLive;}
 #endif
 #ifndef MTK_AUDIO_FM_REAL
@@ -650,6 +695,10 @@ NTSTATUS MtkWaveCyclicBoardOpen(MTK_WAVECYCLIC_BOARD *O,PDEVICE_OBJECT D,PDEVICE
 
 static bool EndpointOpens;
 NTSTATUS MtkAudioEndpointOpen(MTK_AUDIO_ENDPOINT *,PDEVICE_OBJECT,PIRP,PUNKNOWN,PRESOURCELIST,MTK_WAVECYCLIC_PORT_OWNER *){assert(EndpointOpens);return STATUS_SUCCESS;}
+NTSTATUS MtkAudioEndpointOpenWithJack(MTK_AUDIO_ENDPOINT *E,PDEVICE_OBJECT D,PIRP I,
+ PUNKNOWN P,PRESOURCELIST R,MTK_WAVECYCLIC_PORT_OWNER *W){
+ C(JackMonitorOpen);return MtkAudioEndpointOpen(E,D,I,P,R,W);
+}
 NTSTATUS MtkAudioEndpointWithdraw(MTK_AUDIO_ENDPOINT *O){Withdraws++;C(!O->Port&&!O->Connected&&!O->Registered);O->Closing=true;return 0;}
 NTSTATUS MtkAudioEndpointClose(MTK_AUDIO_ENDPOINT *O){C(!O->Port&&!O->Connected&&!O->Registered);return 0;}
 NTSTATUS MtkAfeIrqRecoverySurpriseRemove(MTK_AFE_IRQ_RECOVERY *,NTSTATUS (*)(void *),void *){assert(false);return STATUS_DEVICE_NOT_READY;}
@@ -661,13 +710,13 @@ extern "C" NTSTATUS MtkPortClsFinishUnload(MTK_PORTCLS_OWNER *O){C(O->Driver!=nu
 static ULONG PortClsMaxObjects;
 NTSTATUS PcAddAdapterDevice(PDRIVER_OBJECT D,PDEVICE_OBJECT P,PCPFNSTARTDEVICE S,ULONG N,ULONG Bytes){
  PortClsMaxObjects=N;
- C(D&&P&&S&&N==6&&Bytes==PORT_CLASS_DEVICE_EXTENSION_SIZE+sizeof(MTK_AUDIO_CYCLIC_DEVICE));InstalledStart=S;Added++;return 0;
+ C(D&&P&&S&&N==6+MTK_HFP_MAX_SUBDEVICES&&Bytes==PORT_CLASS_DEVICE_EXTENSION_SIZE+sizeof(MTK_AUDIO_CYCLIC_DEVICE));InstalledStart=S;Added++;return 0;
 }
 NTSTATUS PcDispatchIrp(PDEVICE_OBJECT D,PIRP I){
  Forwarded++;if(PoisonRemove&&I->Stack.MinorFunction==IRP_MN_REMOVE_DEVICE)D->DeviceExtension=nullptr;
  return DispatchStatus;
 }
-void IoCompleteRequest(PIRP I,char Boost){C(Boost==IO_NO_INCREMENT&&I->IoStatus.Status==(NT_SUCCESS(CloseStatus)?STATUS_DEVICE_NOT_READY:CloseStatus)&&!I->IoStatus.Information);Completed++;}
+void IoCompleteRequest(PIRP I,char Boost){C(Boost==IO_NO_INCREMENT&&I->IoStatus.Status==(Hfp.Busy?STATUS_DEVICE_BUSY:(NT_SUCCESS(CloseStatus)?STATUS_DEVICE_NOT_READY:CloseStatus))&&!I->IoStatus.Information);Completed++;}
 #ifndef MTK_AUDIO_DUPLEX_TEST
 int main(){
  DRIVER_OBJECT Driver={};UNICODE_STRING Registry={};Resources R;
@@ -870,6 +919,7 @@ int main(){
  {
   std::memset(AfeRegs,0,sizeof AfeRegs);AfeRegs[0x040/4]=0x1001;AfeRegs[0x05c/4]=0x123480;
   AfeResetWrites=3;FoundReset=0x0230;PowerInOpen=true;EarlyThread=true;AmpProfiled=true;KeepBoard=true;
+  JackMonitorAvailable=true;const auto MonitorCloses=JackMonitorCloses.load();
   {std::lock_guard<std::mutex> L(RenderLock);Renders.clear();}
   {std::lock_guard<std::mutex> L(FmDescribeLock);FmShadow=MTK_RENDER_DIAG_FM{};FmShadow.Flags=MTK_RENDER_DIAG_FM_PUBLISHED;
    FmShadow.MsSinceRun=MTK_RENDER_DIAG_NO_TIME;FmRunShadow=FmStoppedShadow=MTK_RENDER_DIAG_AFE{};}
@@ -882,6 +932,16 @@ int main(){
   C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_SUCCESS&&LastStage==MtkAudioStageStarted);
   C(AfeDiagReads==Found+MTK_RENDER_DIAG_AFE_REGISTERS);
   Await(1);auto D=RenderLast();
+  auto JackChange=[](ULONG Flags,bool Present){
+   JackFlags=Flags;++JackEpoch;
+   const auto Signal=JackMonitorFixture.Signal;C(Signal);
+   Signal(JackMonitorFixture.Context);
+   for(unsigned I=0;I<10000&&CaptureJackPresent!=Present;++I)std::this_thread::sleep_for(std::chrono::microseconds(500));
+   C(CaptureJackPresent==Present);
+  };
+  // Windows sees the headset microphone before any stream is opened.
+  JackChange(MTK_AUDIO_JACK_OUTPUT|MTK_AUDIO_JACK_MIC,true);
+  JackChange(0,false);
   C(D.Magic==MTK_RENDER_DIAG_MAGIC&&D.Version==2&&D.Version==MTK_RENDER_DIAG_VERSION&&D.Size==0x588&&D.Sequence==1&&D.Reason==MtkRenderDiagStart);
   // The start record precedes the FM open: an empty FM section.
   C(!D.Fm.Flags&&!D.Fm.OpenStatus&&D.Fm.MsSinceRun==MTK_RENDER_DIAG_NO_TIME&&!D.Fm.Runs&&!D.FmRun.Valid&&!D.FmLatest.Valid);
@@ -1046,11 +1106,16 @@ int main(){
    FmAt(80000);Settle();C(RenderCount()==19); // stopped: no FM timer
    InterlockedExchange(&H.FmFaulted,0);InterlockedExchange(&H.Fm,0);
   }
-  // Close: the last record; nothing after it.
+  // A refused monitor teardown retains the subscription and runtime.
   B->Powered=B->Lease=B->Irq.Initialized=false;B->Mapping.Mapping.VirtualBase=nullptr;F->Rate=F->Channels=0;
+  JackMonitorStopStatus=STATUS_DEVICE_BUSY;
+  C(MtkAudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_DEVICE_BUSY&&JackMonitorOpen);
+  JackMonitorStopStatus=STATUS_SUCCESS;
   C(MtkAudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS);
   C(RenderCount()==20&&RenderLast().Reason==MtkRenderDiagClose&&!(RenderLast().Flags&MTK_RENDER_DIAG_RUNNING));
   RunThreads();C(!FrameworkLive&&!PdoRefs&&!ThreadPins&&RenderCount()==20);
+  C(!JackMonitorOpen&&!JackMonitorFixture.Signal&&JackMonitorCloses==MonitorCloses+1);
+  JackMonitorAvailable=false;
   // Failing AFE reads at Start: the Start itself is unchanged.
   {std::lock_guard<std::mutex> L(RenderLock);Renders.clear();}
   AfeReadStatus=STATUS_DEVICE_DATA_ERROR;AfeResetWrites=0;FoundReset=0;FmOpenStatus=STATUS_DEVICE_NOT_READY;
@@ -1269,9 +1334,16 @@ int main(){
  *Slot={};CloseStatus=STATUS_DEVICE_NOT_READY;
  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_DEVICE_NOT_READY&&Slot->Runtime);
  LastBoard->Started=true;C0=Closes;CloseStatus=0;
+ Slot->Hfp=&Hfp;Hfp={true,false,false};
+ auto BeforeHfpForward=Forwarded;
+ Q.Stack.MinorFunction=IRP_MN_QUERY_STOP_DEVICE;
+ C(Dispatch(ExpectedDevice,&Q)==STATUS_DEVICE_BUSY&&Forwarded==BeforeHfpForward&&!Hfp.Stopped);
+ Hfp.Busy=false;
+ Q.Stack.MinorFunction=IRP_MN_STOP_DEVICE;
+ C(Dispatch(ExpectedDevice,&Q)==0&&Hfp.Stopped&&!Hfp.Final&&Slot->Hfp==&Hfp&&!HfpReleases);
  Q.Stack.MinorFunction=IRP_MN_REMOVE_DEVICE;
  C(Dispatch(ExpectedDevice,&Q)==0&&!Device.DeviceExtension&&!Slot->Runtime&&!PdoRefs);
- C(Closes==C0+1&&!Slot->SurpriseRemoved);
+ C(Closes==C0+1&&!Slot->SurpriseRemoved&&HfpReleases==1&&!Slot->Hfp);
  Device.DeviceExtension=Extension;
  // Unexpected mapped state is never sent through normal MMIO close after
  // surprise. This is containment only; actual physical admission is sealed.

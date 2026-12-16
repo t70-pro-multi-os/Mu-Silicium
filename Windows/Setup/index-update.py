@@ -5,6 +5,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import re
+import shutil
 
 
 BINDINGS = {
@@ -18,9 +19,12 @@ BINDINGS = {
 
 def build_index(root):
     base = root / "Drivers"
-    certs = root / "Certs"
-    if not base.is_dir() or base.is_symlink() or not certs.is_dir() or certs.is_symlink():
-        raise ValueError("Missing Drivers or Certs")
+    cert_dirs = [path for path in root.iterdir() if path.name.casefold() == "certs"]
+    if len(cert_dirs) != 1 or not base.is_dir() or base.is_symlink():
+        raise ValueError("Missing Drivers or unique Certs")
+    certs, = cert_dirs
+    if not certs.is_dir() or certs.is_symlink():
+        raise ValueError("Invalid Certs directory")
     files = [root / "Remove-Old.ps1", root / "Remove.txt"]
     expected = {"T70Pro-Setup-Test-CA.cer", "T70Pro-Setup-Test-Publisher.cer"}
     if (base / "MtkSystTimer" / "MtkSystTimer.inf").is_file():
@@ -35,11 +39,20 @@ def build_index(root):
             raise ValueError(f"Invalid package folder {package.name}")
         group = list(package.iterdir())
         exts = [p.suffix.lower() for p in group]
-        if (exts.count(".inf") != 1 or exts.count(".cat") != 1 or
-                not {".sys", ".dll"}.intersection(exts)):
+        if exts.count(".inf") != 1 or exts.count(".cat") != 1:
             raise ValueError(f"Incomplete package {package.name}")
         inf = next(p for p in group if p.suffix.lower() == ".inf")
         cat = next(p for p in group if p.suffix.lower() == ".cat")
+        mtp = inf.name.casefold() == "mtkusbmtpfunction.inf"
+        if mtp:
+            import runpy
+            kit = runpy.run_path(str(Path(__file__).with_name("make-kit.py")))
+            try:
+                kit["check_mtp_package"](inf)
+            except SystemExit as error:
+                raise ValueError(str(error)) from None
+        elif not {".sys", ".dll"}.intersection(exts):
+            raise ValueError(f"Incomplete package {package.name}")
         raw_inf = inf.read_bytes()
         text = raw_inf.decode("utf-16" if raw_inf.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
         text = "\n".join(text.splitlines())
@@ -53,9 +66,12 @@ def build_index(root):
         if name in BINDINGS:
             device, minimum = BINDINGS[name]
             content = re.sub(r";[^\n]*", "", text)
-            ids = re.findall(r"(?i)ACPI\\([A-Z0-9]+)", content)
-            match = re.search(r"(?im)^[ \t]*%[^%\n]+%[ \t]*=[ \t]*Install[ \t]*,[ \t]*ACPI\\([A-Z0-9]+)[ \t]*$", content)
-            if not match or [x.upper() for x in ids] != [device]:
+            ids = sorted(x.upper() for x in re.findall(r"(?i)ACPI\\([A-Z0-9]+)", content))
+            model_ids = re.findall(
+                r"(?im)^[ \t]*%[^%\n]+%[ \t]*=[ \t]*Install[ \t]*,[ \t]*ACPI\\([A-Z0-9]+)[ \t]*$",
+                content)
+            allowed_ids = ([device], ["HANA67AB", "HANA67AF"]) if name == "mtkcamerahub.inf" else ([device],)
+            if ids not in allowed_ids or sorted(x.upper() for x in model_ids) != ids:
                 raise ValueError(f"Incompatible hardware ID for {inf.name}")
             version = re.search(r"(?im)^\s*DriverVer\s*=\s*[^,\n]+,\s*(\d+\.\d+\.\d+\.\d+)\s*$", content)
             if not version or tuple(map(int, version[1].split("."))) < minimum:
@@ -76,7 +92,8 @@ def build_index(root):
             suffixes = "inf|sys|cat|dll|bin" + ("|json|man" if graphics else "")
             engine_file = (inf.name.casefold() == "mtkgnss.inf" and package.name.casefold() == "mtkgnss"
                            and path.name.casefold() in {"libmnl.so", "mnl_config.xml"})
-            if not engine_file and not re.fullmatch(r"[a-zA-Z0-9_.-]+\.(" + suffixes + ")", path.name, re.I):
+            mtp_file = mtp and path.name.casefold() == "t70usbmtp.exe"
+            if not (engine_file or mtp_file) and not re.fullmatch(r"[a-zA-Z0-9_.-]+\.(" + suffixes + ")", path.name, re.I):
                 raise ValueError(f"Unexpected driver file {path.name}")
             if path.is_symlink() or not path.is_file():
                 raise ValueError(f"Not a regular input file: {path.name}")
@@ -84,8 +101,12 @@ def build_index(root):
             previous = seen.get(name)
             if previous is None:
                 seen[name] = path
-            elif path.suffix.lower() != ".bin" or path.read_bytes() != previous.read_bytes():
-                raise ValueError(f"Filename collision in a single set: {path.name}")
+            else:
+                paired_host = name == "mtkusb.sys" and {
+                    package.name.casefold(), previous.parent.name.casefold()
+                } == {"mtkusb", "mtkusburshost"}
+                if not (path.suffix.lower() == ".bin" or paired_host) or path.read_bytes() != previous.read_bytes():
+                    raise ValueError(f"Filename collision in a single set: {path.name}")
             files.append(path)
     if "mtkgpio.inf" not in seen:
         raise ValueError("USB power control requires MtkGpio 0.1.7.2 or later")
@@ -104,6 +125,17 @@ def build_index(root):
             raise ValueError(f"Not a regular input file: {p.name}")
         rows.append(hashlib.sha256(p.read_bytes()).hexdigest() + "  " + p.relative_to(root).as_posix())
     return ("\r\n".join(rows) + "\r\n").encode("ascii"), count
+
+
+def write_update_files(root):
+    """Add the existing-Windows launcher to a signed driver payload."""
+    templates = Path(__file__).resolve().parent / "WoaUpdate"
+    for name in ("Install.cmd", "Stage-Set.ps1", "Remove-Old.ps1", "README.md"):
+        shutil.copyfile(templates / name, root / name)
+    (root / "Remove.txt").write_bytes(b"# No automatic driver removal.\r\n")
+    data, count = build_index(root)
+    (root / "Files.sha256").write_bytes(data)
+    return data, count
 
 
 if __name__ == "__main__":

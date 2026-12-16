@@ -13,8 +13,28 @@ DefinitionBlock ("", "SSDT", 2, "TECLST", "DSPTEST ", 1)
     External (\_SB.DFMT, FieldUnitObj)
     External (\_SB.DRL0, FieldUnitObj)
     External (\_SB.DRL1, FieldUnitObj)
+    External (\_SB.MUMX, FieldUnitObj)
+    External (\_SB.MUGT, FieldUnitObj)
+    External (\_SB.UPC0, FieldUnitObj)
+    External (\_SB.UPC1, FieldUnitObj)
+    External (\_SB.UPWR, FieldUnitObj)
     Scope (\_SB)
     {
+        // Seed the whole word, including an all-ones MMIO read.
+        OperationRegion (BTOR, SystemMemory, 0x10006420, 4)
+        Field (BTOR, DWordAcc, NoLock, Preserve) { BTOS, 32 }
+        Method (DBLK, 3, NotSerialized)
+        {
+            Store (Arg0, MUMX)
+            Store (Arg1, MUGT)
+            Store (Arg2, BTOS)
+        }
+        Method (DBLP, 3, NotSerialized)
+        {
+            Store (Arg0, UPC0)
+            Store (Arg1, UPC1)
+            Store (Arg2, UPWR)
+        }
         Method (DINI, 0, NotSerialized)
         {
             Store (0x1, DRAD)

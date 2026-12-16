@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <Library/MusbHostCore.h>
+#include <Library/MtkMusbPlatformCore.h>
 
 #define REG_FADDR             0x000U
 #define REG_POWER             0x001U
 #define REG_INTRUSB           0x00AU
 #define REG_INTRUSBE          0x00BU
+#define REG_FRAME             0x00CU
 #define REG_INDEX             0x00EU
 #define REG_DEVCTL            0x060U
+#define REG_TXFIFOSZ          0x062U
+#define REG_RXFIFOSZ          0x063U
+#define REG_TXFIFOADD         0x064U
+#define REG_RXFIFOADD         0x066U
+#define REG_CONFIGDATA        0x01FU  // INDEX = 0
 #define REG_TXTOG             0x084U
 #define REG_RXTOG             0x080U
 #define REG_EP_BASE           0x010U
@@ -78,6 +85,7 @@
 #define RXCSR_AUTOCLEAR       0x8000U
 #define RXCSR_DMAENAB         0x2000U
 #define RXCSR_DISNYET         0x1000U
+#define RXCSR_PID_ERR         0x1000U  // host isochronous interpretation
 #define RXCSR_INCOMPRX        0x0100U
 #define RXCSR_FLUSHFIFO       0x0010U
 #define RXCSR_DATAERROR       0x0008U
@@ -299,9 +307,18 @@ ReadBusState(MUSB_HOST *Host, uint8_t *DevCtl)
 }
 
 static void
+InvalidateIsoPipes(MUSB_HOST *Host)
+{
+  for (unsigned Index = 0U; Index < sizeof(Host->Iso) / sizeof(Host->Iso[0]); ++Index) {
+    if (Host->Iso[Index].Owner != NULL) Host->Iso[Index].Disconnected = 1U;
+  }
+}
+
+static void
 SetDisconnected(MUSB_HOST *Host)
 {
   if ((Host->PortStatus & MUSB_PORT_CONNECTION) != 0U) {
+    InvalidateIsoPipes(Host);
     Host->PortStatus &= (uint16_t)~(MUSB_PORT_CONNECTION |
                                     MUSB_PORT_ENABLE |
                                     MUSB_PORT_RESET |
@@ -379,6 +396,7 @@ PollPortEvents(MUSB_HOST *Host, uint8_t *DevCtlOut)
     if ((Host->PortStatus & MUSB_PORT_ENABLE) != 0U) {
       Host->PortChangeStatus |= MUSB_PORT_CHANGE_ENABLE;
     }
+    InvalidateIsoPipes(Host);
     Host->PortStatus |= MUSB_PORT_CONNECTION;
     Host->PortStatus &= (uint16_t)~(MUSB_PORT_ENABLE |
                                     MUSB_PORT_LOW_SPEED |
@@ -1869,6 +1887,9 @@ MusbHostInitialize(
   Host->PortPowerLost = 0U;
   Host->State = MUSB_HOST_STATE_HALTED;
   Host->Initialized = 0U;
+  for (unsigned Index = 0U; Index < sizeof(Host->Iso) / sizeof(Host->Iso[0]); ++Index) {
+    Host->Iso[Index] = (MUSB_HOST_ISO_SLOT){0};
+  }
 
   Status = Read8(Host, REG_DEVCTL, &DevCtl);
   if (Status != MusbOk) {
@@ -2194,6 +2215,7 @@ MusbHostSetPortFeature(
                                   MUSB_PORT_LOW_SPEED |
                                   MUSB_PORT_HIGH_SPEED |
                                   MUSB_PORT_SUSPEND);
+  InvalidateIsoPipes(Host);
   /* A replacement attachment can inherit stale suspend/resume bits. */
   Power &= (uint8_t)~(POWER_RESUME | POWER_SUSPENDM);
   Status = Write8(Host, REG_POWER, (uint8_t)(Power | POWER_RESET));
@@ -2861,6 +2883,539 @@ MusbHostInPipeClose(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe, uint8_t *Dat
   if (Status == MusbOk) {
     Status = ClearDataEndpointAfterError(Host, 1);
   }
+  DropLock(Host);
+  return Status;
+}
+
+#define ISO_TRANSFER_TYPE 1U
+#define ISO_FRAME_MASK 0x07FFU
+#define ISO_INDEX_MASK 0x0FU
+#define ISO_FIFO_MAX_CODE 9U  // 8 << 9 = 4096 bytes per bank
+/* Withdraw the request, then leave two frame periods for a late packet or
+ * the outstanding full-speed split to finish before reusing its FIFO. */
+#define ISO_RETIRE_US 2000U
+#define ISO_TX_FAULTS (TXCSR_H_ERROR | TXCSR_H_RXSTALL | TXCSR_H_NAKTIMEOUT)
+#define ISO_RX_BUSY (RXCSR_RXPKTRDY | RXCSR_H_REQPKT | RXCSR_H_AUTOREQ)
+#define ISO_TX_BUSY (TXCSR_TXPKTRDY | TXCSR_FIFONOTEMPTY)
+
+enum {
+  IsoIdle, IsoActive, IsoDirty, IsoSettling
+};
+
+static int
+IsoIn(const MUSB_HOST_ISO_PIPE *Pipe)
+{
+  return (Pipe->EndpointAddress & 0x80U) != 0U;
+}
+
+static uint8_t
+IsoTransactions(const MUSB_HOST_ISO_PIPE *Pipe)
+{
+  return Pipe->Transactions ? Pipe->Transactions : 1U;
+}
+
+static uint16_t
+IsoAggregateBytes(const MUSB_HOST_ISO_PIPE *Pipe)
+{
+  return (uint16_t)(Pipe->MaximumPacket * IsoTransactions(Pipe));
+}
+
+static int
+IsoCheckedFifo(const MUSB_HOST_ISO_PIPE *Pipe)
+{
+  return Pipe->FifoBytes != 0U || IsoTransactions(Pipe) > 1U;
+}
+
+static uint16_t
+IsoRxFaults(const MUSB_HOST_ISO_PIPE *Pipe)
+{
+  return RXCSR_PIPE_FAULTS | (IsoTransactions(Pipe) > 1U ? RXCSR_PID_ERR : 0U);
+}
+
+static MUSB_STATUS
+SelectIsoIndex(MUSB_HOST *Host, uint8_t Endpoint)
+{
+  uint8_t Index;
+  MUSB_STATUS Status = SelectEndpoint(Host, Endpoint);
+  if (Status == MusbOk) Status = Read8(Host, REG_INDEX, &Index);
+  if (Status == MusbOk && (Index & ISO_INDEX_MASK) != Endpoint)
+    Status = MusbIoError;
+  return Status;
+}
+
+/* CONFIGDATA occupies the FIFOSIZE offset only when endpoint zero is indexed. */
+static MUSB_STATUS
+ReadIsoCaps(MUSB_HOST *Host, uint8_t *Flags)
+{
+  uint8_t Index, Data;
+  MUSB_STATUS Restore, Status = Read8(Host, REG_INDEX, &Index);
+  if (Status != MusbOk) return Status;
+  Status = SelectIsoIndex(Host, 0U);
+  if (Status == MusbOk) Status = Read8(Host, REG_CONFIGDATA, &Data);
+  Restore = SelectIsoIndex(Host, (uint8_t)(Index & ISO_INDEX_MASK));
+  if (Restore != MusbOk) return Restore;
+  if (Status == MusbOk)
+    *Flags = Data & (MUSB_HOST_ISO_CAP_DYNAMIC_FIFO | MUSB_HOST_ISO_CAP_HB_IN |
+                     MUSB_HOST_ISO_CAP_HB_OUT);
+  return Status;
+}
+
+MUSB_STATUS
+MusbHostIsoCapabilities(MUSB_HOST *Host, uint8_t *Flags)
+{
+  MUSB_STATUS Status;
+  if (Flags == NULL) return MusbInvalid;
+  Status = TakeLock(Host);
+  if (Status == MusbOk) {
+    Status = ReadIsoCaps(Host, Flags);
+    DropLock(Host);
+  }
+  return Status;
+}
+
+/* The lease owns the range. Check the indexed bank and its bounds. */
+static MUSB_STATUS
+CheckIsoFifo(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe, uint16_t FifoBytes)
+{
+  const int Receive = IsoIn(Pipe);
+  const uint8_t DirectionCap = Receive ? MUSB_HOST_ISO_CAP_HB_IN : MUSB_HOST_ISO_CAP_HB_OUT;
+  uint8_t Flags, Size, Power;
+  uint16_t Address;
+  MUSB_STATUS Status = ReadIsoCaps(Host, &Flags);
+  if (Status != MusbOk) return Status;
+  if (!(Flags & MUSB_HOST_ISO_CAP_DYNAMIC_FIFO) ||
+      (IsoTransactions(Pipe) > 1U && !(Flags & DirectionCap))) return MusbUnsupported;
+  if (Pipe->DeviceSpeed == MUSB_SPEED_HIGH) {
+    Status = Read8(Host, REG_POWER, &Power);
+    if (Status != MusbOk) return Status;
+    if (!(Power & POWER_HSMODE)) return MusbNotReady;
+  }
+
+  Status = SelectIsoIndex(Host, Pipe->HardwareEndpoint);
+  if (Status == MusbOk) Status = Read8(Host, Receive ? REG_RXFIFOSZ : REG_TXFIFOSZ, &Size);
+  if (Status == MusbOk) Status = Read16(Host, Receive ? REG_RXFIFOADD : REG_TXFIFOADD, &Address);
+  if (Status != MusbOk) return Status;
+  // Comparing the complete size byte also rejects DPB and reserved bits.
+  if (Size > ISO_FIFO_MAX_CODE || (8U << Size) != FifoBytes ||
+      (uint32_t)Address * 8U < MUSB_HOST_EP0_FIFO_BYTES ||
+      (uint32_t)Address * 8U + FifoBytes > MTK_MUSB_PLATFORM_FIFO_RAM_BYTES)
+    return MusbIoError;
+  return MusbOk;
+}
+
+static uint32_t
+IsoCsr(const MUSB_HOST_ISO_PIPE *Pipe)
+{
+  return EpReg(Pipe->HardwareEndpoint, IsoIn(Pipe) ? REG_RXCSR : REG_TXCSR);
+}
+
+static MUSB_STATUS
+TakeIsoSlot(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe, MUSB_HOST_ISO_SLOT **Slot)
+{
+  MUSB_STATUS Status;
+  if ((Pipe == NULL) || (Pipe->HardwareEndpoint < MUSB_HOST_PIPE_FIRST_ENDPOINT) ||
+      (Pipe->HardwareEndpoint > MUSB_HOST_PIPE_LAST_ENDPOINT)) {
+    return MusbInvalid;
+  }
+  Status = TakeLock(Host);
+  if (Status == MusbOk) {
+    *Slot = &Host->Iso[Pipe->HardwareEndpoint - MUSB_HOST_PIPE_FIRST_ENDPOINT];
+  }
+  return Status;
+}
+
+/* The caller selects the indexed endpoint and owns its FIFO. */
+static MUSB_STATUS
+ScrubIso(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe)
+{
+  const uint32_t Offset = IsoCsr(Pipe);
+  const int Receive = IsoIn(Pipe);
+  const uint16_t Flush = Receive ? RXCSR_FLUSHFIFO | RXCSR_RXPKTRDY : TXCSR_FLUSHFIFO;
+  uint16_t Csr;
+  MUSB_STATUS Status = Read16(Host, Offset, &Csr);
+  if (Status != MusbOk) return Status;
+  if ((Csr & (Receive ? RXCSR_DMAENAB : TXCSR_DMAENAB)) != 0U) return MusbBusy;
+
+  if (Receive) {
+    Status = WithdrawRxRequest(Host, Pipe->HardwareEndpoint, NULL);
+    if (Status != MusbOk) return Status;
+  }
+  Status = Write16(Host, Offset, Flush);
+  if (Status == MusbOk) Status = Write16(Host, Offset, Flush);
+  if (Status == MusbOk) Status = Read16(Host, Offset, &Csr);
+  if (Status != MusbOk) return Status;
+
+  return (Csr & (Receive ? ISO_RX_BUSY | IsoRxFaults(Pipe) :
+                           ISO_TX_BUSY | ISO_TX_FAULTS)) ? MusbBusy : MusbOk;
+}
+
+static MUSB_STATUS
+BeginIsoRetire(MUSB_HOST *Host, MUSB_HOST_ISO_SLOT *Slot)
+{
+  MUSB_STATUS Status;
+  Slot->State = IsoDirty;
+  Status = ScrubIso(Host, &Slot->Pipe);
+  if (Status == MusbOk) {
+    Slot->RetireStarted = Host->Io.NowUs(Host->Io.Context);
+    Slot->State = IsoSettling;
+  }
+  return Status;
+}
+
+static MUSB_STATUS
+FinishIsoRetire(MUSB_HOST *Host, MUSB_HOST_ISO_SLOT *Slot, int Wait)
+{
+  MUSB_STATUS Status;
+  uint64_t Now, Elapsed;
+  if (Slot->State == IsoDirty || Slot->State == IsoActive) {
+    Status = BeginIsoRetire(Host, Slot);
+    if (Status != MusbOk) return Status;
+  }
+  if (Slot->State != IsoSettling) return MusbOk;
+  Now = Host->Io.NowUs(Host->Io.Context);
+  Elapsed = Now >= Slot->RetireStarted ? Now - Slot->RetireStarted : 0U;
+  if (Elapsed < ISO_RETIRE_US) {
+    if (!Wait) return MusbBusy;
+    Pause(Host, (uint32_t)(ISO_RETIRE_US - Elapsed));
+    Now = Host->Io.NowUs(Host->Io.Context);
+    if (Now < Slot->RetireStarted || Now - Slot->RetireStarted < ISO_RETIRE_US)
+      return MusbBusy;
+  }
+
+  Status = ScrubIso(Host, &Slot->Pipe);
+  if (Status == MusbOk) Slot->State = IsoIdle;
+  return Status;
+}
+
+static MUSB_STATUS
+TakeLiveIso(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe, MUSB_HOST_ISO_SLOT **Slot)
+{
+  MUSB_STATUS Status = TakeIsoSlot(Host, Pipe, Slot);
+  if (Status != MusbOk) return Status;
+  if (((*Slot)->Owner != Pipe) || (*Slot)->Closing) {
+    Status = MusbInvalid;
+  } else if (Host->State != MUSB_HOST_STATE_OPERATIONAL) {
+    Status = MusbNotReady;
+  } else {
+    Status = CheckConnected(Host);
+    if ((*Slot)->Disconnected) Status = MusbDisconnected;
+    if (Status == MusbOk) {
+      Status = IsoCheckedFifo(&(*Slot)->Pipe) ? SelectIsoIndex(Host, Pipe->HardwareEndpoint) :
+                                               SelectEndpoint(Host, Pipe->HardwareEndpoint);
+    }
+  }
+  if (Status != MusbOk) DropLock(Host);
+  return Status;
+}
+
+MUSB_STATUS
+MusbHostIsoOpen(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe)
+{
+  MUSB_HOST_ISO_SLOT *Slot;
+  MUSB_STATUS Status = TakeIsoSlot(Host, Pipe, &Slot);
+  uint16_t Csr, MaxP, FifoBytes;
+  uint8_t Type, Ep, Transactions;
+  uint32_t MaxpOffset;
+  int Receive, CheckedFifo;
+
+  if (Status != MusbOk) return Status;
+  Ep = Pipe->HardwareEndpoint;
+  Receive = IsoIn(Pipe);
+  Transactions = IsoTransactions(Pipe);
+  CheckedFifo = IsoCheckedFifo(Pipe);
+  FifoBytes = Pipe->FifoBytes ? Pipe->FifoBytes :
+              (Receive ? PipeFifoBytes(Ep) : MUSB_HOST_DATA_FIFO_BYTES);
+  if ((Pipe->DeviceAddress == 0U) || (Pipe->DeviceAddress > 127U) ||
+      ((Pipe->EndpointAddress & 0x70U) != 0U) ||
+      ((Pipe->EndpointAddress & 0x0FU) == 0U) ||
+      ((Pipe->DeviceSpeed != MUSB_SPEED_FULL) && (Pipe->DeviceSpeed != MUSB_SPEED_HIGH)) ||
+      ((Pipe->Interval == 0U) || (Pipe->Interval > 16U)) ||
+      (Transactions > 3U) ||
+      (Transactions > 1U && (Pipe->DeviceSpeed != MUSB_SPEED_HIGH || Pipe->Interval != 1U)) ||
+      (Pipe->MaximumPacket == 0U) ||
+      (Pipe->MaximumPacket > (Pipe->DeviceSpeed == MUSB_SPEED_HIGH ? 1024U : 1023U)) ||
+      (Transactions == 2U && Pipe->MaximumPacket < 513U) ||
+      (Transactions == 3U && Pipe->MaximumPacket < 683U) ||
+      (FifoBytes < 8U) || (FifoBytes > (8U << ISO_FIFO_MAX_CODE)) ||
+      (FifoBytes & (FifoBytes - 1U)) || (IsoAggregateBytes(Pipe) > FifoBytes)) {
+    Status = MusbInvalid;
+    goto Done;
+  }
+  if (Slot->Owner != NULL) {
+    Status = MusbBusy;
+    goto Done;
+  }
+  if (Host->State != MUSB_HOST_STATE_OPERATIONAL) {
+    Status = MusbNotReady;
+    goto Done;
+  }
+
+  Status = CheckCancelled(Host);
+  if (Status == MusbOk) Status = CheckConnected(Host);
+  if (Status == MusbOk) Status = ValidateRoute(Host, Pipe->DeviceSpeed, &Pipe->Route);
+  if (Status == MusbOk) Status = CheckedFifo ? CheckIsoFifo(Host, Pipe, FifoBytes) :
+                                            SelectEndpoint(Host, Ep);
+  if (Status == MusbOk) Status = Read16(Host, IsoCsr(Pipe), &Csr);
+  if (Status == MusbOk &&
+      (Csr & (Receive ? RXCSR_H_REQPKT | RXCSR_H_AUTOREQ : TXCSR_TXPKTRDY))) {
+    Status = MusbBusy;
+  }
+  if (Status == MusbOk) Status = ScrubIso(Host, Pipe);
+  if (Status != MusbOk) goto Done;
+
+  // If programming an expanded pipe partially fails, Stop still owns its
+  // cleanup. The FIFO lease can only be released after that cleanup.
+  if (CheckedFifo) {
+    *Slot = (MUSB_HOST_ISO_SLOT){ .Owner = Pipe, .Pipe = *Pipe, .Closing = 1U };
+  }
+  Type = (uint8_t)((Pipe->DeviceSpeed == MUSB_SPEED_HIGH ? 0x40U : 0x80U) |
+                   (ISO_TRANSFER_TYPE << 4) | (Pipe->EndpointAddress & 0x0FU));
+  // Mentor programmer's guide section 25: MAXP holds payload per transaction
+  // and the number of additional transactions in bits 12:11.
+  MaxP = (uint16_t)(Pipe->MaximumPacket | ((Transactions - 1U) << 11U));
+  MaxpOffset = EpReg(Ep, Receive ? REG_RXMAXP : REG_TXMAXP);
+  Status = SetTargetAddress(Host, Ep, Pipe->DeviceAddress, Pipe->DeviceSpeed,
+                            Type, Receive, &Pipe->Route);
+  if (Status == MusbOk) Status = Write8(Host, EpReg(Ep, Receive ? REG_RXTYPE : REG_TXTYPE), Type);
+  if (Status == MusbOk) Status = Write16(Host, MaxpOffset, MaxP);
+  if (Status == MusbOk && CheckedFifo) {
+    uint16_t Readback;
+    Status = Read16(Host, MaxpOffset, &Readback);
+    if (Status == MusbOk && Readback != MaxP) Status = MusbIoError;
+  }
+  if (Status == MusbOk) Status = Write8(Host, EpReg(Ep, Receive ? REG_RXINTERVAL : REG_TXINTERVAL),
+                                       Pipe->Interval);
+  // Initialize the endpoint PID state once, as the stock host does.
+  if (Status == MusbOk) Status = SetToggle(Host, Ep, 0U, Receive);
+  if (Status == MusbOk) {
+    *Slot = (MUSB_HOST_ISO_SLOT){ .Owner = Pipe, .Pipe = *Pipe };
+  }
+
+Done:
+  DropLock(Host);
+  return Status;
+}
+
+static MUSB_STATUS
+CheckIsoArmWindow(MUSB_HOST *Host, uint16_t RawFrame, uint64_t DeadlineUs)
+{
+  uint16_t Frame;
+  MUSB_STATUS Status = Read16(Host, REG_FRAME, &Frame);
+  if (Status != MusbOk) return Status;
+  return ((Frame & ISO_FRAME_MASK) != RawFrame ||
+          Host->Io.NowUs(Host->Io.Context) >= DeadlineUs) ? MusbTimeout : MusbOk;
+}
+
+static MUSB_STATUS
+IsoArmPacket(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe, const void *Tx,
+             uint16_t Length, int Timed, uint16_t RawFrame, uint64_t DeadlineUs)
+{
+  MUSB_HOST_ISO_SLOT *Slot;
+  MUSB_STATUS Status = TakeLiveIso(Host, Pipe, &Slot);
+  uint16_t Csr;
+  int Receive;
+
+  if (Status != MusbOk) return Status;
+  Pipe = &Slot->Pipe;
+  Receive = IsoIn(Pipe);
+  if ((Receive && (Tx != NULL || Length != 0U)) ||
+      (!Receive && ((Length != 0U && Tx == NULL) || Length > IsoAggregateBytes(Pipe)))) {
+    Status = MusbInvalid;
+    goto Done;
+  }
+  if (Slot->State == IsoActive) {
+    Status = MusbBusy;
+    goto Done;
+  }
+  Status = CheckCancelled(Host);
+  if (Status == MusbOk) Status = FinishIsoRetire(Host, Slot, 0);
+  if (Status != MusbOk) goto Done;
+
+  Status = Read16(Host, IsoCsr(Pipe), &Csr);
+  if (Status != MusbOk) goto Done;
+  if (Csr & (Receive ? RXCSR_H_REQPKT | RXCSR_H_AUTOREQ : TXCSR_TXPKTRDY)) {
+    Status = BeginIsoRetire(Host, Slot);
+    if (Status == MusbOk) Status = MusbBusy;
+    goto Done;
+  }
+  if (Csr & (Receive ? ISO_RX_BUSY | IsoRxFaults(Pipe) | RXCSR_DMAENAB :
+                       ISO_TX_BUSY | ISO_TX_FAULTS | TXCSR_DMAENAB)) {
+    Status = ScrubIso(Host, Pipe);
+    if (Status != MusbOk) goto Done;
+  }
+
+  if (Timed && Length != 0U) {
+    Status = CheckIsoArmWindow(Host, RawFrame, DeadlineUs);
+    if (Status != MusbOk) goto Done;
+  }
+
+  /* Record ownership before writing FIFO or CSR, since an I/O failure can
+   * occur after a partial write. TXPKTRDY sends even an empty OUT packet. */
+  Slot->TxLength = Length;
+  if (!Timed || Length != 0U) Slot->State = IsoDirty;
+  if (!Receive) Status = WriteFifo(Host, Pipe->HardwareEndpoint, Tx, Length);
+  if (Status == MusbOk) Status = CheckCancelled(Host);
+  if (Timed && Status == MusbOk) Status = CheckIsoArmWindow(Host, RawFrame, DeadlineUs);
+  if (Status == MusbOk) {
+    Slot->State = IsoDirty;
+    // Hardware sequences the PIDs and splits or combines the aggregate.
+    // One trigger per opportunity, with AUTOSET, AUTOCLEAR and AUTOREQ off.
+    Status = Write16(Host, IsoCsr(Pipe), Receive ? RXCSR_H_REQPKT : TXCSR_TXPKTRDY);
+  }
+  if (Status == MusbOk) {
+    Slot->State = IsoActive;
+  } else if (Timed && Slot->State == IsoDirty) {
+    // Staged bytes or an uncertain CSR write must retire on the passive path.
+    Slot->Closing = 1U;
+  }
+
+Done:
+  DropLock(Host);
+  return Status;
+}
+
+MUSB_STATUS
+MusbHostIsoArm(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe, const void *Tx, uint16_t Length)
+{
+  return IsoArmPacket(Host, Pipe, Tx, Length, 0, 0U, 0U);
+}
+
+MUSB_STATUS
+MusbHostIsoArmTimed(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe,
+                    const void *Tx, uint16_t Length,
+                    uint16_t RawFrame, uint64_t DeadlineUs)
+{
+  if (RawFrame > ISO_FRAME_MASK) return MusbInvalid;
+  return IsoArmPacket(Host, Pipe, Tx, Length, 1, RawFrame, DeadlineUs);
+}
+
+MUSB_STATUS
+MusbHostIsoResult(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe, void *Rx,
+                  uint16_t Capacity, uint16_t *Actual)
+{
+  MUSB_HOST_ISO_SLOT *Slot;
+  MUSB_STATUS Status;
+  uint16_t Csr, Length;
+  int Receive, Settled = 0;
+
+  if ((Actual == NULL) || (Rx == NULL && Capacity != 0U)) return MusbInvalid;
+  *Actual = 0U;
+  Status = TakeLiveIso(Host, Pipe, &Slot);
+  if (Status != MusbOk) return Status;
+  Pipe = &Slot->Pipe;
+  Receive = IsoIn(Pipe);
+  if (!Receive && (Rx != NULL || Capacity != 0U)) {
+    Status = MusbInvalid;
+    goto Done;
+  }
+  if (Slot->State != IsoActive) {
+    Status = MusbNotReady;
+    goto Done;
+  }
+
+  Status = CheckCancelled(Host);
+  if (Status == MusbOk) Status = Read16(Host, IsoCsr(Pipe), &Csr);
+  if (Status != MusbOk) goto Retire;
+  Settled = (Csr & (Receive ? RXCSR_H_REQPKT | RXCSR_H_AUTOREQ : TXCSR_TXPKTRDY)) == 0U;
+  if (Csr & (Receive ? IsoRxFaults(Pipe) : ISO_TX_FAULTS)) {
+    // DATAERROR is an ISO receive error. Neither direction retries a packet.
+    Status = (!Receive && (Csr & TXCSR_H_NAKTIMEOUT)) ? MusbTimeout : MusbProtocolError;
+    goto Retire;
+  }
+
+  if (Receive) {
+    if (!(Csr & RXCSR_RXPKTRDY)) {
+      Status = MusbBusy;
+      goto Done;
+    }
+    Status = Read16(Host, EpReg(Pipe->HardwareEndpoint, REG_RXCOUNT), &Length);
+    if (Status != MusbOk) goto Retire;
+    if (Length > IsoAggregateBytes(Pipe) || Length > Capacity) {
+      Status = MusbBufferOverflow;
+      goto Retire;
+    }
+    Status = ReadFifo(Host, Pipe->HardwareEndpoint, Rx, Length);
+    if (Status == MusbOk) Status = CheckCancelled(Host);
+    // WZC RXPKTRDY: acknowledge this packet without requesting another.
+    if (Status == MusbOk) Status = Write16(Host, IsoCsr(Pipe), 0U);
+    if (Status != MusbOk) goto Retire;
+  } else {
+    if (Csr & ISO_TX_BUSY) {
+      Status = MusbBusy;
+      goto Done;
+    }
+    Length = Slot->TxLength;
+  }
+  Slot->State = IsoIdle;
+  *Actual = Length;
+  goto Done;
+
+Retire:
+  if (Settled && ScrubIso(Host, Pipe) == MusbOk) {
+    Slot->State = IsoIdle;
+  } else {
+    (void)BeginIsoRetire(Host, Slot);
+  }
+Done:
+  DropLock(Host);
+  return Status;
+}
+
+MUSB_STATUS
+MusbHostIsoStop(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe)
+{
+  MUSB_HOST_ISO_SLOT *Slot;
+  MUSB_STATUS Status = TakeIsoSlot(Host, Pipe, &Slot);
+  uint32_t Function, Hub;
+  uint16_t Value;
+  uint8_t Ep;
+  int Receive;
+
+  if (Status != MusbOk) return Status;
+  if (Slot->Owner == NULL) goto Done;
+  if (Slot->Owner != Pipe) {
+    Status = MusbInvalid;
+    goto Done;
+  }
+  Slot->Closing = 1U;
+  Pipe = &Slot->Pipe;
+  Ep = Pipe->HardwareEndpoint;
+  Receive = IsoIn(Pipe);
+  Function = (Receive ? REG_RXFUNCADDR : REG_TXFUNCADDR) + 8U * Ep;
+  Hub = (Receive ? REG_RXHUBADDR : REG_TXHUBADDR) + 8U * Ep;
+
+  Status = IsoCheckedFifo(Pipe) ? SelectIsoIndex(Host, Ep) : SelectEndpoint(Host, Ep);
+  if (Status == MusbOk && Slot->State == IsoIdle) {
+    Status = Read16(Host, IsoCsr(Pipe), &Value);
+    if (Status == MusbOk &&
+        (Value & (Receive ? RXCSR_H_REQPKT | RXCSR_H_AUTOREQ : TXCSR_TXPKTRDY))) {
+      Slot->State = IsoDirty;
+    }
+  }
+  if (Status == MusbOk) {
+    Status = (Slot->State == IsoIdle) ? ScrubIso(Host, Pipe) : FinishIsoRetire(Host, Slot, 1);
+  }
+  if (Status == MusbOk) Status = Write8(Host, EpReg(Ep, Receive ? REG_RXINTERVAL : REG_TXINTERVAL), 0U);
+  if (Status == MusbOk) Status = Write8(Host, EpReg(Ep, Receive ? REG_RXTYPE : REG_TXTYPE), 0U);
+  if (Status == MusbOk && IsoCheckedFifo(Pipe)) {
+    uint32_t MaxpOffset = EpReg(Ep, Receive ? REG_RXMAXP : REG_TXMAXP);
+    Status = Write16(Host, MaxpOffset, 0U);
+    if (Status == MusbOk) Status = Read16(Host, MaxpOffset, &Value);
+    if (Status == MusbOk && Value != 0U) Status = MusbIoError;
+  }
+  if (Status == MusbOk) Status = Write16(Host, Function, 0U);
+  if (Status == MusbOk) Status = Write16(Host, Hub, 0U);
+  if (Status == MusbOk) {
+    Status = Read16(Host, Function, &Value);
+    if (Status == MusbOk && Value != 0U) Status = MusbIoError;
+  }
+  if (Status == MusbOk) {
+    Status = Read16(Host, Hub, &Value);
+    if (Status == MusbOk && Value != 0U) Status = MusbIoError;
+  }
+  if (Status == MusbOk) *Slot = (MUSB_HOST_ISO_SLOT){0};
+
+Done:
   DropLock(Host);
   return Status;
 }

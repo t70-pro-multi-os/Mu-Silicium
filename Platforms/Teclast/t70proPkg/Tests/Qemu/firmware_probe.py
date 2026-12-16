@@ -118,13 +118,14 @@ def expected_devinfo(build):
     return path.name, bytes(data)
 
 
-def check_prmt(prm, address_of, modem_present=False):
+def check_prmt(prm, address_of, read64, modem_present=False):
     """PrmLoaderDxe builds PRMT dynamically. Match each export to its loaded image."""
     expected = {
         "8b81c558-6f0c-47a0-9d6c-195930c4fd75": ("MtkUfsPrm", {
             "c9aef12d-e26c-4be7-b345-62c5f306d184": "MtkUfsPrmHandler",
             "9f58ca73-6bc4-45b8-b69c-f33c6261d081": "MtkPmicPrmHandler",
-            "427d2c9e-4a99-472f-8e75-4fdac0db3486": "MtkRtcPrmHandler"}),
+            "427d2c9e-4a99-472f-8e75-4fdac0db3486": "MtkRtcPrmHandler",
+            "6731b020-ba75-4daf-a88a-7be25ca4feaa": "MtkRtcAmlPrmHandler"}),
         "549fc0e7-6e13-4040-87fd-5afe373f7049": ("EmuTpmRuntimeDxe", {
             "1503a67c-19a3-4a57-b3c3-c5daa3ce1071": "EmuTpmStartHandler",
             "9488426a-ddd2-4799-a513-bf7cb1f98652": "EmuTpmSyncHandler"}),
@@ -155,9 +156,10 @@ def check_prmt(prm, address_of, modem_present=False):
             assert address and address == address_of(image, name), ("PRMT exported handler address", image, name)
             parameter, = struct.unpack_from("<Q", prm, off+36)
             handler = dict(module=image, guid=guid, name=name, address=hex(address))
-            if name == "MtkRtcPrmHandler":
-                assert parameter and parameter == address_of(image, "mRtcAcpiBuffer"), (
-                    "PRMT RTC parameter address", hex(parameter))
+            if name == "MtkRtcAmlPrmHandler":
+                assert parameter and not parameter & 0xfff, ("unaligned RTC AML page", hex(parameter))
+                assert parameter == read64(address_of(image, "mRtcAcpiBufferAddress")), (
+                    "PRMT RTC AML parameter address", hex(parameter))
                 handler["acpi_parameter_buffer"] = hex(parameter)
             else:
                 assert parameter == 0, ("unexpected PRMT ACPI parameter buffer", name)
@@ -302,7 +304,7 @@ class Probe:
         assert installed.keys()==required,("installed ACPI table set",
             "missing",sorted(required-installed.keys()),"unexpected",sorted(installed.keys()-required))
         prm_address,prm=installed["PRMT"]
-        handlers=check_prmt(prm,self.address,(self.b/"AARCH64/MtkMdPrm.efi").is_file())
+        handlers=check_prmt(prm,self.address,self.read64,(self.b/"AARCH64/MtkMdPrm.efi").is_file())
         (self.out/"installed-PRMT.bin").write_bytes(prm)
         result={"PRMT":dict(address=hex(prm_address),bytes=len(prm),
             installed_sha256=hashlib.sha256(prm).hexdigest(),

@@ -151,4 +151,14 @@ STATIC inline VOID MtkRtcShiftMinutes(EFI_TIME *Time,INT32 Minutes) {
   Time->Year=(UINT16)(Year+(Time->Month<=2));
 }
 
+STATIC inline EFI_STATUS MtkRtcAddSeconds(
+  const EFI_TIME *Current, UINT32 Seconds, EFI_TIME *Deadline
+  ) {
+  UINT32 SecondOfMinute=Current->Second+Seconds%60U;
+  *Deadline=*Current;
+  MtkRtcShiftMinutes(Deadline,(INT32)(Seconds/60U+SecondOfMinute/60U));
+  Deadline->Second=(UINT8)(SecondOfMinute%60U);
+  return (Deadline->Year>=1968 && Deadline->Year<=2095)?EFI_SUCCESS:EFI_INVALID_PARAMETER;
+}
+
 #endif

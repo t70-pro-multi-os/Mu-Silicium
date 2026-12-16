@@ -57,9 +57,16 @@ def main():
     assert len({p.stem for p in c_sources}) == len(c_sources), c_sources
     inputs = asl_include_files(asl_sources) + c_sources + [manifest, autogen, dtb, Path(__file__).resolve(), package/"verify-acpi.py",
               package/"Drivers/DevinfoAcpiDxe/DevinfoSsdt.asl",
-              package/"Tests/RtcAcpiTest.asl", package/"Tests/GpioAcpiTest.asl"]
+              package/"Tests/RtcAcpiTest.asl", package/"Tests/GpioAcpiTest.asl",
+              package/"Tests/SensorsAcpiTest.asl", package/"Tests/ThermalAcpiTest.asl"]
     def hashes():
         return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
+    usb_profiles = [name for name in ("T70_WINDOWS_URS", "T70_WINDOWS_URS_AUTO")
+                    if os.environ.get(name) == "1"]
+    if len(usb_profiles) > 1:
+        parser.error("choose one of T70_WINDOWS_URS and T70_WINDOWS_URS_AUTO")
+    if usb_profiles:
+        inputs.append(repo/"Windows/MtkUsbRole/verify-acpi.py")
     before = hashes()
     for name in ("iasl", "acpiexec"):
         if not (tools/name).is_file():
@@ -77,8 +84,9 @@ def main():
         return result
     try:
         asl_log = []
+        flags = ["-D", usb_profiles[0]] if usb_profiles else []
         for source in asl_sources:
-            result = run([str(tools/"iasl"), "-p", str(output/source.stem), str(source)], text=True)
+            result = run([str(tools/"iasl"), *flags, "-p", str(output/source.stem), str(source)], text=True)
             asl_log.append(result.stdout+result.stderr)
         (output/"iasl.log").write_text("".join(asl_log))
         includes = [repo/"Mu_Basecore/MdePkg/Include", repo/"Mu_Basecore/MdePkg/Include/AArch64",

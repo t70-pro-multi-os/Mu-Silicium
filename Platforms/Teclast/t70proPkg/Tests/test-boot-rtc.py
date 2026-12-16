@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Only native fake-transport RTC tests; never run a tablet or full firmware build."""
+"""Native fake-transport RTC and battery trip tests."""
 from pathlib import Path
 import argparse
 import os
@@ -19,7 +19,8 @@ includes = ["Mu_Basecore/MdePkg/Include", "Mu_Basecore/MdePkg/Include/AArch64",
     "Mu_Basecore/EmbeddedPkg/Include", "Mu_Basecore/PrmPkg/Include", "Silicon/Silicium/SiliciumPkg/Include",
     "Silicon/MediaTek/MediaTekPkg/Include"]
 with tempfile.TemporaryDirectory(prefix="t70-rtc-test-") as tmp:
-    for name in ("BootRtcTest", "SetRtcTest", "UnavailableRtcTest", "RtcWrapperMetadataTest", "RuntimeRtcTest"):
+    for name in ("BootRtcTest", "SetRtcTest", "UnavailableRtcTest", "RtcWrapperMetadataTest",
+                 "RuntimeRtcTest", "PmicBatteryTripTest"):
         out = Path(tmp) / name
         cmd = [os.environ.get("CC", "clang"), "-std=gnu11", "-O1", "-g", "-fshort-wchar", "-DMDEPKG_NDEBUG",
             "-ffunction-sections", "-fdata-sections", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-include", "Base.h"]
@@ -33,6 +34,10 @@ with tempfile.TemporaryDirectory(prefix="t70-rtc-test-") as tmp:
         if name == "RuntimeRtcTest":
             silicon = root / "Silicon/MediaTek/MediaTekPkg"
             cmd += [str(silicon / "Drivers/MtkUfsPrm/MtkPmicBroker.c"),
+                    str(silicon / "Drivers/MtkUfsPrm/MtkBatteryTrip.c"),
                     str(silicon / "Library/UfsPowerLib/MtkUfsPowerCore.c")]
+        elif name == "PmicBatteryTripTest":
+            cmd += [str(root / "Silicon/MediaTek/MediaTekPkg/Drivers/MtkUfsPrm/MtkBatteryTrip.c")]
         subprocess.run(cmd, check=True)
-        subprocess.run([str(out), str(a.dtb.resolve())], check=True)
+        subprocess.run([str(out), str(a.dtb.resolve())] if name != "PmicBatteryTripTest"
+                       else [str(out)], check=True)

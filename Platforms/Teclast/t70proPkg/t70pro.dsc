@@ -26,6 +26,9 @@
 !include SiliciumPkg/SiliciumPkg.dsc.inc
 
 [BuildOptions]
+!ifdef T70_WINDOWS_URS_AUTO
+  *_CLANGPDB_AARCH64_CC_FLAGS = -DT70_WINDOWS_URS_AUTO=1
+!endif
   *_CLANGPDB_AARCH64_CC_FLAGS = -DT70PRO_RAM_DIAGNOSTICS
   *_CLANGPDB_AARCH64_CC_FLAGS = -march=armv8.2-a+crypto+rcpc
   # Firmware and XNU module builds share these objects on both hosts.
@@ -228,7 +231,21 @@
       IntrinsicLib|CryptoPkg/Library/IntrinsicLib/IntrinsicLib.inf
       RngLib|MdePkg/Library/BaseRngLibNull/BaseRngLibNull.inf
   }
+!ifdef T70_WINDOWS_URS
+  t70pro/AcpiTables.inf {
+    <BuildOptions>
+      *_*_*_ASLPP_FLAGS = -DT70_WINDOWS_URS=1
+  }
+!else
+!ifdef T70_WINDOWS_URS_AUTO
+  t70pro/AcpiTables.inf {
+    <BuildOptions>
+      *_*_*_ASLPP_FLAGS = -DT70_WINDOWS_URS_AUTO=1
+  }
+!else
   t70pro/AcpiTables.inf
+!endif
+!endif
   t70proPkg/Drivers/T70SecureRngDxe/T70SecureRngDxe.inf
   t70proPkg/Drivers/BootStatusDxe/BootStatusDxe.inf
   t70proPkg/Drivers/IdleRecordDxe/IdleRecordDxe.inf

@@ -13,6 +13,190 @@ static int Signed32(const unsigned char *P) {
   unsigned V=Be32(P);
   return V<=INT_MAX ? (int)V : -1-(int)(~V);
 }
+typedef struct {
+  unsigned int Register[0x400 / sizeof(unsigned int)];
+  unsigned int ResetCalls;
+  unsigned int DelayUs;
+  unsigned int FailSampleBank;
+  unsigned int FailSampleValue;
+  unsigned int FailReleaseBank;
+  int FailResetOnce;
+} LVTS_INIT_TEST;
+
+enum {
+  TEST_LVTS_STRIDE = 0x100,
+  TEST_LVTS_MONITOR0 = 0x00,
+  TEST_LVTS_PROTECTION = 0xc0,
+  TEST_LVTS_REBOOT_TRIP = 0xcc,
+  TEST_LVTS_MEASURE = 0x90,
+  TEST_LVTS_DEVICE_ID = 0x4c,
+  TEST_LVTS_DEVICE_READ_DATA = 0xb0,
+  TEST_LVTS_COMMAND = 0x50,
+  TEST_LVTS_SAMPLE_VALID = 0x10000,
+  TEST_LVTS_PROTECTION_OFFSET = 0x3fff,
+  TEST_LVTS_DEVICE_ACCESS = 0x01000000,
+  TEST_LVTS_DEVICE_READ = 0xc1020000,
+};
+
+static const unsigned int TestLvtsDominator[4] = {1, 2, 0, 0};
+
+static unsigned int TestLvtsRead(void *Context, unsigned int Offset) {
+  LVTS_INIT_TEST *Test = Context;
+  CHECK(Offset % sizeof(unsigned int) == 0);
+  CHECK(Offset < sizeof(Test->Register));
+  return Test->Register[Offset / sizeof(unsigned int)];
+}
+
+static void LvtsInitWrite(void *Context, unsigned int Offset, unsigned int Value) {
+  LVTS_INIT_TEST *Test = Context;
+  unsigned int Bank, Register;
+  CHECK(Offset % sizeof(unsigned int) == 0);
+  CHECK(Offset < sizeof(Test->Register));
+  Bank = Offset / TEST_LVTS_STRIDE;
+  Register = Offset % TEST_LVTS_STRIDE;
+
+  if (Register == TEST_LVTS_PROTECTION &&
+      Bank == Test->FailReleaseBank &&
+      Value != 0 && (Value & TEST_LVTS_PROTECTION_OFFSET) == 0) {
+    Test->FailReleaseBank = UINT_MAX;
+    return;
+  }
+
+  Test->Register[Offset / sizeof(unsigned int)] = Value;
+  if (Register == TEST_LVTS_COMMAND) {
+    Test->Register[Offset / sizeof(unsigned int)] &= ~TEST_LVTS_DEVICE_ACCESS;
+    if ((Value & 0xff00U) == 0xfc00U)
+      Test->Register[(Bank * TEST_LVTS_STRIDE + TEST_LVTS_DEVICE_ID) / sizeof(unsigned int)] =
+          0x81U + Bank;
+    if (Value == TEST_LVTS_DEVICE_READ)
+      Test->Register[(Bank * TEST_LVTS_STRIDE + TEST_LVTS_DEVICE_READ_DATA) / sizeof(unsigned int)] =
+          2800U;
+  }
+  if (Register == TEST_LVTS_MONITOR0 && (Value & 0x0fU)) {
+    unsigned int SampleOffset = Bank * TEST_LVTS_STRIDE + TEST_LVTS_MEASURE +
+                                4U * TestLvtsDominator[Bank];
+    CHECK((Test->Register[(Bank * TEST_LVTS_STRIDE + TEST_LVTS_PROTECTION) /
+                           sizeof(unsigned int)] &
+           TEST_LVTS_PROTECTION_OFFSET) == TEST_LVTS_PROTECTION_OFFSET);
+    Test->Register[SampleOffset / sizeof(unsigned int)] =
+        Bank == Test->FailSampleBank ? Test->FailSampleValue :
+        TEST_LVTS_SAMPLE_VALID + 16384U - Bank;
+  }
+}
+
+static void LvtsInitDelay(void *Context, unsigned int Microseconds) {
+  LVTS_INIT_TEST *Test = Context;
+  Test->DelayUs += Microseconds;
+}
+
+static int LvtsInitReset(void *Context) {
+  LVTS_INIT_TEST *Test = Context;
+  Test->ResetCalls++;
+  if (Test->FailResetOnce) {
+    Test->FailResetOnce = 0;
+    return 0;
+  }
+  memset(Test->Register, 0, sizeof(Test->Register));
+  return 1;
+}
+
+static void InitLvtsTest(LVTS_INIT_TEST *Test, MTK_LVTS_CALIBRATION *Calibration,
+                         unsigned int *OwnedResetPending) {
+  memset(Test, 0, sizeof(*Test));
+  memset(Calibration, 0, sizeof(*Calibration));
+  Calibration->Golden = 60;
+  for (unsigned int Sensor = 0; Sensor < MTK_LVTS_SENSOR_COUNT; ++Sensor)
+    Calibration->CountR[Sensor] = 35000;
+  for (unsigned int Bank = 0; Bank < MTK_LVTS_CONTROLLER_COUNT; ++Bank)
+    Calibration->CountRc[Bank] = 2750;
+  Test->FailSampleBank = UINT_MAX;
+  Test->FailReleaseBank = UINT_MAX;
+  *OwnedResetPending = 0;
+}
+
+static unsigned int TestLvtsOffset(const LVTS_INIT_TEST *Test, unsigned int Bank,
+                                   unsigned int Register) {
+  return Test->Register[(Bank * TEST_LVTS_STRIDE + Register) / sizeof(unsigned int)];
+}
+
+static void CheckLvtsProtected(const LVTS_INIT_TEST *Test, unsigned int PendingBank) {
+  for (unsigned int Bank = 0; Bank < MTK_LVTS_CONTROLLER_COUNT; ++Bank) {
+    unsigned int Offset = TestLvtsOffset(Test, Bank, TEST_LVTS_PROTECTION);
+    unsigned int RawOffset = Offset & TEST_LVTS_PROTECTION_OFFSET;
+    CHECK(TestLvtsOffset(Test, Bank, TEST_LVTS_REBOOT_TRIP) == 10921U);
+    CHECK(RawOffset == (Bank >= PendingBank ? TEST_LVTS_PROTECTION_OFFSET : 0U));
+  }
+}
+
+static int LvtsInitialize(LVTS_INIT_TEST *Test, MTK_LVTS_CALIBRATION *Calibration,
+                          unsigned int *OwnedResetPending) {
+  MTK_LVTS_INIT_IO Io = {0};
+  Io.Context = Test;
+  Io.Read32 = TestLvtsRead;
+  Io.Write32 = LvtsInitWrite;
+  Io.DelayUs = LvtsInitDelay;
+  Io.Reset = LvtsInitReset;
+  Io.OwnedResetPending = OwnedResetPending;
+  return MtkThermalLvtsInitialize(&Io, Calibration);
+}
+
+static void CheckLvtsRetry(unsigned int InvalidSample, unsigned int FailReleaseBank) {
+  LVTS_INIT_TEST Test;
+  MTK_LVTS_CALIBRATION Calibration;
+  unsigned int OwnedResetPending;
+
+  InitLvtsTest(&Test, &Calibration, &OwnedResetPending);
+  Test.FailSampleBank = 1;
+  Test.FailSampleValue = InvalidSample;
+  Test.FailReleaseBank = FailReleaseBank;
+  CHECK(!LvtsInitialize(&Test, &Calibration, &OwnedResetPending));
+  CHECK(Test.ResetCalls == 1 && OwnedResetPending == 1);
+  /* Bank 0 has a real sample and its hardware trip is armed. Bank 1 did not
+   * produce one, so its stock offset keeps invalid data from the reboot trip. */
+  CheckLvtsProtected(&Test, 1U);
+  CHECK((TestLvtsOffset(&Test, 0, TEST_LVTS_MONITOR0) & 0x0fU) == 0x0fU);
+  CHECK((TestLvtsOffset(&Test, 1, TEST_LVTS_MONITOR0) & 0x0fU) == 0x0fU);
+  CHECK((TestLvtsOffset(&Test, 2, TEST_LVTS_MONITOR0) & 0x0fU) == 0U);
+  CHECK((TestLvtsOffset(&Test, 3, TEST_LVTS_MONITOR0) & 0x0fU) == 0U);
+
+  /* Only the original owner may reset its recorded partial startup. */
+  Test.FailSampleBank = UINT_MAX;
+  Test.FailReleaseBank = UINT_MAX;
+  CHECK(LvtsInitialize(&Test, &Calibration, &OwnedResetPending));
+  CHECK(Test.ResetCalls == 2 && OwnedResetPending == 0);
+  CheckLvtsProtected(&Test, MTK_LVTS_CONTROLLER_COUNT);
+  for (unsigned int Bank = 0; Bank < MTK_LVTS_CONTROLLER_COUNT; ++Bank)
+    CHECK((TestLvtsOffset(&Test, Bank, TEST_LVTS_MONITOR0) & 0x0fU) ==
+          (Bank < 3U ? 0x0fU : 1U));
+}
+
+static void CheckLvtsInitialization(void) {
+  LVTS_INIT_TEST Test;
+  MTK_LVTS_CALIBRATION Calibration;
+  unsigned int OwnedResetPending;
+
+  InitLvtsTest(&Test, &Calibration, &OwnedResetPending);
+  Test.FailResetOnce = 1;
+  CHECK(!LvtsInitialize(&Test, &Calibration, &OwnedResetPending));
+  CHECK(Test.ResetCalls == 1 && OwnedResetPending == 1);
+  CHECK(LvtsInitialize(&Test, &Calibration, &OwnedResetPending));
+  CHECK(Test.ResetCalls == 2 && OwnedResetPending == 0);
+  CheckLvtsProtected(&Test, MTK_LVTS_CONTROLLER_COUNT);
+
+  /* A live state without a reset record belongs to firmware and must stay
+   * untouched. */
+  InitLvtsTest(&Test, &Calibration, &OwnedResetPending);
+  Test.Register[TEST_LVTS_MONITOR0 / sizeof(unsigned int)] = 0x020fU;
+  CHECK(LvtsInitialize(&Test, &Calibration, &OwnedResetPending));
+  CHECK(Test.ResetCalls == 0 && OwnedResetPending == 0);
+  CHECK(Test.Register[TEST_LVTS_MONITOR0 / sizeof(unsigned int)] == 0x020fU);
+
+  CheckLvtsRetry(0U, UINT_MAX);                     /* Missing sample. */
+  CheckLvtsRetry(TEST_LVTS_SAMPLE_VALID, UINT_MAX); /* Valid flag, zero raw code. */
+  CheckLvtsRetry(TEST_LVTS_SAMPLE_VALID + 1U, 1U);  /* Offset release readback fails. */
+}
+
+
 int main(int argc, char **argv) {
   FILE *F; unsigned char *B; long Size; unsigned P, Strings, Limit;
   const unsigned char *Tables[2]={0}; unsigned Ntc=0;
@@ -138,5 +322,17 @@ int main(int argc, char **argv) {
   }
   CHECK(!MtkThermalLvtsCalibration(NULL, &Calibration));
   CHECK(!MtkThermalLvtsCalibration(Words, NULL));
+  CHECK(Calibration.CountRc[0] == 0);
+  Words[8] = 2750;
+  Words[11] = 0xab000ac2;
+  CHECK(MtkThermalLvtsCalibration(Words, &Calibration));
+  CHECK(Calibration.CountRc[0] == 2750 && Calibration.CountRc[3] == 2754);
+  Calibration.CountR[0] = 35000;
+  CHECK(MtkThermalLvtsCalibrationMatches(&Calibration, 0, 5874)); // Factory RCK.
+  CHECK(MtkThermalLvtsCalibrationMatches(&Calibration, 0, 5981)); // Accepted measured RCK.
+  CHECK(!MtkThermalLvtsCalibrationMatches(&Calibration, 0, 5980)); // Between representable values.
+  CHECK(!MtkThermalLvtsCalibrationMatches(&Calibration, 0, 6408)); // Outside accepted ratio.
+  CHECK(!MtkThermalLvtsCalibrationMatches(&Calibration, 4, 5874)); // Missing RC for this bank.
+  CheckLvtsInitialization();
   free(B); printf("MtkThermalCoreTest: %u checks PASS\n",Checks); return 0;
 }

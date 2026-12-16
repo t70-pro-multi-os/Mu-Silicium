@@ -13,8 +13,8 @@ MtkConn or MtkBtif.
 
 ## Provider status
 
-`MtkConn` 0.1.10.0 publishes both PDO IDs and uses the V4 BTIF interface in
-`MtkBtif` 1.0.8.0. The provider handles QUERY_INFO, OPEN, CLOSE, WRITE, READ
+`MtkConn` 0.1.16.1 publishes both PDO IDs and uses the V4 BTIF interface in
+`MtkBtif` 1.0.9.0. The provider handles QUERY_INFO, OPEN, CLOSE, WRITE, READ
 and WAIT_EVENT. It checks the file object, session and generation before
 data I/O. A new CONN epoch invalidates old data requests. An unanswered
 WMT operation takes its channels offline until a new MCU session can start.
@@ -23,8 +23,11 @@ FM is offered on the detected MT6635 A-die. Stock MT6789 skips the VCN28
 operation on MT6635 and the tablet DT has no host FM LNA pin state.
 FM on MT6631 needs VCN28 access through the firmware PMIC broker. GNSS
 requires VCN28 for MT6631 and its own pin and WMT setup. The provider
-reports its current per-PDO availability in `Functions`. MCU_COMMAND,
-SET_SUSPEND, SET_LNA, EMI_INIT, EMI_READ and TRIGGER_ASSERT are pending.
+reports its current per-PDO availability in `Functions`. When the initial
+GPS-LNA interface query did not succeed, the next valid BTIF bind can
+query it again before publishing the available functions. The provider
+handles MCU_COMMAND, SET_SUSPEND, SET_LNA, EMI_INIT and TRIGGER_ASSERT.
+Raw EMI_READ remains pending.
 
 The FM PDO can issue FUNC_CTRL and exchange STP tuner data. Reception
 and the separate MtkAudio I2S route require device verification.

@@ -15,7 +15,20 @@ typedef enum {
   MtkRtcAcpiServiceRtcEvent,
   MtkRtcAcpiClearEvent,
   MtkRtcAcpiAcquireEventRoute,
-  MtkRtcAcpiReleaseEventRoute
+  MtkRtcAcpiReleaseEventRoute,
+  MtkPmicBatteryTripProgram,
+  MtkPmicBatteryTripRelease,
+  MtkPmicBatteryTripRead,
+  MtkPmicBatteryTripService,
+  MtkPmicBatteryTripAcknowledge,
+  MtkRtcTadSetTimer,
+  MtkRtcTadGetTimer,
+  MtkRtcTadSetPolicy,
+  MtkRtcTadGetPolicy,
+  MtkRtcTadGetWakeStatus,
+  MtkRtcTadClearWakeStatus,
+  MtkRtcTadMarkWake,
+  MtkRtcTadGetAbi
 } MTK_RTC_ACPI_COMMAND;
 
 #define MTK_RTC_EVENT_PENDING  0x01U
@@ -50,5 +63,54 @@ typedef struct {
   uint32_t Reserved;
   MTK_RTC_PMIC_EVENTS Events;
 } MTK_RTC_EVENT_REQUEST;
+
+// Single platform timer. UINT32_MAX disables the timer or the power-source policy.
+#define MTK_RTC_TAD_DISABLED  UINT32_MAX
+#define MTK_RTC_TAD_EXPIRED   0x01U
+#define MTK_RTC_TAD_WOKE      0x02U
+
+typedef struct {
+  uint32_t Value;
+  uint32_t Reserved[3];
+} MTK_RTC_TAD_PAYLOAD;
+
+typedef struct {
+  uint32_t Signature;
+  uint32_t Length;
+  uint32_t Command;
+  uint32_t Reserved;
+  MTK_RTC_TAD_PAYLOAD Data;
+} MTK_RTC_TAD_REQUEST;
+
+/* BAT1 uses its own lease and notification sequence. Firmware programs
+ * a distance from a latched CAR sample. Windows confirms actual battery
+ * capacity after the interrupt. A zero distance leaves that bound off. */
+#define MTK_BATTERY_TRIP_LOW  0x01U
+#define MTK_BATTERY_TRIP_HIGH 0x02U
+#define MTK_BATTERY_TRIP_MAX_MAH_TENTH 100000U
+#define PMIC_BM_PENDING 0x0010U
+
+typedef union {
+  struct {
+    uint32_t Token;
+    uint32_t LowMahTenth;
+    uint32_t HighMahTenth;
+    uint32_t Reserved;
+  } Program;
+  struct {
+    uint32_t Token;
+    uint32_t Generation;
+    uint32_t Causes;
+    uint32_t Summary;
+  } Event;
+} MTK_PMIC_BATTERY_TRIP;
+
+typedef struct {
+  uint32_t Signature;
+  uint32_t Length;
+  uint32_t Command;
+  uint32_t Reserved;
+  MTK_PMIC_BATTERY_TRIP Data;
+} MTK_PMIC_BATTERY_TRIP_REQUEST;
 
 #endif

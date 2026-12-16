@@ -110,6 +110,13 @@ typedef enum {
 /* PR_Swap or sink error recovery: isolate the charger input synchronously.
  * Use only when QuerySinkPolicy advertised MTK_CHARGER_SINK_POLICY_SUSPEND. */
 #define MTK_CHARGER_INPUT_SUSPEND_SINK  0x20U
+/* Before connecting the USB device pull-up, require a synchronous charger
+ * read-back for the current Type-C sink attachment. Use with DATA_ACTIVE
+ * only when the provider advertises MTK_CHARGER_SINK_POLICY_CONFIRM_DATA_LINES.
+ * Keep DATA_ACTIVE set until the port disconnects the pull-up. Verify CC,
+ * VBUS and the USB mux independently before connecting, and
+ * repeat this report after detach, provider restart or a role change. */
+#define MTK_CHARGER_INPUT_CONFIRM_DATA_LINES 0x40U
 
 typedef struct {
   uint32_t Size;         /* sizeof(MTK_CHARGER_INPUT) */
@@ -130,7 +137,8 @@ typedef struct {
   uint32_t PpsMaxMa;
 } MTK_CHARGER_INPUT;
 
-#define MTK_CHARGER_SINK_POLICY_SUSPEND 0x01U
+#define MTK_CHARGER_SINK_POLICY_SUSPEND            0x01U
+#define MTK_CHARGER_SINK_POLICY_CONFIRM_DATA_LINES 0x02U
 
 /* What the owner will accept from a PD source: the stock "pdc" limits.
  * MtkUsb picks the PDO and RDO within them. */
@@ -240,8 +248,9 @@ typedef struct {
   /* Detach the client even when stopping the boost fails. The provider
    * retains responsibility for incomplete hardware cleanup. */
   NTSTATUS (NTAPI *Unbind)(PVOID Context, ULONGLONG Token, ULONG BudgetMs);
-  /* Change notification: the port's current offer. Returns after the report
-   * is recorded; the charger is reprogrammed asynchronously. */
+  /* Change notification: the port's current offer. Charging limits are
+   * applied asynchronously. SUSPEND_SINK and CONFIRM_DATA_LINES require
+   * the advertised synchronous operation to succeed before recording it. */
   NTSTATUS (NTAPI *ReportInput)(PVOID Context, ULONGLONG Token,
                                 const MTK_CHARGER_INPUT *Input);
   /* Start (EnableCold, or keep an adopted boost) or stop (Disable) the

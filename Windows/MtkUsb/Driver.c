@@ -16,12 +16,22 @@
 #include <spb.h>
 #include <reshub.h>
 #include <gpio.h>
+#if defined(MTK_USB_CONNECTOR_DRIVER) || defined(MTK_USB_CONNECTOR_TEST)
+#include <UcmCx.h>
+#include <MtkTypecRolePortInterface.h>
+#define USB_CONNECTOR_CODE 1
+#endif
 #include <Library/MtkHusb311TypecCore.h>
 #include <Library/MusbHostCore.h>
 #include <Library/MtkMusbPlatformCore.h>
 #include <Library/MtkUsbPhyCore.h>
+#include <MtkTypecDevicePortInterface.h>
 #include "TypecSource.h"
+#include "UsbIsochronous.h"
+#include "UsbIsoFifo.h"
+#include "UsbIsoSof.h"
 #include "../MtkGpio/OutputReadyInterface.h"
+#include "../MtkUsbRole/HostPeer.h"
 
 #define USB_BASE 0x11200000ULL
 #define USB_BYTES 0x10000U
@@ -53,13 +63,24 @@
 #define USB_TC_TARGETS 4U
 #define USB_TC_STOP_BUDGET_MS 3000U
 #define USB_REG_POWER 0x01U
+#define USB_REG_INTRTX  0x02U
+#define USB_REG_INTRRX  0x04U
+#define USB_REG_INTRTXE 0x06U
+#define USB_REG_INTRRXE 0x08U
 #define USB_REG_INTRUSB 0x0aU
 #define USB_REG_INTRUSBE 0x0bU
 #define USB_REG_L1INTS 0xa0U
 #define USB_REG_L1INTM 0xa4U
 #define USB_L1_IRQ_GROUPS 0x0fU
+#define USB_L1_TX 0x01U
+#define USB_L1_RX 0x02U
 #define USB_L1_COMMON 0x04U
 #define USB_PORT_IRQ_MASK (MUSB_HOST_CONNECT_DISCONNECT_MASK|MUSB_HOST_RESUME_MASK)
+#define USB_SOF_IRQ 0x08U
+#define USB_ISO_BATCH_PACKETS 16U
+#define USB_ISO_BATCH_COUNT 2U
+#define USB_ISO_ARM_WINDOW_US USB_ISO_SOF_FRESH_US
+#define USB_ISO_DPC_BUDGET_US 80U
 /* Interrupt bounds: unclaimed interrupts in a row before every source is
  * masked, and how long the worker leaves the port interrupt masked after the
  * USB common group asserted with no enabled event (it polls the port then). */
@@ -82,9 +103,9 @@
  * outside these masks. The slew field precedes eye/receiver tuning in the
  * stock host path; the exact device-specific values come from live D0. */
 static const struct { ULONG Offset,Mask; } UsbPhyTuningFields[]={
-  {USB_PHY_ACR5,0x00007000U},
-  {MTK_MUSB_PLATFORM_PHY_ACR1,0x00f87700U},
-  {MTK_MUSB_PLATFORM_PHY_ACR6,0xd01000ffU}
+  {USB_PHY_ACR5,MTK_USB_TPHY_RESUME_ACR5_MASK},
+  {MTK_MUSB_PLATFORM_PHY_ACR1,MTK_USB_TPHY_RESUME_ACR1_MASK},
+  {MTK_MUSB_PLATFORM_PHY_ACR6,MTK_USB_TPHY_RESUME_ACR6_MASK}
 };
 typedef struct { ULONG Values[ARRAYSIZE(UsbPhyTuningFields)]; } USB_PHY_TUNING;
 #define USB_DEVCTL_REGISTER 0x60U
@@ -97,6 +118,9 @@ typedef struct { ULONG Values[ARRAYSIZE(UsbPhyTuningFields)]; } USB_PHY_TUNING;
 #define USB_DEVCTL_VBUS_VALID 0x18U
 #define USB_GSIV 160U
 #define USB_MAX_TRANSFER (256U*1024U)
+#define USB_ISO_MAX_PACKET_BYTES 1024U
+#define USB_ISO_MAX_INTERVAL_BYTES (3U*USB_ISO_MAX_PACKET_BYTES)
+#define USB_MAX_ISO_TRANSFER (USB_ISO_HS_MAX_PACKETS*USB_ISO_MAX_INTERVAL_BYTES)
 #define USB_INTERRUPT_POLL_TIMEOUT_MAX_MS 100U
 /* One hardware poll of an idle interrupt IN endpoint. Software paces each
  * endpoint by bInterval (NextPoll); the controller polls every (micro)frame
@@ -189,7 +213,9 @@ typedef struct {
   BOOLEAN Marked;
   NTSTATUS Status;
   PURB Urb;
-  ULONG Bytes; // Interrupt IN byte offset while requeued; final byte count on completion.
+  ULONG Bytes; // Byte offset for sliced transfers, transferred bytes for isochronous URBs.
+  ULONGLONG IsoId;
+  USB_ISO_REQUEST Iso;
 } USB_REQUEST;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(USB_REQUEST,UsbRequest)
 typedef struct {
@@ -218,8 +244,11 @@ struct USB_ENDPOINT {
   // of them already finished and waiting for that DPC.
   volatile LONG Dead,Stopped,StopKind,Purges,Inflight,Completing;
   UCHAR Address,Type,Interval,Toggle;
-  USHORT MaximumPacket;
+  UCHAR IsoPacketsPerFrame,IsoTransactions;
+  USHORT MaximumPacket,IsoIntervalBytes;
   ULONGLONG PollUs,NextPoll;
+  ULONG IsoNextFrame,IsoTimelineEpoch,IsoTimelineGeneration;
+  BOOLEAN IsoTimelineValid;
   PETHREAD QueueStartThread;
   BOOLEAN Listed,StartListed,QueueStartActive,QueueStartDispatching,QueueStopPending,QueueStopIssued,ConfigStopPending;
   /* IN pipe (hardware endpoint) owned by the worker, 0 for none. PipeEpoch
@@ -235,6 +264,40 @@ typedef struct {
   ULONG Epoch,Generation;
   BOOLEAN Open;
 } USB_PIPE;
+typedef struct {
+  USBD_STATUS Status;
+  USHORT Length,Actual;
+} USB_ISO_BATCH_PACKET;
+typedef struct {
+  // The DPC owns completion fields under EndpointLock. Its reference keeps
+  // the request context alive for cancellation flags, never for URB access.
+  USB_REQUEST *Request;
+  ULONG StartFrame,FirstPacket;
+  UCHAR PacketsPerFrame,Count,Done;
+  BOOLEAN Input,Armed,NeedsRetire;
+  USB_ISO_BATCH_PACKET Packets[USB_ISO_BATCH_PACKETS];
+} USB_ISO_BATCH;
+typedef struct {
+  USB_ISO_BATCH Batches[USB_ISO_BATCH_COUNT];
+  USHORT IntervalBytes;
+  UCHAR Head,Used;
+  UCHAR Data[];
+} USB_FAST_ISO_PIPE;
+typedef struct {
+  ULONG Frame;
+  UCHAR Phase;
+  BOOLEAN PhaseValid;
+  ULONGLONG DeadlineUs;
+} USB_ISO_TICK;
+typedef struct {
+  USB_ENDPOINT *Owner;
+  MUSB_HOST_ISO_PIPE Pipe;
+  USB_ISO_FIFO_LEASE Fifo;
+  USB_FAST_ISO_PIPE *Fast;
+  ULONG Epoch,Generation;
+  ULONGLONG ArmedId,RetryAt;
+  BOOLEAN Faulted;
+} USB_ISO_PIPE;
 /* What the worker spent its time on; see UsbDiagStats. */
 typedef struct {
   ULONGLONG WindowStart,LastEnd,BusyUs,SpinUs,MaxWorkUs,MaxGapUs,InBytes;
@@ -247,7 +310,7 @@ typedef struct {
   KEVENT Gate;
   WDFIOTARGET Target;
   MTK_CHARGER_INTERFACE Api;
-  ULONGLONG Token;
+  ULONGLONG Token, PortEpoch;
   USB_TC_SUPPLY Supply;
   MTK_CHARGER_INPUT Last;
   BOOLEAN Reported,UnboundOff;
@@ -257,14 +320,48 @@ typedef struct {
   BOOLEAN Gone,Dispose;
 } USB_CHARGER_TARGET;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(USB_CHARGER_TARGET,UsbChargerTarget)
+#ifdef USB_CONNECTOR_CODE
+typedef struct {
+  ULONGLONG Attachment;
+  UCM_TYPEC_PARTNER Partner;
+  UCM_TYPEC_CURRENT Current;
+  UCM_POWER_ROLE PowerRole;
+  UCM_DATA_ROLE DataRole;
+  ULONG Contracts,Rdo;
+  UCHAR SourceCount;
+  BOOLEAN PdConnected;
+  UCM_PD_POWER_DATA_OBJECT SourcePdo[USB_PD_MAX_OBJECTS];
+} USB_CONNECTOR_STATE;
+
+typedef struct {
+  ULONGLONG Attachment;
+  USB_PD_SWAP_KIND Kind;
+  ULONG From,Target; /* UCM_DATA_ROLE or UCM_POWER_ROLE, according to Kind */
+} USB_CONNECTOR_SWAP;
+#endif
 struct USB_CONTROLLER {
   WDFDEVICE Device;
+#ifdef USB_CONNECTOR_CODE
+  UCMCONNECTOR Connector;
+  USB_CONNECTOR_STATE ConnectorPublished;
+  USB_CONNECTOR_SWAP ConnectorSwap;
+  MTK_TYPEC_DEVICE_PORT_STATE HostSinkProof;
+  KSPIN_LOCK RoleLock;
+  MTK_TYPEC_ROLE_PORT_STATE RoleState;
+  MTK_TYPEC_ROLE_PORT_CHANGED *RoleChanged;
+  PVOID RoleClient;
+  ULONGLONG RoleToken,RoleTokens;
+#endif
   UCXCONTROLLER Ucx;
   UCXROOTHUB RootHub;
   WDFQUEUE Management,RootInterrupt;
   WDFWORKITEM Worker;
   WDFTIMER Timer;
   WDFINTERRUPT Interrupt;
+  BOOLEAN UrsHost;
+  volatile LONG HostRevoked;
+  MTK_USB_ROLE_HOST_PEER HostPeer;
+  MTK_USB_ROLE_HOST_LEASE HostLease;
   WDFIOTARGET TcpcTarget;
   WDFIOTARGET TcTargets[USB_TC_TARGETS];
   WDFWORKITEM TcWorker;
@@ -314,6 +411,17 @@ struct USB_CONTROLLER {
   BOOLEAN InterruptReady,InterruptOwned,InterruptUnmasked,LeavingD0;
   BOOLEAN AddressInUse[128];
   USB_PIPE Pipes[MUSB_HOST_PIPE_LAST_ENDPOINT+1];
+  USB_ISO_PIPE IsoPipes[MUSB_HOST_PIPE_LAST_ENDPOINT+1];
+  USB_ISO_FRAME_CLOCK FrameClock; // EndpointLock serializes UCX and worker samples.
+  ULONGLONG IsoRequestIds;
+  volatile LONG IsoPipeCount,IsoFastCount;
+  ULONG IsoFifoMask; // owned by the passive controller worker
+  USB_ISO_SOF_CLOCK IsoSofClock; // interrupt lock
+  ULONGLONG IsoSofUs;
+  USHORT IsoTxInterrupts,IsoRxInterrupts;
+  USHORT IsoLastSofFrame,IsoLastDpcFrame;
+  UCHAR IsoFastCursor;
+  BOOLEAN IsoSofSeen,IsoDpcFrameSeen;
   ULONG PipeGeneration;
   volatile LONG WorkAgain;
   BOOLEAN PassProgress,PassData; // this pass finished a URB / moved data
@@ -347,23 +455,26 @@ struct USB_CONTROLLER {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(USB_CONTROLLER,UsbControllerContext)
 
 DRIVER_INITIALIZE DriverEntry;
-EVT_WDF_DRIVER_DEVICE_ADD UsbAdd;
-EVT_WDF_DEVICE_PREPARE_HARDWARE UsbPrepare;
-EVT_WDF_DEVICE_RELEASE_HARDWARE UsbRelease;
-EVT_WDF_DEVICE_D0_ENTRY UsbD0Entry;
-EVT_WDF_DEVICE_D0_EXIT UsbD0Exit;
+#ifdef MTK_USB_CONNECTOR_DRIVER
+__attribute__((unused))
+#endif
+static EVT_WDF_DRIVER_DEVICE_ADD UsbAdd;
+static EVT_WDF_DEVICE_PREPARE_HARDWARE UsbPrepare;
+static EVT_WDF_DEVICE_RELEASE_HARDWARE UsbRelease;
+static EVT_WDF_DEVICE_D0_ENTRY UsbD0Entry;
+static EVT_WDF_DEVICE_D0_EXIT UsbD0Exit;
 static EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED UsbD0PostInterruptsEnabled;
 static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED UsbD0PreInterruptsDisabled;
 static EVT_WDF_INTERRUPT_ISR UsbPortIsr;
 static EVT_WDF_INTERRUPT_DPC UsbPortDpc;
 static EVT_WDF_INTERRUPT_DISABLE UsbPortInterruptDisable;
 static EVT_WDF_INTERRUPT_SYNCHRONIZE UsbPortInterruptSync;
-EVT_WDF_OBJECT_CONTEXT_CLEANUP UsbCleanup;
-EVT_WDF_OBJECT_CONTEXT_CLEANUP UsbEndpointCleanup;
-EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL UsbSubmit;
-EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL UsbIoControl;
-EVT_WDF_IO_QUEUE_IO_CANCELED_ON_QUEUE UsbQueuedCancel;
-EVT_WDF_IO_QUEUE_STATE UsbPurgeDone;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP UsbCleanup;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP UsbEndpointCleanup;
+static EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL UsbSubmit;
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL UsbIoControl;
+static EVT_WDF_IO_QUEUE_IO_CANCELED_ON_QUEUE UsbQueuedCancel;
+static EVT_WDF_IO_QUEUE_STATE UsbPurgeDone;
 static NTSTATUS UsbWaitForQueueStarts(USB_CONTROLLER *D);
 static void UsbPollVbus(USB_CONTROLLER *D);
 static int UsbColdFreshGuard(void *Context,uint32_t Phase,
@@ -373,37 +484,38 @@ static int UsbColdGetTimeUs(void *Context,uint64_t *Microseconds);
 static NTSTATUS UsbBeginColdResume(USB_CONTROLLER *D);
 static void UsbAdvanceColdResume(USB_CONTROLLER *D);
 static NTSTATUS UsbStopColdResume(USB_CONTROLLER *D);
-EVT_WDF_REQUEST_CANCEL UsbCancel;
-EVT_WDF_WORKITEM UsbWork;
-EVT_WDF_TIMER UsbTimer;
-EVT_UCX_CONTROLLER_QUERY_USB_CAPABILITY UsbCapability;
-EVT_UCX_CONTROLLER_GET_CURRENT_FRAMENUMBER UsbFrame;
-EVT_UCX_CONTROLLER_USBDEVICE_ADD UsbDeviceAdd;
-EVT_UCX_CONTROLLER_RESET UsbControllerReset;
-EVT_UCX_USBDEVICE_ENABLE UsbEnable;
-EVT_UCX_USBDEVICE_DISABLE UsbDisable;
-EVT_UCX_USBDEVICE_RESET UsbResetDevice;
-EVT_UCX_USBDEVICE_ADDRESS UsbAddressDevice;
-EVT_UCX_USBDEVICE_UPDATE UsbUpdateDevice;
-EVT_UCX_USBDEVICE_HUB_INFO UsbHubInfo;
-EVT_UCX_USBDEVICE_ENDPOINTS_CONFIGURE UsbConfigure;
-EVT_UCX_USBDEVICE_DEFAULT_ENDPOINT_ADD UsbDefaultEndpointAdd;
-EVT_UCX_USBDEVICE_ENDPOINT_ADD UsbEndpointAdd;
-EVT_UCX_ENDPOINT_PURGE UsbEndpointPurge;
-EVT_UCX_ENDPOINT_ABORT UsbEndpointAbort;
-EVT_UCX_ENDPOINT_START UsbEndpointStart;
-EVT_UCX_ENDPOINT_RESET UsbEndpointReset;
-EVT_UCX_DEFAULT_ENDPOINT_UPDATE UsbDefaultUpdate;
-EVT_UCX_ENDPOINT_OK_TO_CANCEL_TRANSFERS UsbOkToCancel;
-EVT_UCX_ROOTHUB_CONTROL_URB UsbRootControl;
-EVT_UCX_ROOTHUB_INTERRUPT_TX UsbRootInterrupt;
-EVT_UCX_ROOTHUB_GET_INFO UsbRootInfo;
-EVT_UCX_ROOTHUB_GET_20PORT_INFO UsbRoot20Info;
-EVT_UCX_ROOTHUB_GET_30PORT_INFO UsbRoot30Info;
+static EVT_WDF_REQUEST_CANCEL UsbCancel;
+static EVT_WDF_WORKITEM UsbWork;
+static EVT_WDF_TIMER UsbTimer;
+static EVT_UCX_CONTROLLER_QUERY_USB_CAPABILITY UsbCapability;
+static EVT_UCX_CONTROLLER_GET_CURRENT_FRAMENUMBER UsbFrame;
+static EVT_UCX_CONTROLLER_USBDEVICE_ADD UsbDeviceAdd;
+static EVT_UCX_CONTROLLER_RESET UsbControllerReset;
+static EVT_UCX_USBDEVICE_ENABLE UsbEnable;
+static EVT_UCX_USBDEVICE_DISABLE UsbDisable;
+static EVT_UCX_USBDEVICE_RESET UsbResetDevice;
+static EVT_UCX_USBDEVICE_ADDRESS UsbAddressDevice;
+static EVT_UCX_USBDEVICE_UPDATE UsbUpdateDevice;
+static EVT_UCX_USBDEVICE_HUB_INFO UsbHubInfo;
+static EVT_UCX_USBDEVICE_ENDPOINTS_CONFIGURE UsbConfigure;
+static EVT_UCX_USBDEVICE_DEFAULT_ENDPOINT_ADD UsbDefaultEndpointAdd;
+static EVT_UCX_USBDEVICE_ENDPOINT_ADD UsbEndpointAdd;
+static EVT_UCX_ENDPOINT_PURGE UsbEndpointPurge;
+static EVT_UCX_ENDPOINT_ABORT UsbEndpointAbort;
+static EVT_UCX_ENDPOINT_START UsbEndpointStart;
+static EVT_UCX_ENDPOINT_RESET UsbEndpointReset;
+static EVT_UCX_DEFAULT_ENDPOINT_UPDATE UsbDefaultUpdate;
+static EVT_UCX_ENDPOINT_OK_TO_CANCEL_TRANSFERS UsbOkToCancel;
+static EVT_UCX_ROOTHUB_CONTROL_URB UsbRootControl;
+static EVT_UCX_ROOTHUB_INTERRUPT_TX UsbRootInterrupt;
+static EVT_UCX_ROOTHUB_GET_INFO UsbRootInfo;
+static EVT_UCX_ROOTHUB_GET_20PORT_INFO UsbRoot20Info;
+static EVT_UCX_ROOTHUB_GET_30PORT_INFO UsbRoot30Info;
 
 static void UsbMaybeStopComplete(USB_ENDPOINT *E);
-static NTSTATUS UsbQuiesce(USB_CONTROLLER *D);
+static NTSTATUS UsbQuiesce(USB_CONTROLLER *D,BOOLEAN Hardware,PBOOLEAN Drained);
 static BOOLEAN UsbUnmark(USB_REQUEST *R);
+static BOOLEAN UsbFastIsoDpcLocked(USB_CONTROLLER *D,WDFINTERRUPT Interrupt);
 static PVOID UsbArgument(WDFREQUEST R) {
   WDF_REQUEST_PARAMETERS P;
   WDF_REQUEST_PARAMETERS_INIT(&P); WdfRequestGetParameters(R,&P);
@@ -431,8 +543,11 @@ static int UsbLock(void *P) {
 static void UsbUnlock(void *P) { InterlockedExchange(&((USB_CONTROLLER *)P)->CoreLock,0); }
 static int UsbCancelled(void *P) {
   USB_CONTROLLER *D=P;
-  return D->Stopping || !D->Online ||
-    (D->Active && D->Active->Cancelled) ||
+  if(D->Stopping || !D->Online) return TRUE;
+  // The ISO DPC uses its batch's cancellation flags. Active belongs only
+  // to the passive PIO operation that runs ordinary transfers.
+  if(KeGetCurrentIrql()>=DISPATCH_LEVEL) return FALSE;
+  return (D->Active && D->Active->Cancelled) ||
     (D->ActiveEndpoint && (D->ActiveEndpoint->Dead || D->ActiveEndpoint->Stopped || !D->ActiveEndpoint->Device->Enabled));
 }
 #define USB_READ(W,T,F) static int UsbRead##W(void *P,uint32_t O,T *V) { \
@@ -529,6 +644,20 @@ static void UsbFinish(USB_REQUEST *R,NTSTATUS S,USBD_STATUS U,ULONG Bytes) {
   }
   if(InterlockedCompareExchange(&R->Completed,1,0)) return;
   if(R->Endpoint) InterlockedIncrement(&R->Endpoint->Completing);
+  if(R->IsoId) {
+    const BOOLEAN Cancel=U==USBD_STATUS_CANCELED;
+    if(!Cancel) {
+      ULONG Count=R->Urb->UrbIsochronousTransfer.NumberOfPackets;
+      while(R->Iso.NextPacket<Count &&
+            UsbIsoRecordPacket(R->Urb,&R->Iso,R->Iso.NextPacket,USBD_STATUS_ISO_NOT_ACCESSED_BY_HW,0)) { }
+    }
+    if(UsbIsoFinishRequest(R->Urb,&R->Iso,Cancel)) Bytes=R->Iso.TransferredBytes;
+    else if(NT_SUCCESS(S)) {S=STATUS_DEVICE_DATA_ERROR;U=USBD_STATUS_INVALID_PARAMETER;}
+  } else if(U==USBD_STATUS_CANCELED && R->Urb &&
+      UsbIsoHasPacketArray(&R->Urb->UrbIsochronousTransfer)) {
+    UsbIsoInitRequest(&R->Iso,R->Urb->UrbIsochronousTransfer.StartFrame);
+    (void)UsbIsoFinishRequest(R->Urb,&R->Iso,TRUE);
+  }
   R->Status=S; R->Bytes=Bytes;
   if(R->Urb) {
     R->Urb->UrbHeader.Status=U;
@@ -572,12 +701,32 @@ static void UsbScheduleLocked(USB_CONTROLLER *D) {
 /* The interrupt lock protects the masks. The passive worker owns status
  * acknowledgement and indexed registers, including PIO endpoint status. */
 
+// Called with the interrupt synchronized. Only the fast ISO endpoints use
+// data-completion interrupts; the other endpoints continue to use polling.
+static BOOLEAN UsbProgramIsoInterrupts(USB_CONTROLLER *D,USHORT Tx,USHORT Rx) {
+  PUSHORT TxEnable=(PUSHORT)(D->Registers+USB_REG_INTRTXE);
+  PUSHORT RxEnable=(PUSHORT)(D->Registers+USB_REG_INTRRXE);
+  D->IsoTxInterrupts=READ_REGISTER_USHORT(TxEnable);
+  D->IsoRxInterrupts=READ_REGISTER_USHORT(RxEnable);
+  if(D->IsoTxInterrupts!=Tx) {
+    WRITE_REGISTER_USHORT(TxEnable,Tx);
+    D->IsoTxInterrupts=READ_REGISTER_USHORT(TxEnable);
+  }
+  if(D->IsoRxInterrupts!=Rx) {
+    WRITE_REGISTER_USHORT(RxEnable,Rx);
+    D->IsoRxInterrupts=READ_REGISTER_USHORT(RxEnable);
+  }
+  return D->IsoTxInterrupts==Tx && D->IsoRxInterrupts==Rx;
+}
+
 static BOOLEAN UsbMaskAllInterrupts(USB_CONTROLLER *D) {
   PULONG Mask=(PULONG)(D->Registers+USB_REG_L1INTM);
   WRITE_REGISTER_ULONG(Mask,0);
   WRITE_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE,0);
-  D->InterruptUnmasked=FALSE;
-  if(!READ_REGISTER_ULONG(Mask) &&
+  D->InterruptUnmasked=FALSE;D->IsoSofSeen=FALSE;
+  UsbIsoSofReset(&D->IsoSofClock);
+  BOOLEAN IsoMasked=UsbProgramIsoInterrupts(D,0,0);
+  if(IsoMasked && !READ_REGISTER_ULONG(Mask) &&
       !READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE)) return TRUE;
   D->IsrMaskFailures++;
   D->InterruptMaskFault=TRUE;
@@ -593,9 +742,11 @@ static BOOLEAN UsbDropInterruptGroups(USB_CONTROLLER *D,ULONG Groups) {
 }
 static BOOLEAN UsbMaskPortInterrupt(USB_CONTROLLER *D) {
   WRITE_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE,0);
-  D->InterruptUnmasked=FALSE;
-  if(!READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE)) return TRUE;
-  (void)UsbDropInterruptGroups(D,USB_L1_COMMON);
+  D->InterruptUnmasked=FALSE;D->IsoSofSeen=FALSE;
+  UsbIsoSofReset(&D->IsoSofClock);
+  BOOLEAN IsoMasked=UsbProgramIsoInterrupts(D,0,0);
+  if(IsoMasked && !READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE)) return TRUE;
+  (void)UsbDropInterruptGroups(D,USB_L1_COMMON|USB_L1_TX|USB_L1_RX);
   return FALSE;
 }
 
@@ -603,7 +754,8 @@ static BOOLEAN UsbMaskPortInterrupt(USB_CONTROLLER *D) {
  * IDDIG, DRVVBUS, ...) have no owner in this driver. Boot firmware can leave
  * them enabled (stock LK: L1INTM=0x2f), so every owned write drops them. */
 static void UsbReleasePortInterrupt(USB_CONTROLLER *D) {
-  if(D->InterruptMaskFault) {
+  if(D->UrsHost || D->InterruptMaskFault) {
+    if(D->UrsHost && !D->HostLease.Token) return;
     if(UsbMaskAllInterrupts(D)) D->InterruptOwned=FALSE;
     return;
   }
@@ -628,11 +780,23 @@ static BOOLEAN UsbMaskResetInterrupt(WDFINTERRUPT Interrupt,WDFCONTEXT Context) 
   return UsbMaskAllInterrupts(D);
 }
 
+static VOID NTAPI UsbHostKick(PVOID Context) {
+  USB_CONTROLLER *D=Context;
+  if(!InterlockedExchange(&D->HostRevoked,1)) {
+    InterlockedExchange(&D->Stopping,1);
+    WdfWorkItemEnqueue(D->Worker);
+  }
+}
+
 static BOOLEAN UsbPortInterruptSync(WDFINTERRUPT Interrupt,WDFCONTEXT Context) {
   USB_CONTROLLER *D=UsbControllerContext(WdfInterruptGetDevice(Interrupt));
   PULONG Mask=(PULONG)(D->Registers+USB_REG_L1INTM);
-  ULONG Groups;
+  ULONG Groups,DesiredGroups=USB_L1_COMMON;
+  USHORT Tx=0,Rx=0;
+  UCHAR Desired=USB_PORT_IRQ_MASK, Current;
 
+  if(D->UrsHost && D->HostRevoked)
+    return D->HostLease.Token && UsbMaskAllInterrupts(D);
   if(D->InterruptMaskFault) return FALSE;
   if(Context && D->ColdStartPending) return UsbMaskResetInterrupt(Interrupt,D);
   if(!Context || !D->Online || D->Stopping || D->WaitingForVbus ||
@@ -647,19 +811,32 @@ static BOOLEAN UsbPortInterruptSync(WDFINTERRUPT Interrupt,WDFCONTEXT Context) {
     D->IsrHoldoff=FALSE;
     D->IsrHoldoffUntil=UsbNow(NULL)+USB_ISR_HOLDOFF_US;
   }
-  if(D->InterruptUnmasked || UsbNow(NULL)<D->IsrHoldoffUntil) return TRUE;
-  // The L1 fallback may have gated a common source whose leaf mask failed.
-  if(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE) &&
-      !UsbMaskPortInterrupt(D)) return FALSE;
+  if(D->IsoPipeCount && !(D->Core.PortStatus&MUSB_PORT_SUSPEND)) {
+    Desired|=USB_SOF_IRQ;
+    for(ULONG N=MUSB_HOST_PIPE_FIRST_ENDPOINT;N<=MUSB_HOST_PIPE_LAST_ENDPOINT;++N) {
+      USB_ISO_PIPE *Pipe=&D->IsoPipes[N];
+      if(!Pipe->Fast) continue;
+      if(Pipe->Pipe.EndpointAddress&USB_ENDPOINT_DIRECTION_MASK) Rx|=(USHORT)(1U<<N);
+      else Tx|=(USHORT)(1U<<N);
+    }
+  }
+  if(Tx) DesiredGroups|=USB_L1_TX;
+  if(Rx) DesiredGroups|=USB_L1_RX;
+  Current=READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE);
   Groups=READ_REGISTER_ULONG(Mask);
+  if((D->InterruptUnmasked && Current==Desired && Groups==DesiredGroups &&
+      D->IsoTxInterrupts==Tx && D->IsoRxInterrupts==Rx) ||
+      UsbNow(NULL)<D->IsrHoldoffUntil) return TRUE;
+  // Preserve the observed SOF phase when only data interrupt masks change.
+  if(Current && (!D->InterruptUnmasked || Current!=Desired) && !UsbMaskPortInterrupt(D)) return FALSE;
   if(!D->InterruptOwned) {
     D->SavedInterruptGroups=(UCHAR)(Groups&USB_L1_IRQ_GROUPS);
     D->InterruptOwned=TRUE;
   }
-  WRITE_REGISTER_ULONG(Mask,USB_L1_COMMON);
-  if(READ_REGISTER_ULONG(Mask)==USB_L1_COMMON) {
-    WRITE_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE,USB_PORT_IRQ_MASK);
-    if(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE)==USB_PORT_IRQ_MASK) {
+  if(UsbProgramIsoInterrupts(D,Tx,Rx)) WRITE_REGISTER_ULONG(Mask,DesiredGroups);
+  if(READ_REGISTER_ULONG(Mask)==DesiredGroups && D->IsoTxInterrupts==Tx && D->IsoRxInterrupts==Rx) {
+    if(Current!=Desired || !D->InterruptUnmasked) WRITE_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE,Desired);
+    if(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE)==Desired) {
       D->InterruptUnmasked=TRUE;
       return TRUE;
     }
@@ -694,24 +871,31 @@ static BOOLEAN UsbMaskInterruptsBeforeConnect(USB_CONTROLLER *D) {
  * The line can stay asserted when the hardware ignores the mask writes.
  * - Boot firmware can leave other level-1 sources enabled that nothing here
  *   acknowledges: the stock LK USB init writes L1INTM=0x2f, adding the QMU
- *   group. An asserting group other than USB common is dropped for good.
+ *   group. Only USB common and the enabled ISO data groups are owned.
  * - The USB common group asserts for INTRUSB & INTRUSBE (stock
  *   generic_interrupt services exactly that). An armed port event masks
- *   INTRUSBE and queues the DPC; any other enabled event (left by firmware,
- *   or restored by a controller reset before it is masked again) is masked
- *   the same way. The common group asserting with no enabled event pending
+ *   INTRUSBE and queues the DPC. SOF is acknowledged independently while
+ *   isochronous pipes run, and schedules work once per USB frame. An
+ *   unexpected enabled event is masked. The common group asserting with
+ *   no enabled event pending
  *   drops the group itself, and the worker re-arms only after a holdoff.
  * - Nothing enabled asserting: unclaimed. A run of those masks every group
  *   and the USB common enables, in case the source hides behind them. */
 static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
   USB_CONTROLLER *D=UsbControllerContext(WdfInterruptGetDevice(Interrupt));
-  ULONG Status,Enabled,Active,Foreign;UCHAR Pending;BOOLEAN Port;
+  ULONG Status,Enabled,Active,Foreign,Owned=USB_L1_COMMON;
+  UCHAR Pending;
+  BOOLEAN Port=FALSE,Sof=FALSE,Data=FALSE;
   UNREFERENCED_PARAMETER(MessageId);
-  if(!D->Registers) return FALSE;
+  if(!D->Registers || (D->UrsHost && !D->HostLease.Token)) return FALSE;
   Status=READ_REGISTER_ULONG((PULONG)(D->Registers+USB_REG_L1INTS));
   Enabled=READ_REGISTER_ULONG((PULONG)(D->Registers+USB_REG_L1INTM));
   Active=Status&Enabled;
   D->IsrLastStatus=Status;D->IsrLastMask=Enabled;
+  if(D->UrsHost && D->HostRevoked) {
+    if(Active) (void)UsbMaskAllInterrupts(D);
+    return Active!=0;
+  }
   if(!Active) {
     D->IsrUnclaimed++;
     if(!D->InterruptMaskFault && ++D->IsrUnclaimedRun>=USB_ISR_UNCLAIMED_LIMIT) {
@@ -728,19 +912,62 @@ static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
     (void)UsbMaskAllInterrupts(D);
     return TRUE;
   }
-  Foreign=Active&~USB_L1_COMMON;
+  if(D->IsoTxInterrupts) Owned|=USB_L1_TX;
+  if(D->IsoRxInterrupts) Owned|=USB_L1_RX;
+  Foreign=Active&~Owned;
   if(Foreign) {
     D->IsrForeign++;
     if(D->InterruptOwned) D->SavedInterruptGroups&=(UCHAR)~Foreign;
     if(!UsbDropInterruptGroups(D,Foreign)) return TRUE;
   }
-  if(!(Active&USB_L1_COMMON)) return TRUE;
+  if(Active&Owned&USB_L1_TX) {
+    PUSHORT Register=(PUSHORT)(D->Registers+USB_REG_INTRTX);
+    USHORT Tx=READ_REGISTER_USHORT(Register)&D->IsoTxInterrupts;
+    if(Tx) {WRITE_REGISTER_USHORT(Register,Tx);Data=TRUE;}
+    if(!Tx || (READ_REGISTER_USHORT(Register)&Tx)) {
+      (void)UsbDropInterruptGroups(D,USB_L1_TX);
+      D->IsrHoldoff=TRUE;
+    }
+  }
+  if(Active&Owned&USB_L1_RX) {
+    PUSHORT Register=(PUSHORT)(D->Registers+USB_REG_INTRRX);
+    USHORT Rx=READ_REGISTER_USHORT(Register)&D->IsoRxInterrupts;
+    if(Rx) {WRITE_REGISTER_USHORT(Register,Rx);Data=TRUE;}
+    if(!Rx || (READ_REGISTER_USHORT(Register)&Rx)) {
+      (void)UsbDropInterruptGroups(D,USB_L1_RX);
+      D->IsrHoldoff=TRUE;
+    }
+  }
+  if(!(Active&USB_L1_COMMON)) {
+    if(Data && !D->InterruptMaskFault) WdfInterruptQueueDpcForIsr(Interrupt);
+    return TRUE;
+  }
   Pending=(UCHAR)(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSB)&
                   READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE));
   Port=(BOOLEAN)(D->InterruptUnmasked && (Pending&USB_PORT_IRQ_MASK));
   if(Pending) {
-    (void)UsbMaskPortInterrupt(D);
-    if(Port && !D->InterruptMaskFault) WdfInterruptQueueDpcForIsr(Interrupt);
+    if(D->InterruptUnmasked && D->IsoPipeCount && (Pending&USB_SOF_IRQ)) {
+      USHORT Frame=READ_REGISTER_USHORT((PUSHORT)(D->Registers+0x0c))&0x7ff;
+      // SOF is W1C, independent of the port events the worker still owns.
+      WRITE_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSB,USB_SOF_IRQ);
+      if(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSB)&USB_SOF_IRQ) {
+        (void)UsbMaskPortInterrupt(D);
+        D->IsrHoldoff=TRUE;
+      } else {
+        Sof=!D->IsoSofSeen || D->IsoLastSofFrame!=Frame;
+        D->IsoLastSofFrame=Frame;D->IsoSofSeen=TRUE;
+        if(D->IsoFastCount) {
+          D->IsoSofUs=UsbNow(NULL);
+          UsbIsoSofObserve(&D->IsoSofClock,Frame,D->IsoSofUs);
+          Sof=TRUE;
+        } else {
+          RtlZeroMemory(&D->IsoSofClock,sizeof(D->IsoSofClock));
+        }
+      }
+      Pending=(UCHAR)(Pending&~USB_SOF_IRQ);
+    }
+    if(Pending) (void)UsbMaskPortInterrupt(D);
+    if((Port || Sof || Data) && !D->InterruptMaskFault) WdfInterruptQueueDpcForIsr(Interrupt);
     return TRUE;
   }
   D->IsrSpurious++;
@@ -752,15 +979,19 @@ static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
 
 static void UsbPortDpc(WDFINTERRUPT Interrupt,WDFOBJECT Device) {
   USB_CONTROLLER *D=UsbControllerContext((WDFDEVICE)Device);
-  UNREFERENCED_PARAMETER(Interrupt);
   WdfSpinLockAcquire(D->EndpointLock);
-  if(D->InterruptReady) UsbScheduleLocked(D);
+  if(D->InterruptReady &&
+      (!D->IsoFastCount || UsbFastIsoDpcLocked(D,Interrupt)))
+    UsbScheduleLocked(D);
   WdfSpinLockRelease(D->EndpointLock);
 }
 
 static NTSTATUS UsbPortInterruptDisable(WDFINTERRUPT Interrupt,WDFDEVICE Device) {
+  USB_CONTROLLER *D=UsbControllerContext(Device);
   UNREFERENCED_PARAMETER(Interrupt);
-  UsbReleasePortInterrupt(UsbControllerContext(Device));
+  UsbReleasePortInterrupt(D);
+  if(D->UrsHost && D->HostLease.Token && D->InterruptMaskFault)
+    return STATUS_IO_DEVICE_ERROR;
   return STATUS_SUCCESS;
 }
 
@@ -785,12 +1016,12 @@ static void UsbEnqueue(USB_CONTROLLER *D,USB_ENDPOINT *E,WDFREQUEST Request,USB_
   WdfSpinLockRelease(D->EndpointLock);
   if(!NT_SUCCESS(S)) UsbFinish(R,S,USBD_STATUS_CANCELED,0);
 }
-void UsbCancel(WDFREQUEST Request) {
+static void UsbCancel(WDFREQUEST Request) {
   USB_REQUEST *R=UsbRequest(Request);
   InterlockedExchange(&R->Cancelled,1);
   KeSetEvent(&R->CancelDone,IO_NO_INCREMENT,FALSE);
 }
-void UsbQueuedCancel(WDFQUEUE Q,WDFREQUEST Request) {
+static void UsbQueuedCancel(WDFQUEUE Q,WDFREQUEST Request) {
   UNREFERENCED_PARAMETER(Q); UsbFinish(UsbRequest(Request),STATUS_CANCELLED,USBD_STATUS_CANCELED,0);
 }
 // Copy N bytes between B and the MDL chain starting Offset bytes into it.
@@ -1006,6 +1237,18 @@ Finish:
 static BOOLEAN UsbWaiting(const USB_ENDPOINT *E) {
   return E->Inflight-E->Completing>0;
 }
+static BOOLEAN UsbCurrentFrame(USB_CONTROLLER *D,ULONG *Frame) {
+  BOOLEAN Ready;
+  WdfSpinLockAcquire(D->EndpointLock);
+  Ready=D->Online && !D->Stopping && !D->WaitingForVbus && D->Registers &&
+      !(D->Core.PortStatus&MUSB_PORT_SUSPEND);
+  if(Ready) {
+    USHORT Raw=READ_REGISTER_USHORT((PUSHORT)(D->Registers+0x0c))&0x7ff;
+    *Frame=UsbIsoSampleFrame(&D->FrameClock,Raw,UsbNow(NULL));
+  }
+  WdfSpinLockRelease(D->EndpointLock);
+  return Ready;
+}
 static ULONG UsbPipeSettleUs(const USB_PIPE *P) {
   return P->Pipe.DeviceSpeed==MUSB_SPEED_HIGH?USB_PIPE_SETTLE_HS_US:USB_PIPE_SETTLE_FS_US;
 }
@@ -1037,9 +1280,56 @@ static void UsbReleasePipe(USB_CONTROLLER *D,USB_PIPE *P,BOOLEAN Hardware) {
   RtlZeroMemory(P,sizeof(*P));
   WdfObjectDereference(E->Handle);
 }
+static BOOLEAN UsbRetireIsoPipe(USB_CONTROLLER *D,USB_ISO_PIPE *P,BOOLEAN Hardware) {
+  ULONG Mask=P->Fifo.Mask;
+  if(Hardware && D->Registers && D->Core.Initialized &&
+      MusbHostIsoStop(&D->Core,&P->Pipe)!=MusbOk) goto Retry;
+  if(Hardware && P->Fifo.Dirty &&
+      (!D->Registers || !D->Core.Initialized ||
+       UsbIsoFifoRestore(&D->Core.Io,&P->Fifo)!=MusbOk)) goto Retry;
+  D->IsoFifoMask&=~Mask;
+  RtlZeroMemory(P,sizeof(*P));
+  return TRUE;
+Retry:
+  P->Faulted=TRUE;P->RetryAt=UsbNow(NULL)+20000U;
+  D->Stats.PipeFaults++;
+  return FALSE;
+}
+static void UsbReleaseIsoPipe(USB_CONTROLLER *D,USB_ISO_PIPE *P,BOOLEAN Hardware) {
+  USB_ENDPOINT *E=P->Owner;
+  BOOLEAN Retired;
+  USB_FAST_ISO_PIPE *Fast;
+  if(!E) return;
+  // Detach the batches under the DPC's lock before flushing the hardware.
+  WdfSpinLockAcquire(D->EndpointLock);
+  Fast=P->Fast;P->Fast=NULL;
+  if(Fast) InterlockedDecrement(&D->IsoFastCount);
+  WdfSpinLockRelease(D->EndpointLock);
+  if(Fast) {
+    for(ULONG I=0;I<USB_ISO_BATCH_COUNT;++I)
+      if(Fast->Batches[I].Request) WdfObjectDereference(Fast->Batches[I].Request->Request);
+    ExFreePoolWithTag(Fast,USB_TAG);
+  }
+  Retired=UsbRetireIsoPipe(D,P,Hardware);
+  if(!Retired) {
+    P->ArmedId=0;
+    // A live pipe holds endpoint abort/purge completion until it retires.
+    if(UsbPipesLive(D)) return;
+    P->Owner=NULL;
+  }
+  WdfSpinLockAcquire(D->EndpointLock);
+  E->Pipe=0;
+  WdfSpinLockRelease(D->EndpointLock);
+  InterlockedDecrement(&D->IsoPipeCount);
+  UsbMaybeStopComplete(E);
+  WdfObjectDereference(E->Handle);
+}
 static void UsbReleasePipes(USB_CONTROLLER *D,BOOLEAN Hardware) {
-  for(ULONG N=MUSB_HOST_PIPE_FIRST_ENDPOINT;N<=MUSB_HOST_PIPE_LAST_ENDPOINT;N++)
+  for(ULONG N=MUSB_HOST_PIPE_FIRST_ENDPOINT;N<=MUSB_HOST_PIPE_LAST_ENDPOINT;N++) {
     if(D->Pipes[N].Owner) UsbReleasePipe(D,&D->Pipes[N],Hardware);
+    if(D->IsoPipes[N].Owner) UsbReleaseIsoPipe(D,&D->IsoPipes[N],Hardware);
+    else if(D->IsoPipes[N].Faulted) UsbRetireIsoPipe(D,&D->IsoPipes[N],Hardware);
+  }
 }
 /* A pipe outlives nothing it was programmed for: the endpoint stopping or
  * being reset, its device losing its address, the port or the controller. */
@@ -1047,6 +1337,20 @@ static void UsbAuditPipes(USB_CONTROLLER *D) {
   BOOLEAN Live=UsbPipesLive(D);
   for(ULONG N=MUSB_HOST_PIPE_FIRST_ENDPOINT;N<=MUSB_HOST_PIPE_LAST_ENDPOINT;N++) {
     USB_PIPE *P=&D->Pipes[N]; USB_ENDPOINT *E=P->Owner; BOOLEAN Valid;
+    USB_ISO_PIPE *Iso=&D->IsoPipes[N];
+    if(Iso->Owner) {
+      USB_ENDPOINT *Owner=Iso->Owner;
+      WdfSpinLockAcquire(D->EndpointLock);
+      Valid=Live && !Owner->Dead && !Owner->Stopped && Owner->Device->Enabled &&
+          Owner->PipeEpoch==Iso->Epoch && Owner->Device->Address==Iso->Pipe.DeviceAddress &&
+          Iso->Generation==D->PipeGeneration;
+      if(!Valid) Owner->IsoTimelineValid=FALSE;
+      WdfSpinLockRelease(D->EndpointLock);
+      if((!Valid || Iso->Faulted) && (!Iso->Faulted || !Live || UsbNow(NULL)>=Iso->RetryAt))
+        UsbReleaseIsoPipe(D,Iso,TRUE);
+    } else if(Iso->Faulted && Live && UsbNow(NULL)>=Iso->RetryAt) {
+      UsbRetireIsoPipe(D,Iso,TRUE);
+    }
     if(!E) continue;
     WdfSpinLockAcquire(D->EndpointLock);
     Valid=Live && !E->Dead && !E->Stopped && E->Device->Enabled &&
@@ -1070,7 +1374,9 @@ static USB_PIPE *UsbPipeFor(USB_CONTROLLER *D,USB_ENDPOINT *E) {
     N=E->MaximumPacket<=MUSB_HOST_PIPE_SMALL_FIFO_BYTES?
         MUSB_HOST_PIPE_LAST_ENDPOINT-I:MUSB_HOST_PIPE_FIRST_ENDPOINT+I;
     if(N==MUSB_HOST_PIPE_SMALL_ENDPOINT && E->MaximumPacket>MUSB_HOST_PIPE_SMALL_FIFO_BYTES) continue;
-    if(!D->Pipes[N].Owner) P=&D->Pipes[N];
+    if(!(D->IsoFifoMask&(1UL<<N)) &&
+        !D->Pipes[N].Owner && !D->IsoPipes[N].Owner && !D->IsoPipes[N].Faulted)
+      P=&D->Pipes[N];
   }
   if(!P) {
     if(!E->PipeRefused) {E->PipeRefused=TRUE;D->Stats.PipeRefusals++;}
@@ -1197,6 +1503,622 @@ static void UsbServicePipe(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_PIPE *P) {
   // A packet without a URB stays in the FIFO; the controller sends no
   // further IN token until it is read.
 }
+static BOOLEAN UsbIsoSlotIdle(USB_CONTROLLER *D,ULONG Slot,BOOLEAN Reclaim) {
+  USB_PIPE *In=&D->Pipes[Slot];
+  USB_ISO_PIPE *Iso=&D->IsoPipes[Slot];
+  uint8_t State=MUSB_PIPE_IDLE;
+
+  if((D->IsoFifoMask&(1UL<<Slot)) || Iso->Owner || Iso->Faulted) return FALSE;
+  if(!In->Owner) return TRUE;
+  if(!Reclaim || UsbWaiting(In->Owner)) return FALSE;
+  // A transaction or an acknowledged packet in the FIFO must stay with
+  // the ordinary pipe. An idle owner can fall back to EP1.
+  return !In->Open ||
+         (MusbHostInPipeState(&D->Core,&In->Pipe,&State)==MusbOk && State==MUSB_PIPE_IDLE);
+}
+
+static BOOLEAN UsbIsoSlotAvailable(USB_CONTROLLER *D,ULONG Slot,BOOLEAN Reclaim) {
+  if(!UsbIsoSlotIdle(D,Slot,Reclaim)) return FALSE;
+  if(D->Pipes[Slot].Owner) UsbReleasePipe(D,&D->Pipes[Slot],TRUE);
+  return TRUE;
+}
+
+static MUSB_STATUS UsbSelectIsoSlot(USB_CONTROLLER *D,USB_ENDPOINT *E,ULONG *Slot,
+                                    USB_ISO_FIFO_LEASE *Lease) {
+  BOOLEAN Input=(E->Address&USB_ENDPOINT_DIRECTION_MASK)!=0;
+  RtlZeroMemory(Lease,sizeof(*Lease));
+  for(ULONG Pass=0;Pass<2;++Pass) {
+    if(E->IsoIntervalBytes<=MUSB_HOST_DATA_FIFO_BYTES) {
+      ULONG First=Input && E->IsoIntervalBytes>MUSB_HOST_PIPE_SMALL_FIFO_BYTES?
+          MUSB_HOST_PIPE_LAST_ENDPOINT-1U:MUSB_HOST_PIPE_LAST_ENDPOINT;
+      for(ULONG N=First;N>=MUSB_HOST_PIPE_FIRST_ENDPOINT;--N) {
+        if(UsbIsoSlotAvailable(D,N,Pass!=0)) {
+          *Slot=N;
+          return MusbOk;
+        }
+      }
+    } else {
+      ULONG Idle=0;
+      for(ULONG N=MUSB_HOST_PIPE_FIRST_ENDPOINT;N<=MUSB_HOST_PIPE_LAST_ENDPOINT;++N)
+        if(UsbIsoSlotIdle(D,N,Pass!=0)) Idle|=1UL<<N;
+      if(!UsbIsoFifoPlan(Idle,E->IsoIntervalBytes,Input,Lease)) continue;
+      for(ULONG N=MUSB_HOST_PIPE_FIRST_ENDPOINT;N<=MUSB_HOST_PIPE_LAST_ENDPOINT;++N)
+        if((Lease->Mask&(1UL<<N)) && !UsbIsoSlotAvailable(D,N,Pass!=0))
+          return MusbBusy;
+      *Slot=Lease->Slot;
+      return MusbOk;
+    }
+  }
+  return MusbUnsupported;
+}
+
+static MUSB_STATUS UsbOpenIsoPipe(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_ISO_PIPE **Out) {
+  MUSB_HOST_ROUTE Route;
+  USB_ISO_FIFO_LEASE Lease;
+  USB_ISO_PIPE *P;
+  USB_FAST_ISO_PIPE *Fast=NULL;
+  MUSB_STATUS Status;
+  ULONG N;
+  if(E->Pipe) {
+    *Out=&D->IsoPipes[E->Pipe];
+    return (*Out)->Faulted?MusbBusy:MusbOk;
+  }
+  if(!UsbPipesLive(D) || !E->Device->Address || !NT_SUCCESS(UsbRoute(E->Device,&Route)))
+    return MusbNotReady;
+
+  Status=UsbSelectIsoSlot(D,E,&N,&Lease);
+  if(Status!=MusbOk) return Status;
+  if(E->IsoPacketsPerFrame>1) {
+    SIZE_T Size=sizeof(*Fast)+USB_ISO_BATCH_COUNT*USB_ISO_BATCH_PACKETS*E->IsoIntervalBytes;
+    Fast=ExAllocatePool2(POOL_FLAG_NON_PAGED,Size,USB_TAG);
+    if(!Fast) return MusbUnsupported;
+    Fast->IntervalBytes=E->IsoIntervalBytes;
+  }
+  P=&D->IsoPipes[N];
+  RtlZeroMemory(P,sizeof(*P));
+  P->Generation=D->PipeGeneration;
+  P->Pipe.HardwareEndpoint=(uint8_t)N;
+  P->Pipe.DeviceAddress=E->Device->Address;
+  P->Pipe.DeviceSpeed=(uint8_t)UsbSpeed(E->Device);
+  P->Pipe.EndpointAddress=E->Address;
+  P->Pipe.MaximumPacket=E->MaximumPacket;
+  P->Pipe.Transactions=E->IsoTransactions;
+  P->Pipe.FifoBytes=Lease.FifoBytes;
+  P->Pipe.Interval=E->Interval;
+  P->Pipe.Route=Route;
+  WdfSpinLockAcquire(D->EndpointLock);P->Epoch=E->PipeEpoch;WdfSpinLockRelease(D->EndpointLock);
+
+  if(Lease.Mask) {
+    P->Fifo=Lease;
+    D->IsoFifoMask|=Lease.Mask;
+    Status=UsbIsoFifoApply(&D->Core.Io,&P->Fifo);
+    if(Status!=MusbOk) {
+      if(P->Fifo.Dirty) {
+        P->Faulted=TRUE;P->RetryAt=UsbNow(NULL)+20000U;
+      } else {
+        D->IsoFifoMask&=~Lease.Mask;
+        RtlZeroMemory(P,sizeof(*P));
+      }
+      if(Fast) ExFreePoolWithTag(Fast,USB_TAG);
+      return Status;
+    }
+  }
+
+  Status=MusbHostIsoOpen(&D->Core,&P->Pipe);
+  if(Status!=MusbOk) {
+    if(Fast) ExFreePoolWithTag(Fast,USB_TAG);
+    if(P->Fifo.Mask || Status==MusbIoError || Status==MusbTimeout) UsbRetireIsoPipe(D,P,TRUE);
+    return Status;
+  }
+  WdfObjectReference(E->Handle);
+  WdfSpinLockAcquire(D->EndpointLock);
+  P->Owner=E;P->Fast=Fast;E->Pipe=(UCHAR)N;
+  InterlockedIncrement(&D->IsoPipeCount);
+  if(Fast) InterlockedIncrement(&D->IsoFastCount);
+  *Out=P;
+  WdfSpinLockRelease(D->EndpointLock);
+  return MusbOk;
+}
+
+static BOOLEAN UsbPlanIso(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_REQUEST *R,
+                          ULONG Frame,USBD_STATUS *Status) {
+  struct _URB_ISOCH_TRANSFER *Iso=&R->Urb->UrbIsochronousTransfer;
+  ULONG Start;
+  const ULONG *Next=NULL;
+  if(!UsbIsoValidateUrb(R->Urb,E->Address,E->IsoIntervalBytes,USB_MAX_ISO_TRANSFER) ||
+      !UsbIsoValidatePacketCount(Iso->NumberOfPackets,E->Device->Speed,E->Interval))
+    return FALSE;
+  if(Iso->TransferBufferMDL && Iso->TransferBufferLength &&
+      !NT_SUCCESS(UsbMdlProbe(Iso->TransferBufferMDL,Iso->TransferBufferLength))) {
+    *Status=USBD_STATUS_INSUFFICIENT_RESOURCES;
+    return FALSE;
+  }
+  WdfSpinLockAcquire(D->EndpointLock);
+  if(E->IsoTimelineValid && E->IsoTimelineEpoch==E->PipeEpoch &&
+      E->IsoTimelineGeneration==D->PipeGeneration &&
+      UsbIsoStartFrameInRange(Frame,E->IsoNextFrame)) Next=&E->IsoNextFrame;
+  // A subframe pipe needs time to observe and validate a full SOF sequence.
+  *Status=UsbIsoPlanStartFrame(R->Urb,Frame,Frame+(E->IsoPacketsPerFrame>1?3U:2U),Next,&Start);
+  if(*Status==USBD_STATUS_SUCCESS && (D->Stopping || E->Stopped || E->Dead))
+    *Status=USBD_STATUS_CANCELED;
+  if(*Status==USBD_STATUS_SUCCESS) {
+    E->IsoNextFrame=Start+Iso->NumberOfPackets/E->IsoPacketsPerFrame;
+    E->IsoTimelineEpoch=E->PipeEpoch;
+    E->IsoTimelineGeneration=D->PipeGeneration;
+    E->IsoTimelineValid=TRUE;
+  }
+  WdfSpinLockRelease(D->EndpointLock);
+  if(*Status!=USBD_STATUS_SUCCESS) return FALSE;
+
+  if(++D->IsoRequestIds==0) ++D->IsoRequestIds;
+  R->IsoId=D->IsoRequestIds;
+  UsbIsoInitRequest(&R->Iso,Start);
+  return TRUE;
+}
+
+static NTSTATUS UsbIsoCopy(struct _URB_ISOCH_TRANSFER *Iso,ULONG Offset,
+                          PUCHAR Temp,ULONG Length,BOOLEAN ToUrb) {
+  if(!Length) return STATUS_SUCCESS;
+  if(Iso->TransferBufferMDL) return UsbMdlCopyAt(Iso->TransferBufferMDL,Offset,Temp,Length,ToUrb);
+  PUCHAR Payload=(PUCHAR)Iso->TransferBuffer+Offset;
+  if(ToUrb) RtlCopyMemory(Payload,Temp,Length);
+  else RtlCopyMemory(Temp,Payload,Length);
+  return STATUS_SUCCESS;
+}
+
+static BOOLEAN UsbBeginOperation(USB_CONTROLLER *D,USB_REQUEST *R);
+
+static PUCHAR UsbFastIsoBuffer(USB_FAST_ISO_PIPE *Fast,const USB_ISO_BATCH *Batch,UCHAR Index) {
+  SIZE_T Slot=(SIZE_T)(Batch-Fast->Batches)*USB_ISO_BATCH_PACKETS+Index;
+  return Fast->Data+Slot*Fast->IntervalBytes;
+}
+
+static BOOLEAN UsbFastSlotPast(const USB_ISO_SLOT *Slot,const USB_ISO_TICK *Tick) {
+  return UsbIsoFrameBefore(Slot->Frame,Tick->Frame) ||
+      (Slot->Frame==Tick->Frame && Tick->PhaseValid && Slot->Microframe<Tick->Phase);
+}
+
+/* EndpointLock serializes the batch with cancellation/retirement. Only
+ * pre-mapped pool memory and nonblocking MUSB operations are used here. */
+static BOOLEAN UsbFastIsoStep(USB_CONTROLLER *D,USB_ISO_PIPE *P,USB_ISO_BATCH *Batch,
+                              const USB_ISO_TICK *Tick) {
+  USB_ENDPOINT *E=P->Owner;
+  USB_REQUEST *R=Batch->Request;
+  if(!R) return FALSE;
+  if(Batch->NeedsRetire || ReadAcquire(&R->Cancelled) || ReadAcquire(&R->Completed) ||
+      E->Stopped || E->Dead || !E->Device->Enabled || E->PipeEpoch!=P->Epoch ||
+      P->Generation!=D->PipeGeneration)
+    return TRUE;
+
+  for(;Batch->Done<Batch->Count;) {
+    USB_ISO_BATCH_PACKET *Packet=&Batch->Packets[Batch->Done];
+    USB_ISO_SLOT Slot=UsbIsoPacketSlot(Batch->StartFrame,Batch->FirstPacket+Batch->Done,
+                                       Batch->PacketsPerFrame);
+    BOOLEAN Past=UsbFastSlotPast(&Slot,Tick);
+    PUCHAR Data=UsbFastIsoBuffer(P->Fast,Batch,Batch->Done);
+    MUSB_STATUS Result;
+
+    if(Batch->Armed) {
+      uint16_t Actual=0;
+      if(UsbIsoFrameBefore(Tick->Frame,Slot.Frame) ||
+          (Tick->PhaseValid && Tick->Frame==Slot.Frame && Tick->Phase<Slot.Microframe))
+        return FALSE;
+      Result=MusbHostIsoResult(&D->Core,&P->Pipe,Batch->Input?Data:NULL,
+                              Batch->Input?Packet->Length:0,&Actual);
+      if(Result==MusbBusy && !Past) return FALSE;
+      Batch->Armed=FALSE;
+      if(Result==MusbBusy) {
+        Packet->Status=USBD_STATUS_ISO_NOT_ACCESSED_BY_HW;
+      } else {
+        (void)UsbStatus(Result,&Packet->Status);
+        Packet->Actual=Actual;
+      }
+      ++Batch->Done;
+      if(Result!=MusbOk) {
+        Batch->NeedsRetire=TRUE;
+        return TRUE;
+      }
+      continue;
+    }
+
+    if(Past || (Tick->PhaseValid && Slot.Frame==Tick->Frame && Slot.Microframe==Tick->Phase)) {
+      Packet->Status=USBD_STATUS_ISO_NOT_ACCESSED_LATE;
+      ++Batch->Done;
+      continue;
+    }
+    // The MUSB scheduler samples periodic endpoints at the start of a
+    // microframe. Prepare the next slot while the current one is still live.
+    ULONG NextFrame=Tick->Frame+(Tick->Phase==USB_ISO_SOF_PER_FRAME-1U);
+    UCHAR NextPhase=(UCHAR)((Tick->Phase+1U)%USB_ISO_SOF_PER_FRAME);
+    if(!Tick->PhaseValid || Slot.Frame!=NextFrame || Slot.Microframe!=NextPhase ||
+        UsbNow(NULL)>=Tick->DeadlineUs ||
+        (READ_REGISTER_USHORT((PUSHORT)(D->Registers+0x0c))&0x7ff)!=(Tick->Frame&0x7ff) ||
+        ReadAcquire(&R->Cancelled) || ReadAcquire(&R->Completed)) return FALSE;
+
+    Result=MusbHostIsoArmTimed(&D->Core,&P->Pipe,Batch->Input?NULL:Data,
+                              Batch->Input?0:Packet->Length,(uint16_t)(Tick->Frame&0x7ff),
+                              Tick->DeadlineUs);
+    if(Result==MusbBusy) return FALSE;
+    if(Result==MusbOk) {
+      Batch->Armed=TRUE;
+      return FALSE;
+    }
+    if(Result==MusbTimeout) Packet->Status=USBD_STATUS_ISO_NOT_ACCESSED_LATE;
+    else (void)UsbStatus(Result,&Packet->Status);
+    ++Batch->Done;
+    Batch->NeedsRetire=TRUE;
+    return TRUE;
+  }
+  return TRUE;
+}
+
+typedef struct {
+  ULONGLONG Now,Deadline;
+  USHORT Raw;
+  UCHAR Phase;
+  BOOLEAN Valid;
+} USB_ISO_SOF_SAMPLE;
+
+static BOOLEAN UsbSampleIsoSof(WDFINTERRUPT Interrupt,WDFCONTEXT Context) {
+  USB_CONTROLLER *D=UsbControllerContext(WdfInterruptGetDevice(Interrupt));
+  USB_ISO_SOF_SAMPLE *Sample=Context;
+  Sample->Raw=READ_REGISTER_USHORT((PUSHORT)(D->Registers+0x0c))&0x7ff;
+  Sample->Now=UsbNow(NULL);
+  Sample->Deadline=D->IsoSofUs+USB_ISO_ARM_WINDOW_US;
+  Sample->Valid=D->InterruptUnmasked && Sample->Now<Sample->Deadline &&
+      UsbIsoSofPhase(&D->IsoSofClock,Sample->Raw,Sample->Now,&Sample->Phase);
+  return TRUE;
+}
+
+static BOOLEAN UsbFastIsoDpcLocked(USB_CONTROLLER *D,WDFINTERRUPT Interrupt) {
+  USB_ISO_SOF_SAMPLE Sample={0};
+  USB_ISO_TICK Tick;
+  if(!UsbPipesLive(D) || (D->Core.PortStatus&MUSB_PORT_SUSPEND)) return TRUE;
+  if(!WdfInterruptSynchronize(Interrupt,UsbSampleIsoSof,&Sample)) return TRUE;
+  Tick.Frame=UsbIsoSampleFrame(&D->FrameClock,Sample.Raw,Sample.Now);
+  Tick.Phase=Sample.Phase;Tick.PhaseValid=Sample.Valid;Tick.DeadlineUs=Sample.Deadline;
+  BOOLEAN NewFrame=!D->IsoDpcFrameSeen || Sample.Raw!=D->IsoLastDpcFrame;
+  BOOLEAN Schedule=!D->InterruptUnmasked || (NewFrame && D->IsoPipeCount>D->IsoFastCount);
+  D->IsoLastDpcFrame=Sample.Raw;D->IsoDpcFrameSeen=TRUE;
+  const ULONG First=MUSB_HOST_PIPE_FIRST_ENDPOINT, Last=MUSB_HOST_PIPE_LAST_ENDPOINT;
+  ULONGLONG Exit=Sample.Now+USB_ISO_DPC_BUDGET_US;
+  if(D->IsoFastCursor<First || D->IsoFastCursor>Last) D->IsoFastCursor=(UCHAR)First;
+  for(ULONG I=First;I<=Last;++I) {
+    if(I!=First && UsbNow(NULL)>=Exit) return TRUE;
+    ULONG N=D->IsoFastCursor;
+    USB_ISO_PIPE *P=&D->IsoPipes[N];
+    D->IsoFastCursor=(UCHAR)(N==Last?First:N+1U);
+    USB_FAST_ISO_PIPE *Fast=P->Fast;
+    if(!Fast) continue;
+    for(UCHAR J=0;J<Fast->Used;++J) {
+      USB_ISO_BATCH *Batch=&Fast->Batches[(Fast->Head+J)%USB_ISO_BATCH_COUNT];
+      if(Batch->Done<Batch->Count && UsbFastIsoStep(D,P,Batch,&Tick)) Schedule=TRUE;
+      if(Batch->NeedsRetire || Batch->Done<Batch->Count) break;
+    }
+  }
+  return Schedule;
+}
+
+static BOOLEAN UsbStageIsoBatch(USB_CONTROLLER *D,USB_FAST_ISO_PIPE *Fast,USB_REQUEST *R,
+                                ULONG First,UCHAR PerFrame) {
+  struct _URB_ISOCH_TRANSFER *Iso=&R->Urb->UrbIsochronousTransfer;
+  USB_ISO_BATCH *Batch=&Fast->Batches[(Fast->Head+Fast->Used)%USB_ISO_BATCH_COUNT];
+  ULONG Count=Iso->NumberOfPackets-First;
+  BOOLEAN Input=(Iso->TransferFlags&USBD_TRANSFER_DIRECTION_IN)!=0;
+  if(Count>USB_ISO_BATCH_PACKETS) Count=USB_ISO_BATCH_PACKETS;
+  for(ULONG I=0;I<Count;++I) {
+    ULONG Offset,Length;
+    USB_ISO_BATCH_PACKET *Packet=&Batch->Packets[I];
+    if(!UsbIsoPacketSpan(R->Urb,First+I,&Offset,&Length) || Length>Fast->IntervalBytes)
+      return FALSE;
+    Packet->Length=(USHORT)Length;Packet->Actual=0;
+    if(!Input && !NT_SUCCESS(UsbIsoCopy(Iso,Offset,UsbFastIsoBuffer(Fast,Batch,(UCHAR)I),Length,FALSE)))
+      return FALSE;
+  }
+
+  WdfObjectReference(R->Request);
+  WdfSpinLockAcquire(D->EndpointLock);
+  Batch->StartFrame=R->Iso.StartFrame;Batch->FirstPacket=First;
+  Batch->Count=(UCHAR)Count;Batch->Done=0;Batch->PacketsPerFrame=PerFrame;
+  Batch->Input=Input;Batch->Armed=Batch->NeedsRetire=FALSE;
+  Batch->Request=R;
+  ++Fast->Used;
+  WdfSpinLockRelease(D->EndpointLock);
+  return TRUE;
+}
+
+static BOOLEAN UsbPrepareIsoRequest(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_REQUEST *R,ULONG *Frame) {
+  USBD_STATUS Us=USBD_STATUS_INVALID_PARAMETER;
+
+  if(!UsbPipesLive(D) || !E->Device->Enabled || E->Stopped || E->Dead ||
+      !UsbCurrentFrame(D,Frame)) {
+    UsbFinish(R,STATUS_DEVICE_NOT_CONNECTED,USBD_STATUS_DEVICE_GONE,R->Bytes);
+    return FALSE;
+  }
+  if(!R->IsoId && !UsbPlanIso(D,E,R,*Frame,&Us)) {
+    NTSTATUS Status=STATUS_INVALID_PARAMETER;
+    if(Us==USBD_STATUS_INSUFFICIENT_RESOURCES) Status=STATUS_INSUFFICIENT_RESOURCES;
+    else if(Us==USBD_STATUS_CANCELED) Status=STATUS_CANCELLED;
+    UsbFinish(R,Status,Us,0);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static void UsbPopIsoBatch(USB_CONTROLLER *D,USB_FAST_ISO_PIPE *Fast) {
+  USB_REQUEST *R;
+  WdfSpinLockAcquire(D->EndpointLock);
+  R=Fast->Batches[Fast->Head].Request;
+  Fast->Batches[Fast->Head].Request=NULL;
+  Fast->Head=(Fast->Head+1U)%USB_ISO_BATCH_COUNT;
+  --Fast->Used;
+  WdfSpinLockRelease(D->EndpointLock);
+  WdfObjectDereference(R->Request);
+}
+
+static BOOLEAN UsbCollectIsoBatches(USB_CONTROLLER *D,USB_ISO_PIPE *P,USB_REQUEST *R,
+                                    ULONG Frame,BOOLEAN *Retire) {
+  USB_FAST_ISO_PIPE *Fast=P->Fast;
+  while(Fast->Used) {
+    USB_ISO_BATCH *Batch=&Fast->Batches[Fast->Head];
+    ULONG Last;
+    BOOLEAN Drained;
+    if(Batch->Request!=R) break;
+    // Without a timestamped SOF only reap results and expire older frames.
+    USB_ISO_TICK Fallback={.Frame=Frame};
+    WdfSpinLockAcquire(D->EndpointLock);
+    (void)UsbFastIsoStep(D,P,Batch,&Fallback);
+    Last=Batch->FirstPacket+Batch->Done;
+    *Retire=Batch->NeedsRetire;
+    Drained=Batch->Done==Batch->Count;
+    WdfSpinLockRelease(D->EndpointLock);
+
+    while(R->Iso.NextPacket<Last) {
+      UCHAR Index=(UCHAR)(R->Iso.NextPacket-Batch->FirstPacket);
+      USB_ISO_BATCH_PACKET *Packet=&Batch->Packets[Index];
+      ULONG Offset,Length,Actual=Packet->Actual;
+      USBD_STATUS Status=Packet->Status;
+      if(!UsbIsoPacketSpan(R->Urb,R->Iso.NextPacket,&Offset,&Length)) return FALSE;
+      if(Status==USBD_STATUS_SUCCESS && Actual>Length) Status=USBD_STATUS_DATA_OVERRUN;
+      if(Status==USBD_STATUS_SUCCESS && Batch->Input &&
+          !NT_SUCCESS(UsbIsoCopy(&R->Urb->UrbIsochronousTransfer,Offset,
+              UsbFastIsoBuffer(Fast,Batch,Index),Actual,TRUE)))
+        Status=USBD_STATUS_INSUFFICIENT_RESOURCES;
+      if(!UsbIsoRecordPacket(R->Urb,&R->Iso,R->Iso.NextPacket,Status,Actual)) return FALSE;
+    }
+    if(*Retire || !Drained) break;
+    UsbPopIsoBatch(D,Fast);
+    D->PassProgress=TRUE;
+  }
+  return TRUE;
+}
+
+#define USB_FAST_ISO_REQUEUE  1U
+#define USB_FAST_ISO_LOOKAHEAD 2U
+
+static ULONG UsbRunFastIso(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_REQUEST *R,BOOLEAN Lookahead) {
+  USB_ISO_PIPE *P=NULL;
+  USB_FAST_ISO_PIPE *Fast;
+  ULONG Frame,Total,Covered,Disposition=USB_FAST_ISO_REQUEUE;
+  BOOLEAN Retire=FALSE;
+  if(!UsbPrepareIsoRequest(D,E,R,&Frame) || !UsbBeginOperation(D,R))
+    return USB_FAST_ISO_LOOKAHEAD;
+  D->ActiveEndpoint=E;
+  Total=R->Urb->UrbIsochronousTransfer.NumberOfPackets;
+
+  if(!Lookahead && E->Pipe && (Fast=D->IsoPipes[E->Pipe].Fast)!=NULL) {
+    while(Fast->Used && Fast->Batches[Fast->Head].Request!=R) {
+      USB_ISO_BATCH *Abandoned=&Fast->Batches[Fast->Head];
+      BOOLEAN Drained;
+      WdfSpinLockAcquire(D->EndpointLock);
+      Drained=Abandoned->Done==Abandoned->Count && !Abandoned->NeedsRetire;
+      WdfSpinLockRelease(D->EndpointLock);
+      if(!Drained) {
+        UsbReleaseIsoPipe(D,&D->IsoPipes[E->Pipe],TRUE);
+        break;
+      }
+      UsbPopIsoBatch(D,Fast);
+    }
+  }
+  MUSB_STATUS Open=UsbOpenIsoPipe(D,E,&P);
+  if(Open==MusbBusy) goto Hold;
+  if(Open!=MusbOk || !P->Fast) {
+    UsbFinish(R,STATUS_INSUFFICIENT_RESOURCES,USBD_STATUS_INSUFFICIENT_RESOURCES,R->Bytes);
+    return USB_FAST_ISO_LOOKAHEAD;
+  }
+  Fast=P->Fast;
+  if(!UsbCollectIsoBatches(D,P,R,Frame,&Retire)) goto Invalid;
+  if(Retire) {
+    UsbReleaseIsoPipe(D,P,TRUE);
+    D->PassProgress=TRUE;
+  }
+  if(R->Iso.NextPacket==Total) {
+    BOOLEAN Failed=R->Iso.ErrorCount==Total;
+    USBD_STATUS Status=Failed?(R->Iso.LateCount==Total?
+        USBD_STATUS_ISO_NOT_ACCESSED_LATE:USBD_STATUS_ISOCH_REQUEST_FAILED):USBD_STATUS_SUCCESS;
+    UsbFinish(R,Failed?STATUS_UNSUCCESSFUL:STATUS_SUCCESS,Status,R->Bytes);
+    D->PassProgress=TRUE;
+    return USB_FAST_ISO_LOOKAHEAD;
+  }
+  if(Retire) goto Hold;
+
+  Covered=R->Iso.NextPacket;
+  for(UCHAR I=0;I<Fast->Used;++I) {
+    USB_ISO_BATCH *Batch=&Fast->Batches[(Fast->Head+I)%USB_ISO_BATCH_COUNT];
+    if(Batch->Request==R) Covered=Batch->FirstPacket+Batch->Count;
+  }
+  while(Covered<Total && Fast->Used<USB_ISO_BATCH_COUNT) {
+    if(!UsbStageIsoBatch(D,Fast,R,Covered,E->IsoPacketsPerFrame)) goto Invalid;
+    Covered+=min(Total-Covered,USB_ISO_BATCH_PACKETS);
+    D->PassProgress=TRUE;
+  }
+  if(Covered==Total && Fast->Used<USB_ISO_BATCH_COUNT) Disposition|=USB_FAST_ISO_LOOKAHEAD;
+
+Hold:
+  D->Active=NULL;D->ActiveEndpoint=NULL;R->Marked=FALSE;
+  if(UsbUnmark(R) && !D->Stopping && !E->Stopped && !E->Dead) {
+    KeClearEvent(&R->CancelDone);
+    return Disposition;
+  }
+  UsbFinish(R,STATUS_CANCELLED,USBD_STATUS_CANCELED,R->Bytes);
+  return 0;
+
+Invalid:
+  if(!Lookahead) UsbReleaseIsoPipe(D,P,TRUE);
+  UsbFinish(R,STATUS_INVALID_PARAMETER,USBD_STATUS_INVALID_PARAMETER,R->Bytes);
+  return 0;
+}
+
+static void UsbServiceFastIso(USB_CONTROLLER *D,USB_ENDPOINT *E) {
+  USB_REQUEST *Deferred[USB_ISO_BATCH_COUNT];
+  ULONG DeferredCount=0;
+  for(ULONG I=0;I<USB_ISO_BATCH_COUNT;++I) {
+    WDFREQUEST Request;
+    if(!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(E->Pending,&Request))) break;
+    USB_REQUEST *R=UsbRequest(Request);
+    ULONG Disposition=UsbRunFastIso(D,E,R,DeferredCount!=0);
+    if(Disposition&USB_FAST_ISO_REQUEUE) Deferred[DeferredCount++]=R;
+    if(!(Disposition&USB_FAST_ISO_LOOKAHEAD)) break;
+  }
+  // Requeue inserts at the head. Return lookahead before the first request.
+  while(DeferredCount) {
+    USB_REQUEST *R=Deferred[--DeferredCount];
+    if(D->Stopping || E->Stopped || E->Dead || !NT_SUCCESS(WdfRequestRequeue(R->Request)))
+      UsbFinish(R,STATUS_CANCELLED,USBD_STATUS_CANCELED,R->Bytes);
+  }
+  if(E->Pipe && !UsbWaiting(E)) UsbReleaseIsoPipe(D,&D->IsoPipes[E->Pipe],TRUE);
+}
+
+static void UsbRunIso(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_REQUEST *R) {
+  UCHAR Packet[USB_ISO_MAX_PACKET_BYTES];
+  USB_ISO_PIPE *P=NULL;
+  ULONG Frame,Offset,Length;
+  NTSTATUS S=STATUS_INVALID_PARAMETER;
+  USBD_STATUS Us=USBD_STATUS_INVALID_PARAMETER;
+  BOOLEAN Input=(E->Address&USB_ENDPOINT_DIRECTION_MASK)!=0;
+  if(!UsbPrepareIsoRequest(D,E,R,&Frame)) return;
+  if(!UsbBeginOperation(D,R)) return;
+  D->ActiveEndpoint=E;
+
+  if(E->Pipe && D->IsoPipes[E->Pipe].ArmedId &&
+      D->IsoPipes[E->Pipe].ArmedId!=R->IsoId) {
+    // A cancelled request may already have copied a packet into the FIFO.
+    UsbReleaseIsoPipe(D,&D->IsoPipes[E->Pipe],TRUE);
+  }
+  if(R->Iso.NextPacket<R->Urb->UrbIsochronousTransfer.NumberOfPackets && E->Pipe) {
+    P=&D->IsoPipes[E->Pipe];
+    if(P->ArmedId==R->IsoId) {
+      uint16_t Actual=0;
+      MUSB_STATUS Engine;
+      ULONG Due=R->Iso.StartFrame+R->Iso.NextPacket;
+      if(!UsbIsoPacketSpan(R->Urb,R->Iso.NextPacket,&Offset,&Length)) goto Invalid;
+      Engine=MusbHostIsoResult(&D->Core,&P->Pipe,Input?Packet:NULL,
+                               Input?(uint16_t)Length:0,&Actual);
+      if(Engine==MusbBusy && (LONG)(Frame-Due)<=0) goto Retry;
+      if(Engine==MusbBusy) {
+        UsbReleaseIsoPipe(D,P,TRUE);
+        if(!UsbIsoRecordPacket(R->Urb,&R->Iso,R->Iso.NextPacket,USBD_STATUS_ISO_NOT_ACCESSED_BY_HW,0))
+          goto Invalid;
+      } else {
+        P->ArmedId=0;
+        S=UsbStatus(Engine,&Us);
+        if(Engine==MusbOk && Actual>Length) {
+          S=STATUS_DATA_ERROR;Us=USBD_STATUS_DATA_OVERRUN;
+        } else if(Engine==MusbOk && Input) {
+          S=UsbIsoCopy(&R->Urb->UrbIsochronousTransfer,Offset,Packet,Actual,TRUE);
+          if(!NT_SUCCESS(S)) Us=USBD_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if(!UsbIsoRecordPacket(R->Urb,&R->Iso,R->Iso.NextPacket,Us,NT_SUCCESS(S)?Actual:0))
+          goto Invalid;
+      }
+      D->PassProgress=TRUE;
+    }
+  }
+
+  while(R->Iso.NextPacket<R->Urb->UrbIsochronousTransfer.NumberOfPackets) {
+    ULONG Due=R->Iso.StartFrame+R->Iso.NextPacket;
+    LONG Distance=(LONG)(Frame-Due);
+    MUSB_STATUS Engine;
+    if(Distance>0) {
+      if(!UsbIsoRecordPacket(R->Urb,&R->Iso,R->Iso.NextPacket,USBD_STATUS_ISO_NOT_ACCESSED_LATE,0))
+        goto Invalid;
+      D->PassProgress=TRUE;
+      continue;
+    }
+    Engine=UsbOpenIsoPipe(D,E,&P);
+    if(Engine==MusbBusy) goto Retry;
+    if(Engine!=MusbOk) {
+      if(Engine==MusbUnsupported) {
+        S=STATUS_INSUFFICIENT_RESOURCES;Us=USBD_STATUS_INSUFFICIENT_RESOURCES;
+      } else S=UsbStatus(Engine,&Us);
+      UsbFinish(R,S,Us,R->Bytes);
+      return;
+    }
+    // Reserve the pipe and its SOF source in advance of the first frame.
+    if(Distance<0) goto Retry;
+    if(!UsbIsoPacketSpan(R->Urb,R->Iso.NextPacket,&Offset,&Length)) goto Invalid;
+    if(!Input) {
+      S=UsbIsoCopy(&R->Urb->UrbIsochronousTransfer,Offset,Packet,Length,FALSE);
+      if(!NT_SUCCESS(S)) {
+        if(!UsbIsoRecordPacket(R->Urb,&R->Iso,R->Iso.NextPacket,USBD_STATUS_INSUFFICIENT_RESOURCES,0))
+          goto Invalid;
+        D->PassProgress=TRUE;
+        continue;
+      }
+    }
+    // A mapping or FIFO setup can cross SOF. Do not arm a slot in a later frame.
+    if(!UsbCurrentFrame(D,&Frame)) {
+      UsbFinish(R,STATUS_DEVICE_NOT_CONNECTED,USBD_STATUS_DEVICE_GONE,R->Bytes);
+      return;
+    }
+    if(Frame!=Due) continue;
+    Engine=MusbHostIsoArm(&D->Core,&P->Pipe,Input?NULL:Packet,Input?0:(uint16_t)Length);
+    if(Engine==MusbBusy) goto Retry;
+    if(Engine==MusbOk) {
+      P->ArmedId=R->IsoId;
+      D->PassProgress=TRUE;
+      goto Retry;
+    }
+    (void)UsbStatus(Engine,&Us);
+    if(!UsbIsoRecordPacket(R->Urb,&R->Iso,R->Iso.NextPacket,Us,0)) goto Invalid;
+    D->PassProgress=TRUE;
+  }
+  if(R->Iso.ErrorCount==R->Urb->UrbIsochronousTransfer.NumberOfPackets) {
+    Us=R->Iso.LateCount==R->Urb->UrbIsochronousTransfer.NumberOfPackets?USBD_STATUS_ISO_NOT_ACCESSED_LATE:USBD_STATUS_ISOCH_REQUEST_FAILED;
+    S=STATUS_UNSUCCESSFUL;
+  } else { Us=USBD_STATUS_SUCCESS;S=STATUS_SUCCESS; }
+  UsbFinish(R,S,Us,R->Bytes);
+  return;
+
+Retry:
+  D->Active=NULL;D->ActiveEndpoint=NULL;
+  R->Marked=FALSE;
+  if(UsbUnmark(R) && !D->Stopping && !E->Stopped && !E->Dead) {
+    KeClearEvent(&R->CancelDone);
+    if(NT_SUCCESS(WdfRequestRequeue(R->Request))) return;
+  }
+  if(E->Pipe && D->IsoPipes[E->Pipe].ArmedId==R->IsoId)
+    UsbReleaseIsoPipe(D,&D->IsoPipes[E->Pipe],TRUE);
+  UsbFinish(R,STATUS_CANCELLED,USBD_STATUS_CANCELED,R->Bytes);
+  return;
+
+Invalid:
+  if(E->Pipe && D->IsoPipes[E->Pipe].ArmedId==R->IsoId)
+    UsbReleaseIsoPipe(D,&D->IsoPipes[E->Pipe],TRUE);
+  UsbFinish(R,STATUS_INVALID_PARAMETER,USBD_STATUS_INVALID_PARAMETER,R->Bytes);
+}
+
+static void UsbServiceIso(USB_CONTROLLER *D,USB_ENDPOINT *E) {
+  WDFREQUEST Request;
+  if(E->IsoPacketsPerFrame>1) {
+    UsbServiceFastIso(D,E);
+    return;
+  }
+  if(NT_SUCCESS(WdfIoQueueRetrieveNextRequest(E->Pending,&Request)))
+    UsbRunIso(D,E,UsbRequest(Request));
+  else if(E->Pipe && !UsbWaiting(E)) UsbReleaseIsoPipe(D,&D->IsoPipes[E->Pipe],TRUE);
+}
+
 static BOOLEAN UsbBeginOperation(USB_CONTROLLER *D,USB_REQUEST *R) {
   NTSTATUS S=WdfRequestMarkCancelableEx(R->Request,UsbCancel);
   if(!NT_SUCCESS(S)) {UsbFinish(R,STATUS_CANCELLED,USBD_STATUS_CANCELED,0);return FALSE;}
@@ -1221,6 +2143,11 @@ static MUSB_STATUS UsbRootPortFeature(USB_CONTROLLER *D,BOOLEAN Set,UCHAR Featur
     Change=(USHORT)(1U<<(Feature-MUSB_PORT_FEATURE_CHANGE_CONNECTION));
 
   if(!D->WaitingForVbus) {
+    if(Set && Feature==MUSB_PORT_FEATURE_RESET) {
+      UsbReleasePipes(D,TRUE);
+      if(D->IsoFifoMask) return MusbBusy;
+      D->PipeGeneration++;
+    }
     Status=Set?MusbHostSetPortFeature(&D->Core,0,Feature):
         MusbHostClearPortFeature(&D->Core,0,Feature);
   } else if(Set) {
@@ -1241,8 +2168,13 @@ static MUSB_STATUS UsbRootPortFeature(USB_CONTROLLER *D,BOOLEAN Set,UCHAR Featur
   // A new edge can set the same change bit before the worker next polls.
   if(Status==MusbOk) D->LastPortChange&=~(ULONG)Change;
   // Like stock virthub after a reset, a working port earns new session retries.
-  if(Status==MusbOk && Set && Feature==MUSB_PORT_FEATURE_RESET && !D->WaitingForVbus)
-    D->SessionRetries=USB_SESSION_RETRIES;
+  if(Status==MusbOk && !D->WaitingForVbus &&
+      ((Set && Feature==MUSB_PORT_FEATURE_RESET) || Feature==MUSB_PORT_FEATURE_SUSPEND)) {
+    if(Set && Feature==MUSB_PORT_FEATURE_RESET) D->SessionRetries=USB_SESSION_RETRIES;
+    WdfSpinLockAcquire(D->EndpointLock);
+    D->FrameClock.Valid=FALSE;
+    WdfSpinLockRelease(D->EndpointLock);
+  }
   return Status;
 }
 static void UsbRunRoot(USB_CONTROLLER *D,USB_REQUEST *R) {
@@ -1340,10 +2272,12 @@ static void UsbRunAddress(USB_CONTROLLER *D,USB_REQUEST *R) {
 }
 static void UsbRunConfigure(USB_CONTROLLER *D,USB_REQUEST *R) {
   PENDPOINTS_CONFIGURE P=UsbArgument(R->Request);ULONG I;NTSTATUS S=STATUS_INVALID_PARAMETER;
+  uint8_t IsoRequired=0,IsoCaps=0;
   if(!UsbBeginOperation(D,R)) return;
   if(!P || P->Size<sizeof(*P) || !P->UsbDevice || P->EndpointsToEnableCount>256 || P->EndpointsToDisableCount>256 ||
       (P->EndpointsToEnableCount && !P->EndpointsToEnable) ||
       (P->EndpointsToDisableCount && !P->EndpointsToDisable)) goto Done;
+  P->FailureFlags=(ENDPOINTS_CONFIGURE_FAILURE_FLAGS){0};
   for(I=0;I<P->EndpointsToDisableCount;I++) {
     USB_ENDPOINT *E=UsbEndpoint(P->EndpointsToDisable[I]);
     if(E->Device->Handle!=P->UsbDevice) goto Done;
@@ -1351,6 +2285,19 @@ static void UsbRunConfigure(USB_CONTROLLER *D,USB_REQUEST *R) {
   for(I=0;I<P->EndpointsToEnableCount;I++) {
     USB_ENDPOINT *E=UsbEndpoint(P->EndpointsToEnable[I]);
     if(E->Device->Handle!=P->UsbDevice || E->Dead) goto Done;
+    if(E->Type!=USB_ENDPOINT_TYPE_ISOCHRONOUS) continue;
+    if(E->IsoIntervalBytes>MUSB_HOST_DATA_FIFO_BYTES) IsoRequired|=MUSB_HOST_ISO_CAP_DYNAMIC_FIFO;
+    if(E->IsoTransactions>1) IsoRequired|=(E->Address&USB_ENDPOINT_DIRECTION_MASK)?
+        MUSB_HOST_ISO_CAP_HB_IN:MUSB_HOST_ISO_CAP_HB_OUT;
+  }
+  if(IsoRequired) {
+    S=UsbStatus(MusbHostIsoCapabilities(&D->Core,&IsoCaps),&(USBD_STATUS){0});
+    if(!NT_SUCCESS(S)) goto Done;
+    if((IsoCaps&IsoRequired)!=IsoRequired) {
+      P->FailureFlags.InsufficientHardwareResourcesForEndpoints=1;
+      S=STATUS_INSUFFICIENT_RESOURCES;
+      goto Done;
+    }
   }
   for(I=0;I<P->EndpointsToDisableCount;I++) {
     USB_ENDPOINT *E=UsbEndpoint(P->EndpointsToDisable[I]);
@@ -1405,7 +2352,7 @@ static void UsbDiagStats(USB_CONTROLLER *D,ULONGLONG Now) {
   UsbDiagCommit(D,USB_DIAG_STATS);
   T->WindowStart=Now;T->BusyUs=T->SpinUs=T->MaxWorkUs=T->MaxGapUs=0;T->Works=T->Passes=0;
 }
-void UsbWork(WDFWORKITEM Work) {
+static void UsbWork(WDFWORKITEM Work) {
   USB_CONTROLLER *D=UsbObject(Work)->Controller; WDFREQUEST Request;
   ULONG I,Count,Pass; USB_ENDPOINT *E; uint16_t Status,Change; ULONGLONG Started,Ended;
   BOOLEAN Again=FALSE;
@@ -1414,7 +2361,8 @@ void UsbWork(WDFWORKITEM Work) {
     WdfSpinLockRelease(D->EndpointLock);
     return;
   }
-  if(!D->Online || D->Stopping) {
+  if(!D->Online || D->Stopping || D->HostRevoked) {
+    if(D->HostRevoked) UsbUpdatePortInterruptLocked(D,FALSE);
     D->WorkerScheduled=FALSE;
     WdfSpinLockRelease(D->EndpointLock);
     return;
@@ -1470,11 +2418,14 @@ void UsbWork(WDFWORKITEM Work) {
       InsertTailList(&D->Endpoints,&E->Link); WdfObjectReference(E->Handle);
       WdfSpinLockRelease(D->EndpointLock);
       if(!E->Dead && !E->Stopped) {
-        P=UsbPipeFor(D,E);
-        if(P) UsbServicePipe(D,E,P);
-        else if(UsbNow(NULL)>=E->NextPoll &&
-            NT_SUCCESS(WdfIoQueueRetrieveNextRequest(E->Pending,&Request)))
-          UsbRunTransfer(D,E,UsbRequest(Request));
+        if(E->Type==USB_ENDPOINT_TYPE_ISOCHRONOUS) UsbServiceIso(D,E);
+        else {
+          P=UsbPipeFor(D,E);
+          if(P) UsbServicePipe(D,E,P);
+          else if(UsbNow(NULL)>=E->NextPoll &&
+              NT_SUCCESS(WdfIoQueueRetrieveNextRequest(E->Pending,&Request)))
+            UsbRunTransfer(D,E,UsbRequest(Request));
+        }
       }
       WdfObjectDereference(E->Handle);
     }
@@ -1507,19 +2458,19 @@ Done:
   if(Again) UsbScheduleLocked(D);
   WdfSpinLockRelease(D->EndpointLock);
 }
-void UsbTimer(WDFTIMER Timer) {
+static void UsbTimer(WDFTIMER Timer) {
   USB_CONTROLLER *D=UsbObject(Timer)->Controller;
   WdfSpinLockAcquire(D->EndpointLock);
   UsbScheduleLocked(D);
   WdfSpinLockRelease(D->EndpointLock);
 }
-void UsbSubmit(WDFQUEUE Q,WDFREQUEST R,size_t Out,size_t In,ULONG Code) {
+static void UsbSubmit(WDFQUEUE Q,WDFREQUEST R,size_t Out,size_t In,ULONG Code) {
   USB_ENDPOINT *E=UsbQueue(Q)->Endpoint; PURB U=UsbArgument(R);
   UNREFERENCED_PARAMETER(Out);UNREFERENCED_PARAMETER(In);
   if(Code!=IOCTL_INTERNAL_USB_SUBMIT_URB || !U) {UsbCompleteNow(R,STATUS_NOT_SUPPORTED);return;}
   UsbEnqueue(E->Controller,E,R,JobTransfer,U,E->Pending);
 }
-void UsbIoControl(WDFQUEUE Q,WDFREQUEST R,size_t Out,size_t In,ULONG Code) {
+static void UsbIoControl(WDFQUEUE Q,WDFREQUEST R,size_t Out,size_t In,ULONG Code) {
   WDFDEVICE Device=WdfIoQueueGetDevice(Q);
   if(!UcxIoDeviceControl(Device,R,Out,In,Code)) UsbCompleteNow(R,STATUS_NOT_SUPPORTED);
 }
@@ -1532,7 +2483,8 @@ static NTSTATUS UsbManualQueue(USB_CONTROLLER *D,WDFOBJECT Parent,WDFQUEUE *Q) {
   if(NT_SUCCESS(S)) UsbQueue(*Q)->Controller=D;
   return S;
 }
-static NTSTATUS UsbCreateEndpoint(USB_DEVICE *U,PUCXENDPOINT_INIT Init,UCHAR Address,UCHAR Type,USHORT Packet,UCHAR Interval) {
+static NTSTATUS UsbCreateEndpoint(USB_DEVICE *U,PUCXENDPOINT_INIT Init,UCHAR Address,UCHAR Type,
+                                  USHORT Packet,UCHAR Interval,UCHAR Transactions) {
   USB_CONTROLLER *D=U->Controller; USB_ENDPOINT *E; UCXENDPOINT Handle;NTSTATUS S;
   UCX_ENDPOINT_EVENT_CALLBACKS Events; UCX_DEFAULT_ENDPOINT_EVENT_CALLBACKS Default;
   WDF_OBJECT_ATTRIBUTES A;WDF_IO_QUEUE_CONFIG Q;
@@ -1547,6 +2499,11 @@ static NTSTATUS UsbCreateEndpoint(USB_DEVICE *U,PUCXENDPOINT_INIT Init,UCHAR Add
   S=UcxEndpointCreate(U->Handle,&Init,&A,&Handle);if(!NT_SUCCESS(S)) return S;
   E=UsbEndpoint(Handle);E->Controller=D;E->Device=U;E->Handle=Handle;
   E->Address=Address;E->Type=Type;E->MaximumPacket=Packet;E->Interval=Interval;E->Stopped=1;
+  if(Type==USB_ENDPOINT_TYPE_ISOCHRONOUS) {
+    E->IsoPacketsPerFrame=UsbIsoPacketsPerFrame(U->Speed,Interval);
+    E->IsoTransactions=Transactions;
+    E->IsoIntervalBytes=(USHORT)(Packet*Transactions);
+  }
   InitializeListHead(&E->StartLink);
   if(Type==USB_ENDPOINT_TYPE_INTERRUPT) {
     E->PollUs=U->Speed==UsbHighSpeed?(125ULL<<(Interval-1)):(ULONGLONG)Interval*1000;
@@ -1566,26 +2523,34 @@ static NTSTATUS UsbCreateEndpoint(USB_DEVICE *U,PUCXENDPOINT_INIT Init,UCHAR Add
   if(Type==USB_ENDPOINT_TYPE_CONTROL) U->DefaultEndpoint=E;
   UcxEndpointSetWdfIoQueue(Handle,E->Incoming);return STATUS_SUCCESS;
 }
-NTSTATUS UsbDefaultEndpointAdd(UCXCONTROLLER C,UCXUSBDEVICE Device,ULONG Packet,PUCXENDPOINT_INIT Init) {
+static NTSTATUS UsbDefaultEndpointAdd(UCXCONTROLLER C,UCXUSBDEVICE Device,ULONG Packet,PUCXENDPOINT_INIT Init) {
   USB_DEVICE *U=UsbDeviceContext(Device);UNREFERENCED_PARAMETER(C);
   if((Packet!=8 && Packet!=16 && Packet!=32 && Packet!=64) || (U->Speed==UsbLowSpeed && Packet!=8) ||
       (U->Speed==UsbHighSpeed && Packet!=64)) return STATUS_INVALID_PARAMETER;
-  return UsbCreateEndpoint(U,Init,0,USB_ENDPOINT_TYPE_CONTROL,(USHORT)Packet,0);
+  return UsbCreateEndpoint(U,Init,0,USB_ENDPOINT_TYPE_CONTROL,(USHORT)Packet,0,0);
 }
-NTSTATUS UsbEndpointAdd(UCXCONTROLLER C,UCXUSBDEVICE Device,PUSB_ENDPOINT_DESCRIPTOR Desc,ULONG Bytes,
+static NTSTATUS UsbEndpointAdd(UCXCONTROLLER C,UCXUSBDEVICE Device,PUSB_ENDPOINT_DESCRIPTOR Desc,ULONG Bytes,
     PUSB_SUPERSPEED_ENDPOINT_COMPANION_DESCRIPTOR Super,PUCXENDPOINT_INIT Init) {
   USB_DEVICE *U=UsbDeviceContext(Device);UCHAR Type;USHORT Packet;UNREFERENCED_PARAMETER(C);
   if(!Desc || Super || Bytes<sizeof(*Desc) || Desc->bLength<sizeof(*Desc) ||
       Desc->bDescriptorType!=USB_ENDPOINT_DESCRIPTOR_TYPE || !(Desc->bEndpointAddress&15) || (Desc->bEndpointAddress&0x70)) return STATUS_INVALID_PARAMETER;
   Type=Desc->bmAttributes&USB_ENDPOINT_TYPE_MASK;Packet=Desc->wMaxPacketSize;
+  if(Type==USB_ENDPOINT_TYPE_ISOCHRONOUS) {
+    USHORT Payload,IntervalBytes;
+    UCHAR Transactions;
+    if(!UsbIsoPacketsPerFrame(U->Speed,Desc->bInterval) ||
+        !UsbIsoDecodePayload(U->Speed,Desc->bInterval,Packet,&Payload,&Transactions,&IntervalBytes))
+      return STATUS_NOT_SUPPORTED;
+    return UsbCreateEndpoint(U,Init,Desc->bEndpointAddress,Type,Payload,Desc->bInterval,Transactions);
+  }
   if((Type!=USB_ENDPOINT_TYPE_BULK && Type!=USB_ENDPOINT_TYPE_INTERRUPT) || !Packet || Packet>512 ||
       (U->Speed==UsbLowSpeed && (Type!=USB_ENDPOINT_TYPE_INTERRUPT || Packet>8)) ||
       (U->Speed==UsbFullSpeed && Packet>64) ||
       (Type==USB_ENDPOINT_TYPE_INTERRUPT && (!Desc->bInterval || (U->Speed==UsbHighSpeed && Desc->bInterval>16))))
     return STATUS_NOT_SUPPORTED;
-  return UsbCreateEndpoint(U,Init,Desc->bEndpointAddress,Type,Packet,Desc->bInterval);
+  return UsbCreateEndpoint(U,Init,Desc->bEndpointAddress,Type,Packet,Desc->bInterval,0);
 }
-void UsbEndpointCleanup(WDFOBJECT Object) {
+static void UsbEndpointCleanup(WDFOBJECT Object) {
   USB_ENDPOINT *E=UsbEndpoint(Object);USB_CONTROLLER *D=E->Controller;
   if(!D) return;
   WdfSpinLockAcquire(D->EndpointLock);
@@ -1597,7 +2562,8 @@ void UsbEndpointCleanup(WDFOBJECT Object) {
 static void UsbMaybeStopComplete(USB_ENDPOINT *E) {
   USB_CONTROLLER *D=E->Controller;LONG Kind=0;WDFREQUEST DisableRequest=NULL;
   WdfSpinLockAcquire(D->EndpointLock);
-  if(!E->Purges && !E->Inflight && E->StopKind && E->QueueStopIssued && !E->QueueStartActive) {
+  if(!E->Purges && !E->Inflight && E->StopKind && E->QueueStopIssued && !E->QueueStartActive &&
+      (E->Type!=USB_ENDPOINT_TYPE_ISOCHRONOUS || !E->Pipe)) {
     Kind=E->StopKind;E->StopKind=0;E->QueueStopIssued=0;E->QueueStopPending=0;
     if((Kind&USB_STOP_DEVICE_DISABLE) && E->Device) {
       DisableRequest=E->Device->DisableRequest;
@@ -1615,7 +2581,7 @@ static void UsbMaybeStopComplete(USB_ENDPOINT *E) {
     WdfObjectDereference(E->Handle);
   }
 }
-void UsbPurgeDone(WDFQUEUE Q,WDFCONTEXT Context) {
+static void UsbPurgeDone(WDFQUEUE Q,WDFCONTEXT Context) {
   USB_ENDPOINT *E=Context;UNREFERENCED_PARAMETER(Q);
   InterlockedDecrement(&E->Purges);UsbMaybeStopComplete(E);
 }
@@ -1638,8 +2604,8 @@ static void UsbStopEndpoint(USB_ENDPOINT *E,LONG Kind) {
   if(Start)UsbIssueEndpointStop(E);
   else if(CheckComplete)UsbMaybeStopComplete(E);
 }
-void UsbEndpointPurge(UCXCONTROLLER C,UCXENDPOINT E) {UNREFERENCED_PARAMETER(C);UsbStopEndpoint(UsbEndpoint(E),USB_STOP_PURGE);}
-void UsbEndpointAbort(UCXCONTROLLER C,UCXENDPOINT E) {UNREFERENCED_PARAMETER(C);UsbStopEndpoint(UsbEndpoint(E),USB_STOP_ABORT);}
+static void UsbEndpointPurge(UCXCONTROLLER C,UCXENDPOINT E) {UNREFERENCED_PARAMETER(C);UsbStopEndpoint(UsbEndpoint(E),USB_STOP_PURGE);}
+static void UsbEndpointAbort(UCXCONTROLLER C,UCXENDPOINT E) {UNREFERENCED_PARAMETER(C);UsbStopEndpoint(UsbEndpoint(E),USB_STOP_ABORT);}
 static BOOLEAN UsbEndpointStartBeginLocked(USB_ENDPOINT *E,BOOLEAN EnableDevice,BOOLEAN RequireEnabled,BOOLEAN RequireNotStopped) {
   USB_CONTROLLER *D=E->Controller;
   if(!D->Online || D->Stopping || E->Dead || E->StopKind || E->QueueStartActive ||
@@ -1690,13 +2656,13 @@ static NTSTATUS UsbWaitForQueueStarts(USB_CONTROLLER *D) {
   if(!Wait)return STATUS_SUCCESS;
   return KeWaitForSingleObject(&D->QueueStartsDrained,Executive,KernelMode,FALSE,NULL);
 }
-void UsbEndpointStart(UCXCONTROLLER C,UCXENDPOINT Endpoint) {
+static void UsbEndpointStart(UCXCONTROLLER C,UCXENDPOINT Endpoint) {
   USB_ENDPOINT *E=UsbEndpoint(Endpoint);USB_CONTROLLER *D=E->Controller;BOOLEAN Start;UNREFERENCED_PARAMETER(C);
   WdfSpinLockAcquire(D->EndpointLock);Start=UsbEndpointStartBeginLocked(E,FALSE,TRUE,FALSE);WdfSpinLockRelease(D->EndpointLock);
   if(Start)(void)UsbEndpointStartFinish(E);
 }
-void UsbOkToCancel(UCXENDPOINT E) {UNREFERENCED_PARAMETER(E);}
-void UsbEndpointReset(UCXCONTROLLER C,UCXENDPOINT Endpoint,WDFREQUEST R) {
+static void UsbOkToCancel(UCXENDPOINT E) {UNREFERENCED_PARAMETER(E);}
+static void UsbEndpointReset(UCXCONTROLLER C,UCXENDPOINT Endpoint,WDFREQUEST R) {
   USB_ENDPOINT *E=UsbEndpoint(Endpoint);PENDPOINT_RESET P=UsbArgument(R);UNREFERENCED_PARAMETER(C);
   if(!P || P->Size<sizeof(*P) || P->Endpoint!=Endpoint || !E->Stopped || E->StopKind) {UsbCompleteNow(R,STATUS_INVALID_DEVICE_STATE);return;}
   if(!(P->Flags&FlagEndpointResetPreserveTransferState)) {
@@ -1707,7 +2673,7 @@ void UsbEndpointReset(UCXCONTROLLER C,UCXENDPOINT Endpoint,WDFREQUEST R) {
   }
   UsbCompleteNow(R,STATUS_SUCCESS);
 }
-void UsbDefaultUpdate(UCXCONTROLLER C,WDFREQUEST R) {
+static void UsbDefaultUpdate(UCXCONTROLLER C,WDFREQUEST R) {
   PDEFAULT_ENDPOINT_UPDATE P=UsbArgument(R);USB_ENDPOINT *E;UNREFERENCED_PARAMETER(C);
   if(!P || P->Size<sizeof(*P) || !P->DefaultEndpoint) {UsbCompleteNow(R,STATUS_INVALID_PARAMETER);return;}
   E=UsbEndpoint(P->DefaultEndpoint);
@@ -1728,7 +2694,7 @@ static void UsbDeviceCleanup(WDFOBJECT Object) {
   }
   WdfSpinLockRelease(D->EndpointLock);
 }
-NTSTATUS UsbDeviceAdd(UCXCONTROLLER C,PUCXUSBDEVICE_INFO Info,PUCXUSBDEVICE_INIT Init) {
+static NTSTATUS UsbDeviceAdd(UCXCONTROLLER C,PUCXUSBDEVICE_INFO Info,PUCXUSBDEVICE_INIT Init) {
   USB_CONTROLLER *D=UsbObject(C)->Controller;USB_DEVICE *U;UCXUSBDEVICE Device;NTSTATUS S;
   UCX_USBDEVICE_EVENT_CALLBACKS Events;WDF_OBJECT_ATTRIBUTES A;
   if(!Init || !Info || Info->Size<sizeof(*Info) || (Info->DeviceSpeed!=UsbLowSpeed && Info->DeviceSpeed!=UsbFullSpeed && Info->DeviceSpeed!=UsbHighSpeed) ||
@@ -1742,7 +2708,7 @@ NTSTATUS UsbDeviceAdd(UCXCONTROLLER C,PUCXUSBDEVICE_INFO Info,PUCXUSBDEVICE_INIT
   U=UsbDeviceContext(Device);U->Handle=Device;U->Controller=D;U->Speed=Info->DeviceSpeed;
   U->TtHub=Info->TtHub;U->Path=Info->PortPath;return STATUS_SUCCESS;
 }
-void UsbEnable(UCXCONTROLLER C,WDFREQUEST R) {
+static void UsbEnable(UCXCONTROLLER C,WDFREQUEST R) {
   PUSBDEVICE_ENABLE P=UsbArgument(R);USB_DEVICE *U;USB_ENDPOINT *E;USB_CONTROLLER *D;NTSTATUS S=STATUS_SUCCESS;BOOLEAN Start=FALSE,Started=FALSE;
   if(!P || P->Size<sizeof(*P) || !P->UsbDevice || !P->DefaultEndpoint) {UsbCompleteNow(R,STATUS_INVALID_PARAMETER);return;}
   U=UsbDeviceContext(P->UsbDevice);E=UsbEndpoint(P->DefaultEndpoint);D=U->Controller;
@@ -1760,7 +2726,7 @@ void UsbEnable(UCXCONTROLLER C,WDFREQUEST R) {
   if(Start) {Started=UsbEndpointStartFinish(E);if(!Started)S=STATUS_DEVICE_BUSY;}
   UsbCompleteNow(R,S);
 }
-void UsbDisable(UCXCONTROLLER C,WDFREQUEST R) {
+static void UsbDisable(UCXCONTROLLER C,WDFREQUEST R) {
   PUSBDEVICE_DISABLE P=UsbArgument(R);USB_DEVICE *U;USB_ENDPOINT *E;USB_CONTROLLER *D;NTSTATUS S=STATUS_SUCCESS;
   if(!P || P->Size<sizeof(*P) || !P->UsbDevice || !P->DefaultEndpoint) {UsbCompleteNow(R,STATUS_INVALID_PARAMETER);return;}
   U=UsbDeviceContext(P->UsbDevice);E=UsbEndpoint(P->DefaultEndpoint);D=U->Controller;
@@ -1784,7 +2750,7 @@ void UsbDisable(UCXCONTROLLER C,WDFREQUEST R) {
   if(!NT_SUCCESS(S)) {UsbCompleteNow(R,S);return;}
   UsbStopEndpoint(E,USB_STOP_DEVICE_DISABLE);
 }
-void UsbResetDevice(UCXCONTROLLER C,WDFREQUEST R) {
+static void UsbResetDevice(UCXCONTROLLER C,WDFREQUEST R) {
   PUSBDEVICE_RESET P=UsbArgument(R);USB_DEVICE *U;USB_CONTROLLER *D;PLIST_ENTRY Link;NTSTATUS S=STATUS_SUCCESS;
   if(!P || P->Size<sizeof(*P) || !P->UsbDevice) {UsbCompleteNow(R,STATUS_INVALID_PARAMETER);return;}
   U=UsbDeviceContext(P->UsbDevice);D=U->Controller;
@@ -1811,64 +2777,55 @@ void UsbResetDevice(UCXCONTROLLER C,WDFREQUEST R) {
   }
   WdfSpinLockRelease(D->EndpointLock);UsbCompleteNow(R,S);
 }
-void UsbAddressDevice(UCXCONTROLLER C,WDFREQUEST R) {
+static void UsbAddressDevice(UCXCONTROLLER C,WDFREQUEST R) {
   USB_CONTROLLER *D=UsbObject(C)->Controller;UsbEnqueue(D,NULL,R,JobAddress,NULL,D->Management);
 }
-void UsbUpdateDevice(UCXCONTROLLER C,WDFREQUEST R) {
+static void UsbUpdateDevice(UCXCONTROLLER C,WDFREQUEST R) {
   PUSBDEVICE_UPDATE P=UsbArgument(R);UNREFERENCED_PARAMETER(C);
   if(!P || P->Size<sizeof(*P) || !P->UsbDevice) {UsbCompleteNow(R,STATUS_INVALID_PARAMETER);return;}
   UsbCompleteNow(R,STATUS_SUCCESS);
 }
-void UsbHubInfo(UCXCONTROLLER C,WDFREQUEST R) {
+static void UsbHubInfo(UCXCONTROLLER C,WDFREQUEST R) {
   PUSBDEVICE_HUB_INFO P=UsbArgument(R);UNREFERENCED_PARAMETER(C);
   if(!P || P->Size<sizeof(*P) || !P->UsbDevice || P->NumberOfPorts>127 || P->NumberOfTTs>127) {UsbCompleteNow(R,STATUS_INVALID_PARAMETER);return;}
   UsbDeviceContext(P->UsbDevice)->MultiTt=P->NumberOfTTs>1;UsbCompleteNow(R,STATUS_SUCCESS);
 }
-void UsbConfigure(UCXCONTROLLER C,WDFREQUEST R) {
+static void UsbConfigure(UCXCONTROLLER C,WDFREQUEST R) {
   USB_CONTROLLER *D=UsbObject(C)->Controller;
   UsbEnqueue(D,NULL,R,JobConfigure,NULL,D->Management);
 }
-NTSTATUS UsbCapability(UCXCONTROLLER C,PGUID G,ULONG Bytes,PVOID Out,PULONG Result) {
+static NTSTATUS UsbCapability(UCXCONTROLLER C,PGUID G,ULONG Bytes,PVOID Out,PULONG Result) {
   UNREFERENCED_PARAMETER(C);UNREFERENCED_PARAMETER(G);UNREFERENCED_PARAMETER(Bytes);UNREFERENCED_PARAMETER(Out);
   if(Result) *Result=0;
   /* No USB3, streams, offload, DMA or asynchronous TT cancel capability. */
   return STATUS_NOT_SUPPORTED;
 }
-NTSTATUS UsbFrame(UCXCONTROLLER C,PULONG Frame) {
+static NTSTATUS UsbFrame(UCXCONTROLLER C,PULONG Frame) {
   USB_CONTROLLER *D=UsbObject(C)->Controller;
-  NTSTATUS Status=STATUS_DEVICE_NOT_READY;
-  if(!Frame) return Status;
-
-  /* Teardown closes admission under this lock before unmapping the registers. */
-  WdfSpinLockAcquire(D->EndpointLock);
-  if(D->Online && !D->Stopping && !D->WaitingForVbus && D->Registers) {
-    *Frame=READ_REGISTER_USHORT((PUSHORT)(D->Registers+0x0c))&0x7ff;
-    Status=STATUS_SUCCESS;
-  }
-  WdfSpinLockRelease(D->EndpointLock);
-  return Status;
+  if(!Frame) return STATUS_DEVICE_NOT_READY;
+  return UsbCurrentFrame(D,Frame)?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
 }
-void UsbRootControl(UCXROOTHUB Hub,WDFREQUEST R) {
+static void UsbRootControl(UCXROOTHUB Hub,WDFREQUEST R) {
   USB_CONTROLLER *D=UsbObject(Hub)->Controller;UsbEnqueue(D,NULL,R,JobRootControl,UsbArgument(R),D->Management);
 }
-void UsbRootInterrupt(UCXROOTHUB Hub,WDFREQUEST R) {
+static void UsbRootInterrupt(UCXROOTHUB Hub,WDFREQUEST R) {
   USB_CONTROLLER *D=UsbObject(Hub)->Controller;
   UsbEnqueue(D,NULL,R,JobRootInterrupt,UsbArgument(R),D->RootInterrupt);
 }
-void UsbRootInfo(UCXROOTHUB H,WDFREQUEST R) {
+static void UsbRootInfo(UCXROOTHUB H,WDFREQUEST R) {
   PROOTHUB_INFO P=UsbArgument(R);UNREFERENCED_PARAMETER(H);
   if(!P || P->Size<sizeof(*P)) {UsbCompleteNow(R,STATUS_INVALID_PARAMETER);return;}
   P->ControllerType=ControllerTypeSoftXhci;P->NumberOf20Ports=1;P->NumberOf30Ports=0;
   P->MaxU1ExitLatency=0;P->MaxU2ExitLatency=0;UsbCompleteNow(R,STATUS_SUCCESS);
 }
-void UsbRoot20Info(UCXROOTHUB H,WDFREQUEST R) {
+static void UsbRoot20Info(UCXROOTHUB H,WDFREQUEST R) {
   PROOTHUB_20PORTS_INFO P=UsbArgument(R);PROOTHUB_20PORT_INFO Port;UNREFERENCED_PARAMETER(H);
   if(!P || P->Size<sizeof(*P) || P->NumberOfPorts!=1 || P->PortInfoSize<sizeof(*Port) || !P->PortInfoArray || !P->PortInfoArray[0]) {UsbCompleteNow(R,STATUS_INVALID_PARAMETER);return;}
   Port=P->PortInfoArray[0];Port->PortNumber=1;Port->MinorRevision=0;Port->HubDepth=0;
   Port->Removable=TriStateTrue;Port->IntegratedHubImplemented=TriStateUnknown;Port->DebugCapable=TriStateFalse;
   RtlZeroMemory(&Port->ControllerUsb20HardwareLpmFlags,sizeof(Port->ControllerUsb20HardwareLpmFlags));UsbCompleteNow(R,STATUS_SUCCESS);
 }
-void UsbRoot30Info(UCXROOTHUB H,WDFREQUEST R) {
+static void UsbRoot30Info(UCXROOTHUB H,WDFREQUEST R) {
   PROOTHUB_30PORTS_INFO P=UsbArgument(R);UNREFERENCED_PARAMETER(H);
   UsbCompleteNow(R,P && P->Size>=sizeof(*P) && !P->NumberOfPorts?STATUS_SUCCESS:STATUS_INVALID_PARAMETER);
 }
@@ -2134,6 +3091,11 @@ static WDFIOTARGET UsbTcTarget(USB_CONTROLLER *D,ULONG Index) {
   }
   return D->TcTargets[Index];
 }
+static void UsbTcTargetLost(USB_CONTROLLER *D,ULONG Index) {
+  // A fault can conceal a CC change before the worker reopens the target.
+  if(Index==USB_TC_TCPC && D->Tc.Supply) ++D->Charger.PortEpoch;
+  UsbCloseTarget(&D->TcTargets[Index]);
+}
 static int UsbTcRead(USB_CONTROLLER *D,ULONG Index,UCHAR Register,UCHAR Length,PUCHAR Bytes) {
   WDFIOTARGET Target=UsbTcTarget(D,Index);
   NTSTATUS Status;
@@ -2142,14 +3104,14 @@ static int UsbTcRead(USB_CONTROLLER *D,ULONG Index,UCHAR Register,UCHAR Length,P
   if(Status==STATUS_SUCCESS) return 0;
   if(Index==USB_TC_TCPC && Register==MTK_HUSB311_TYPEC_REG_RX_DETECT) D->TcRxStatus=Status;
   // A fresh open recovers from an I2C controller restart.
-  UsbCloseTarget(&D->TcTargets[Index]);
+  UsbTcTargetLost(D,Index);
   return 1;
 }
 static int UsbTcWrite(USB_CONTROLLER *D,ULONG Index,UCHAR Register,UCHAR Value) {
   WDFIOTARGET Target=UsbTcTarget(D,Index);
   if(!Target) return 1;
   if(UsbWriteSpbRegister(Target,Register,Value)==STATUS_SUCCESS) return 0;
-  UsbCloseTarget(&D->TcTargets[Index]);
+  UsbTcTargetLost(D,Index);
   return 1;
 }
 static int UsbTcReadTcpc(void *Context,uint8_t Register,uint8_t Length,uint8_t *Bytes) {
@@ -2166,7 +3128,7 @@ static int UsbTcWriteTcpcBlock(void *Context,uint8_t Register,uint8_t Length,con
   WDFIOTARGET Target=UsbTcTarget(D,USB_TC_TCPC);
   if(!Target) return 1;
   if(UsbWriteSpbBlock(Target,Register,Length,Bytes)==STATUS_SUCCESS) return 0;
-  UsbCloseTarget(&D->TcTargets[USB_TC_TCPC]);
+  UsbTcTargetLost(D,USB_TC_TCPC);
   return 1;
 }
 static uint32_t UsbTcNowMs(void *Context) {
@@ -2365,8 +3327,8 @@ static NTSTATUS NTAPI UsbAccQuery(PVOID Context,MTK_TYPEC_ACCESSORY_STATE *State
   KeAcquireSpinLock(&D->AccLock,&Old);*State=D->AccState;KeReleaseSpinLock(&D->AccLock,Old);
   return STATUS_SUCCESS;
 }
-static VOID UsbAccReference(PVOID Context) { WdfObjectReference(((USB_CONTROLLER *)Context)->Device); }
-static VOID UsbAccDereference(PVOID Context) { WdfObjectDereference(((USB_CONTROLLER *)Context)->Device); }
+static VOID UsbInterfaceReference(PVOID Context) { WdfObjectReference(((USB_CONTROLLER *)Context)->Device); }
+static VOID UsbInterfaceDereference(PVOID Context) { WdfObjectDereference(((USB_CONTROLLER *)Context)->Device); }
 static NTSTATUS UsbAccExpose(USB_CONTROLLER *D) {
   MTK_TYPEC_ACCESSORY_INTERFACE I;WDF_QUERY_INTERFACE_CONFIG Q;NTSTATUS S;
   KeInitializeSpinLock(&D->AccLock);KeInitializeEvent(&D->AccIdle,NotificationEvent,TRUE);
@@ -2375,7 +3337,7 @@ static NTSTATUS UsbAccExpose(USB_CONTROLLER *D) {
   D->AccState.Flags=MTK_TYPEC_ACCESSORY_STOPPED;
   RtlZeroMemory(&I,sizeof(I));
   I.Header.Size=sizeof(I);I.Header.Version=MTK_TYPEC_ACCESSORY_INTERFACE_VERSION;I.Header.Context=D;
-  I.Header.InterfaceReference=UsbAccReference;I.Header.InterfaceDereference=UsbAccDereference;
+  I.Header.InterfaceReference=UsbInterfaceReference;I.Header.InterfaceDereference=UsbInterfaceDereference;
   I.Register=UsbAccRegister;I.Unregister=UsbAccUnregister;I.QueryState=UsbAccQuery;
   WDF_QUERY_INTERFACE_CONFIG_INIT(&Q,(PINTERFACE)&I,&GUID_MTK_TYPEC_ACCESSORY_INTERFACE,NULL);
   S=WdfDeviceAddQueryInterface(D->Device,&Q);if(!NT_SUCCESS(S)) return S;
@@ -2414,6 +3376,10 @@ static void UsbChargerDropLocked(USB_CHARGER *C) {
   C->Supply.SinkSuspended=0;
 }
 
+#ifdef USB_CONNECTOR_CODE
+static void UsbConnectorRoleReset(USB_CONTROLLER *D);
+#endif
+
 static void UsbChargerRemoving(WDFIOTARGET Target) {
   USB_CHARGER_TARGET *T=UsbChargerTarget(Target);
   USB_CHARGER *C=&T->Controller->Charger;
@@ -2421,6 +3387,9 @@ static void UsbChargerRemoving(WDFIOTARGET Target) {
   T->Gone=TRUE;
   if(C->Target==Target) {
     T->Controller->Tc.Stopping=1;
+#ifdef USB_CONNECTOR_CODE
+    UsbConnectorRoleReset(T->Controller);
+#endif
     UsbTcStopPd(&T->Controller->Tc);
     UsbChargerDropLocked(C);
     T->Dispose=TRUE;
@@ -2494,6 +3463,7 @@ static BOOLEAN UsbChargerConnect(USB_CONTROLLER *D) {
       if(Api.Bind(Api.Header.Context,&Client,&Token)==STATUS_SUCCESS && Token) {
         MTK_CHARGER_SINK_POLICY Policy={sizeof(Policy)};
         C->Target=Target;C->Api=Api;C->Token=Token;C->Reported=FALSE;C->UnboundOff=FALSE;
+        ++C->PortEpoch;
         if(Api.QuerySinkPolicy && Api.QuerySinkPolicy(Api.Header.Context,&Policy)==STATUS_SUCCESS &&
            Policy.Size==sizeof(Policy) && Policy.MinVoltageMv>=5000 &&
            Policy.MaxVoltageMv>=Policy.MinVoltageMv && Policy.MaxVoltageMv<=9000 &&
@@ -2530,25 +3500,377 @@ static int UsbChargerSet(void *Context,int Enable) {
   C->Supply.Sample=R;
   return 0;
 }
+static NTSTATUS UsbChargerSendReport(USB_CHARGER *C,MTK_CHARGER_INPUT *Input,BOOLEAN Confirm) {
+  NTSTATUS Status;
+  Input->Sequence=C->Last.Sequence;
+  if(!Confirm && C->Reported && RtlEqualMemory(Input,&C->Last,sizeof(*Input))) return STATUS_SUCCESS;
+  Input->Sequence++;
+  if(Confirm) Input->Flags|=MTK_CHARGER_INPUT_CONFIRM_DATA_LINES;
+  Status=C->Api.ReportInput(C->Api.Header.Context,C->Token,Input);
+  Input->Flags&=(uint8_t)~MTK_CHARGER_INPUT_CONFIRM_DATA_LINES;
+  if(Status==STATUS_SUCCESS) {
+    C->Last=*Input;C->Reported=TRUE;
+    C->Supply.SinkSuspended=(uint8_t)((Input->Flags&MTK_CHARGER_INPUT_SUSPEND_SINK)!=0);
+  }
+  return Status;
+}
 static BOOLEAN UsbChargerReport(USB_CONTROLLER *D) {
-  USB_CHARGER *C=&D->Charger;
   MTK_CHARGER_INPUT Input;
   UsbTcInput(&D->Tc,&Input);
-  Input.Sequence=C->Last.Sequence;
-  if(C->Reported && RtlEqualMemory(&Input,&C->Last,sizeof(Input))) return TRUE;
-  Input.Sequence++;
-  if(C->Api.ReportInput(C->Api.Header.Context,C->Token,&Input)!=STATUS_SUCCESS) return FALSE;
-  C->Last=Input;C->Reported=TRUE;
-  C->Supply.SinkSuspended=(uint8_t)((Input.Flags&MTK_CHARGER_INPUT_SUSPEND_SINK)!=0);
-  return TRUE;
+  return UsbChargerSendReport(&D->Charger,&Input,FALSE)==STATUS_SUCCESS;
 }
+
+/* USB communications capable is in the first Fixed Source PDO. For a
+ * Type-C-only connection, require an SDP or CDP measured by the charger. */
+#define USB_CHG_POWER_GOOD 0x04U
+#define USB_CHG_STATUS_TYPE_SHIFT 5U
+#define USB_CHG_STATUS_SDP 1U
+#define USB_CHG_STATUS_CDP 2U
+#define USB_CHG_STATUS_DCP 3U
+#define USB_CHG_STATUS_HVDCP 4U
+#define USB_CHG_STATUS_OTG 7U
+
+/* BAT0 asked for a new input after a resume or a lost source sample. A
+ * snapshot from before that request cannot authorize the data pull-up. */
+static void UsbChargerInputRequired(USB_CHARGER *C) {
+  if(C->Reported) ++C->PortEpoch;
+  C->Reported=FALSE;
+}
+
+/* The charger gate protects the Type-C engine and its BAT0 binding. */
+static NTSTATUS UsbSinkPortPrerequisites(USB_CONTROLLER *D) {
+  USB_CHARGER *C=&D->Charger;
+  USB_TC *Tc=&D->Tc;
+  const USB_PD *Pd=&Tc->Pd;
+  if(!InterlockedCompareExchange(&D->TcRunning,1,1) || Tc->Supply!=&C->Supply ||
+     !D->TcTargets[USB_TC_TCPC] || !C->Token || !C->Reported || Tc->Stopping ||
+     Tc->State!=UsbTcSinking || !Tc->Husb.Sink || !Tc->Token || !Tc->PdOn ||
+     Tc->PdRecover || (Tc->Husb.AttachedCcPin!=MTK_HUSB311_TYPEC_CC_PIN_1 &&
+                      Tc->Husb.AttachedCcPin!=MTK_HUSB311_TYPEC_CC_PIN_2) ||
+     Pd->PowerRole!=USB_PD_ROLE_SINK ||
+     Pd->Reply!=UsbPdReplyNone || C->Supply.Sample.State!=MtkChargerVbusOff)
+    return STATUS_DEVICE_NOT_READY;
+  return C->Supply.Sink.Features&MTK_CHARGER_SINK_POLICY_CONFIRM_DATA_LINES?
+      STATUS_SUCCESS:STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS UsbDevicePortPrerequisites(USB_CONTROLLER *D) {
+  if(D->Tc.Pd.DataRole!=USB_PD_ROLE_UFP) return STATUS_DEVICE_NOT_READY;
+  return UsbSinkPortPrerequisites(D);
+}
+
+static NTSTATUS UsbSinkPortIdentify(USB_CONTROLLER *D,const MTK_CHARGER_VBUS_RESULT *Result,
+                                       const MTK_CHARGER_INPUT *Input,MTK_TYPEC_DEVICE_PORT_STATE *State) {
+  USB_TC *Tc=&D->Tc;
+  const USB_PD *Pd=&Tc->Pd;
+  UCHAR PortType,Partner;
+  if(Result->State!=MtkChargerVbusOff || (Result->ScReg03&MTK_SC8989X_OTG_REG03_BOOST_MASK) ||
+     Result->Gpio86!=2U || !(Result->ScReg0B&USB_CHG_POWER_GOOD))
+    return STATUS_DEVICE_NOT_READY;
+  PortType=(UCHAR)(Result->ScReg0B>>USB_CHG_STATUS_TYPE_SHIFT);
+  if(PortType==USB_CHG_STATUS_DCP || PortType==USB_CHG_STATUS_HVDCP || PortType==USB_CHG_STATUS_OTG)
+    return STATUS_DEVICE_NOT_READY;
+  if(Input->Flags&(MTK_CHARGER_INPUT_SOURCING|MTK_CHARGER_INPUT_SUSPEND_SINK|
+                   MTK_CHARGER_INPUT_HARD_RESET|MTK_CHARGER_INPUT_REQUESTING))
+    return STATUS_DEVICE_NOT_READY;
+  if(Input->Kind==MtkChargerInputPdFixed && UsbPdSinkHasData(Pd) &&
+     (Pd->State==UsbPdSnkReady || (Pd->DataRole==USB_PD_ROLE_DFP &&
+      (Pd->State==UsbPdDiscoverId || Pd->State==UsbPdDiscoverSvids)))) {
+    Partner=MtkTypecDevicePartnerPd;
+  } else if(Pd->State==UsbPdSnkDisabled && Input->Kind==MtkChargerInputTypec &&
+            (PortType==USB_CHG_STATUS_SDP || PortType==USB_CHG_STATUS_CDP)) {
+    Partner=PortType==USB_CHG_STATUS_SDP?MtkTypecDevicePartnerSdp:MtkTypecDevicePartnerCdp;
+  } else {
+    return STATUS_DEVICE_NOT_READY;
+  }
+  if(!InterlockedCompareExchange(&D->TcRunning,1,1)) return STATUS_DEVICE_NOT_READY;
+  RtlZeroMemory(State,sizeof(*State));
+  State->Size=sizeof(*State);
+  State->Orientation=Tc->Husb.AttachedCcPin==MTK_HUSB311_TYPEC_CC_PIN_1?1:2;
+  State->Partner=Partner;
+  State->ChargerEpoch=D->Charger.PortEpoch;
+  State->Attachment=Tc->Token;
+  State->Contracts=Pd->Contracts;
+  State->RoleChanges=Pd->Swaps;
+  State->HardResetsSent=Pd->HardResetsSent;
+  State->HardResetsReceived=Pd->HardResetsReceived;
+  return STATUS_SUCCESS;
+}
+
+/* Re-read BAT0 and both TCPC samples. The role notification can use the
+ * worker snapshot for scheduling, but it never authorizes the pull-up. */
+static NTSTATUS UsbDevicePortSample(USB_CONTROLLER *D,MTK_TYPEC_DEVICE_PORT_STATE *State,
+                                    MTK_CHARGER_INPUT *Input) {
+  USB_CHARGER *C=&D->Charger;
+  MTK_CHARGER_VBUS_RESULT Result={sizeof(Result)};
+  NTSTATUS Status=UsbDevicePortPrerequisites(D);
+  if(Status!=STATUS_SUCCESS) return Status;
+  Status=C->Api.QueryVbusSource(C->Api.Header.Context,C->Token,&Result);
+  if(Status!=STATUS_SUCCESS || Result.Size!=sizeof(Result) || Result.Status!=STATUS_SUCCESS) {
+    UsbChargerInputRequired(C);
+    return Status!=STATUS_SUCCESS?Status:STATUS_DEVICE_PROTOCOL_ERROR;
+  }
+  if(Result.InputRequired) {
+    UsbChargerInputRequired(C);
+    return STATUS_DEVICE_NOT_READY;
+  }
+  UsbTcInput(&D->Tc,Input);
+  return UsbSinkPortIdentify(D,&Result,Input,State);
+}
+
+static NTSTATUS NTAPI UsbDevicePortQuery(PVOID Context,MTK_TYPEC_DEVICE_PORT_STATE *State) {
+  USB_CONTROLLER *D=Context;
+  MTK_CHARGER_INPUT Input;
+  NTSTATUS Status;
+  if(!State || State->Size!=sizeof(*State) || KeGetCurrentIrql()!=PASSIVE_LEVEL)
+    return STATUS_INVALID_PARAMETER;
+  RtlZeroMemory(State,sizeof(*State));
+  State->Size=sizeof(*State);
+  UsbChargerLock(&D->Charger);
+  Status=UsbDevicePortSample(D,State,&Input);
+  UsbChargerUnlock(&D->Charger);
+  return Status;
+}
+
+static NTSTATUS NTAPI UsbDevicePortConfirm(PVOID Context,const MTK_TYPEC_DEVICE_PORT_STATE *Expected) {
+  USB_CONTROLLER *D=Context;
+  MTK_TYPEC_DEVICE_PORT_STATE Current;
+  MTK_CHARGER_INPUT Input;
+  NTSTATUS Status;
+  if(!Expected || Expected->Size!=sizeof(*Expected) || Expected->Reserved ||
+     KeGetCurrentIrql()!=PASSIVE_LEVEL)
+    return STATUS_INVALID_PARAMETER;
+  UsbChargerLock(&D->Charger);
+  Status=UsbDevicePortSample(D,&Current,&Input);
+  if(Status==STATUS_SUCCESS && !RtlEqualMemory(&Current,Expected,sizeof(Current)))
+    Status=STATUS_DEVICE_NOT_READY;
+  if(Status==STATUS_SUCCESS) Status=UsbChargerSendReport(&D->Charger,&Input,TRUE);
+  if(Status==STATUS_SUCCESS) {
+    Status=UsbDevicePortSample(D,&Current,&Input);
+    if(Status==STATUS_SUCCESS && !RtlEqualMemory(&Current,Expected,sizeof(Current)))
+      Status=STATUS_DEVICE_NOT_READY;
+    if(Status!=STATUS_SUCCESS) ++D->Charger.PortEpoch;
+  }
+  UsbChargerUnlock(&D->Charger);
+  return Status;
+}
+
+static NTSTATUS UsbDevicePortExpose(USB_CONTROLLER *D) {
+  MTK_TYPEC_DEVICE_PORT_INTERFACE I={0};
+  WDF_QUERY_INTERFACE_CONFIG Q;
+  NTSTATUS Status;
+  I.Header.Size=sizeof(I);
+  I.Header.Version=MTK_TYPEC_DEVICE_PORT_INTERFACE_VERSION;
+  I.Header.Context=D;
+  I.Header.InterfaceReference=UsbInterfaceReference;
+  I.Header.InterfaceDereference=UsbInterfaceDereference;
+  I.Query=UsbDevicePortQuery;
+  I.Confirm=UsbDevicePortConfirm;
+  WDF_QUERY_INTERFACE_CONFIG_INIT(&Q,(PINTERFACE)&I,&GUID_MTK_TYPEC_DEVICE_PORT_INTERFACE,NULL);
+  Status=WdfDeviceAddQueryInterface(D->Device,&Q);
+  if(!NT_SUCCESS(Status)) return Status;
+  return WdfDeviceCreateDeviceInterface(D->Device,&GUID_DEVINTERFACE_MTK_TYPEC_DEVICE_PORT,NULL);
+}
+#ifdef USB_CONNECTOR_CODE
+static void UsbConnectorRolePublish(USB_CONTROLLER *D,MTK_TYPEC_ROLE_PORT_STATE *Now) {
+  KIRQL Old;
+  if(!D->RoleState.Size) return; /* the legacy host has no role publisher */
+  KeAcquireSpinLock(&D->RoleLock,&Old);
+  if(!InterlockedCompareExchange(&D->TcRunning,1,1)) RtlZeroMemory(Now,sizeof(*Now));
+  Now->Size=sizeof(*Now);
+  Now->Generation=D->RoleState.Generation;
+  if(!RtlEqualMemory(Now,&D->RoleState,sizeof(*Now))) {
+    if(!++Now->Generation) Now->Generation=1;
+    D->RoleState=*Now;
+    if(D->RoleChanged) D->RoleChanged(D->RoleClient,&D->RoleState);
+  }
+  KeReleaseSpinLock(&D->RoleLock,Old);
+}
+
+static void UsbConnectorRoleReset(USB_CONTROLLER *D) {
+  MTK_TYPEC_ROLE_PORT_STATE Now={0};
+  UsbConnectorRolePublish(D,&Now);
+}
+
+static ULONG UsbConnectorHostSample(USB_CONTROLLER *D) {
+  MTK_CHARGER_TCPC_EVIDENCE Evidence;
+  const UCHAR PowerMask=MTK_MUSB_PLATFORM_HUSB311_TCPC_INITIALIZING|
+                       MTK_MUSB_PLATFORM_HUSB311_VBUS_DETECTION_ENABLED|
+                       MTK_MUSB_PLATFORM_HUSB311_VBUS_PRESENT;
+  const MTK_CHARGER_VBUS_RESULT *Sample=&D->Charger.Supply.Sample;
+  const USB_TC *Tc=&D->Tc;
+  ULONG Value;
+  if(Tc->State!=UsbTcSourcing || Tc->Husb.Sink || !Tc->Token ||
+     Sample->State!=MtkChargerVbusOn || !(Sample->ScReg03&MTK_SC8989X_OTG_REG03_BOOST_MASK) ||
+     (Sample->Gpio86&0xf3U)!=3U || !(D->Charger.Last.Flags&MTK_CHARGER_INPUT_SOURCING) ||
+     (Tc->PdOn && (Tc->PdRecover || Tc->Pd.DataRole!=USB_PD_ROLE_DFP ||
+       Tc->Pd.PowerRole!=USB_PD_ROLE_SOURCE || Tc->Pd.Reply!=UsbPdReplyNone ||
+       UsbPdHoldsVbus(&Tc->Pd))))
+    return 0;
+  if(UsbTcEvidence(&D->Tc,&Evidence)!=STATUS_SUCCESS ||
+     Evidence.VendorId!=0x2e99U || Evidence.DeviceId!=0x0311U ||
+     (Evidence.PowerStatus&PowerMask)!=(PowerMask&~MTK_MUSB_PLATFORM_HUSB311_TCPC_INITIALIZING) ||
+     (Evidence.VendorStatus97&MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK) ||
+     !MtkMusbPlatformHusb311VconnSourceAttached(Evidence.CcStatus,Evidence.RoleControl,
+                                              Evidence.TcpcControl,Evidence.PowerControl))
+    return 0;
+  Value=USB_TYPEC_POWER_SAMPLE|((ULONG)Evidence.RoleControl<<16)|
+       ((ULONG)Evidence.CcStatus<<8)|Evidence.PowerStatus;
+  if(Evidence.PowerControl&MTK_MUSB_PLATFORM_HUSB311_POWER_VCONN) {
+    Value|=USB_TYPEC_SAMPLE_VCONN;
+    if(Evidence.TcpcControl&MTK_MUSB_PLATFORM_HUSB311_TCPC_ORIENT) Value|=USB_TYPEC_SAMPLE_ORIENT;
+    if(Evidence.TcpcControl&MTK_MUSB_PLATFORM_HUSB311_TCPC_BIST) Value|=USB_TYPEC_SAMPLE_BIST;
+  }
+  return Value;
+}
+
+/* We keep the charger in sink mode while the port is a USB host. A fresh
+ * contract and stable CC are required, and BAT0 releases its DP/DM detection
+ * before the connector can publish a host lease. */
+static ULONG UsbConnectorSinkHostSample(USB_CONTROLLER *D) {
+  USB_CHARGER *C=&D->Charger;
+  MTK_TYPEC_DEVICE_PORT_STATE Proof,Confirmed;
+  MTK_CHARGER_INPUT Input;
+  if(D->Tc.Pd.DataRole!=USB_PD_ROLE_DFP || UsbSinkPortPrerequisites(D)!=STATUS_SUCCESS ||
+     UsbSinkPortIdentify(D,&C->Supply.Sample,&C->Last,&Proof)!=STATUS_SUCCESS ||
+     Proof.Partner!=MtkTypecDevicePartnerPd) return 0;
+  if(!RtlEqualMemory(&Proof,&D->HostSinkProof,sizeof(Proof))) {
+    Input=C->Last;
+    if(UsbChargerSendReport(C,&Input,TRUE)!=STATUS_SUCCESS) return 0;
+    UsbTcInput(&D->Tc,&Input);
+    if(UsbSinkPortIdentify(D,&C->Supply.Sample,&Input,&Confirmed)!=STATUS_SUCCESS ||
+       !RtlEqualMemory(&Proof,&Confirmed,sizeof(Proof))) return 0;
+    D->HostSinkProof=Confirmed;
+  }
+  return Proof.Orientation==1?MTK_USB_HOST_EXTERNAL_CC1:MTK_USB_HOST_EXTERNAL_CC2;
+}
+
+/* Called under the charger gate after a successful worker observation and
+ * input report. The cached function state schedules URS; only ConfirmFunction
+ * can authorize a new pull-up. Publish loss of evidence on any failed pass. */
+static void UsbConnectorRoleUpdate(USB_CONTROLLER *D,BOOLEAN Valid) {
+  MTK_TYPEC_ROLE_PORT_STATE Now={0};
+  USB_CHARGER *C=&D->Charger;
+  USB_TC *Tc=&D->Tc;
+  if(!D->RoleState.Size) return;
+  if(Valid && C->Token && C->Reported && !Tc->Stopping) {
+    if(UsbDevicePortPrerequisites(D)==STATUS_SUCCESS &&
+       UsbSinkPortIdentify(D,&C->Supply.Sample,&C->Last,&Now.Device)==STATUS_SUCCESS) {
+      Now.Role=MtkTypecRoleFunction;
+      Now.Attachment=Now.Device.Attachment;
+    } else if((Now.HostPowerSample=Tc->State==UsbTcSinking?
+               UsbConnectorSinkHostSample(D):UsbConnectorHostSample(D))!=0) {
+      Now.Role=MtkTypecRoleHost;
+      Now.Attachment=Tc->Token;
+    } else if(Tc->State==UsbTcIdle && C->Last.Kind==MtkChargerInputNone &&
+       !(C->Last.Flags&(MTK_CHARGER_INPUT_SOURCING|MTK_CHARGER_INPUT_HARD_RESET|
+                        MTK_CHARGER_INPUT_SUSPEND_SINK)) && C->Supply.Sample.State==MtkChargerVbusOff) {
+      Now.Role=MtkTypecRoleDetached;
+    }
+  }
+  if(Now.Role!=MtkTypecRoleHost || Tc->State!=UsbTcSinking)
+    RtlZeroMemory(&D->HostSinkProof,sizeof(D->HostSinkProof));
+  UsbConnectorRolePublish(D,&Now);
+}
+
+static NTSTATUS NTAPI UsbRolePortGetState(PVOID Context,MTK_TYPEC_ROLE_PORT_STATE *State) {
+  USB_CONTROLLER *D=Context;
+  KIRQL Old;
+  if(!State || State->Size!=sizeof(*State)) return STATUS_INVALID_PARAMETER;
+  KeAcquireSpinLock(&D->RoleLock,&Old);
+  *State=D->RoleState;
+  KeReleaseSpinLock(&D->RoleLock,Old);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI UsbRolePortSubscribe(PVOID Context,MTK_TYPEC_ROLE_PORT_CHANGED *Changed,
+                                           PVOID Client,PULONGLONG Token,
+                                           MTK_TYPEC_ROLE_PORT_STATE *State) {
+  USB_CONTROLLER *D=Context;
+  NTSTATUS Status=STATUS_DEVICE_BUSY;
+  KIRQL Old;
+  if(!Changed || !Token || !State || State->Size!=sizeof(*State) ||
+     KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+  *Token=0;
+  KeAcquireSpinLock(&D->RoleLock,&Old);
+  if(!D->RoleChanged) {
+    if(!++D->RoleTokens) D->RoleTokens=1;
+    D->RoleToken=D->RoleTokens;
+    D->RoleClient=Client;
+    D->RoleChanged=Changed;
+    *Token=D->RoleToken;
+    *State=D->RoleState;
+    Status=STATUS_SUCCESS;
+  }
+  KeReleaseSpinLock(&D->RoleLock,Old);
+  return Status;
+}
+
+static NTSTATUS NTAPI UsbRolePortUnsubscribe(PVOID Context,ULONGLONG Token) {
+  USB_CONTROLLER *D=Context;
+  NTSTATUS Status=STATUS_INVALID_PARAMETER;
+  KIRQL Old;
+  if(!Token || KeGetCurrentIrql()!=PASSIVE_LEVEL) return Status;
+  KeAcquireSpinLock(&D->RoleLock,&Old);
+  if(D->RoleToken==Token) {
+    D->RoleChanged=NULL;
+    D->RoleClient=NULL;
+    D->RoleToken=0;
+    Status=STATUS_SUCCESS;
+  }
+  KeReleaseSpinLock(&D->RoleLock,Old);
+  return Status;
+}
+
+static NTSTATUS NTAPI UsbRolePortConfirmFunction(PVOID Context,
+                                                const MTK_TYPEC_ROLE_PORT_STATE *Expected) {
+  MTK_TYPEC_ROLE_PORT_STATE Current={sizeof(Current)};
+  NTSTATUS Status;
+  if(!Expected || Expected->Size!=sizeof(*Expected) || Expected->Role!=MtkTypecRoleFunction ||
+     KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+  Status=UsbRolePortGetState(Context,&Current);
+  if(Status!=STATUS_SUCCESS || !RtlEqualMemory(&Current,Expected,sizeof(Current)))
+    return STATUS_DEVICE_NOT_READY;
+  Status=UsbDevicePortConfirm(Context,&Expected->Device);
+  if(Status!=STATUS_SUCCESS) {
+    UsbConnectorRoleReset(Context);
+    return Status;
+  }
+  Status=UsbRolePortGetState(Context,&Current);
+  return Status==STATUS_SUCCESS && RtlEqualMemory(&Current,Expected,sizeof(Current))?
+      STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+}
+
+static NTSTATUS UsbRolePortExpose(USB_CONTROLLER *D) {
+  MTK_TYPEC_ROLE_PORT_INTERFACE Interface={0};
+  WDF_QUERY_INTERFACE_CONFIG Query;
+  NTSTATUS Status;
+  KeInitializeSpinLock(&D->RoleLock);
+  D->RoleState.Size=sizeof(D->RoleState);
+  D->RoleState.Generation=1;
+  Interface.Header.Size=sizeof(Interface);
+  Interface.Header.Version=MTK_TYPEC_ROLE_PORT_VERSION;
+  Interface.Header.Context=D;
+  Interface.Header.InterfaceReference=UsbInterfaceReference;
+  Interface.Header.InterfaceDereference=UsbInterfaceDereference;
+  Interface.Subscribe=UsbRolePortSubscribe;
+  Interface.Unsubscribe=UsbRolePortUnsubscribe;
+  Interface.GetState=UsbRolePortGetState;
+  Interface.ConfirmFunction=UsbRolePortConfirmFunction;
+  WDF_QUERY_INTERFACE_CONFIG_INIT(&Query,(PINTERFACE)&Interface,&GUID_MTK_TYPEC_ROLE_PORT_INTERFACE,NULL);
+  Status=WdfDeviceAddQueryInterface(D->Device,&Query);
+  if(!NT_SUCCESS(Status)) return Status;
+  return WdfDeviceCreateDeviceInterface(D->Device,&GUID_DEVINTERFACE_MTK_TYPEC_ROLE_PORT,NULL);
+}
+#endif
+
 static ULONG UsbTcPortStep(USB_CONTROLLER *D) {
   USB_TC *Tc=&D->Tc;
   D->TcPinBlocked=FALSE;
-  // Wait before adopting firmware power or changing the TCPC presentation.
-  // Use the idle cadence, outside the host worker and the fast CC polls.
+  // Adopting or probing a source requires the GPIO output provider.
+  // BAT0 can take a verified external source as a sink while it starts.
   if(Tc->State==UsbTcInit || Tc->State==UsbTcIdle) {
-    if(!UsbTcOutputReady()) return USB_TC_IDLE_PROBE_MS;
+    if(!UsbTcOutputReady()) return UsbTcTryEarlySink(Tc);
     if(Tc->Stopping) UsbTcStart(Tc);
   } else if(Tc->State==UsbTcSourcing && !UsbTcOutputReady()) {
     // Step the normal release asynchronously. Only D0 exit may wait for it.
@@ -2580,7 +3902,7 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
       C->Supply.Sample=R;
       /* The battery owner can resume without USB ever leaving D0.
        * Re-read the TCPC and publish once, even for an identical offer. */
-      if(R.InputRequired) C->Reported=FALSE;
+      if(R.InputRequired) UsbChargerInputRequired(C);
       if(UsbChargerReport(D)) {
         USB_PD_STATE Previous=D->Tc.Pd.State;
         BOOLEAN WasSink=(BOOLEAN)D->Tc.Husb.Sink;
@@ -2591,6 +3913,9 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
           D->Tc.Stopping=1;
           Delay=0;
         }
+#ifdef USB_CONNECTOR_CODE
+        UsbConnectorRoleUpdate(D,TRUE);
+#endif
         UsbChargerUnlock(C);
         return Delay;
       }
@@ -2605,15 +3930,173 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
     D->Tc.Stopping=1;
     Delay=UsbTcStep(&D->Tc);
   }
+#ifdef USB_CONNECTOR_CODE
+  UsbConnectorRoleUpdate(D,FALSE);
+#endif
   UsbChargerUnlock(C);
   return Delay;
 }
+#ifdef USB_CONNECTOR_CODE
+/* Snapshot while the connector's workers own the port, then release the gate
+ * before calling UcmCx. The connector survives both URS role child stacks. */
+static void UsbConnectorSnapshotLocked(USB_CONTROLLER *D,USB_CONNECTOR_STATE *State) {
+  USB_TC *Tc=&D->Tc;
+  USB_PD *Pd=&Tc->Pd;
+  UCHAR Rp=0;
+  RtlZeroMemory(State,sizeof(*State));
+  if(InterlockedCompareExchange(&D->TcRunning,1,1) && !Tc->Stopping) {
+    switch(Tc->State) {
+    case UsbTcSinking:
+      State->Partner=UcmTypeCPartnerDfp;
+      State->DataRole=UcmDataRoleUfp;
+      State->PowerRole=UcmPowerRoleSink;
+      // With a PD contract the Rp level can be SinkTxOK/NG, not a current offer.
+      if(!Pd->Contract.Valid) Rp=D->Charger.Last.Rp;
+      break;
+    case UsbTcSourcing:
+      State->Partner=Tc->Husb.Partner==MTK_HUSB311_TYPEC_PARTNER_DEBUG?
+           UcmTypeCPartnerDebugAccessory:UcmTypeCPartnerUfp;
+      State->DataRole=UcmDataRoleDfp;
+      State->PowerRole=UcmPowerRoleSource;
+      Rp=1; // the advertised Type-C source supplies default USB current
+      break;
+    case UsbTcAccessory:
+      State->Partner=UcmTypeCPartnerAudioAccessory;
+      if(Tc->AccessoryVbus) State->PowerRole=UcmPowerRoleSink;
+      break;
+    default:
+      break;
+    }
+    if(State->Partner!=UcmTypeCPartnerInvalid) {
+      State->Attachment=Tc->Token?Tc->Token:(1ULL<<63)|Tc->Attaches;
+      State->Current=Rp==3?UcmTypeCCurrent3000mA:Rp==2?UcmTypeCCurrent1500mA:
+          Rp==1?UcmTypeCCurrentDefaultUsb:UcmTypeCCurrentInvalid;
+      if(Tc->PdOn) {
+        State->DataRole=Pd->DataRole==USB_PD_ROLE_DFP?UcmDataRoleDfp:UcmDataRoleUfp;
+        if(UsbPdPowerSwapInProgress(Pd)) {
+          State->PowerRole=UcmPowerRoleInvalid;
+          State->Current=UcmTypeCCurrentInvalid;
+        } else {
+          State->PowerRole=Pd->PowerRole==USB_PD_ROLE_SOURCE?UcmPowerRoleSource:UcmPowerRoleSink;
+        }
+        if(Pd->Contract.Valid && !UsbPdHoldsVbus(Pd)) {
+          State->PdConnected=TRUE;
+          State->Contracts=Pd->Contracts;
+          State->Rdo=Pd->Contract.Rdo;
+          if(Pd->Contract.PowerRole==USB_PD_ROLE_SINK && Pd->SourceCount<=USB_PD_MAX_OBJECTS) {
+            State->SourceCount=Pd->SourceCount;
+            for(UCHAR I=0;I<Pd->SourceCount;I++) State->SourcePdo[I].Ul=Pd->SourcePdos[I];
+          } else if(Pd->Contract.PowerRole==USB_PD_ROLE_SOURCE) {
+            State->SourceCount=1;
+            State->SourcePdo[0].Ul=Pd->Contract.Pdo;
+          }
+        }
+      }
+    }
+  }
+}
+
+static void UsbConnectorPublish(USB_CONTROLLER *D) {
+  USB_CONNECTOR_STATE Now,*Last=&D->ConnectorPublished;
+  UCMCONNECTOR Connector=D->Connector;
+  USB_CONNECTOR_SWAP Swap={0};
+  ULONG Completed=0;
+  BOOLEAN Success=FALSE;
+  NTSTATUS Status;
+  if(!Connector) return;
+  UsbChargerLock(&D->Charger);
+  UsbConnectorSnapshotLocked(D,&Now);
+  if(D->ConnectorSwap.Attachment && (D->ConnectorSwap.Attachment!=Now.Attachment ||
+      D->Tc.Pd.SwapResult!=UsbPdSwapPending)) {
+    Swap=D->ConnectorSwap;
+    ULONG Current=Swap.Kind==UsbPdPowerRoleSwap?(ULONG)Now.PowerRole:(ULONG)Now.DataRole;
+    if(Swap.Attachment==Now.Attachment && Current) {
+      Completed=Current;
+      Success=D->Tc.Pd.SwapResult==UsbPdSwapSucceeded && Current==Swap.Target;
+    } else {
+      Completed=Swap.From;
+    }
+    D->ConnectorSwap.Attachment=0;
+  }
+  UsbChargerUnlock(&D->Charger);
+  if(Swap.Kind==UsbPdDataRoleSwap) {
+    UcmConnectorDataDirectionChanged(Connector,Success,(UCM_DATA_ROLE)Completed);
+    if(Success && Last->Attachment==Now.Attachment) Last->DataRole=(UCM_DATA_ROLE)Completed;
+  } else if(Swap.Kind==UsbPdPowerRoleSwap) {
+    UcmConnectorPowerDirectionChanged(Connector,Success,(UCM_POWER_ROLE)Completed);
+    if(Success && Last->Attachment==Now.Attachment) {
+      Last->PowerRole=(UCM_POWER_ROLE)Completed;
+      Last->PdConnected=FALSE;
+    }
+  }
+  if(Last->Attachment && Last->Attachment!=Now.Attachment) {
+    Status=UcmConnectorTypeCDetach(Connector);
+    if(!NT_SUCCESS(Status)) return;
+    RtlZeroMemory(Last,sizeof(*Last));
+  }
+  if(!Now.Attachment) return;
+  if(!Last->Attachment) {
+    UCM_CONNECTOR_TYPEC_ATTACH_PARAMS Params;
+    UCM_CONNECTOR_TYPEC_ATTACH_PARAMS_INIT(&Params,Now.Partner);
+    Params.CurrentAdvertisement=Now.Current;
+    if(Params.CurrentAdvertisement==UcmTypeCCurrentInvalid && Now.Partner==UcmTypeCPartnerDfp)
+      Params.CurrentAdvertisement=UcmTypeCCurrentDefaultUsb;
+    Status=UcmConnectorTypeCAttach(Connector,&Params);
+    if(!NT_SUCCESS(Status)) return;
+    Last->Attachment=Now.Attachment;
+    Last->Current=Params.CurrentAdvertisement;
+    /* Attach sets the data and power roles implied by the CC partner.
+     * A contract formed before publication may already have swapped a role. */
+    if(Now.Partner==UcmTypeCPartnerDfp) {
+      Last->DataRole=UcmDataRoleUfp;
+      Last->PowerRole=UcmPowerRoleSink;
+    } else if(Now.Partner==UcmTypeCPartnerUfp || Now.Partner==UcmTypeCPartnerDebugAccessory) {
+      Last->DataRole=UcmDataRoleDfp;
+      Last->PowerRole=UcmPowerRoleSource;
+    } else {
+      Last->DataRole=Now.DataRole;
+      Last->PowerRole=Now.PowerRole;
+    }
+  }
+  if(Now.DataRole!=Last->DataRole && Now.DataRole!=UcmDataRoleInvalid) {
+    UcmConnectorDataDirectionChanged(Connector,TRUE,Now.DataRole);
+    Last->DataRole=Now.DataRole;
+  }
+  if(Now.PowerRole!=Last->PowerRole && Now.PowerRole!=UcmPowerRoleInvalid) {
+    UcmConnectorPowerDirectionChanged(Connector,TRUE,Now.PowerRole);
+    Last->PowerRole=Now.PowerRole;
+    Last->PdConnected=FALSE;
+  }
+  if(Now.Current!=Last->Current && Now.Current!=UcmTypeCCurrentInvalid &&
+     NT_SUCCESS(UcmConnectorTypeCCurrentAdChanged(Connector,Now.Current)))
+    Last->Current=Now.Current;
+  if(Now.PdConnected && (!Last->PdConnected || Now.Contracts!=Last->Contracts)) {
+    UCM_CONNECTOR_PD_CONN_STATE_CHANGED_PARAMS PdParams;
+    if(Now.SourceCount) {
+      Status=Now.PowerRole==UcmPowerRoleSink?
+          UcmConnectorPdPartnerSourceCaps(Connector,Now.SourcePdo,Now.SourceCount):
+          UcmConnectorPdSourceCaps(Connector,Now.SourcePdo,Now.SourceCount);
+      if(!NT_SUCCESS(Status)) return;
+    }
+    UCM_CONNECTOR_PD_CONN_STATE_CHANGED_PARAMS_INIT(&PdParams,UcmPdConnStateNegotiationSucceeded);
+    PdParams.Rdo.Ul=Now.Rdo;
+    if(NT_SUCCESS(UcmConnectorPdConnectionStateChanged(Connector,&PdParams))) {
+      Last->PdConnected=TRUE;
+      Last->Contracts=Now.Contracts;
+    }
+  }
+}
+#endif
+
 static VOID UsbTcWork(WDFWORKITEM Work) {
   USB_CONTROLLER *D=UsbObject(Work)->Controller;
   ULONG Delay;
   if(!InterlockedCompareExchange(&D->TcRunning,1,1)) return;
   Delay=D->Tc.Supply?UsbChargerStep(D):UsbTcPortStep(D);
   UsbAccPublish(D);
+#ifdef USB_CONNECTOR_CODE
+  UsbConnectorPublish(D);
+#endif
   UsbTcDiag(D);
   UsbDiagFlushDue(D,UsbNow(NULL));
   if(InterlockedCompareExchange(&D->TcRunning,1,1))
@@ -2630,7 +4113,11 @@ static void UsbTcPowerUp(USB_CONTROLLER *D) {
 static void UsbTcPowerDown(USB_CONTROLLER *D) {
   ULONG Pass;
   if(!D->TcEnabled) return;
-  if(InterlockedExchange(&D->TcRunning,0)) {
+  BOOLEAN WasRunning=(BOOLEAN)InterlockedExchange(&D->TcRunning,0);
+#ifdef USB_CONNECTOR_CODE
+  UsbConnectorRoleReset(D);
+#endif
+  if(WasRunning) {
     // A worker that was already running may re-arm the timer once.
     for(Pass=0;Pass<2;Pass++) {
       WdfTimerStop(D->TcTimer,TRUE);
@@ -2655,12 +4142,17 @@ static void UsbTcClose(USB_CONTROLLER *D) {
   ULONG Index;
   for(Index=0;Index<USB_TC_TARGETS;Index++) UsbCloseTarget(&D->TcTargets[Index]);
 }
+static int UsbTcSourcePowerReady(void *Context) {
+  UNREFERENCED_PARAMETER(Context);
+  return UsbTcOutputReady();
+}
 static NTSTATUS UsbTcBind(USB_CONTROLLER *D, BOOLEAN ChargerOwned) {
   USB_TC_IO Io;
   Io.Context=D;Io.ReadTcpc=UsbTcReadTcpc;Io.WriteTcpc=UsbTcWriteTcpc;
   Io.ReadCharger=UsbTcReadCharger;Io.WriteCharger=UsbTcWriteCharger;
   Io.ReadPins=UsbTcReadPins;Io.WritePin=UsbTcWritePin;Io.DelayMs=UsbTcDelay;Io.Mark=UsbTcMark;
   Io.WriteTcpcBlock=ChargerOwned?UsbTcWriteTcpcBlock:NULL;Io.NowMs=UsbTcNowMs;
+  Io.SourcePowerReady=UsbTcSourcePowerReady;
   D->TcDiagState=MAXULONG;
   D->TcRxStatus=STATUS_SUCCESS;
   return UsbTcInitialize(&D->Tc,&Io)==0?STATUS_SUCCESS:STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -2680,23 +4172,22 @@ static BOOLEAN UsbSampleSourceAttached(ULONG Sample) {
       UsbSampleTcpcControl(Sample),UsbSamplePowerControl(Sample))?TRUE:FALSE;
 }
 
-static USB_SOURCE_STATE UsbReadTypecSourceRaw(USB_CONTROLLER *D,BOOLEAN Discover,
-                                               UCHAR *Cc,PULONG SampleOut) {
-  ULONG Sample;
-  UCHAR CcStatus,Role;
-  NTSTATUS Status;
-  const ULONG Detect=MTK_MUSB_PLATFORM_HUSB311_VBUS_DETECTION_ENABLED;
-  *Cc=0;
-  if(SampleOut) *SampleOut=0;
-  if(!Discover && !D->TypecProbe) return UsbSourceReady;
-  if(D->TcpcConnection) {
-    Status=UsbSampleTcpc(D,&Sample);
-  } else {
-    Status=UsbAcpiInteger(D,"MTCV",&Sample);
-    if(Status==STATUS_OBJECT_NAME_NOT_FOUND && !D->TypecProbe) return UsbSourceReady;
+static BOOLEAN UsbHostReadLease(USB_CONTROLLER *D,MTK_USB_ROLE_HOST_LEASE *Lease) {
+  ULONGLONG Token=D->HostLease.Token;
+  if(!Token || D->HostRevoked) return FALSE;
+  if(D->HostPeer.Read(D->HostPeer.Header.Context,Token,Lease)!=STATUS_SUCCESS ||
+      Lease->Token!=Token || Lease->PowerPath!=D->HostLease.PowerPath ||
+      (Lease->PowerPath==MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB && Lease->TypecSample!=0)) {
+    UsbHostKick(D);
+    return FALSE;
   }
-  D->TypecProbe=TRUE;
-  if(Status!=STATUS_SUCCESS || (Sample&USB_TYPEC_SAMPLE_MARKER_MASK)!=USB_TYPEC_POWER_SAMPLE ||
+  return !D->HostRevoked;
+}
+
+static USB_SOURCE_STATE UsbDecodeTypecSource(ULONG Sample,UCHAR *Cc,PULONG SampleOut) {
+  UCHAR CcStatus,Role;
+  const ULONG Detect=MTK_MUSB_PLATFORM_HUSB311_VBUS_DETECTION_ENABLED;
+  if((Sample&USB_TYPEC_SAMPLE_MARKER_MASK)!=USB_TYPEC_POWER_SAMPLE ||
       ((Sample&(USB_TYPEC_SAMPLE_ORIENT|USB_TYPEC_SAMPLE_BIST)) && !(Sample&USB_TYPEC_SAMPLE_VCONN)) ||
       (Sample&(MTK_MUSB_PLATFORM_HUSB311_TCPC_INITIALIZING|Detect))!=Detect)
     return UsbSourceUnknown;
@@ -2717,6 +4208,23 @@ static USB_SOURCE_STATE UsbReadTypecSourceRaw(USB_CONTROLLER *D,BOOLEAN Discover
          MTK_MUSB_PLATFORM_HUSB311_CC_STATE_MASK)==MTK_MUSB_PLATFORM_HUSB311_SRC_RD?1:2;
   if(SampleOut) *SampleOut=Sample;
   return UsbSourceReady;
+}
+
+static USB_SOURCE_STATE UsbReadTypecSourceRaw(USB_CONTROLLER *D,BOOLEAN Discover,
+                                               UCHAR *Cc,PULONG SampleOut) {
+  ULONG Sample;
+  NTSTATUS Status;
+  *Cc=0;
+  if(SampleOut) *SampleOut=0;
+  if(!Discover && !D->TypecProbe) return UsbSourceReady;
+  if(D->TcpcConnection) {
+    Status=UsbSampleTcpc(D,&Sample);
+  } else {
+    Status=UsbAcpiInteger(D,"MTCV",&Sample);
+    if(Status==STATUS_OBJECT_NAME_NOT_FOUND && !D->TypecProbe) return UsbSourceReady;
+  }
+  D->TypecProbe=TRUE;
+  return Status==STATUS_SUCCESS?UsbDecodeTypecSource(Sample,Cc,SampleOut):UsbSourceUnknown;
 }
 
 static USB_SOURCE_STATE UsbReadBoardRoute(USB_CONTROLLER *D,ULONG Path,BOOLEAN Discover,
@@ -2742,6 +4250,18 @@ static USB_SOURCE_STATE UsbReadPortSourceEx(USB_CONTROLLER *D,BOOLEAN Discover,
   USB_SOURCE_STATE Source,Alternate;
   *Cc=0;
   if(SampleOut) *SampleOut=0;
+
+  if(D->UrsHost) {
+    MTK_USB_ROLE_HOST_LEASE Lease={0};
+    if(!UsbHostReadLease(D,&Lease)) return UsbSourceAbsent;
+    if(Lease.PowerPath==MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB) return UsbSourceReady;
+    if(Lease.TypecSample==MTK_USB_HOST_EXTERNAL_CC1 || Lease.TypecSample==MTK_USB_HOST_EXTERNAL_CC2) {
+      *Cc=Lease.TypecSample==MTK_USB_HOST_EXTERNAL_CC1?1:2;
+      if(SampleOut) *SampleOut=Lease.TypecSample;
+      return UsbSourceReady;
+    }
+    return UsbDecodeTypecSource(Lease.TypecSample,Cc,SampleOut);
+  }
 
   if(Path==USB_HANDOFF_PATH_ID_LOW_HUB_POWER) {
     Source=UsbReadBoardRoute(D,Path,Discover,TRUE);
@@ -3188,6 +4708,45 @@ UsbColdCallbacks(USB_CONTROLLER *D)
   return C;
 }
 
+static NTSTATUS UsbHostQueryPeer(USB_CONTROLLER *D) {
+  MTK_USB_ROLE_HOST_PEER *Peer=&D->HostPeer;
+  NTSTATUS Status=WdfFdoQueryForInterface(D->Device,&GUID_MTK_USB_ROLE_HOST_PEER,
+      &Peer->Header,sizeof(*Peer),MTK_USB_ROLE_HOST_PEER_VERSION,NULL);
+  if(NT_SUCCESS(Status) &&
+      (Peer->Header.Size<sizeof(*Peer) || Peer->Header.Version!=MTK_USB_ROLE_HOST_PEER_VERSION ||
+       !Peer->Header.InterfaceReference || !Peer->Header.InterfaceDereference ||
+       !Peer->Acquire || !Peer->Read || !Peer->Release)) {
+    if(Peer->Header.InterfaceDereference) Peer->Header.InterfaceDereference(Peer->Header.Context);
+    Status=STATUS_NOINTERFACE;
+  }
+  if(!NT_SUCCESS(Status)) RtlZeroMemory(Peer,sizeof(*Peer));
+  return Status;
+}
+
+enum { UsbUrsMac=1, UsbUrsHandoff=2, UsbUrsPhy=4 };
+
+static BOOLEAN UsbUrsMemory(PCM_PARTIAL_RESOURCE_DESCRIPTOR Raw,
+                            PCM_PARTIAL_RESOURCE_DESCRIPTOR Translated,ULONG *Seen,ULONG *PhyBytes) {
+  ULONGLONG Address=(ULONGLONG)Raw->u.Memory.Start.QuadPart;
+  ULONG Bytes,Bit;
+  USHORT Access=CM_RESOURCE_MEMORY_READ_WRITE;
+  const USHORT Mask=CM_RESOURCE_MEMORY_READ_ONLY|CM_RESOURCE_MEMORY_WRITE_ONLY;
+
+  switch(Address) {
+  case USB_BASE: Bit=UsbUrsMac;Bytes=USB_BYTES;break;
+  case USB_HANDOFF: Bit=UsbUrsHandoff;Bytes=USB_HANDOFF_BYTES;Access=CM_RESOURCE_MEMORY_READ_ONLY;break;
+  case MTK_MUSB_PLATFORM_PHY_BASE: Bit=UsbUrsPhy;Bytes=MTK_MUSB_PLATFORM_PHY_REG_BYTES;break;
+  default: return FALSE;
+  }
+  if((*Seen&Bit) || Address!=(ULONGLONG)Translated->u.Memory.Start.QuadPart ||
+      Raw->u.Memory.Length!=Bytes || Translated->u.Memory.Length!=Bytes ||
+      (Raw->Flags&Mask)!=Access || (Translated->Flags&Mask)!=Access)
+    return FALSE;
+  *Seen|=Bit;
+  if(Bit==UsbUrsPhy) *PhyBytes=Bytes;
+  return TRUE;
+}
+
 static void UsbUnmap(USB_CONTROLLER *D) {
   // KMDF disconnects the ISR before ReleaseHardware and disposes of the
   // interrupt created in PrepareHardware after this callback returns.
@@ -3209,14 +4768,17 @@ static void UsbUnmap(USB_CONTROLLER *D) {
   D->PhyBytes=0;
   D->Handoff=NULL;
   D->Registers=NULL;
+  if(D->HostPeer.Header.InterfaceDereference)
+    D->HostPeer.Header.InterfaceDereference(D->HostPeer.Header.Context);
+  RtlZeroMemory(&D->HostPeer,sizeof(D->HostPeer));
 }
-NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
+static NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
   USB_CONTROLLER *D=UsbControllerContext(Device);ULONG I,Mem=0,PhyBytes=0;PHYSICAL_ADDRESS A;
   WDF_INTERRUPT_CONFIG InterruptConfig;
   PCM_PARTIAL_RESOURCE_DESCRIPTOR RawInterrupt=NULL,TranslatedInterrupt=NULL;
   NTSTATUS Status=STATUS_INSUFFICIENT_RESOURCES;
   ULONGLONG Connections[USB_TC_TARGETS]={0};
-  ULONG I2cCount=0,GpioCount=0;
+  ULONG I2cCount=0,GpioCount=0,UrsMemory=0;
   UsbStage(D,UsbStagePrepare,0);
   BOOLEAN TcEnabled;
   if(D->Prepared || WdfCmResourceListGetCount(Raw)!=WdfCmResourceListGetCount(Translated)) return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -3224,6 +4786,10 @@ NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     PCM_PARTIAL_RESOURCE_DESCRIPTOR R=WdfCmResourceListGetDescriptor(Raw,I),T=WdfCmResourceListGetDescriptor(Translated,I);
     if(!R || !T || R->Type!=T->Type) return STATUS_DEVICE_CONFIGURATION_ERROR;
     if(T->Type==CmResourceTypeMemory) {
+      if(D->UrsHost) {
+        if(!UsbUrsMemory(R,T,&UrsMemory,&PhyBytes)) return STATUS_DEVICE_CONFIGURATION_ERROR;
+        continue;
+      }
       static const ULONGLONG Addresses[]={USB_BASE,USB_HANDOFF,MTK_MUSB_PLATFORM_PHY_BASE};
       static const ULONG Lengths[]={USB_BYTES,USB_HANDOFF_BYTES,MTK_MUSB_PLATFORM_PHY_BYTES};
       const USHORT AccessMask=CM_RESOURCE_MEMORY_READ_ONLY|CM_RESOURCE_MEMORY_WRITE_ONLY;
@@ -3244,10 +4810,12 @@ NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
       Mem++;
     } else if(T->Type==CmResourceTypeInterrupt) {
       if(TranslatedInterrupt || (T->Flags&(CM_RESOURCE_INTERRUPT_MESSAGE|CM_RESOURCE_INTERRUPT_LATCHED)) ||
+          (D->UrsHost && (R->Flags&(CM_RESOURCE_INTERRUPT_MESSAGE|CM_RESOURCE_INTERRUPT_LATCHED))) ||
           R->u.Interrupt.Vector!=USB_GSIV) return STATUS_DEVICE_CONFIGURATION_ERROR;
       RawInterrupt=R;
       TranslatedInterrupt=T;
     } else if(T->Type==CmResourceTypeConnection) {
+      if(D->UrsHost) return STATUS_DEVICE_CONFIGURATION_ERROR;
       ULONGLONG Id=((ULONGLONG)T->u.Connection.IdHighPart<<32)|T->u.Connection.IdLowPart;
       if(R->u.Connection.Class!=T->u.Connection.Class || R->u.Connection.Type!=T->u.Connection.Type ||
           R->u.Connection.IdLowPart!=T->u.Connection.IdLowPart || R->u.Connection.IdHighPart!=T->u.Connection.IdHighPart ||
@@ -3264,7 +4832,9 @@ NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     } else if(T->Type!=CmResourceTypeDevicePrivate)
       return STATUS_DEVICE_CONFIGURATION_ERROR;
   }
-  if(Mem<2 || !TranslatedInterrupt) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  const ULONG UrsRequired=UsbUrsMac|UsbUrsPhy;
+  if(!TranslatedInterrupt || (D->UrsHost?(UrsMemory&UrsRequired)!=UrsRequired:Mem<2))
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
   // A lone TCPC uses the BAT0 interface from the Type-C worker only.
   // Firmware with the complete older resource set still owns its own pins.
   TcEnabled=(BOOLEAN)(I2cCount==2 && GpioCount==2);
@@ -3272,10 +4842,21 @@ NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
   if(I2cCount==1) TcEnabled=TRUE;
   if(TcEnabled && UsbTcBind(D,(BOOLEAN)(I2cCount==1))!=STATUS_SUCCESS)
     return STATUS_DEVICE_CONFIGURATION_ERROR;
+  if(D->UrsHost) {
+    Status=UsbHostQueryPeer(D);
+    if(!NT_SUCCESS(Status)) return Status;
+    Status=STATUS_INSUFFICIENT_RESOURCES;
+  }
   A.QuadPart=USB_BASE;D->Registers=MmMapIoSpaceEx(A,USB_BYTES,PAGE_READWRITE|PAGE_NOCACHE);
-  if(!D->Registers) return STATUS_INSUFFICIENT_RESOURCES;
-  A.QuadPart=USB_HANDOFF;D->Handoff=MmMapIoSpaceEx(A,USB_HANDOFF_BYTES,PAGE_READONLY|PAGE_NOCACHE);
-  if(!D->Handoff) goto Failed;
+  if(!D->Registers) {
+    if(!D->UrsHost) return STATUS_INSUFFICIENT_RESOURCES;
+    goto Failed;
+  }
+  if(!D->UrsHost) {
+    A.QuadPart=USB_HANDOFF;
+    D->Handoff=MmMapIoSpaceEx(A,USB_HANDOFF_BYTES,PAGE_READONLY|PAGE_NOCACHE);
+    if(!D->Handoff) goto Failed;
+  }
   if(PhyBytes) {
     A.QuadPart=MTK_MUSB_PLATFORM_PHY_BASE;
     D->PhyBytes=PhyBytes;
@@ -3294,7 +4875,6 @@ NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
     D->TcpcConnection=Connections[USB_TC_TCPC];
     D->Charger.Supply.Set=UsbChargerSet;
     D->Tc.Supply=&D->Charger.Supply;
-    KeInitializeEvent(&D->Charger.Gate,SynchronizationEvent,TRUE);
   }
   D->TcEnabled=TcEnabled;
   D->Prepared=TRUE;return STATUS_SUCCESS;
@@ -3323,7 +4903,11 @@ static NTSTATUS UsbD0Failed(USB_CONTROLLER *D,NTSTATUS Status) {
 /* Readable without a debugger or input device:
  * reg query HKLM\SYSTEM\CurrentControlSet\Services\MtkUsb\Parameters\Diag */
 static void UsbDiag(PCWSTR Name,ULONG Value) {
+#ifdef MTK_USB_CONNECTOR_DRIVER
+  static const WCHAR Parameters[]=L"MtkUsbConnector\\Parameters",Diag[]=L"MtkUsbConnector\\Parameters\\Diag";
+#else
   static const WCHAR Parameters[]=L"MtkUsb\\Parameters",Diag[]=L"MtkUsb\\Parameters\\Diag";
+#endif
   if(KeGetCurrentIrql()!=PASSIVE_LEVEL) return;
   (void)RtlCreateRegistryKey(RTL_REGISTRY_SERVICES,(PWSTR)Parameters);
   (void)RtlCreateRegistryKey(RTL_REGISTRY_SERVICES,(PWSTR)Diag);
@@ -3331,7 +4915,11 @@ static void UsbDiag(PCWSTR Name,ULONG Value) {
 }
 static HANDLE UsbDiagOpen(ACCESS_MASK Access) {
   static const WCHAR Name[]=
+#ifdef MTK_USB_CONNECTOR_DRIVER
+      L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\MtkUsbConnector\\Parameters\\Diag";
+#else
       L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\MtkUsb\\Parameters\\Diag";
+#endif
   UNICODE_STRING Path;OBJECT_ATTRIBUTES A;HANDLE Key=NULL;
   Path.Buffer=(PWSTR)Name;Path.Length=sizeof(Name)-sizeof(WCHAR);Path.MaximumLength=sizeof(Name);
   InitializeObjectAttributes(&A,&Path,OBJ_CASE_INSENSITIVE|OBJ_KERNEL_HANDLE,NULL,NULL);
@@ -3467,10 +5055,22 @@ static NTSTATUS UsbFirstD0(USB_CONTROLLER *D) {
   MTK_MUSB_PLATFORM_IO Platform=UsbPlatformIo(D);
   MTK_MUSB_PLATFORM_STATUS Taken;
   USB_HANDOFF_STATE Handoff;MUSB_STATUS Core;ULONG Clock=0;
-  UCHAR Devctl;
-  /* The boot record says that firmware left the controller clock and PHY on.
-   * Without it, a clock read through ACPI is needed before touching MMIO. */
-  if(!UsbValidHandoff(D,&Handoff)) {
+  UCHAR Devctl,Cc=0;
+  USHORT OldChange=0;
+  if(D->UrsHost) {
+    USB_SOURCE_STATE Source=UsbReadPortSource(D,TRUE,&Cc,NULL);
+    if(D->HostRevoked) return STATUS_DEVICE_NOT_READY;
+    if(Source!=UsbSourceReady) return STATUS_RETRY;
+    if(!UsbPhyHostSignalsSafe(D)) return STATUS_DEVICE_NOT_READY;
+    // The parent selected the route and PHY. This child starts the host MAC
+    // with no firmware port snapshot, since the old session has ended.
+    OldChange=D->Core.PortChangeStatus&MUSB_PORT_CHANGE_CONNECTION;
+    Handoff=(USB_HANDOFF_STATE){
+      D->PowerPath==USB_HANDOFF_PATH_ID_LOW_HUB_POWER?
+          MUSB_READY_ID_LOW_REQUIRED:MUSB_READY_REQUIRED,
+      D->PowerPath,MUSB_PORT_POWER,0};
+  } else if(!UsbValidHandoff(D,&Handoff)) {
+    /* Without the boot record, verify clocks through ACPI before MMIO. */
     UsbDiag(L"Record",READ_REGISTER_ULONG(D->Handoff));
     Clock=UsbClockIdentity(D);
     if(!Clock) {UsbDiag(L"Step",1);return STATUS_DEVICE_NOT_READY;}
@@ -3511,7 +5111,15 @@ static NTSTATUS UsbFirstD0(USB_CONTROLLER *D) {
     Handoff.PortStatus=MUSB_PORT_POWER;
     Handoff.PortChange=0;
   }
-  if(Core==MusbOk) Core=MusbHostAdoptPortState(&D->Core,Handoff.PortStatus,Handoff.PortChange);
+  if(D->UrsHost) {
+    // Finish reporting a real disconnect from the previous SESSION before
+    // the live port can report a new connection.
+    D->Core.PortChangeStatus|=OldChange;
+    D->Core.PortPowerLost=OldChange!=0;
+    D->TypecCc=Cc;
+  } else if(Core==MusbOk) {
+    Core=MusbHostAdoptPortState(&D->Core,Handoff.PortStatus,Handoff.PortChange);
+  }
   if(Core==MusbOk) Core=MusbHostSetState(&D->Core,MUSB_HOST_STATE_OPERATIONAL);
   UsbDiag(L"Core",(ULONG)Core);UsbDiag(L"Port",D->Core.PortStatus);
   if(Core!=MusbOk) {
@@ -3547,6 +5155,10 @@ static ULONG UsbRestoreHostSteps(USB_CONTROLLER *D,UCHAR PowerMode,
   MTK_MUSB_PLATFORM_STATUS Fifo;
   USHORT Status,Change;
   if(!UsbResumeSignalsReady(D)) return 1;
+  if(D->IsoFifoMask) {
+    UsbReleasePipes(D,TRUE);
+    if(D->IsoFifoMask) return 2;
+  }
 
   /* PIO completion flags can remain after draining software requests.
    * Retire them only while endpoints/DMA are idle. Keep the common USB
@@ -3728,20 +5340,23 @@ UsbAdvanceColdResume(USB_CONTROLLER *D)
   D->NextVbusProbe=UsbNow(NULL)+USB_TYPEC_POLL_US;
 }
 
+static BOOLEAN UsbCaptureHostRegisters(USB_CONTROLLER *D,USB_PHY_TUNING *Tuning,UCHAR *Power) {
+  if((D->Stopping && D->WorkerThread) || !UsbRetainedSignalsReady(D) ||
+      (UsbPhyTuningOwned(D) && !UsbCapturePhyTuning(D,Tuning)) ||
+      !UsbReadRetainedPower(D,Power)) return FALSE;
+  *Power&=USB_POWER_MODE_MASK;
+  return TRUE;
+}
+
 static ULONG UsbCaptureRetainedHost(USB_CONTROLLER *D, USB_PHY_TUNING *Tuning, UCHAR *Power) {
   ULONG Clock=UsbClockIdentity(D);
-  if(!Clock || (D->Stopping && D->WorkerThread) ||
-      !UsbRetainedSignalsReady(D) ||
-      (UsbPhyTuningOwned(D) && !UsbCapturePhyTuning(D,Tuning)) ||
-      !UsbReadRetainedPower(D,Power)) return 0;
-  *Power&=USB_POWER_MODE_MASK;
-  return Clock;
+  return Clock && UsbCaptureHostRegisters(D,Tuning,Power)?Clock:0;
 }
 
 static BOOLEAN UsbResetMayProceed(USB_CONTROLLER *D) {
   BOOLEAN Ready;
   WdfSpinLockAcquire(D->EndpointLock);
-  Ready=!D->LeavingD0;
+  Ready=!D->LeavingD0 && !D->HostRevoked;
   WdfSpinLockRelease(D->EndpointLock);
   return Ready;
 }
@@ -3795,7 +5410,7 @@ static BOOLEAN UsbResetRetainedHost(USB_CONTROLLER *D) {
       MusbHostSetState(&D->Core,MUSB_HOST_STATE_OPERATIONAL)==MusbOk;
 }
 
-void UsbControllerReset(UCXCONTROLLER C) {
+static void UsbControllerReset(UCXCONTROLLER C) {
   USB_CONTROLLER *D=UsbObject(C)->Controller;
   UCX_CONTROLLER_RESET_COMPLETE_INFO Info;
   BOOLEAN Started,Recovered=FALSE;
@@ -3813,7 +5428,7 @@ void UsbControllerReset(UCXCONTROLLER C) {
   }
   WdfSpinLockRelease(D->EndpointLock);
 
-  if(Started && UsbQuiesce(D)==STATUS_SUCCESS && UsbResetRetainedHost(D)) {
+  if(Started && UsbQuiesce(D,TRUE,NULL)==STATUS_SUCCESS && UsbResetRetainedHost(D)) {
     // Old endpoint queues remain purged until UCX re-enumerates.
     WdfSpinLockAcquire(D->EndpointLock);
     for(PLIST_ENTRY Link=D->Endpoints.Flink;Link!=&D->Endpoints;Link=Link->Flink) {
@@ -3832,10 +5447,13 @@ void UsbControllerReset(UCXCONTROLLER C) {
     Recovered=TRUE;
   }
   WdfSpinLockAcquire(D->EndpointLock);
-  Recovered=Recovered && !D->LeavingD0;
+  Recovered=Recovered && !D->LeavingD0 && !D->HostRevoked;
+  if(Recovered) {
+    D->Stopping=0;
+    if(D->HostRevoked) {D->Stopping=1;Recovered=FALSE;}
+  }
   if(Recovered) {
     D->Online=1;
-    D->Stopping=0;
     D->WaitingForVbus=FALSE;D->SessionRestart=FALSE;D->SessionOvercurrent=FALSE;
     D->SessionRetries=USB_SESSION_RETRIES;
   } else {
@@ -3876,7 +5494,8 @@ static void UsbWaitForVbus(USB_CONTROLLER *D,USB_VBUS_WAIT Reason) {
 static void UsbPollAttachedRoute(USB_CONTROLLER *D, ULONGLONG Now) {
   USB_PHY_TUNING Tuning={0};
   UCHAR Power=0,Cc=0;
-  ULONG Clock,PreviousPath;
+  ULONG Clock=0,PreviousPath;
+  BOOLEAN Captured;
   USB_SOURCE_STATE Source;
   if(Now<D->NextVbusProbe) return;
   PreviousPath=D->PowerPath;
@@ -3907,9 +5526,10 @@ static void UsbPollAttachedRoute(USB_CONTROLLER *D, ULONGLONG Now) {
   UsbUpdatePortInterruptLocked(D,FALSE);
   WdfSpinLockRelease(D->EndpointLock);
   UsbReleasePipes(D,TRUE);
-  Clock=UsbCaptureRetainedHost(D,&Tuning,&Power);
+  Captured=D->UrsHost?UsbCaptureHostRegisters(D,&Tuning,&Power):
+      (Clock=UsbCaptureRetainedHost(D,&Tuning,&Power))!=0;
   if(D->Stopping) return;
-  if(!Clock || MusbHostSetState(&D->Core,MUSB_HOST_STATE_HALTED)!=MusbOk ||
+  if(!Captured || MusbHostSetState(&D->Core,MUSB_HOST_STATE_HALTED)!=MusbOk ||
       UsbMarkVbusLost(D,4)!=MusbOk) {
     UsbD0Failed(D,STATUS_DEVICE_NOT_READY);
     return;
@@ -4001,7 +5621,10 @@ static void UsbAdvanceSessionRestart(USB_CONTROLLER *D) {
     if(D->ResumeClock) {
       NTSTATUS Status=UsbRestoreHostD0(D,D->ResumePowerMode,&D->ResumeTuning);
       if(Status!=STATUS_SUCCESS) {UsbD0Failed(D,Status);return;}
-    } else if(MusbHostSetState(&D->Core,MUSB_HOST_STATE_OPERATIONAL)!=MusbOk) return;
+    } else {
+      if(D->IsoFifoMask) UsbReleasePipes(D,TRUE);
+      if(D->IsoFifoMask || MusbHostSetState(&D->Core,MUSB_HOST_STATE_OPERATIONAL)!=MusbOk) return;
+    }
     D->Core.PortStatus&=(USHORT)~MUSB_PORT_OVERCURRENT;
     D->SessionOvercurrent=FALSE;
     WdfSpinLockAcquire(D->EndpointLock);
@@ -4058,7 +5681,8 @@ static void UsbPollVbus(USB_CONTROLLER *D) {
   NTSTATUS Status;
   if(D->Stopping) return;
   if(D->SessionRestart) {
-    UsbAdvanceSessionRestart(D);
+    if(!D->UrsHost || UsbReadPortSource(D,FALSE,&Cc,NULL)==UsbSourceReady)
+      UsbAdvanceSessionRestart(D);
     return;
   }
   if(!Probe && !D->WaitingForVbus) {
@@ -4073,7 +5697,12 @@ static void UsbPollVbus(USB_CONTROLLER *D) {
     return;
   }
   if(!D->WaitingForVbus) {
-    if(D->Core.Initialized) UsbPollAttachedRoute(D,Now);
+    if(D->Core.Initialized && Now>=D->NextVbusProbe) {
+      UsbPollAttachedRoute(D,Now);
+      if(D->UrsHost && !D->Stopping && !D->WaitingForVbus && !UsbHostDevctlReady(D) &&
+          UsbReadPortSource(D,FALSE,&Cc,NULL)==UsbSourceReady)
+        (void)UsbStartSessionRestart(D);
+    }
     return;
   }
   if(!D->Core.Initialized) {
@@ -4098,11 +5727,13 @@ static void UsbPollVbus(USB_CONTROLLER *D) {
     D->NextVbusProbe=Now+USB_TYPEC_POLL_US;
     if(UsbReadPortSource(D,FALSE,&Cc,NULL)!=UsbSourceReady || D->Stopping) return;
   }
-  Clock=UsbClockIdentity(D);
-  if(D->Stopping) return;
-  if(!Clock || Clock!=D->ResumeClock) {
-    UsbD0Failed(D,STATUS_DEVICE_NOT_READY);
-    return;
+  if(!D->UrsHost) {
+    Clock=UsbClockIdentity(D);
+    if(D->Stopping) return;
+    if(!Clock || Clock!=D->ResumeClock) {
+      UsbD0Failed(D,STATUS_DEVICE_NOT_READY);
+      return;
+    }
   }
   if(SessionLost) {
     Status=UsbResumeLostSession(D,Cc);
@@ -4178,14 +5809,37 @@ static NTSTATUS UsbResumeD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Previous) {
   }
   return Status;
 }
-NTSTATUS UsbD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
+static NTSTATUS UsbHostAcquire(USB_CONTROLLER *D) {
+  MTK_USB_ROLE_HOST_LEASE Lease={0};
+  NTSTATUS Status;
+  if(!D->HostPeer.Acquire || D->HostLease.Token) return STATUS_DEVICE_NOT_READY;
+  InterlockedExchange(&D->HostRevoked,0);
+  Status=D->HostPeer.Acquire(D->HostPeer.Header.Context,UsbHostKick,D,&Lease);
+  if(!NT_SUCCESS(Status)) return Status;
+  if(!Lease.Token) return STATUS_DEVICE_NOT_READY;
+  if(Lease.PowerPath!=MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_ONLY &&
+      (Lease.PowerPath!=MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB || Lease.TypecSample)) {
+    D->HostPeer.Release(D->HostPeer.Header.Context,Lease.Token,TRUE);
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
+  }
+  D->HostLease=Lease;
+  D->PowerPath=Lease.PowerPath;
+  D->RouteProbe=TRUE;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS UsbD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   USB_CONTROLLER *D=UsbControllerContext(Device);NTSTATUS S;
   BOOLEAN First=!D->SeenD0;
   ULONG Found;
   UsbStage(D,UsbStageD0Entry,(First?0x100U:0U)|((ULONG)Previous&0xffU));
   D->StageRunning=FALSE;
   if(!D->Prepared) return UsbD0Failed(D,STATUS_DEVICE_NOT_READY);
-  if(!D->SeenD0 || (D->WaitingForVbus && !D->Core.Initialized)) {
+  if(D->UrsHost) {
+    S=UsbHostAcquire(D);
+    if(!NT_SUCCESS(S)) return UsbD0Failed(D,S);
+  }
+  if(D->UrsHost || !D->SeenD0 || (D->WaitingForVbus && !D->Core.Initialized)) {
     S=UsbFirstD0(D);
     if(S==STATUS_RETRY) {
       UsbWaitForVbus(D,UsbVbusWaitFirstD0);
@@ -4203,13 +5857,15 @@ NTSTATUS UsbD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   if(!NT_SUCCESS(S)) return UsbD0Failed(D,S);
   WdfSpinLockAcquire(D->EndpointLock);
   D->LeavingD0=FALSE;D->LastPortChange=0;D->Stopping=0;D->Online=1;
+  if(D->HostRevoked) D->Stopping=1;
   WdfSpinLockRelease(D->EndpointLock);
+  if(D->HostRevoked) return UsbD0Failed(D,STATUS_DEVICE_NOT_READY);
   D->IsrHoldoff=FALSE;D->IsrHoldoffUntil=0;D->IsrUnclaimedRun=0;
   /* Whatever boot firmware (or a cold start) left enabled, level-1 groups or
    * USB common events, cannot assert the line when the framework connects
    * it; the worker arms the port interrupt. A normal retained resume finds
    * the masks left at D0 exit. After a fault, verify them before delivery. */
-  if(First || D->ColdStartPending || D->InterruptMaskFault) {
+  if(First || D->UrsHost || D->ColdStartPending || D->InterruptMaskFault) {
     Found=((READ_REGISTER_ULONG((PULONG)(D->Registers+USB_REG_L1INTM))&0xffffU)<<8)|
         READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE);
     if(!UsbMaskInterruptsBeforeConnect(D)) {
@@ -4282,19 +5938,25 @@ static void UsbPowerQueues(USB_CONTROLLER *D,BOOLEAN Start) {
     WdfObjectDereference(E->Handle);
   }
 }
-static NTSTATUS UsbQuiesce(USB_CONTROLLER *D) {
+static NTSTATUS UsbQuiesce(USB_CONTROLLER *D,BOOLEAN Hardware,PBOOLEAN Drained) {
   NTSTATUS S=UsbWaitForQueueStarts(D);
+  if(Drained) *Drained=FALSE;
   if(S!=STATUS_SUCCESS) return S;
   WdfTimerStop(D->Timer,TRUE);WdfWorkItemFlush(D->Worker);
   /* With the worker drained nothing else touches the endpoints. Leave every
    * RX endpoint idle and empty, as the platform idle checks of D0 exit,
-   * resume and controller reset require. */
-  UsbReleasePipes(D,TRUE);
+   * resume and controller reset require. ReleaseHardware only drains
+   * software state after PnP has powered down and disconnected the device. */
+  UsbReleasePipes(D,Hardware);
   D->PipeGeneration++;
+  WdfSpinLockAcquire(D->EndpointLock);
+  D->FrameClock.Valid=FALSE;
+  WdfSpinLockRelease(D->EndpointLock);
   UsbPowerQueues(D,FALSE);
   WdfIoQueuePurgeSynchronously(D->Management);WdfIoQueuePurgeSynchronously(D->RootInterrupt);
   KeFlushQueuedDpcs();
-  return STATUS_SUCCESS;
+  if(Drained) *Drained=TRUE;
+  return D->IsoFifoMask?STATUS_DEVICE_NOT_READY:STATUS_SUCCESS;
 }
 static NTSTATUS UsbLeaveD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Target) {
   NTSTATUS S;ULONG Clock=0;
@@ -4303,7 +5965,7 @@ static NTSTATUS UsbLeaveD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Target) {
   BOOLEAN PowerLost=FALSE;
   BOOLEAN CanResume=Target==WdfPowerDeviceD1 || Target==WdfPowerDeviceD2 || Target==WdfPowerDeviceD3;
   S=UsbStopBeforePowerDown(D);if(S!=STATUS_SUCCESS)return S;
-  S=UsbQuiesce(D);if(S!=STATUS_SUCCESS)return S;
+  S=UsbQuiesce(D,TRUE,NULL);if(S!=STATUS_SUCCESS)return S;
   UsbTcPowerDown(D);
   if(D->SessionRestart) {
     // Preserve the pending restart and a snapshot across a resumable D-state.
@@ -4369,18 +6031,59 @@ static NTSTATUS UsbLeaveD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Target) {
   WdfSpinLockRelease(D->EndpointLock);
   return STATUS_SUCCESS;
 }
-NTSTATUS UsbD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
+// D0Exit runs with interrupt delivery disabled. ReleaseHardware handles
+// an acquired lease if D0 entry failed before KMDF called D0Exit.
+static NTSTATUS UsbHostLeaveD0(USB_CONTROLLER *D) {
+  MTK_MUSB_PLATFORM_IO Io=UsbPlatformIo(D);
+  ULONGLONG Token=D->HostLease.Token;
+  BOOLEAN Drained,Clean;
+  NTSTATUS Status;
+  if(!Token) return STATUS_SUCCESS;
+
+  Status=UsbStopBeforePowerDown(D);
+  if(Status!=STATUS_SUCCESS) return Status;
+  WdfSpinLockAcquire(D->EndpointLock);
+  D->InterruptReady=FALSE;
+  D->Online=0;
+  WdfSpinLockRelease(D->EndpointLock);
+  Status=UsbQuiesce(D,TRUE,&Drained);
+  if(!Drained) return Status;
+  Status=KeWaitForSingleObject(&D->CompletionDrained,Executive,KernelMode,FALSE,NULL);
+  if(Status!=STATUS_SUCCESS) return Status;
+
+  Clean=UsbMaskAllInterrupts(D) && !D->IsoFifoMask;
+  D->InterruptOwned=FALSE;
+  if(D->Core.Initialized) {
+    if(MusbHostSetState(&D->Core,MUSB_HOST_STATE_HALTED)!=MusbOk ||
+        MusbHostMarkVbusLost(&D->Core)!=MusbOk)
+      Clean=FALSE;
+  }
+  if(MtkMusbPlatformCheckQuiescent(&Io,0U)!=MtkMusbPlatformSuccess) Clean=FALSE;
+  D->Core.Initialized=0;
+  D->WaitingForVbus=FALSE;
+  D->SessionRestart=FALSE;
+  D->SessionOvercurrent=FALSE;
+  RtlZeroMemory(&D->HostLease,sizeof(D->HostLease));
+  D->HostPeer.Release(D->HostPeer.Header.Context,Token,Clean);
+  return Clean?STATUS_SUCCESS:STATUS_IO_DEVICE_ERROR;
+}
+
+static NTSTATUS UsbD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
   USB_CONTROLLER *D=UsbControllerContext(Device);NTSTATUS S;
   UsbStage(D,UsbStageD0Exit,Target);
-  S=UsbLeaveD0(D,Target);
+  S=D->UrsHost?UsbHostLeaveD0(D):UsbLeaveD0(D,Target);
   if(!NT_SUCCESS(S)) UsbDiag(L"D0ExitFailed",(ULONG)S);
   UsbStage(D,UsbStageD0Off,(NT_SUCCESS(S)?0U:0x8000U)|(D->WaitingForVbus?0x100U:0U)|((ULONG)Target&0xffU));
   return S;
 }
-NTSTATUS UsbRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
+static NTSTATUS UsbRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
   USB_CONTROLLER *D=UsbControllerContext(Device);NTSTATUS S;UNREFERENCED_PARAMETER(Resources);
   S=UsbStopBeforePowerDown(D);if(S!=STATUS_SUCCESS)return S;
-  S=UsbQuiesce(D);if(S!=STATUS_SUCCESS)return S;
+  if(D->UrsHost && D->HostLease.Token) {
+    S=UsbHostLeaveD0(D);
+    if(D->HostLease.Token) return S;
+  }
+  S=UsbQuiesce(D,FALSE,NULL);if(S!=STATUS_SUCCESS)return S;
   UsbTcPowerDown(D);
   if(D->ColdStartPending||D->ColdStartOwned||D->ColdPhyBound) {
     if(D->Core.Initialized&&D->Core.State==MUSB_HOST_STATE_OPERATIONAL&&
@@ -4397,7 +6100,7 @@ NTSTATUS UsbRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
   UsbStage(D,UsbStageReleased,0);
   return STATUS_SUCCESS;
 }
-void UsbCleanup(WDFOBJECT Object) {
+static void UsbCleanup(WDFOBJECT Object) {
   USB_CONTROLLER *D=UsbControllerContext(Object);
   if(D->EndpointLock) {
     WdfSpinLockAcquire(D->EndpointLock);D->Stopping=1;D->Online=0;WdfSpinLockRelease(D->EndpointLock);
@@ -4409,10 +6112,40 @@ void UsbCleanup(WDFOBJECT Object) {
   (void)KeCancelTimer(&D->CompletionTimer);
   KeFlushQueuedDpcs();
 }
-NTSTATUS UsbAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
+static BOOLEAN UsbIsUrsHostId(PCWSTR Ids,size_t Bytes) {
+  static const WCHAR HostId[]=L"URS\\HANA67B3&HOST";
+  if(!Ids || Bytes%sizeof(*Ids) || Bytes<2*sizeof(*Ids)) return FALSE;
+  size_t Count=Bytes/sizeof(*Ids);
+  if(Ids[Count-1] || Ids[Count-2]) return FALSE;
+  for(size_t Start=0;Start<Count && Ids[Start];) {
+    size_t Length=0;
+    BOOLEAN Match=TRUE;
+    while(Ids[Start+Length]) {
+      WCHAR Char=Ids[Start+Length];
+      if(Char>=L'a' && Char<=L'z') Char-=L'a'-L'A';
+      if(Length>=ARRAYSIZE(HostId)-1 || Char!=HostId[Length]) Match=FALSE;
+      ++Length;
+    }
+    if(Match && Length==ARRAYSIZE(HostId)-1) return TRUE;
+    Start+=Length+1;
+  }
+  return FALSE;
+}
+
+static NTSTATUS UsbAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDF_PNPPOWER_EVENT_CALLBACKS P;WDF_OBJECT_ATTRIBUTES A;WDFDEVICE Device;USB_CONTROLLER *D;NTSTATUS S;
   UCX_CONTROLLER_CONFIG C;UCX_ROOTHUB_CONFIG H;WDF_IO_QUEUE_CONFIG Q;WDF_WORKITEM_CONFIG W;WDF_TIMER_CONFIG T;
+  WDFMEMORY IdMemory;
+  size_t IdBytes;
+  PCWSTR Ids;
+  BOOLEAN UrsHost;
   UNREFERENCED_PARAMETER(Driver);
+  S=WdfFdoInitAllocAndQueryProperty(Init,DevicePropertyHardwareID,NonPagedPoolNx,
+      WDF_NO_OBJECT_ATTRIBUTES,&IdMemory);
+  if(!NT_SUCCESS(S)) return S;
+  Ids=WdfMemoryGetBuffer(IdMemory,&IdBytes);
+  UrsHost=UsbIsUrsHostId(Ids,IdBytes);
+  WdfObjectDelete(IdMemory);
   S=UcxInitializeDeviceInit(Init);if(!NT_SUCCESS(S)) return S;
   WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&P);P.EvtDevicePrepareHardware=UsbPrepare;P.EvtDeviceReleaseHardware=UsbRelease;
   P.EvtDeviceD0Entry=UsbD0Entry;P.EvtDeviceD0Exit=UsbD0Exit;
@@ -4424,13 +6157,14 @@ NTSTATUS UsbAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   A.ExecutionLevel=WdfExecutionLevelPassive;
   A.EvtCleanupCallback=UsbCleanup;
   S=WdfDeviceCreate(&Init,&A,&Device);if(!NT_SUCCESS(S)) return S;
-  D=UsbControllerContext(Device);D->Device=Device;D->Stopping=1;
+  D=UsbControllerContext(Device);D->Device=Device;D->Stopping=1;D->UrsHost=UrsHost;
   UsbDiagBegin(D);
   InitializeListHead(&D->Endpoints);InitializeListHead(&D->QueueStartingEndpoints);
   InitializeListHead(&D->Completions);KeInitializeSpinLock(&D->CompletionLock);
   KeInitializeEvent(&D->QueueStartsDrained,NotificationEvent,TRUE);
   KeInitializeEvent(&D->CompletionDrained,NotificationEvent,TRUE);
   KeInitializeEvent(&D->ResetDrained,NotificationEvent,TRUE);
+  KeInitializeEvent(&D->Charger.Gate,SynchronizationEvent,TRUE);
   KeInitializeDpc(&D->CompletionDpc,UsbCompletionDpc,D);
   KeInitializeTimer(&D->CompletionTimer);
   WDF_OBJECT_ATTRIBUTES_INIT(&A);A.ParentObject=Device;
@@ -4467,9 +6201,207 @@ NTSTATUS UsbAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   S=UcxRootHubCreate(D->Ucx,&H,&A,&D->RootHub);if(!NT_SUCCESS(S)) return S;UsbObject(D->RootHub)->Controller=D;
   WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&Q,WdfIoQueueDispatchParallel);Q.PowerManaged=WdfFalse;Q.EvtIoDeviceControl=UsbIoControl;
   S=WdfIoQueueCreate(Device,&Q,WDF_NO_OBJECT_ATTRIBUTES,WDF_NO_HANDLE);if(!NT_SUCCESS(S)) return S;
-  S=UsbAccExpose(D);if(!NT_SUCCESS(S)) return S;
+  if(!D->UrsHost) {
+    S=UsbAccExpose(D);if(!NT_SUCCESS(S)) return S;
+    S=UsbDevicePortExpose(D);
+    if(!NT_SUCCESS(S)) UsbDiag(L"DevicePortInterface",(ULONG)S);
+  }
   return WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_USB_HOST_CONTROLLER,NULL);
 }
+#ifdef USB_CONNECTOR_CODE
+static EVT_UCM_CONNECTOR_SET_DATA_ROLE UsbConnectorSetDataRole;
+static EVT_UCM_CONNECTOR_SET_POWER_ROLE UsbConnectorSetPowerRole;
+static EVT_WDF_DEVICE_PREPARE_HARDWARE UsbConnectorPrepare;
+static EVT_WDF_DEVICE_RELEASE_HARDWARE UsbConnectorRelease;
+static EVT_WDF_DEVICE_D0_ENTRY UsbConnectorD0Entry;
+static EVT_WDF_DEVICE_D0_EXIT UsbConnectorD0Exit;
+EVT_WDF_DRIVER_DEVICE_ADD UsbConnectorAdd;
+
+static NTSTATUS UsbConnectorSetDataRole(UCMCONNECTOR Connector,UCM_DATA_ROLE Role) {
+  USB_CONTROLLER *D=UsbObject(Connector)->Controller;
+  USB_CHARGER *C=&D->Charger;
+  USB_CONNECTOR_STATE Now;
+  MTK_TYPEC_DEVICE_PORT_STATE Proof;
+  NTSTATUS Status=STATUS_NOT_SUPPORTED;
+  BOOLEAN Complete=FALSE;
+  if(Role!=UcmDataRoleDfp && Role!=UcmDataRoleUfp) return STATUS_INVALID_PARAMETER;
+
+  UsbChargerLock(C);
+  UsbConnectorSnapshotLocked(D,&Now);
+  if(D->ConnectorSwap.Attachment || UsbPdPowerSwapInProgress(&D->Tc.Pd)) {
+    Status=STATUS_DEVICE_BUSY;
+  } else if(Now.Attachment && Now.DataRole==Role && D->Tc.Pd.Reply!=UsbPdReplyDrSwap) {
+    if(D->Tc.PdOn) D->Tc.Pd.DataRoleFixed=1;
+    Complete=TRUE;
+    Status=STATUS_SUCCESS;
+  } else if(Now.Attachment && UsbSinkPortPrerequisites(D)==STATUS_SUCCESS &&
+            UsbSinkPortIdentify(D,&C->Supply.Sample,&C->Last,&Proof)==STATUS_SUCCESS &&
+            Proof.Partner==MtkTypecDevicePartnerPd &&
+            UsbTcRequestRoleSwap(&D->Tc,UsbPdDataRoleSwap,
+                                 Role==UcmDataRoleDfp?USB_PD_ROLE_DFP:USB_PD_ROLE_UFP)) {
+    D->ConnectorSwap=(USB_CONNECTOR_SWAP){Now.Attachment,UsbPdDataRoleSwap,Now.DataRole,Role};
+    Status=STATUS_SUCCESS;
+  }
+  UsbChargerUnlock(C);
+  if(Complete) UcmConnectorDataDirectionChanged(Connector,TRUE,Role);
+  return Status;
+}
+
+static NTSTATUS UsbConnectorSetPowerRole(UCMCONNECTOR Connector,UCM_POWER_ROLE Role) {
+  USB_CONTROLLER *D=UsbObject(Connector)->Controller;
+  USB_CHARGER *C=&D->Charger;
+  USB_CONNECTOR_STATE Now;
+  NTSTATUS Status=STATUS_NOT_SUPPORTED;
+  BOOLEAN Complete=FALSE;
+  if(Role!=UcmPowerRoleSink && Role!=UcmPowerRoleSource) return STATUS_INVALID_PARAMETER;
+
+  UsbChargerLock(C);
+  UsbConnectorSnapshotLocked(D,&Now);
+  if(D->ConnectorSwap.Attachment || UsbPdPowerSwapInProgress(&D->Tc.Pd) ||
+     D->Tc.Pd.Reply==UsbPdReplyPrSwap) {
+    Status=STATUS_DEVICE_BUSY;
+  } else if(Now.Attachment && Role==Now.PowerRole) {
+    if(D->Tc.PdOn) D->Tc.Pd.PowerRoleFixed=1;
+    Complete=TRUE;
+    Status=STATUS_SUCCESS;
+  } else if(Now.Attachment && C->Token && C->Reported && !C->Supply.SinkSuspended &&
+            UsbTcRequestRoleSwap(&D->Tc,UsbPdPowerRoleSwap,
+                                 Role==UcmPowerRoleSource?USB_PD_ROLE_SOURCE:USB_PD_ROLE_SINK)) {
+    D->ConnectorSwap=(USB_CONNECTOR_SWAP){Now.Attachment,UsbPdPowerRoleSwap,Now.PowerRole,Role};
+    Status=STATUS_SUCCESS;
+  }
+  UsbChargerUnlock(C);
+  if(Complete) UcmConnectorPowerDirectionChanged(Connector,TRUE,Role);
+  return Status;
+}
+
+static NTSTATUS UsbConnectorPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
+  USB_CONTROLLER *D=UsbControllerContext(Device);
+  ULONGLONG Connection=0;
+  ULONG Count=WdfCmResourceListGetCount(Translated);
+  UCM_CONNECTOR_TYPEC_CONFIG TypeC;
+  UCM_CONNECTOR_PD_CONFIG Pd;
+  UCM_CONNECTOR_CONFIG Config;
+  WDF_OBJECT_ATTRIBUTES Attributes;
+  NTSTATUS Status;
+  if(WdfCmResourceListGetCount(Raw)!=Count) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  for(ULONG I=0;I<Count;I++) {
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR R=WdfCmResourceListGetDescriptor(Raw,I);
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR T=WdfCmResourceListGetDescriptor(Translated,I);
+    if(!R || !T || R->Type!=T->Type) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if(T->Type==CmResourceTypeDevicePrivate) continue;
+    if(Connection || T->Type!=CmResourceTypeConnection ||
+       T->u.Connection.Class!=CM_RESOURCE_CONNECTION_CLASS_SERIAL ||
+       T->u.Connection.Type!=CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C ||
+       R->u.Connection.Class!=T->u.Connection.Class || R->u.Connection.Type!=T->u.Connection.Type ||
+       R->u.Connection.IdLowPart!=T->u.Connection.IdLowPart ||
+       R->u.Connection.IdHighPart!=T->u.Connection.IdHighPart)
+      return STATUS_DEVICE_CONFIGURATION_ERROR;
+    Connection=((ULONGLONG)T->u.Connection.IdHighPart<<32)|T->u.Connection.IdLowPart;
+    if(!Connection) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  }
+  if(!Connection || UsbTcBind(D,TRUE)!=STATUS_SUCCESS) return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+  UCM_CONNECTOR_TYPEC_CONFIG_INIT(&TypeC,UcmTypeCOperatingModeDrp,UcmTypeCCurrentDefaultUsb);
+  TypeC.AudioAccessoryCapable=TRUE;
+  TypeC.EvtSetDataRole=UsbConnectorSetDataRole;
+  UCM_CONNECTOR_PD_CONFIG_INIT(&Pd,UcmPowerRoleSink|UcmPowerRoleSource);
+  Pd.EvtSetPowerRole=UsbConnectorSetPowerRole;
+  UCM_CONNECTOR_CONFIG_INIT(&Config,0); /* one Type-C connector on T70 Pro */
+  Config.TypeCConfig=&TypeC;
+  Config.PdConfig=&Pd;
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes,USB_OBJECT);
+  Status=UcmConnectorCreate(Device,&Config,&Attributes,&D->Connector);
+  if(!NT_SUCCESS(Status)) return Status;
+  UsbObject(D->Connector)->Controller=D;
+
+  D->TcConnections[USB_TC_TCPC]=Connection;
+  D->Charger.Supply.Set=UsbChargerSet;
+  D->Tc.Supply=&D->Charger.Supply;
+  D->Tc.UrsData=1;
+  D->TcEnabled=TRUE;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS UsbConnectorD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
+  UNREFERENCED_PARAMETER(Previous);
+  UsbTcPowerUp(UsbControllerContext(Device));
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS UsbConnectorD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
+  USB_CONTROLLER *D=UsbControllerContext(Device);
+  UNREFERENCED_PARAMETER(Target);
+  UsbTcPowerDown(D);
+  UsbConnectorPublish(D);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS UsbConnectorRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
+  USB_CONTROLLER *D=UsbControllerContext(Device);
+  UNREFERENCED_PARAMETER(Resources);
+  UsbTcPowerDown(D);
+  UsbConnectorPublish(D);
+  UsbTcClose(D);
+  if(D->Connector) {
+    WdfObjectDelete(D->Connector);
+    D->Connector=NULL;
+  }
+  D->TcEnabled=FALSE;
+  RtlZeroMemory(&D->ConnectorPublished,sizeof(D->ConnectorPublished));
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS UsbConnectorAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
+  WDF_PNPPOWER_EVENT_CALLBACKS P;
+  WDF_OBJECT_ATTRIBUTES A;
+  WDF_WORKITEM_CONFIG W;
+  WDF_TIMER_CONFIG T;
+  WDFDEVICE Device;
+  UCM_MANAGER_CONFIG Manager;
+  USB_CONTROLLER *D;
+  NTSTATUS Status;
+  UNREFERENCED_PARAMETER(Driver);
+  WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&P);
+  P.EvtDevicePrepareHardware=UsbConnectorPrepare;
+  P.EvtDeviceReleaseHardware=UsbConnectorRelease;
+  P.EvtDeviceD0Entry=UsbConnectorD0Entry;
+  P.EvtDeviceD0Exit=UsbConnectorD0Exit;
+  WdfDeviceInitSetPnpPowerEventCallbacks(Init,&P);
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,USB_CONTROLLER);
+  A.SynchronizationScope=WdfSynchronizationScopeNone;
+  A.ExecutionLevel=WdfExecutionLevelPassive;
+  Status=WdfDeviceCreate(&Init,&A,&Device);
+  if(!NT_SUCCESS(Status)) return Status;
+  UCM_MANAGER_CONFIG_INIT(&Manager);
+  Status=UcmInitializeDevice(Device,&Manager);
+  if(!NT_SUCCESS(Status)) return Status;
+  D=UsbControllerContext(Device);D->Device=Device;
+  KeInitializeEvent(&D->Charger.Gate,SynchronizationEvent,TRUE);
+  WDF_WORKITEM_CONFIG_INIT(&W,UsbTcWork);W.AutomaticSerialization=FALSE;
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,USB_OBJECT);A.ParentObject=Device;
+  Status=WdfWorkItemCreate(&W,&A,&D->TcWorker);
+  if(!NT_SUCCESS(Status)) return Status;
+  UsbObject(D->TcWorker)->Controller=D;
+  WDF_TIMER_CONFIG_INIT(&T,UsbTcTimer);T.AutomaticSerialization=FALSE;T.UseHighResolutionTimer=WdfTrue;
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,USB_OBJECT);A.ParentObject=Device;
+  A.ExecutionLevel=WdfExecutionLevelDispatch;
+  Status=WdfTimerCreate(&T,&A,&D->TcTimer);
+  if(!NT_SUCCESS(Status)) return Status;
+  UsbObject(D->TcTimer)->Controller=D;
+  Status=UsbAccExpose(D);
+  if(NT_SUCCESS(Status)) Status=UsbDevicePortExpose(D);
+  if(NT_SUCCESS(Status)) Status=UsbRolePortExpose(D);
+  return Status;
+}
+#endif
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver,PUNICODE_STRING Path) {
-  WDF_DRIVER_CONFIG C;WDF_DRIVER_CONFIG_INIT(&C,UsbAdd);return WdfDriverCreate(Driver,Path,WDF_NO_OBJECT_ATTRIBUTES,&C,WDF_NO_HANDLE);
+  WDF_DRIVER_CONFIG C;
+#ifdef MTK_USB_CONNECTOR_DRIVER
+  WDF_DRIVER_CONFIG_INIT(&C,UsbConnectorAdd);
+#else
+  WDF_DRIVER_CONFIG_INIT(&C,UsbAdd);
+#endif
+  return WdfDriverCreate(Driver,Path,WDF_NO_OBJECT_ATTRIBUTES,&C,WDF_NO_HANDLE);
 }

@@ -8,6 +8,7 @@
 #define T70_I2C 0x101a000
 #define T70_DMA 0x217480
 #define T70_CHARGE_INPUT_FIXTURE (T70_I2C + 0xf94)
+#define T70_EXTERNAL_SINK_FIXTURE (T70_I2C + 0xf9c)
 
 static uint32_t t70_reg(T70Test *s, hwaddr off)
 {
@@ -77,6 +78,16 @@ static bool t70_usb_board_read(T70Test *s, hwaddr off, unsigned size,
         const uint32_t input[] = {s->sc[0x0b], s->sc0b_reads};
         return t70_usb_board_stats_read(input, ARRAY_SIZE(input),
             T70_CHARGE_INPUT_FIXTURE, off, size, value);
+    }
+    if (off >= T70_EXTERNAL_SINK_FIXTURE &&
+        off < T70_EXTERNAL_SINK_FIXTURE + 16) {
+        const uint32_t sink[] = {
+            s->tcpc[0x1e] | ((uint32_t)s->tcpc[0x1d] << 8) |
+            ((uint32_t)s->tcpc[0x1a] << 16) | ((uint32_t)s->tcpc[0x97] << 24),
+            s->sc[0x03], s->tcpc1e_present_reads, s->sc03_boost_on_writes,
+        };
+        return t70_usb_board_stats_read(sink, ARRAY_SIZE(sink),
+            T70_EXTERNAL_SINK_FIXTURE, off, size, value);
     }
     return false;
 }
@@ -244,6 +255,19 @@ static bool t70_gpio_write(T70Test *s, hwaddr off, uint64_t value, unsigned size
 static bool t70_usb_board_write(T70Test *s, hwaddr off, uint64_t value,
                                  unsigned size)
 {
+    if (off == T70_EXTERNAL_SINK_FIXTURE && size == 4 &&
+        s->usb_board_cold_attach && (value == 0x0aU || value == 0x4aU)) {
+        /* Seed a partner supplying VBUS while the charger is unqualified.
+         * This is fixture input; guest transactions are counted separately. */
+        s->sc[0x00] = 0x08U; /* 500 mA limit, Hi-Z clear */
+        s->sc[0x0b] = 0U;
+        s->tcpc[0x1a] = value;
+        s->tcpc[0x1d] = 0x11U; /* Local Rd, external default Rp on CC1. */
+        s->tcpc[0x1e] = 0x0cU; /* VBUS detection enabled and VBUS present. */
+        s->tcpc[0x97] = 0U;    /* vSafe0V deasserted. */
+        s->tcpc[0x98] = 0U;
+        return true;
+    }
     if (off == T70_CHARGE_INPUT_FIXTURE && size == 4 && value <= UINT8_MAX) {
         /* Set the simulated adapter input without counting it as a guest
          * I2C write. The firmware still has to read SC8989x REG0B. */

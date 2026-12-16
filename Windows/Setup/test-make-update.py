@@ -25,6 +25,12 @@ def test(release):
     original = update['verify_files'](release)
     source = release/'payload/Drivers'
     packages, versions = update['package_inventory'](release/'payload')
+    embedded = release/'payload/Files.sha256'
+    if embedded.is_file():
+        data, count = update['INDEX']['build_index'](release/'payload')
+        assert embedded.read_bytes() == data and count == len(packages)
+        assert (release/'payload/Install.cmd').is_file()
+        assert (release/'payload/Stage-Set.ps1').is_file()
     features, installed = set(), {}
     boot, tables, ids = kit['paired_firmware'](release/'boot_b.img', features=features, installed_hashes=installed)
     assert {'himax_pen', 'scp_sensors', 'rear_focus', 'radio_temperature'} <= features
@@ -45,12 +51,16 @@ def test(release):
         report = update['build'](release, output)
         assert report['packages'] == len(packages) == len(versions)
         assert report['versions'] == versions
-        assert set(report['windows_target_peripherals']) == {
-            'MtkSensors', 'HimaxTouch', 'MtkButtons', 'MtkBtif', 'MtkThermal', 'MtkCamera', 'MtkCameraHub'} | (
-                {'MtkI2c'} if {'camera_i2c2', 'display_i2c5'} & features else set())
+        peripherals = {'MtkSensors', 'HimaxTouch', 'MtkButtons', 'MtkBtif', 'MtkThermal', 'MtkCamera', 'MtkCameraHub'}
+        if {'camera_i2c2', 'display_i2c5'} & features:
+            peripherals.add('MtkI2c')
+        if 'pmic_wake' in features:
+            peripherals.add('MtkPmicWake')
+        assert set(report['windows_target_peripherals']) == peripherals
         platform = {'HANA6799': ('MtkCpu', 'MtkCpu.sys'),
                     'HANA67D0': ('MtkSystTimer', 'HalExtMtkSyst.dll'),
-                    'HANA67C0': ('EmuTpmNv', 'EmuTpmNv.sys')}
+                    'HANA67C0': ('EmuTpmNv', 'EmuTpmNv.sys'),
+                    'HANA67C9': ('MtkPmicWake', 'MtkPmicWake.sys')}
         assert set(report['windows_target_platform']) == {platform[hid][0] for hid in platform.keys() & ids}
         index, count = update['INDEX']['build_index'](output)
         assert count == len(packages) and index == (output/'Files.sha256').read_bytes()

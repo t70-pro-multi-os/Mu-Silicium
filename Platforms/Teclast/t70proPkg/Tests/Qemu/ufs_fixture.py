@@ -7,10 +7,10 @@ BLOCK_SIZE=4096
 HEAD_BYTES=8*1024*1024
 TAIL=bytes(range(256))*16
 
-def runtime_tree(base,k,p):
+def runtime_tree(base,k,p,stock_dtb=None):
     parse=runpy.run_path(str(k/'Linux/platform-modules.py'))['tree']
     nodes,_=parse(base)
-    original=p/'analysis/stock-fdt/effective.dtb'
+    original=stock_dtb or p/'analysis/stock-fdt/effective.dtb'
     stock=original.read_bytes()
     assert hashlib.sha256(stock).hexdigest()=='a3dd45e28ee284f1995374091eca9634f68c88dfddc5ecd27a37cdcc877dd391'
     src,ph= parse(stock)

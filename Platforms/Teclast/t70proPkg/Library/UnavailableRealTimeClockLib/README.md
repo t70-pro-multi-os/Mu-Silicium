@@ -31,8 +31,8 @@ SHA256 of existing inputs (not copied into source):
 
 The MT6789 FADT advertises the absence of a PC CMOS RTC. The T70 Pro ACPI
 namespace describes RTC0 with the ACPI000E time and alarm device ID and the
-calendar capability (bit 2). Both the UEFI time services and RTC0 use the same
-PMIC calendar and the shared WACS2 lock in MtkUfsPrm.
+calendar capability. Both the UEFI time services and RTC0 use the same PMIC
+calendar and the shared WACS2 lock in MtkUfsPrm.
 
 RTC0 becomes present when the firmware confirms the stock DT and runtime
 PWRAP mapping at BeforeExitBootServices. Its PRM buffer is in runtime memory
@@ -59,13 +59,23 @@ Disabling first commits the alarm and power-on bits off, then acknowledges
 only the RTC's pending bit in the PMIC SCK bank. A separate RTC interrupt
 mode keeps ownership of the shared read-clear status.
 
-The Windows RTC0 capability still advertises the calendar methods. The
-stock RTC interrupt reaches PIO EINT137 through the MT6366 SCK domain.
-Windows MtkGpio exposes that shared PMIC line as virtual pin188. RTC wake
-notification in Modern Standby needs a consumer that dispatches the shared
-PMIC interrupt and acknowledges its RTC source before acknowledging EINT137.
-Scheduled cold power-on and wake remain hardware checks.
-[UEFI time services](https://uefi.org/specs/UEFI/2.11/08_Services_Runtime_Services.html#time-services).
+## Windows scheduled wake
+
+RTC0 advertises timer 0 when the stock PMIC interrupt route is qualified
+and the PRM handler confirms the timer interface. The ACPI methods set a
+relative delay, return the remaining seconds, and report or clear expiration.
+Writing the clock rebases an active ACPI alarm to preserve its remaining
+delay. The ACPI timer programs the comparator for S0 idle. UEFI's absolute
+alarm continues to support the stock power-on date fields.
+
+The stock RTC interrupt reaches EINT137 through the MT6366 SCK domain.
+MtkGpio exposes the shared PMIC line as virtual pin 188, and MtkPmicWake
+dispatches the RTC cause and notifies RTC0. Timer programming requires that
+shared interrupt lease. Expiration stays latched until the OS clears it or
+reprograms the timer. A wake indication is recorded for the matching RTC
+generation. The hardware comparator and Windows scheduled wake still need
+validation on the tablet.
+[ACPI Time and Alarm Device](https://uefi.org/specs/ACPI/6.5_A/09_ACPI_Defined_Devices_and_Device_Specific_Objects.html#time-and-alarm-device).
 
 ## PMIC interrupt service for Windows
 
@@ -86,9 +96,8 @@ The Windows dispatcher uses the RTC PRM client and the key-owner callback.
 It quarantines a parent with an unserviced source or an unreadable summary.
 A recovery pass can release the quarantine after the summary is quiet. The
 simulator injects RTC and key causes together and checks that RTC service
-leaves the key latch set. Windows RTC0 currently advertises the calendar
-capability; a Windows driver for the shared GPIO188 interrupt is needed
-to deliver a platform wake notification.
+leaves the key latch set. MtkPmicWake owns the shared GPIO188 interrupt and
+forwards the retained RTC notification to the ACPI device.
 
 ## Limits
 

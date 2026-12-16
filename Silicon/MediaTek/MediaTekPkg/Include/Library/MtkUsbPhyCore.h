@@ -122,6 +122,10 @@ typedef struct {
   MTK_USB_PHY_READ_NVMEM_CELL ReadNvmemCell;
 } MTK_USB_PHY_IO;
 
+#define MTK_USB_TPHY_RESUME_ACR1_MASK 0x00f87700U
+#define MTK_USB_TPHY_RESUME_ACR5_MASK 0x00007000U
+#define MTK_USB_TPHY_RESUME_ACR6_MASK 0xd01000ffU
+
 /* Cached PHY tuning from a previously validated host readback. This replay
  * profile avoids a second raw NVMEM calibration read during OS resume. */
 typedef struct {
@@ -203,7 +207,8 @@ MtkUsbPhyCoreSetUsbMode(
  * zero-initialized record until restore or full PHY shutdown succeeds.
  * ACQUIRE snapshots without changing the live signals so HOST can follow the
  * generic PHY mode call without an intermediate INVALID write. Owned is 1
- * after ACQUIRE/INVALID, 2 after HOST was attempted. */
+ * after ACQUIRE/INVALID/PARK, 2 after HOST/DEVICE was attempted. PARK
+ * applies INVALID to an owned session without replacing its snapshot. */
 typedef struct {
   uint32_t OriginalDtm1;
   uint8_t Owned;
@@ -213,7 +218,9 @@ typedef enum {
   MtkUsbPhyMusbInvalid = 0,
   MtkUsbPhyMusbHost,
   MtkUsbPhyMusbRestore,
-  MtkUsbPhyMusbAcquire
+  MtkUsbPhyMusbAcquire,
+  MtkUsbPhyMusbDevice,
+  MtkUsbPhyMusbPark
 } MTK_USB_PHY_MUSB_OPERATION;
 
 MTK_USB_PHY_STATUS

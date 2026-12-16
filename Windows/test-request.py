@@ -506,7 +506,13 @@ test_sources=list(map(Path,args.test_source)) if args.test_source else [windows_
 test_source=test_sources[-1]
 production_sources=list(map(Path,args.production_source)) if args.production_source else [windows_source/'MtkI2c/Driver.c']
 production_source=production_sources[-1]
-assert line==0, f'Windows ARM64 {args.test_name} execution failed at {test_source.name}:{line}'
+if line:
+    failure_source, failure_line = test_source, line
+    if args.test_name == 'MtkGnss':
+        file_index, check_line = divmod(line, 100000)
+        if file_index < len(test_sources):
+            failure_source, failure_line = test_sources[file_index], check_line
+    raise AssertionError(f'Windows ARM64 {args.test_name} execution failed at {failure_source.name}:{failure_line}')
 if args.test_name=='MtkDisplay':
     coverage=['actual Dxgk display-only callback registration; no fake ISR/VSync or worker threads',
               'actual ACPI HID and bounded 48-byte DFBI validation before and after POST ownership',
@@ -514,6 +520,9 @@ if args.test_name=='MtkDisplay':
               'actual software present, four rotations, full repaint and bounds-before-write',
               'actual pool/MDL/map failure cleanup and synchronous completion',
               'actual D1-D3 display gating and D0 POST/ACPI revalidation, map failure quarantine, child/crash-display/POST release callbacks',
+              'WDDM brightness interfaces 1 and 2, DISP PWM ownership and live ACPI clock qualification',
+              'smooth percentage PWM transitions, power and newer request cancellation, and outstanding interface references through removal',
+              'PWM off during source hide or D3; deferred brightness, failed clock revalidation and restore on visible D0 or POST handback',
               'Windows SEH exception dispatch is not emulated; only nonexception cleanup paths run']
 elif args.test_name=='MtkUfsPower':
     coverage=['actual WDM power filter and fixed GUID PRM client callbacks under mocks',
@@ -526,6 +535,7 @@ elif args.test_name=='MtkSd':
               'command responses, R1b DAT0 wait, CRC precedence and write protection',
               '64 KiB MSDC DMA read with AutoCMD12 and per-block SDPORT PIO completions',
               'short reads, card response errors, removal/reinsertion, timeout and recovery',
+              'ACPI notification registration and cleanup, active I/O removal, and a coalesced removal/reinsertion retaining the loss',
               'power-off cancels once; surprise removal retains DMA buffers if the engine stays active']
 elif args.test_name=='MtkSdPower':
     coverage=['actual ARM64 Windows SD power client and firmware broker through the PRM wire',
@@ -550,7 +560,8 @@ elif args.test_name=='MtkGpio':
               'actual bounded ACPI GRDY boot integer gate; stale boot readiness cannot authorize D3 resume',
               'unresumable SaveContext transition rejected before MMIO or rundown changes; D0 callbacks and final release remain usable',
               'resume refusal preserves mappings/state without treating static GRDY as runtime readiness',
-              'actual ARM64 MgSuspendWake/MgResume on mocked powered MMIO: selected wake pins, restored masks, pending edges and dropped-write recovery; not a Windows D3 callback',
+              'retained D3 controller callbacks on mocked powered MMIO: explicit wake selection, pending edges, restored masks and dropped-write recovery',
+              'ACPI _AEI wake flags and live interrupt masks retain the armed lid and charger lines while keeping touch, masked pins and malformed firmware resources out of the wake set',
               'shared Schmitt ownership, raw drive-field preservation and PASSIVE/DIRQL transition serialization',
               'actual GPIO input/output and IRQ callbacks with fake MMIO',
               'GNSS-facing WDF query-interface registration and every DeviceAdd failure; real interface entry points called with mocked WDF',
@@ -572,7 +583,8 @@ elif args.test_name=='MtkPmicWake':
               'exclusive level GPIO resource, passive interrupt, and the framework S0 wake policy',
               'provider discovery and resource failures disconnect before touching the shared IRQ',
               'simultaneous RTC and key causes, key-owner contention and persistent quarantine even if only EINT remains high',
-              'deferred and retried ACPI generation notification, late IRQ fencing, S0 idle ordering and RTC lease cleanup']
+              'deferred and retried ACPI generation notification, late IRQ fencing, S0 idle ordering and RTC lease cleanup',
+              'late BAT0 discovery, simultaneous BM/key service, deferred BAT0 handoff and lost acknowledgement retry']
 elif args.test_name=='MtkButtons':
     coverage=['actual WDF DeviceAdd, PnP/D0 timer/work, KPD ISR/DPC and target removal callbacks from Driver.c with the production button core',
               'exact KPD window (read-write or read-only) and optional raw GSIV138 exclusive edge IRQ; every rejection and partial-setup unwind',
@@ -592,9 +604,16 @@ elif args.test_name=='MtkButtons':
               'simulated ACCDET volume samples merged with keypad presses, detach and D0 release',
               'PASSIVE-only MtkButtonsDiag record: reasons, flush limit, heartbeat intervals, event ring and registry failures',
               'kernel/WDF/MMIO/PMIC entry and inbox interface are mocks; no Windows load, OS suspend or physical wake']
+elif args.test_name=='MtkAudioHeadset':
+    coverage=['PnP arrival queues a later discovery and the watcher subscribes to exactly one KPD0 route provider',
+              'packed headphone and microphone state, stale sequence rejection, and no requery on a state update',
+              'query-remove drops the interface, canceled removal reopens and resubscribes, and removal clears state',
+              'multitarget ambiguity, failed unsubscribe retains the interface, and close drains target storage',
+              'actual ARM64 MtkAudio watcher with WDF I/O targets, PnP notifications and the route provider mocked']
 elif args.test_name=='MtkBattery':
     coverage=['battery class tag, capacity, alert ordering and status callbacks',
               'ACST fallback and power-change notification, stale samples and D0 exit',
+              'capacity window and reserve trip programming, retained low event with fresh notification, comparator lease recovery',
               'VSYS invalidation before the first resumed class query, charger age boundary and busy PMIC',
               'delayed charger-only worker discards old temperature and refreshes in the same cycle',
               'coalesced thermal changes, same-cycle hot, missing and recovered gauge temperature',
@@ -603,13 +622,19 @@ elif args.test_name=='MtkBattery':
 elif args.test_name=='MtkUsbCharger':
     coverage=['BAT0 passive cooling callback, 50/0/100 percent, retained stop through resume',
               'BAT0-only power cycle, stale offer rejection and one fresh unchanged PD report',
+              '9 V sink contract before GPIO output readiness without boost, followed by role policy promotion without renegotiation',
               'lost BAT0 snapshot, rapid reattach and 5 V input with a stale high-voltage PD contract',
               'VSYS ignored after owner resume and on immediate thermal recheck, accepted on a later tick',
               'TCPC-only USB0 with late or missing charger, rejected interface version and provider removal',
               'real BAT0 charger and USB Type-C callbacks with modeled I2C, GPIO and CPIN samples',
+              'synchronous charger D+/D- release, reject dedicated charger, active detection and boost',
+              'device role readiness from PD communications capability or BC1.2 SDP/CDP, reject stale attachment, reset, swap and loss of VBUS evidence',
+              'persistent TCPC connector PnP and D0 lifecycle with mocked UcmCx; Type-C attach/detach, PD source capabilities and negotiated contract across host and sink roles',
+              'role subscription, source and sink publication, DCP revocation, stale generation, D+/D- confirmation and detach during confirmation',
               'GPIO first-output gate, source validation, charge input, discharge and detach']
 elif args.test_name=='MtkUsb':
-    coverage=['accessory STOPPED on failed D0 teardown, duplicate suppression and sequence wrap',
+    coverage=['URS host hardware identity, unordered role-child resources, provider lifetime, revocation, D0 resume and lease drain',
+              'accessory STOPPED on failed D0 teardown, duplicate suppression and sequence wrap',
               'actual UCX endpoint callbacks, SET_ADDRESS on address zero and configure/disable request routing',
               'control, bulk and interrupt URB validation with MDL transfer-buffer staging',
               'manual endpoint queue NAK retry, unmark-cancel race and timer requeue',
@@ -650,6 +675,7 @@ elif args.test_name=='MtkThermal':
               'device creation for both hardware IDs: only NTC0 publishes the NTC interface, the skin sensor gets the provider lock',
               'per-site CHAN evaluation, resource rejection and no MMIO, mapping or clock method use',
               '13 LVTS zone channels to individual NTC0 IDs, reserved channel and invalid 16-bit sample rejection',
+              'LVTS guarded cold reset, measured RCK and stock trip, retained and lost state on resume, and independent AUXADC on failure',
               'four MT6366 thermal zones, calibration reuse, PRM busy and timeout, invalid ADC values',
               'connectivity temperature through the BTIF target, signed degrees, truncated and out-of-range replies, timeouts and D0 exit',
               'single-provider NTC0 lookup, remote target reuse, query-remove, cancel and completed removal',
@@ -702,7 +728,8 @@ elif args.test_name=='MtkFm':
 elif args.test_name=='HimaxTouch':
     coverage=['actual HmInterruptIsr combined SPB command/read and 50 ms timeout shape',
               'actual HmPrepare through ResourceHub v2 exact controller/address/speed/general flags and all cleanup failures',
-              'actual HmD0Entry HMXR startup gate, fresh HMRD echo and live firmware-state read for retained resume',
+              'actual HmD0Entry HMXR startup gate, fresh HMRD echo and running-state verification after SenseOn',
+              'live HX83132 stylus mode and ratio, short touch-only frames, pen report and leave on resume',
               'actual HmReadWork VHF ready-token race and failed-submit recovery',
               'actual three-error all-up and interrupt-disable path',
               'actual queue-overflow all-up resynchronization',

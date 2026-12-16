@@ -17,7 +17,7 @@ import struct
 import sys
 
 MAGIC = 0x44534E53
-LAYOUT = 0xA0
+LAYOUTS = {1: 0xA0, 2: 0xB0}
 STAGES = ["none", "resources mapped", "interrupt created", "READY answered", "memory shared",
           "time synchronised", "sensor list read", "calibration restored", "sensors created",
           "D0", "left D0", "released"]
@@ -79,16 +79,16 @@ def command(value, table):
 
 
 def decode(d):
-    if len(d) < LAYOUT:
-        sys.exit(f"{len(d)} bytes: the record is {LAYOUT:#x} bytes")
+    if len(d) < LAYOUTS[1]:
+        sys.exit(f"{len(d)} bytes: the record needs at least {LAYOUTS[1]:#x} bytes")
     u32 = lambda o: struct.unpack_from("<I", d, o)[0]
     i32 = lambda o: struct.unpack_from("<i", d, o)[0]
     u64 = lambda o: struct.unpack_from("<Q", d, o)[0]
     magic, version, size = struct.unpack_from("<IHH", d, 0)
     print(f"magic {magic:#010x} ({'ok' if magic == MAGIC else 'NOT the record'}), version {version}, "
           f"bytes {size:#x}, writes {u32(8)}, tick {u32(0x9c)} ms")
-    if version != 1 or size != LAYOUT:
-        print("unknown layout: the fields below assume version 1")
+    if size != LAYOUTS.get(version) or len(d) < size:
+        sys.exit("invalid or truncated sensor diagnostic layout")
     print(f"stage {stage(u32(0x0c))}, status {status(u32(0x10))}")
     if u32(0x14):
         print(f"FIRST FAILURE: stage {stage(u32(0x14))}, status {status(u32(0x18))}")
@@ -110,6 +110,9 @@ def decode(d):
     print(f"READY wait {u32(0x68)} ms, SCP restarts {u32(0x90)}, D0 entries {u32(0x6c)}, D0 exits {u32(0x70)}, "
           f"calibration saves {u32(0x94)}")
     print(f"data ring {u64(0x78):#x}+{u32(0x80):#x}, aux {u64(0x88):#x}+{u32(0x84):#x}")
+    if version >= 2:
+        print(f"wake requested: {sensors(u32(0xa0))}")
+        print(f"wake armed: {sensors(u32(0xa4))}, last arm {status(u32(0xa8))}, wake signals {u32(0xac)}")
     print("counters are written when they reach a power of two; the last write may be older than the counts")
 
 

@@ -13,9 +13,124 @@ import sys
 import runpy
 import uuid
 
+def verify_rtc_timer_aml(acpiexec, iasl, rtc_aml, fixture, directory):
+    """Verify the handoff on actual AML and substitute its PRM store for protocol tests."""
+    group = r"\_SB.RTC0"
+    handoff = [r"evaluate \_SB.RCFG 0x54523754 0x20 0x48000000",
+               r"evaluate \_SB.RTIR 1", r"evaluate \_SB.RTAB 1"]
+
+    def evaluate(aml, commands):
+        output = subprocess.check_output([acpiexec, "-b", ";".join(commands), str(aml), str(fixture)],
+                                         text=True, stderr=subprocess.STDOUT)
+        assert not re.search(r"\bAE_[A-Z_]+\b|PRM Write invoked", output), output
+        integers = [int(value, 16) for value in re.findall(r"\[Integer\] = ([0-9A-F]+)", output)]
+        buffers = [bytes.fromhex(row) for row in re.findall(
+            r"\b0000:\s*((?:[0-9A-F]{2}[ \t]+){15}[0-9A-F]{2})\b", output)]
+        return integers, buffers
+
+    def methods(*names):
+        return [f"evaluate {group}.{name}" for name in names]
+
+    disabled = 0xFFFFFFFF
+    off, _ = evaluate(rtc_aml, handoff + methods(
+        "_REG 0x0B 0", "_GCP", "_STV 0 1", "_TIV 0", "_STP 0 1", "_TIP 0", "_GWS 0", "_CWS 0"))
+    assert off == [4, 1, disabled, 1, disabled, 0, 1], off
+
+    # Disassemble the shipped AML. The mock substitutes only the transport
+    # edge and leaves the serialization, validation and byte layout intact.
+    disassembled = directory / "RtcDisassembled"
+    subprocess.run([iasl, "-p", str(disassembled), "-d", str(rtc_aml)], capture_output=True, check=True)
+    asl = disassembled.with_suffix(".dsl").read_text()
+    assert "Method (RCAL, 2, Serialized)" in asl
+    assert "OperationRegion (RHOF, SystemMemory, 0x43F7F880, 0x20)" in asl
+    assert re.search(r"Offset \(0x18\),\s*TABI,\s*32", asl)
+    store = re.compile(r"(?m)^(\s*)Local1 = (?:\(PRMF = Local0\)|PRMF = Local0)\s*$")
+    asl, count = store.subn(lambda match: match[1] + r"Local1 = \_SB.RPMK (Local0)", asl)
+    assert count == 1, "Expected one RTC PRM transport store"
+    body = asl.index("{", asl.index("DefinitionBlock")) + 1
+    asl = asl[:body] + "\n" + r"    External (\_SB.RPMK, MethodObj)" + "\n" + asl[body:]
+    mock = directory / "RtcWithMockPrm"
+    mock.with_suffix(".asl").write_text(asl)
+    compile_mock = subprocess.run([iasl, "-p", str(mock), str(mock.with_suffix(".asl"))],
+                                  capture_output=True, text=True)
+    assert compile_mock.returncode == 0, compile_mock.stdout + compile_mock.stderr
+    mock = mock.with_suffix(".aml")
+
+    connected = handoff + methods("_REG 0x0B 1")
+    authorizations = (
+        (r"evaluate \_SB.RTIR 0", 4, 0),
+        (r"evaluate \_SB.RTIR 2", 4, 0),
+        (r"evaluate \_SB.RTIR 0x100000001", 4, 0),
+        (r"evaluate \_SB.RTAB 0", 4, 0),
+        (r"evaluate \_SB.RTAB 2", 4, 0),
+        (r"evaluate \_SB.RCFG 0 0x20 0x48000000", 4, 0),
+        (r"evaluate \_SB.RMPB 0 0", 4, 1),
+        (r"evaluate \_SB.RMPB 2 0", 4, 1),
+        (r"evaluate \_SB.RMPB 1 1", 4, 1),
+        (r"evaluate \_SB.RMPB 1 2", 4, 1),
+        (r"evaluate \_SB.RMPB 1 3", 4, 1),
+        (r"evaluate \_SB.RMPB 1 4", 4, 1),
+        (r"evaluate \_SB.RMPB 1 0", 5, 1),
+    )
+    for setup, capability, probes in authorizations:
+        values, buffers = evaluate(mock, connected + [setup] + methods("_GCP") +
+                                   [r"evaluate \_SB.RMCN", r"evaluate \_SB.RMPN", r"evaluate \_SB.RMAP"])
+        assert values == [capability, probes, probes] and buffers == [bytes(16)], (setup, values, buffers)
+
+    invalid, _ = evaluate(mock, connected + methods(
+        "_STV 1 1", "_STV (00) 1", "_STV 0 (00)", "_STV 0 0x100000000",
+        "_STP 0 0xFFFFFFFFFFFFFFFF", "_TIV 1", "_TIP 1", "_GWS 1", "_CWS 1") + [r"evaluate \_SB.RMCN"])
+    assert invalid == [1, 1, 1, 1, 1, disabled, disabled, 0, 1, 0], invalid
+
+    old, _ = evaluate(mock, connected + [r"evaluate \_SB.RMPB 1 2"] + methods(
+        "_STV 0 1", "_TIV 0", "_GWS 0") + [r"evaluate \_SB.RMCN", r"evaluate \_SB.RMPN",
+                                             r"evaluate \_SB.RMCM"])
+    assert old == [1, disabled, 0, 3, 3, 0], old
+
+    def transaction(method, command, request, expected, response=0, error=0):
+        probes = int(command > 2)
+        values, buffers = evaluate(mock, connected + [rf"evaluate \_SB.RMRP {response:#x} {error}"] +
+                                   methods(method) + [r"evaluate \_SB.RMCN", r"evaluate \_SB.RMPN",
+                                                      r"evaluate \_SB.RMCM", r"evaluate \_SB.RREQ"])
+        if isinstance(expected, bytes):
+            assert values == [1, 0, command] and buffers == [expected, request], (method, values, buffers)
+        else:
+            assert values == [expected, 1 + probes, probes, command] and buffers == [request], (
+                method, values, buffers)
+
+    def timer_payload(value=0):
+        return struct.pack("<I", value) + bytes(12)
+
+    transaction("_GRT", 1, bytes(16), bytes.fromhex("EA 07 02 1C 03 04 05 01") + bytes(8))
+    calendar = bytes.fromhex("EA 07 02 1C 03 04 05 00") + bytes(8)
+    transaction(f"_SRT ({calendar.hex(' ')})", 2, calendar, 0, response=0x12345678)
+    for value in (0, 0x92345678, disabled):
+        transaction(f"_STV 0 {value:#x}", 13, timer_payload(value), 0, response=7)
+    transaction("_TIV 0", 14, timer_payload(), 0x92345678, response=0x92345678)
+    for value in (0, 0xFFFFFFFE, disabled):
+        transaction(f"_STP 0 {value:#x}", 15, timer_payload(value), 0, response=7)
+    transaction("_TIP 0", 16, timer_payload(), 0x12345678, response=0x12345678)
+    for state, expected in ((0, 0), (1, 1), (3, 3), (0x80000001, 0)):
+        transaction("_GWS 0", 17, timer_payload(), expected, response=state)
+    transaction("_CWS 0", 18, timer_payload(), 0, response=7)
+    for error in (1, 2, 3, 4):
+        transaction("_STV 0 1", 13, timer_payload(1), 1, error=error)
+        transaction("_TIV 0", 14, timer_payload(), disabled, response=7, error=error)
+    transaction("_STP 0 1", 15, timer_payload(1), 1, error=2)
+    transaction("_TIP 0", 16, timer_payload(), disabled, response=7, error=2)
+    transaction("_GWS 0", 17, timer_payload(), 0, response=3, error=2)
+    transaction("_CWS 0", 18, timer_payload(), 1, error=2)
+
+    return {"capabilities": {"calendar": 4, "qualified_timer": 5}, "timer_id": 0,
+            "handoff_timer_offset": 0x18, "abi_command": 20, "abi_gate_cases": len(authorizations),
+            "commands": {"set_timer": 13, "get_timer": 14, "set_policy": 15, "get_policy": 16,
+                         "get_status": 17, "clear_status": 18},
+            "scope": "actual AML handoff and shared buffer methods, with simulated PRM transport"}
+
+
 def verify_rtc_aml(acpiexec, iasl, rtc_aml):
     '''Check the calendar device and its handoff with the PRM transport disconnected.'''
-    handler_guid = uuid.UUID("427d2c9e-4a99-472f-8e75-4fdac0db3486")
+    handler_guid = uuid.UUID("6731b020-ba75-4daf-a88a-7be25ca4feaa")
     assert handler_guid.bytes_le in rtc_aml.read_bytes(), "wrong RTC PRM handler"
     with tempfile.TemporaryDirectory(prefix="acpi-rtc-") as temp:
         fixture = Path(temp) / "RtcAcpiTest"
@@ -23,10 +138,11 @@ def verify_rtc_aml(acpiexec, iasl, rtc_aml):
         subprocess.run([iasl, "-p", str(fixture), str(source)], capture_output=True, text=True, check=True)
         group = r"\_SB.RTC0"
         commands = [
-            f"evaluate {group}._REG 11 0", f"evaluate {group}._HID", f"evaluate {group}._GCP",
+            f"evaluate {group}._REG 0x0B 0", f"evaluate {group}._HID", f"evaluate {group}._GCP",
             f"evaluate {group}._STA", f"evaluate {group}._GRT",
             r"evaluate \_SB.RCFG 0x54523754 0x1F 0x48000000", f"evaluate {group}._STA",
             r"evaluate \_SB.RCFG 0x54523754 0x20 0x48000001", f"evaluate {group}._STA",
+            r"evaluate \_SB.RCFG 0x54523754 0x20 0x48000004", f"evaluate {group}._STA",
             r"evaluate \_SB.RCFG 0x54523754 0x20 0x48000000", f"evaluate {group}._STA",
             f"evaluate {group}._GRT",
             f"evaluate {group}._SRT (00)",
@@ -35,14 +151,15 @@ def verify_rtc_aml(acpiexec, iasl, rtc_aml):
         output = subprocess.check_output([acpiexec, "-b", ";".join(commands), str(rtc_aml),
                                           str(fixture.with_suffix(".aml"))],
                                          text=True, stderr=subprocess.STDOUT)
+        timer = verify_rtc_timer_aml(acpiexec, iasl, rtc_aml, fixture.with_suffix(".aml"), Path(temp))
     assert re.findall(r'\[String\].* = "([^"]+)"', output) == ["ACPI000E"], output
     values = [int(x, 16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)", output)]
-    assert values == [4, 0, 0, 0, 15, 0xFFFFFFFF, 0xFFFFFFFF], output
+    assert values == [4, 0, 0, 0, 0, 15, 0xFFFFFFFF, 0xFFFFFFFF], output
     assert output.count("[Buffer] Length 10") == 2, output
     assert re.findall(r"0000: ((?:00 ){15}00)", output) == ["00 " * 15 + "00"] * 2, output
     assert "PRM Write invoked" not in output and not re.search(r"\bAE_[A-Z_]+\b", output), output
-    return {"hid": "ACPI000E", "capabilities": values[0], "handoff_statuses": values[1:5],
-            "disconnected_get_valid": 0, "invalid_or_disconnected_set": values[5:]}
+    return {"hid": "ACPI000E", "capabilities": values[0], "handoff_statuses": values[1:6],
+            "disconnected_get_valid": 0, "invalid_or_disconnected_set": values[6:], "timer": timer}
 
 
 def verify_pmic_wake_aml(acpiexec, iasl, dsdt, rtc_aml, wake_aml):
@@ -740,6 +857,9 @@ def main():
             values = [int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)", out)]
             assert values == expected and "AE_ERROR" not in out and "AE_NOT_FOUND" not in out, (ready,pins,irqs,revision,out)
             gpio_cases.append({"ready":ready,"pins":pins,"interrupt_pins":irqs,"revision":revision,"results":values})
+    hall_irq = bytes.fromhex("8c2000010001001500000000e80317000019002300000000005c5f53422e47504f3000")
+    # GPIO7 follows the optional cover and charger descriptors in _AEI.
+    sd_cd_irq = bytes.fromhex("8c2000010001000500000000000017000019002300000007005c5f53422e47504f3000")
     hall_cases = []
     hall_node = "/soc/odm/hall_para"
     assert raw_property(hall_node, "hall_name") == b"MH248\0"
@@ -779,15 +899,9 @@ def main():
                 rows=re.findall(r"^\s*[0-9A-F]{4}: ((?:[0-9A-F]{2} )+)",out,re.M)
                 inline=re.findall(r"\[Buffer\] Length [0-9A-F]+ =\s*(?:0000:\s*)?((?:[0-9A-F]{2} ?)+)",out)
                 resource=bytes.fromhex("".join(rows or inline))
-                if ready:
-                    assert len(resource)==37 and resource[:9]==bytes.fromhex("8c2000010001001500"),resource.hex()
-                    assert struct.unpack_from("<H",resource,12)[0]==1000
-                    pin_offset=struct.unpack_from("<H",resource,14)[0]
-                    source_offset=struct.unpack_from("<H",resource,17)[0]
-                    assert struct.unpack_from("<H",resource,pin_offset)[0]==0
-                    assert resource[source_offset:]==b"\\_SB.GPO0\0\x79\0"
-                else:
-                    assert resource==b"\x79\0",resource.hex()
+                expected_resource = (hall_irq if ready else b"")
+                expected_resource += (sd_cd_irq if wire[4:] == valid[4:] else b"") + b"\x79\x00"
+                assert resource == expected_resource, (wire, connected, resource.hex())
                 hall_cases.append({"handoff":wire[:4],"gpio_handoff":wire[4:],
                     "handler_connected":connected,"raw_gpio":raw,"results":values,
                     "lid_notifications":len(notifications),"aei_bytes":resource.hex()})
@@ -904,6 +1018,10 @@ def main():
         lvts_reg = cells(lvts, "reg")
         lvts_fuses = [fuse + "/data1", fuse + "/data2"]
         assert cells(lvts, "clocks") == [cells(clock, "phandle")[0], 4]
+        lvts_reset = clock + "/reset-controller"
+        assert cells(lvts, "resets") == [cells(lvts_reset, "phandle")[0], 0]
+        assert raw_property(lvts_reset, "compatible") == b"ti,syscon-reset\x00"
+        assert cells(lvts_reset, "ti,reset-bits")[:7] == [0x120, 0, 0x124, 0, 0, 0, 0x1c]
         assert cells(lvts, "nvmem-cells") == [cells(node, "phandle")[0] for node in lvts_fuses]
         lvts_calibration = [cells(node, "reg") for node in lvts_fuses]
         assert [length for _, length in lvts_calibration] == [0x2c, 8]
@@ -1022,7 +1140,7 @@ def main():
         # The two INFRACFG_AO gate status words are read through NTC0.CKST,
         # not claimed: SPM0 owns that page and Windows rejects overlaps.
         ntc_resources = [(1, adc_reg[1], adc_reg[3]), (0, fuse_address, 4),
-                         (0, lvts_reg[1], lvts_reg[3])]
+                         (1, lvts_reg[1], lvts_reg[3])]
         efuse_base = cells(fuse, "reg")[1]
         ntc_resources.extend((0, efuse_base + offset, length) for offset, length in lvts_calibration)
         descriptor = b"".join(struct.pack("<BHBII", 0x86, 9, rw, base, length)
@@ -1045,7 +1163,17 @@ def main():
                      r"evaluate \_SB.NTC0.CKST")
             assert resource_bytes(acpi(steps)) == struct.pack("<II", auxadc, lvts_gate), steps
 
-        hall_irq = bytes.fromhex("8c2000010001001500000000e80317000019002300000000005c5f53422e47504f3000")
+        reset_tail = r"evaluate \_SB.NTC0.LVRS;evaluate \_SB.VRST"
+        for gate, expected in ((0, [1, 1, 1]), (0x400, [0, 0, 0]), (0xffffffff, [0, 0, 0])):
+            steps = rf"evaluate \_SB.VTST {gate:#x};" + reset_tail
+            assert integer_results(acpi(steps)) == expected, steps
+        lvts_reset_guard_cases = 0
+        for bank in range(4):
+            for monitor, irq_mask, trip in ((0x201, 0, 0), (0, 0x80000000, 0), (0, 0, 0x2a32)):
+                steps = rf"evaluate \_SB.VRIN {bank} {monitor:#x} {irq_mask:#x} {trip:#x};" + reset_tail
+                assert integer_results(acpi(steps)) == [0, 0, 0], steps
+                lvts_reset_guard_cases += 1
+
         # Charger INT (GPIO12): edge, active low, exclusive and wake capable.
         charger_irq = bytes.fromhex("8c200001000100130000000000001700001900230000000c005c5f53422e47504f3000")
         for charger_ready,bus,gpio,hall,handler in [
@@ -1066,7 +1194,9 @@ def main():
             event_ready = charger_ready == 1 and gpio
             assert out.count("Received a Device Notify on [ACAD]")==int(bus and handler)+int(event_ready and handler),out
             resource = resource_bytes(out)
-            assert resource==(hall_irq if hall and gpio else b"")+(charger_irq if irq_ready else b"")+b"\x79\x00",out
+            expected_resource = (hall_irq if hall and gpio else b"") + (charger_irq if irq_ready else b"")
+            expected_resource += (sd_cd_irq if gpio else b"") + b"\x79\x00"
+            assert resource == expected_resource, out
             power_cases.append({"handoff_ready":charger_ready,"i2c6":bus,"gpio":gpio,"hall":hall,
                                 "handler":handler,"acpi_ready":bool(bus),"irq_ready":bool(irq_ready),
                                 "gpio_event_resource":resource.hex()})
@@ -1300,6 +1430,7 @@ def main():
     sd_cd = cells(sd_node, "cd-gpios")
     assert sd_regs == [0,0x11240000,0,0x1000,0,0x11ef0000,0,0x1000]
     assert sd_cd == cells("/soc/pinctrl", "phandle")+[7,0]
+    assert cells(sd_node, "cd-debounce-delay-ms") == [0]
     assert cells(sd_node, "host-index") == [1]
     sd_cases = []
     with tempfile.TemporaryDirectory(prefix="acpi-sd-", dir=None if sys.platform == "darwin" else args.build_dir.parent) as temp:
@@ -1388,6 +1519,8 @@ def main():
     assert len(cells(scp_node, "interrupts")) == 4 * len(scp_irq_names)
     scp_gsiv = irq(scp_node, scp_irq_names.index("mbox2"))  # SPI, flags 4: level/high
     assert scp_gsiv == 502
+    # The stock SCP driver enables IRQ wake for each successfully probed mailbox.
+    assert cells(scp_node, "mbox-count") == [4]
     # Payload sizes and offsets in scp_share from the stock memory table.
     assert raw_property(scp_node, "scp-mem-key") == b"mediatek,reserve-memory-scp_share\x00"
     assert raw_property(scp_node, "secure-dump") == b"enable\x00"
@@ -1408,13 +1541,16 @@ def main():
             out = subprocess.check_output([acpiexec, "-b", command, *map(str, sensor_aml)], text=True, stderr=subprocess.STDOUT)
             assert not re.search(r"\bAE_[A-Z_]+\b", out), out
             return out
-        out = sensors(r"evaluate \_SB.SNS0._HID;evaluate \_SB.SNS0._UID;evaluate \_SB.SNS0._CCA;evaluate \_SB.SNS0._STA")
+        out = sensors(r"evaluate \_SB.SNS0._HID;evaluate \_SB.SNS0._UID;evaluate \_SB.SNS0._CCA;"
+                      r"evaluate \_SB.SNS0._STA;evaluate \_SB.SNS0._S0W")
         assert re.findall(r'\[String\].* = "([^"]+)"', out) == ["HANA67A0"], out
         # No record in acpiexec memory: the hub was not started, SNS0 is absent.
-        assert integer_results(out) == [0, 0, 0], out
-        # Readiness is the record itself; SNS0 waits for no other device.
-        result = subprocess.run([acpiexec, "-b", r"evaluate \_SB.SNS0._DEP", *map(str, sensor_aml)], capture_output=True, text=True, check=True)
-        assert "AE_NOT_FOUND" in result.stdout + result.stderr, result.stdout + result.stderr
+        assert integer_results(out) == [0, 0, 0, 3], out
+        # Readiness comes from the handoff, and the wake resource covers S0 idle.
+        for absent in ("_DEP", "_PRW"):
+            result = subprocess.run([acpiexec, "-b", rf"evaluate \_SB.SNS0.{absent}", *map(str, sensor_aml)],
+                                    capture_output=True, text=True, check=True)
+            assert set(re.findall(r"\bAE_[A-Z_]+\b", result.stdout + result.stderr)) == {"AE_NOT_FOUND"}, result.stdout + result.stderr
         share = 0x7E000000
         record = [0x48504353, 1, 0x40, 0xFF, share, 0x800000,
                   share + scp_data[0], scp_data[1], share + scp_aux[0], scp_aux[1]]
@@ -1450,7 +1586,7 @@ def main():
             sensor_resource = resource_bytes(out)
             assert sensor_resource == b"".join(b"\x86\x09\x00\x01" + struct.pack("<II", *window) for window in
                                                scp_windows + [(wire[6], 0x100000), (wire[8], 0x13200)]) + \
-                b"\x89\x06\x00\x01\x01" + struct.pack("<I", scp_gsiv) + b"\x79\x00", (changes, out)
+                b"\x89\x06\x00\x11\x01" + struct.pack("<I", scp_gsiv) + b"\x79\x00", (changes, out)
             if not changes:
                 sensor_full_resource = sensor_resource
             sensor_cases.append({"changes": [[index, hex(value)] for index, value in changes], "sta": expected})
@@ -1471,36 +1607,106 @@ def main():
                 assert base + length <= start or start + size <= base, (table_id, hex(base), hex(length))
         assert b"\x0c" + struct.pack("<I", scp_record[0]) not in data, table_id
     assert r"ACPI\HANA67A0" in (Path(__file__).resolve().parents[3] / "Windows/MtkSensors/MtkSensors.inf").read_text()
+    pwm_node = "/soc/disp_pwm0@1100e000"
+    pwm_regs = cells(pwm_node, "reg")
+    assert pwm_regs == [0, 0x1100e000, 0, 0x1000]
+    pwm_range = (pwm_regs[1], pwm_regs[3])
+    # Stock CLK_IFRAO_DISP_PWM, CLK_TOP_DISP_PWM_SEL and CLK_TOP_OSC_D4.
+    infra = cells("/syscon@10001000", "phandle")[0]
+    top = cells("/syscon@10000000", "phandle")[0]
+    assert cells(pwm_node, "clocks") == [infra, 35, top, 28, top, 133]
+    assert raw_property(pwm_node, "clock-names") == b"main\0mm\0pwm_src\0"
+
     display_cases = []
+    backlight_cases = []
     with tempfile.TemporaryDirectory(prefix="acpi-display-", dir=None if sys.platform == "darwin" else args.build_dir.parent) as temp:
         stem = str(Path(temp)/"DisplayTest")
         subprocess.run([iasl,"-p",stem,str(Path(__file__).resolve().parent/"Tests/DisplayAcpiTest.asl")],capture_output=True,text=True,check=True)
+
+        def display(command):
+            out = subprocess.check_output([acpiexec, "-b", command, str(paths["DSDT"]), stem+".aml"],
+                                          text=True, stderr=subprocess.STDOUT)
+            assert not re.search(r"\bAE_[A-Z_]+\b", out), out
+            return out
+
+        out = display(r"evaluate \_SB.DISP._CRS")
+        disp_resource = resource_bytes(out)
+        expected_disp = (b"\x86\x09\x00\x00" + struct.pack("<II", 0x43f7f0c0, 48) +
+                         b"\x86\x09\x00\x01" + struct.pack("<II", *pwm_range) + b"\x79\x00")
+        assert disp_resource == expected_disp, out
+
         baseline=[1,1,0x80000000,0,0xc00000,0,1400,2240,5600,1,0,0]
         for changes in [[],[(0,0)],[(0,2)],[(1,0)],[(2,0x80000001)],[(2,0)],[(3,16)],
                         [(4,0xbf67ff)],[(4,0x4000001)],[(5,1)],[(6,0)],[(6,4097)],[(7,0)],
                         [(7,4097)],[(8,5599)],[(8,65540)],[(9,2)],[(10,1)],[(11,1)],
                         [(2,0xfffff000),(3,15)]]:
             wire=baseline.copy()
-            command="evaluate \\_SB.DINI;"
+            command=r"evaluate \_SB.DINI;evaluate \_SB.DBLK 0 0 0;"
             for index,value in changes:
                 wire[index]=value
-                command+="evaluate \\_SB.DSET %d 0x%x;" % (index,value)
-            # GPU0.DFBI forwards the same record for the display miniport.
-            command+="evaluate \\_SB.DISP.DRDY;evaluate \\_SB.DISP._STA;evaluate \\_SB.DISP.DFBI;evaluate \\_SB.GPU0.DFBI"
-            r=subprocess.run([acpiexec,"-b",command,str(paths["DSDT"]),stem+".aml"],capture_output=True,text=True,check=True)
-            out=r.stdout+r.stderr
-            values=[int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]
+                command+=r"evaluate \_SB.DSET %d 0x%x;" % (index,value)
+            # GPU0.DFBI forwards the same record. Even with open gates,
+            # BLRD refuses every invalid record.
+            out = display(command + r"evaluate \_SB.DISP.DRDY;evaluate \_SB.DISP._STA;"
+                          r"evaluate \_SB.DISP.DFBI;evaluate \_SB.GPU0.DFBI;evaluate \_SB.DISP.BLRD")
             expected=[1,15] if not changes else [0,0]
-            assert values==expected and "AE_ERROR" not in out and "AE_NOT_FOUND" not in out,(changes,out)
-            rows=re.findall(r"^\s*[0-9A-F]{4}: ((?:[0-9A-F]{2} )+)",out,re.M)
-            returned=bytes.fromhex("".join(rows))
+            assert integer_results(out) == expected + [expected[0]], (changes,out)
+            returned=resource_bytes(out)
             wire[0]=expected[0];wire[10]=wire[11]=0
             assert returned==struct.pack("<12I",*wire)*2,(changes,returned.hex(),wire,out)
-            display_cases.append({"changes":changes,"ready_and_sta":values,"dfbi":returned[:48].hex(),"gpu_dfbi_matches":True})
+            display_cases.append({"changes":changes,"ready_and_sta":expected,"dfbi":returned[:48].hex(),
+                                  "gpu_dfbi_matches":True,"BLRD":expected[0]})
+
+        # Verify the complete predicate with a valid record and independent
+        # changes to each clock word, including unrelated bits.
+        live_pll = (0xff800001, 0x180000, 1)
+        clock_cases = [
+            ("26MHz", 0, 0, 0, live_pll, 1),
+            ("unrelated bits", 0x81080020, 0x80000002, 0, live_pll, 1),
+            ("infra gate closed", 0, 4, 0, live_pll, 0),
+            ("top gate closed", 0x800000, 0, 0, live_pll, 0),
+            ("infra unreadable", 0, 0xffffffff, 0, live_pll, 0),
+            ("top unreadable", 0xffffffff, 0, 0, live_pll, 0),
+            ("UNIVPLL", 0x10000, 0, 0, live_pll, 1),
+            ("UNIVPLL disabled", 0x10000, 0, 0, (0xff800000, live_pll[1], 1), 0),
+            ("UNIVPLL isolated", 0x10000, 0, 0, (live_pll[0], live_pll[1], 3), 0),
+            ("UNIVPLL invalid PCW", 0x10000, 0, 0, (live_pll[0], 0, 1), 0),
+            ("UNIVPLL CON0 unreadable", 0x10000, 0, 0, (0xffffffff, live_pll[1], 1), 0),
+            ("OSC_D2", 0x20000, 0, 5, (0, 0, 0), 1),
+            ("OSC_D4", 0x30000, 0, 5, (0, 0, 0), 1),
+            ("OSC_D16 with unrelated oscillator bits", 0x40000, 0, 0xfffffffd, (0, 0, 0), 1),
+            ("ULPOSC disabled", 0x20000, 0, 4, live_pll, 0),
+            ("ULPOSC in reset", 0x30000, 0, 7, live_pll, 0),
+            ("ULPOSC gate closed", 0x40000, 0, 1, live_pll, 0),
+            ("ULPOSC unreadable", 0x20000, 0, 0xffffffff, live_pll, 0),
+            ("OSC infra gate closed", 0x30000, 4, 5, live_pll, 0),
+            ("OSC top gate closed", 0x840000, 0, 5, live_pll, 0),
+        ]
+        clock_cases.extend(("reserved selector %d" % selector, selector << 16, 0, 5, live_pll, 0)
+                           for selector in range(5, 8))
+        for name, mux, gate, osc, pll, expected in clock_cases:
+            command = (r"evaluate \_SB.DINI;evaluate \_SB.DBLK 0x%x 0x%x 0x%x;"
+                       r"evaluate \_SB.DBLP 0x%x 0x%x 0x%x;evaluate \_SB.DISP.BLRD")
+            out = display(command % (mux, gate, osc, *pll))
+            assert integer_results(out) == [expected], (name,out)
+            backlight_cases.append({"case":name,"BLRD":expected})
+
         assert b"HANA678C\0" in tables["DSDT"]
-        assert b"\x86\x09\x00\x00"+struct.pack("<II",0x43f7f0c0,48) in tables["DSDT"]
         inf=Path(__file__).resolve().parents[3]/"Windows/MtkDisplay/MtkDisplay.inf"
         assert r"ACPI\HANA678C" in inf.read_text()
+    usb_role_ids = [tables["DSDT"].count(hid) for hid in (b"HANA67B2\0", b"HANA67B3\0")]
+    assert usb_role_ids in ([0, 0], [1, 1]), usb_role_ids
+    usb_profiles_present = usb_role_ids == [1, 1]
+    usb_auto = b"\x5b\x80UBHO\x00\x0c\xf0\xf8\xf7\x43\x0a\x04" in tables["DSDT"]
+    assert not usb_auto or usb_profiles_present
+    usb_role_profile = usb_profiles_present and not usb_auto
+    if usb_profiles_present:
+        verify_urs = Path(__file__).resolve().parents[3]/"Windows/MtkUsbRole/verify-acpi.py"
+        musb_verifier = runpy.run_path(str(verify_urs))
+        if usb_auto:
+            musb_verifier["verify_auto_profile"](paths["DSDT"], acpiexec, iasl)
+        else:
+            musb_verifier["verify_active_profile"](paths["DSDT"], acpiexec)
     musb_cases = []
     musb_gate_cases = []
     with tempfile.TemporaryDirectory(prefix="acpi-musb-", dir=None if sys.platform == "darwin" else args.build_dir.parent) as temp:
@@ -1526,9 +1732,9 @@ def main():
             result=subprocess.run([acpiexec,"-b",command,str(paths["DSDT"]),stem+".aml"],capture_output=True,text=True,check=True)
             out=result.stdout+result.stderr
             values=[int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]
-            # MHRD is the full handoff check. USB0 is present whatever the
-            # record says; MtkUsb validates the record itself.
-            expected=[1 if changes in valid_changes else 0, 15]
+            # MHRD validates the record in both profiles. USB0 enumeration
+            # depends on the selected profile, independently of the record.
+            expected=[1 if changes in valid_changes else 0, 0 if usb_role_profile else 15]
             assert values==expected and "AE_ERROR" not in out and "AE_NOT_FOUND" not in out,(changes,out)
             musb_cases.append({"changes":changes,"ready_and_sta":values})
         # MCLK returns an opaque identity of the exact retained rate settings.
@@ -1624,19 +1830,24 @@ def main():
                                     "result": values[0], "writes": observed})
         out=subprocess.check_output([acpiexec,"-b","evaluate \\_SB.USB0._CRS;evaluate \\_SB.USB0._CCA",str(paths["DSDT"])],text=True,stderr=subprocess.STDOUT)
         assert "AE_ERROR" not in out and "AE_NOT_FOUND" not in out,out
-        rows=re.findall(r"^\s*[0-9A-F]{4}: ((?:[0-9A-F]{2} )+)",out,re.M)
-        musb_resource=bytes.fromhex("".join(rows))
+        if usb_role_profile:
+            musb_resource = musb_verifier["resource_bytes"](out)
+        else:
+            rows = re.findall(r"^\s*[0-9A-F]{4}: ((?:[0-9A-F]{2} )+)", out, re.M)
+            musb_resource = bytes.fromhex("".join(rows))
         musb_regs=cells("/soc/usb0@11200000","reg")
         assert musb_regs==[0,0x11200000,0,0x10000,0,0x11f40000,0,0x10000]
-        assert musb_resource[:12]==b"\x86\x09\x00\x01"+struct.pack("<II",musb_regs[1],musb_regs[3])
-        assert musb_resource[12:24]==b"\x86\x09\x00\x00"+struct.pack("<II",0x43f7f100,64)
         phy_child = "/soc/usb-phy@11f40000/usb-phy@11f40000"
         phy_regs = cells(phy_child, "reg")
         assert phy_regs == [0, musb_regs[5], 0, 0x700] and phy_regs[3] < musb_regs[7]
-        assert musb_resource[24:36] == b"\x86\x09\x00\x01" + struct.pack("<II", phy_regs[1], phy_regs[3])
-        assert musb_resource[36:45]==b"\x89\x06\x00\x01\x01"+struct.pack("<I",irq("/soc/usb0@11200000"))
-        # USB0 lists the shared HUSB311 TCPC. BAT0 owns the shared charger
-        # and exclusive GPIO48/GPIO86 outputs.
+        if usb_role_profile:
+            assert musb_resource == b"\x79\x00"
+        else:
+            assert musb_resource[:12]==b"\x86\x09\x00\x01"+struct.pack("<II",musb_regs[1],musb_regs[3])
+            assert musb_resource[12:24]==b"\x86\x09\x00\x00"+struct.pack("<II",0x43f7f100,64)
+            assert musb_resource[24:36]==b"\x86\x09\x00\x01"+struct.pack("<II",phy_regs[1],phy_regs[3])
+            assert musb_resource[36:45]==b"\x89\x06\x00\x01\x01"+struct.pack("<I",irq("/soc/usb0@11200000"))
+        # BAT0 owns the shared charger and exclusive GPIO48/GPIO86 outputs.
         i2c_node="/soc/i2c@1101a000"
         charger_node=i2c_node+"/sc8989x@6A"
         assert cells(i2c_node+"/husb311@4e","reg")==[0x4e] and cells(charger_node,"reg")==[0x6a]
@@ -1650,7 +1861,8 @@ def main():
         def i2c(address,speed):
             return (b"\x8e\x19\x00\x02\x00\x01\x06\x00\x00\x01\x06\x00"+
                     struct.pack("<IH",speed,address)+b"\\_SB.I2C6\0")
-        assert musb_resource[45:]==i2c(0x4e,400000)+b"\x79\x00",musb_resource[45:].hex()
+        if not usb_role_profile:
+            assert musb_resource[45:]==i2c(0x4e,400000)+b"\x79\x00",musb_resource[45:].hex()
         out=subprocess.check_output([acpiexec,"-b","evaluate \\_SB.BAT0._CRS",str(paths["DSDT"])],
                                     text=True,stderr=subprocess.STDOUT)
         assert not re.search(r"\bAE_[A-Z_]+\b",out),out
@@ -1770,13 +1982,10 @@ def main():
     assert cells("/syscon@13fbf000","reg")==owner_regs[2]
     pwrap_regs=cells("/soc/pwrap@10026000","reg")
     assert pwrap_regs==[0,0x10026000,0,4096]
-    # GPU0 is the one display adapter: one WDDM miniport owns the Mali, the
-    # MFG_TOP page, the panel's display pipeline and its backlight and power
-    # pins. After the Mali and MFG_TOP come MMSYS config, OVL0 and OVL0_2L
-    # (adjacent stock pages, one range), RDMA0, COLOR0 to DITHER0 (seven
-    # adjacent stock pages with the reserved 0x1400A000 among them, one
-    # range), DSI0 and the backlight PWM. The miniport tells the ranges apart
-    # by address.
+    # GPU0 describes the Mali, MFG_TOP, panel pipeline and power pins.
+    # After Mali and MFG_TOP come MMSYS config, OVL0 and OVL0_2L (one range),
+    # RDMA0, COLOR0 to DITHER0 (one range including reserved 0x1400A000)
+    # and DSI0. DISP owns the backlight PWM.
     mmsys_regs=cells("/soc/dispsys_config@14000000","reg")
     assert mmsys_regs==[0,0x14000000,0,0x1000]
     ovl_regs=[cells(n,"reg") for n in ("/soc/disp_ovl0@14005000","/soc/disp_ovl0_2l@14006000")]
@@ -1790,12 +1999,12 @@ def main():
     assert pq_regs==[[0,0x14009000+0x1000*i,0,0x1000] for i in range(len(pq_nodes))],pq_regs
     assert raw_property(pq_nodes[1],"compatible")==b"mediatek,reserved\0"
     dsi_node="/soc/dsi@14013000"
-    dsi_regs=cells(dsi_node,"reg");pwm_regs=cells("/soc/disp_pwm0@1100e000","reg")
-    assert dsi_regs==[0,0x14013000,0,0x1000] and pwm_regs==[0,0x1100e000,0,0x1000]
+    dsi_regs=cells(dsi_node,"reg")
+    assert dsi_regs==[0,0x14013000,0,0x1000]
     gpu_ranges=[(mali_regs[1],mali_regs[3]),(owner_regs[2][1],owner_regs[2][3]),
                 (mmsys_regs[1],mmsys_regs[3]),(ovl_regs[0][1],ovl_regs[0][3]+ovl_regs[1][3]),
                 (rdma_regs[1],rdma_regs[3]),(pq_regs[0][1],sum(r[3] for r in pq_regs)),
-                (dsi_regs[1],dsi_regs[3]),(pwm_regs[1],pwm_regs[3])]
+                (dsi_regs[1],dsi_regs[3])]
     # The panel's eight pins in the stock panel1@0 node, active high on the
     # SoC pin controller, in GPU0's order. reset-gpios (85) belongs only to
     # the stock driver's debug command and is not listed.
@@ -1825,10 +2034,10 @@ def main():
     # at 0x43F7F500), and GPU0 is present only when the firmware published one.
     assert [int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]==[0,0],out
     assert b"HANA678E\0" in tables["DSDT"]
-    # No other fixed memory range in any table overlaps a GPU0 range.
+    # The declared GPU0 ranges and the DISP PWM window each have one owner.
     fixed=[(m.start(),)+struct.unpack_from("<II",data,m.end())
            for data in tables.values() for m in re.finditer(rb"\x86\x09\x00[\x00\x01]",data)]
-    for base,length in gpu_ranges:
+    for base,length in [*gpu_ranges, pwm_range]:
         assert len([f for f in fixed if f[1]<base+length and base<f[1]+f[2]])==1,(hex(base),fixed)
     # The DSI0 interrupt is level triggered. It is assigned only with a driver
     # that clears DSI INTSTA in its ISR, so no table lists it yet.
@@ -2122,8 +2331,8 @@ def main():
         assert b"\x89\x06\x00\x01\x01"+struct.pack("<I",gsiv) in tables["DSDT"]
         resources.append({"node":node,"registers":reg,"gsiv":gsiv})
     # Camera: the three sensor buses the boot firmware does not hand off, the
-    # hub resource contract (consumed by position), and the two capture
-    # endpoints. Expected bytes come from the stock tree, not from the ASL.
+    # hub resource contract (consumed by position), and capture endpoints.
+    # Derive the board resource checks from the stock tree.
     camera_acpi = None
     # Camera.asl is in AcpiTables.inf: its table must be the one checked here.
     assert ("Camera" in asl_stems) == ("T70CAM" in ssdts), ("Camera.asl table", sorted(ssdts))
@@ -2134,10 +2343,10 @@ def main():
         def camera_irq(gsiv):
             # Consumer, level, active high, exclusive.
             return b"\x89\x06\x00\x01\x01" + struct.pack("<I", gsiv)
-        def camera_i2c(address, bus):
+        def camera_i2c(address, bus, speed=400000):
             source = ("\\_SB.%s\0" % bus).encode()
             return (b"\x8e" + struct.pack("<H", 15 + len(source)) + bytes([2, 0, 1, 2, 0, 0, 1, 6, 0]) +
-                    struct.pack("<IH", 400000, address) + source)
+                    struct.pack("<IH", speed, address) + source)
         def camera_gpio_output(pin):
             # GpioIo (Exclusive, PullNone, 0, 0, IoRestrictionOutputOnly): consumer,
             # output only, exclusive, pull none, default drive, no debounce.
@@ -2341,6 +2550,32 @@ def main():
             clocks.append((pin, function, 0x80 | drive))
         assert [pin for pin, _, _ in clocks] == [128, 126]
 
+        aux_node = dt_string("/__symbols__", "camera_main_two_mtk")
+        assert aux_node.rsplit("/", 1)[0] == camera_buses["I2C2"]["node"]
+        # The stock dispatcher node uses a placeholder address. The sensor
+        # drivers probe GC6153 and GC030A at their individual addresses.
+        assert cells(aux_node, "reg") == [0x10]
+        aux_targets = [(0x40, "I2C2", 100000), (0x21, "I2C2", 400000)]
+        aux_outputs = []
+        for state, symbol, expected_pin in (
+                ("cam2_pnd", "camera_pins_cam2_pnd_", 21),
+                ("cam2_rst", "camera_pins_cam2_rst_", 22),
+                ("cam2_ldo_vcama_", "camera_pins_cam2_ldo_vcama_", 150),
+                ("cam2_ldo_vcamd_", "camera_pins_cam2_ldo_vcamd_", 151),
+                ("cam2_ldo_vcamio_", "camera_pins_cam2_ldo_vcamio_", rails[2])):
+            for suffix, level in (("0", "output-low"), ("1", "output-high")):
+                pin, function, node = pin_state(hw, state + suffix, symbol + suffix)
+                assert (pin, function) == (expected_pin, 0), (state, suffix, pin, function)
+                assert raw_property(node, level) == b"", (node, level)
+            aux_outputs.append(expected_pin)
+        aux_gpio = aux_outputs[:-1]
+        shared_dovdd = aux_outputs[-1]
+        assert shared_dovdd == 159
+        aux_mclk, aux_function, node = pin_state(hw, "cam2_mclk_4mA", "camera_pins_cam2_mclk_4ma")
+        drive, = cells(node, "drive-strength")
+        assert (aux_mclk, aux_function, drive) == (129, 1, 1)
+        aux_clock = (aux_mclk, aux_function, 0x80 | drive)
+
         def reg_of(node):
             reg = cells(node, "reg")
             assert len(reg) == 4 and reg[0] == reg[2] == 0, (node, reg)
@@ -2372,15 +2607,18 @@ def main():
         assert cells(lens_node, "reg") == [0x72]
         lens_targets = [(0x0C, "I2C8"), (0x0E, "I2C8")]
         hub += b"".join(camera_i2c(address, bus) for address, bus in lens_targets)
+        hub += b"".join(camera_i2c(address, bus, speed) for address, bus, speed in aux_targets)
+        hub += b"".join(camera_gpio_output(pin) for pin in aux_gpio)
+        hub += function_config(3, aux_function, [aux_mclk], bytes([aux_clock[2]]))
         hub += b"\x79\x00"
         out = camera_run(r"evaluate \_SB.CAMS._HID;evaluate \_SB.CAMS._UID;evaluate \_SB.CAMS._STA;"
                          r"evaluate \_SB.CAMS._CCA;evaluate \_SB.CAMS._CRS")
-        assert re.findall(r'\[String\].* = "([^"]+)"', out) == ["HANA67AB"], out
+        assert re.findall(r'\[String\].* = "([^"]+)"', out) == ["HANA67AF"], out
         assert camera_integers(out) == [0, 15, 0], out
         assert camera_bytes(out) == hub, (camera_bytes(out).hex(), hub.hex())
-        # A preexisting camera hub INF must not bind before the GPIO update.
-        assert b"HANA67A8" not in Path(ssdts["T70CAM"]).read_bytes()
-        assert camera_dep("CAMS") == ["GPO0", "I2C4", "I2C8", "SPM0"]
+        assert all(hid not in ssdt for hid in (b"HANA67A8\0", b"HANA67AB\0"))
+        hub_dep = ["GPO0", "I2C4", "I2C8", "SPM0", "I2C2"]
+        assert camera_dep("CAMS") == hub_dep
 
         # No other descriptor anywhere in the namespace names a camera pin.
         def pin_census():
@@ -2403,22 +2641,29 @@ def main():
         census = pin_census()
         for pin in (140, 141):
             assert census.get(pin) == [("DSDT", "function")], (pin, census.get(pin))
-        camera_pins = rails + slot_pins + [hwen] + [pin for pin, _, _ in clocks] + sum(bus_pins.values(), [])
+        camera_outputs = rails + slot_pins + [hwen] + aux_gpio
+        all_clocks = clocks + [aux_clock]
+        camera_functions = [pin for pin, _, _ in all_clocks] + sum(bus_pins.values(), [])
+        camera_pins = camera_outputs + camera_functions
         assert len(set(camera_pins)) == len(camera_pins)
         for pin in camera_pins:
-            assert census.get(pin) == [("T70CAM", "function" if pin in [c[0] for c in clocks] + sum(bus_pins.values(), []) else "gpio")], (pin, census.get(pin))
+            kind = "function" if pin in camera_functions else "gpio"
+            assert census.get(pin) == [("T70CAM", kind)], (pin, census.get(pin))
 
         # Capture endpoints. Windows _PLD Rotation is the clockwise angle of
         # the delivered frame against the scene with the display in its native
         # orientation; the stock HAL orientation (MAIN 90, SUB 270) is the
         # clockwise correction, so Rotation = (360 - orientation) / 45.
+        # The auxiliary endpoint reports the stream as delivered (Rotation 0).
         endpoints = {}
-        for name, hid, slot, panel, orientation in (("CAM0", "HANA67A9", "camera_main_mtk", 5, 90),
-                                                     ("CAM1", "HANA67AA", "camera_sub_mtk", 4, 270)):
+        for name, hid, slot, panel, sta, rotation in (
+                ("CAM0", "HANA67A9", "camera_main_mtk", 5, 15, (360 - 90) // 45),
+                ("CAM1", "HANA67AA", "camera_sub_mtk", 4, 15, (360 - 270) // 45),
+                ("CAM2", "HANA67B1", "camera_main_two_mtk", 5, 0, 0)):
             out = camera_run(r"evaluate \_SB.%s._HID;evaluate \_SB.%s._UID;evaluate \_SB.%s._STA;evaluate \_SB.%s._PLD"
                              % (name, name, name, name))
             assert re.findall(r'\[String\].* = "([^"]+)"', out) == [hid], out
-            assert camera_integers(out) == [0, 15], out
+            assert camera_integers(out) == [0, sta], out
             assert "[Package] Contains 1 Elements" in out, out
             pld = camera_bytes(out)
             assert len(pld) == 20, pld.hex()
@@ -2429,19 +2674,45 @@ def main():
                        "dock": field(65, 1), "lid": field(66, 1), "panel": field(67, 3),
                        "rotation": field(115, 4), "vertical_offset": field(128, 16), "horizontal_offset": field(144, 16)}
             assert decoded == {"revision": 2, "ignore_color": 1, "user_visible": 1, "dock": 0, "lid": 0,
-                               "panel": panel, "rotation": (360 - orientation) // 45,
+                               "panel": panel, "rotation": rotation,
                                "vertical_offset": 0xffff, "horizontal_offset": 0xffff}, (name, decoded)
             assert camera_dep(name) == ["CAMS"]
             endpoints[name] = {"hid": hid, "slot": dt_string("/__symbols__", slot), "pld": pld.hex(), **decoded}
 
+        aux_lifecycle = [
+            ("CAM2._STA", 0),
+            ("CAMS.C2PR 0", 0),
+            ("CAMS.C2PR 2", 0xff),
+            ('CAMS.C2PR "1"', 0xff),
+            ("CAM2._STA", 0),
+            ("CAMS.C2PR 1", 1),
+            ("CAM2._STA", 15),
+            ("CAMS.C2PR 1", 1),
+            ("CAMS.C2PR 0xffffffffffffffff", 0xff),
+            ('CAMS.C2PR "0"', 0xff),
+            ("CAM2._STA", 15),
+            ("CAMS.C2PR 0", 0),
+            ("CAM2._STA", 0),
+            ("CAMS.C2PR 0", 0),
+        ]
+        out = camera_run(";".join(rf"evaluate \_SB.{method}" for method, _ in aux_lifecycle))
+        assert camera_integers(out) == [result for _, result in aux_lifecycle], out
+        events = re.findall(r"Received a System Notify on \[(\w+)\].*Value (0x[0-9A-Fa-f]+)", out)
+        assert events == [("CAM2", "0x01"), ("CAM2", "0x01")], out
+
         camera_acpi = {"buses": bus_acpi, "bus_runtime_cases": camera_cases,
-                       "hub": {"hid": "HANA67AB", "resource_bytes": hub.hex(),
+                       "hub": {"hid": "HANA67AF", "resource_bytes": hub.hex(),
                                "memory": [[hex(base), hex(length)] for base, length in windows],
-                               "gsiv": camsv_gsiv, "i2c": [[hex(a), b] for a, b in sensors + lens_targets],
-                               "gpio_outputs": rails + slot_pins + [hwen],
-                               "mclk_function_config": [[pin, function, hex(vendor)] for pin, function, vendor in clocks],
-                               "DEP": ["GPO0", "I2C4", "I2C8", "SPM0"]},
+                               "gsiv": camsv_gsiv,
+                               "i2c": [[hex(a), bus] for a, bus in sensors + lens_targets] +
+                                      [[hex(a), bus] for a, bus, _ in aux_targets],
+                               "gpio_outputs": camera_outputs,
+                               "mclk_function_config": [[pin, function, hex(vendor)] for pin, function, vendor in all_clocks],
+                               "DEP": hub_dep},
                        "endpoints": endpoints, "camera_pins_unique": sorted(camera_pins),
+                       "rear_aux": {"stock_node": aux_node, "shared_dovdd": shared_dovdd,
+                                    "probe_targets": [[hex(address), bus, speed] for address, bus, speed in aux_targets],
+                                    "lifecycle": aux_lifecycle, "notifications": events},
                        "scope": "Actual AML with simulated memory and stock tree values; no device or Windows execution."}
     print(json.dumps({
         "status": "pass", "cpus": len(affinities),
@@ -2466,6 +2737,9 @@ def main():
         "csrt_always_on_timer": csrt_check,
         "watchdog_wdat": watchdog_wdat,
         "display_readiness_cases":display_cases,
+        "display_backlight_acpi":{"device":"\\_SB.DISP","node":pwm_node,"resource_bytes":disp_resource.hex(),
+                                 "clock_cases":backlight_cases,"physical_execution":False},
+        "usb_role_profile":"auto" if usb_auto else "urs" if usb_role_profile else "legacy",
         "musb_readiness_cases":musb_cases,"musb_gate_resume_cases":musb_gate_cases,
         "musb_resource_bytes":musb_resource.hex(),
         "physical_buttons":physical_buttons,
@@ -2475,7 +2749,7 @@ def main():
             "memory_ranges":[[hex(b),hex(n)] for b,n in gpu_ranges],"gsiv":mali_gsiv,
             "stock_nodes":[mali_node,"/syscon@13fbf000","/soc/dispsys_config@14000000",
                            "/soc/disp_ovl0@14005000","/soc/disp_ovl0_2l@14006000","/soc/disp_rdma0@14007000",
-                           *pq_nodes,dsi_node,"/soc/disp_pwm0@1100e000",panel_node],
+                           *pq_nodes,dsi_node,panel_node],
             "ranges_overlap_other_devices":False,"dsi_gsiv_unassigned":dsi_gsiv,"MFG0_present":False,
             "panel_gpio":{"controller":"\\_SB.GPO0","roles":list(panel_roles),"pins":panel_pins,
                           "PNLG":list(pnlg),"other_acpi_users":False,
@@ -2497,7 +2771,7 @@ def main():
         "sd_acpi":sd_acpi,
         "ntc_acpi": {"hid": "HANA6794", "resources": ntc_resources, "gate_script": ntc_gate_checks,
                      "soc_critical_deci_kelvin": critical, "soc_passive_deci_kelvin": soc_passive,
-                     "soc_zone_sensor": "NTC0"},
+                     "soc_zone_sensor": "NTC0", "lvts_reset_guard_cases": lvts_reset_guard_cases},
         "pmic_sites_acpi": pmic_bindings,
         "lvts_sites_acpi": lvts_bindings,
         "ltepa_acpi": {"hid": "HANA679C", "uid": 1, "sensor": "\\_SB.TPA1", "auxadc_channel": pa_channel},
@@ -2506,6 +2780,7 @@ def main():
         "ufs_readiness_cases":ufs_cases,"ufs_resource_bytes":ufs_resource.hex(),
         "sensor_hub_acpi":{"node":scp_node,"device":"\\_SB.SNS0","hid":"HANA67A0",
                            "registers":[[hex(b),hex(n)] for b,n in scp_windows],"gsiv":scp_gsiv,"trigger":"level/high",
+                           "wake_capable":True,"sharing":"ExclusiveAndWake","s0_wake_state":3,"s0_wake_device_state":"D3hot",
                            "scp_share_offsets":{"data":[hex(x) for x in scp_data],"aux":[hex(x) for x in scp_aux]},
                            "record":[hex(x) for x in scp_record],"resource_bytes":sensor_full_resource.hex(),
                            "readiness_cases":sensor_cases},

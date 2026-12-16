@@ -17,6 +17,10 @@
 #define MUSB_HOST_CONTROLLER_MIN_BYTES 0x500U
 #define MUSB_HOST_PHY_MIN_BYTES 0x700U
 #define MUSB_HOST_GSIV 160U
+#define MUSB_HOST_PIPE_FIRST_ENDPOINT   2U
+#define MUSB_HOST_PIPE_LAST_ENDPOINT    8U
+#define MUSB_HOST_PIPE_SMALL_ENDPOINT   8U
+#define MUSB_HOST_PIPE_SMALL_FIFO_BYTES 64U
 
 #define MUSB_READY_MMIO_MAPPED       (1U << 0)
 #define MUSB_READY_CLOCK_ENABLED     (1U << 1)
@@ -144,6 +148,30 @@ typedef struct {
 } MUSB_HOST_ROUTE;
 
 typedef struct {
+  uint8_t HardwareEndpoint;
+  uint8_t DeviceAddress;
+  uint8_t DeviceSpeed;
+  uint8_t EndpointAddress;
+  uint16_t MaximumPacket; // bytes per USB transaction
+  uint8_t Interval;
+  MUSB_HOST_ROUTE Route;
+  uint8_t Transactions; // zero or one for legacy packet mode, otherwise 2 or 3
+  uint16_t FifoBytes; // zero for inherited profile, otherwise leased single bank
+} MUSB_HOST_ISO_PIPE;
+
+/* Private controller state. The caller reserves the hardware endpoint against
+ * ordinary IN pipes and keeps the same ISO descriptor until Stop succeeds. */
+typedef struct {
+  const MUSB_HOST_ISO_PIPE *Owner;
+  MUSB_HOST_ISO_PIPE Pipe;
+  uint64_t RetireStarted;
+  uint16_t TxLength;
+  uint8_t State;
+  uint8_t Closing;
+  uint8_t Disconnected;
+} MUSB_HOST_ISO_SLOT;
+
+typedef struct {
   MUSB_HOST_IO Io;
   MUSB_HOST_CONFIG Config;
   uint16_t PortStatus;
@@ -151,6 +179,7 @@ typedef struct {
   uint8_t State;
   uint8_t Initialized;
   uint8_t PortPowerLost;
+  MUSB_HOST_ISO_SLOT Iso[MUSB_HOST_PIPE_LAST_ENDPOINT - MUSB_HOST_PIPE_FIRST_ENDPOINT + 1U];
 } MUSB_HOST;
 
 MUSB_STATUS
@@ -273,10 +302,6 @@ MusbHostDataTransferRouted(
  * EP1 stays the shared PIO endpoint of MusbHostDataTransfer. EP8 has a
  * 64-byte RX FIFO (MUSB_HOST_FIFO_PROFILE), EP2..EP7 512 bytes.
  */
-#define MUSB_HOST_PIPE_FIRST_ENDPOINT   2U
-#define MUSB_HOST_PIPE_LAST_ENDPOINT    8U
-#define MUSB_HOST_PIPE_SMALL_ENDPOINT   8U
-#define MUSB_HOST_PIPE_SMALL_FIFO_BYTES 64U
 /* Polls of RXCSR a bulk Receive spends on the packet after a full one. */
 #define MUSB_HOST_PIPE_SPIN_POLLS       256U
 
@@ -342,5 +367,46 @@ MusbHostInPipeStop(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe, uint32_t Sett
 /* Flush and clear the endpoint after MusbHostInPipeStop; reports the toggle. */
 MUSB_STATUS
 MusbHostInPipeClose(MUSB_HOST *Host, const MUSB_HOST_IN_PIPE *Pipe, uint8_t *DataToggle);
+
+#define MUSB_HOST_ISO_CAP_DYNAMIC_FIFO 0x04U
+#define MUSB_HOST_ISO_CAP_HB_OUT       0x08U
+#define MUSB_HOST_ISO_CAP_HB_IN        0x10U
+
+/* The controller must be mapped and clocked. Returns the CONFIGDATA flags
+ * above and restores INDEX. Admission also requires a suitable FIFO bank. */
+MUSB_STATUS
+MusbHostIsoCapabilities(MUSB_HOST *Host, uint8_t *Flags);
+
+/* One PIO service opportunity per Arm. Arm/Result move the aggregate of all
+ * transactions in that opportunity. A supplied FIFO lease must stay valid
+ * until Stop succeeds. Interval is full/high-speed ISO
+ * bInterval (1..16). OUT accepts a zero-length packet. IN arms with NULL/0.
+ * The caller schedules packets and supplies its own service deadline.
+ * Result returns MusbBusy while the packet is active and publishes Actual on
+ * success. Packet errors are terminal. Recovery can briefly make Arm busy.
+ * Stop may delay while an in-flight transaction retires. Reuse the slot only
+ * after it returns MusbOk, with the FIFO and target route cleared. */
+MUSB_STATUS
+MusbHostIsoOpen(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe);
+
+MUSB_STATUS
+MusbHostIsoArm(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe,
+               const void *Tx, uint16_t Length);
+
+/* Check the 11-bit FRAME value and exclusive NowUs deadline immediately
+ * before issuing the token, after staging OUT data. A missed window returns
+ * MusbTimeout. A failure after staging or attempting the CSR write leaves
+ * the endpoint reserved for passive Stop. No waits. */
+MUSB_STATUS
+MusbHostIsoArmTimed(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe,
+                    const void *Tx, uint16_t Length,
+                    uint16_t RawFrame, uint64_t DeadlineUs);
+
+MUSB_STATUS
+MusbHostIsoResult(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe,
+                  void *Rx, uint16_t Capacity, uint16_t *Actual);
+
+MUSB_STATUS
+MusbHostIsoStop(MUSB_HOST *Host, const MUSB_HOST_ISO_PIPE *Pipe);
 
 #endif

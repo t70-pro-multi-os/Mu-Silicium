@@ -30,6 +30,7 @@
 #define T70_ATAG_BOOT_MAGIC         0x41000802U
 #define T70_ATAG_BOOT_TRAILER       2U
 #define T70_LK_NORMAL_BOOT          0U
+#define T70_LK_RECOVERY_BOOT        2U
 #define T70_LK_POWER_OFF_CHARGING   8U
 #define T70_LK_LOW_POWER_OFF_CHARGING 9U
 
@@ -48,6 +49,7 @@
 // Use the existing 3500 mV recovery point to resume a guarded normal boot.
 #define T70_NORMAL_BOOT_MIN_MV      3450U
 #define T70_NORMAL_BOOT_SAMPLE_MS  500U
+#define T70_NORMAL_BOOT_ADC_READS   3U
 #define T70_CHARGER_MAX_DRAW_RETRY_MS 30000U
 
 typedef struct {
@@ -289,6 +291,42 @@ ElapsedMs (
 }
 
 STATIC
+BOOLEAN
+HasTypecSinkVbus (
+  IN STOCK_POWER_READ_ONLY_PROTOCOL *Supply
+  )
+{
+  SP_HUSB311_POWER_STATUS Power;
+  SP_HUSB311_CC_STATUS    Cc;
+  UINT8                  Role;
+  UINT8                  Pulls;
+
+  // HUSB311 POWER_STATUS must show initialized VBUS detection and valid
+  // VBUS. CC_STATUS must show a settled local Rd with one external Rp.
+  if ((Supply->GetHusb311PowerStatus == NULL) ||
+      (Supply->GetHusb311CcStatus == NULL) ||
+      EFI_ERROR (Supply->GetHusb311PowerStatus (Supply, &Power)) ||
+      ((Power.PowerStatus & 0x4CU) != 0x0CU) || Power.Reg97Bit1 ||
+      EFI_ERROR (Supply->GetHusb311CcStatus (Supply, &Cc)) ||
+      ((Cc.CcStatus & 0xF0U) != 0x10U) || !Cc.RoleControlWasRead ||
+      (((Cc.CcStatus & 0x03U) != 0U) == ((Cc.CcStatus & 0x0CU) != 0U))) {
+    return FALSE;
+  }
+
+  Role = Cc.RoleControl;
+  if ((Role & 0x80U) || ((Role & 0x30U) == 0x30U)) {
+    return FALSE;
+  }
+  Pulls = Role & 0x0FU;
+  if (Role & 0x40U) {
+    return (Pulls == 0x05U) || (Pulls == 0x0AU);
+  }
+  // In fixed sink mode the idle CC pin may be Rd or open.
+  return (Pulls == 0x0AU) ||
+         (Pulls == ((Cc.CcStatus & 0x03U) ? 0x0EU : 0x0BU));
+}
+
+STATIC
 T70_CHARGER_SUPPLY
 ReadSupply (
   IN  T70_CHARGER_IO *Io,
@@ -296,9 +334,10 @@ ReadSupply (
   )
 {
   SP_SC8989X_CHARGE_STATE Status;
+  T70_CHARGER_SUPPLY      Supply;
 
   *Charging = FALSE;
-  // Supply classification needs REG0B only. Do not consume fault status.
+  // Classify the charger from REG0B and leave its fault latch unread.
   if ((Io->Supply == NULL) ||
       (Io->Supply->Revision < STOCK_POWER_READ_ONLY_CHARGE_STATE_REVISION) ||
       (Io->Supply->GetSc8989xChargeState == NULL) ||
@@ -306,7 +345,16 @@ ReadSupply (
     return T70ChargerSupplyUnknown;
   }
   *Charging = Status.ChargeStatus == SpPowerSupplyCharging;
-  return T70ChargerSupplyFromStatus (Status.PowerGood != 0, Status.VbusStateCode);
+  Supply = T70ChargerSupplyFromStatus (Status.PowerGood != 0, Status.VbusStateCode);
+  // The SC89890H updates PG and the input type after source qualification.
+  // A powered Type-C attachment vetoes unplug shutdown while qualification
+  // is pending or fails. Keep it unknown for display and restart decisions.
+  if ((Supply == T70ChargerSupplyOffline) &&
+      (Status.VbusStateCode == T70_CHARGER_SC_VBUS_NONE) &&
+      HasTypecSinkVbus (Io->Supply)) {
+    return T70ChargerSupplyUnknown;
+  }
+  return Supply;
 }
 
 STATIC
@@ -318,7 +366,7 @@ ReadLevel (
   UINT16 Millivolts;
 
   Io->BatteryMillivolts = 0;
-  if ((Io->Adc == NULL) ||
+  if ((Io->Adc == NULL) || (Io->Adc->Read == NULL) ||
       EFI_ERROR (Io->Adc->Read (MtkPmicBatteryAdcCalibratedVoltage, &Millivolts)) ||
       (Millivolts < 2500) || (Millivolts > 4600)) {
     return T70_CHARGER_LEVEL_UNKNOWN;
@@ -344,6 +392,17 @@ WaitPowerSample (
 }
 
 STATIC VOID
+ReadBootVoltage (
+  IN OUT T70_CHARGER_IO *Io
+  )
+{
+  if (Io->Adc == NULL) {
+    (VOID)gBS->LocateProtocol (&gMediaTekPmicBatteryAdcProtocolGuid, NULL, (VOID **)&Io->Adc);
+  }
+  (VOID)ReadLevel (Io);
+}
+
+STATIC VOID
 HoldLowBatteryNormalBoot (
   VOID
   )
@@ -353,20 +412,35 @@ HoldLowBatteryNormalBoot (
   BOOLEAN            WasBacklightOn;
   BOOLEAN            Charging;
   BOOLEAN            PowerOffTried;
+  BOOLEAN            LowVoltageSeen;
+  UINTN              Attempt;
   INT64              OfflineSince;
   INT64              ReadySince;
+  INT64              AdapterReadySince;
   INT64              Now;
   UINT64             Start;
   T70_CHARGER_SUPPLY Supply;
 
   ZeroMem (&Io, sizeof (Io));
-  (VOID)gBS->LocateProtocol (&gMediaTekPmicBatteryAdcProtocolGuid, NULL, (VOID **)&Io.Adc);
-  (VOID)ReadLevel (&Io);
-  if ((Io.BatteryMillivolts == 0U) || (Io.BatteryMillivolts >= T70_NORMAL_BOOT_MIN_MV)) {
+  for (Attempt = 0; Attempt < T70_NORMAL_BOOT_ADC_READS; Attempt++) {
+    if (Attempt != 0U) {
+      WaitPowerSample (NULL, T70_NORMAL_BOOT_SAMPLE_MS);
+    }
+    ReadBootVoltage (&Io);
+    if (Io.BatteryMillivolts != 0U) {
+      break;
+    }
+  }
+  if (Io.BatteryMillivolts >= T70_NORMAL_BOOT_MIN_MV) {
     return;
   }
 
-  DEBUG ((DEBUG_INFO, "T70 normal boot: waiting for battery at %u mV\n", Io.BatteryMillivolts));
+  LowVoltageSeen = Io.BatteryMillivolts != 0U;
+  if (LowVoltageSeen) {
+    DEBUG ((DEBUG_INFO, "T70 normal boot: waiting for battery at %u mV\n", Io.BatteryMillivolts));
+  } else {
+    DEBUG ((DEBUG_WARN, "T70 normal boot: waiting for a battery reading or qualified input\n"));
+  }
   (VOID)gBS->LocateProtocol (&gMediaTekGpioProtocolGuid, NULL, (VOID **)&Io.Gpio);
   TakeBacklight (&Io);
   WasBacklightOn = Io.BacklightOwned && Io.BacklightOn;
@@ -379,10 +453,16 @@ HoldLowBatteryNormalBoot (
   Start = GetPerformanceCounter ();
   OfflineSince = T70_CHARGER_NEVER;
   ReadySince = T70_CHARGER_NEVER;
+  AdapterReadySince = T70_CHARGER_NEVER;
   PowerOffTried = FALSE;
   for ( ; ; ) {
     Now = ElapsedMs (Start);
-    (VOID)ReadLevel (&Io);
+    if ((Io.BatteryMillivolts != 0U) && (Io.BatteryMillivolts < T70_NORMAL_BOOT_MIN_MV)) {
+      LowVoltageSeen = TRUE;
+    }
+    if (!LowVoltageSeen && (Io.BatteryMillivolts >= T70_NORMAL_BOOT_MIN_MV)) {
+      break;
+    }
     if (Io.BatteryMillivolts >= T70_CHARGER_RESTART_MIN_MV) {
       if (ReadySince == T70_CHARGER_NEVER) {
         ReadySince = Now;
@@ -397,22 +477,40 @@ HoldLowBatteryNormalBoot (
       (VOID)gBS->LocateProtocol (&gStockPowerReadOnlyProtocolGuid, NULL, (VOID **)&Io.Supply);
     }
     Supply = ReadSupply (&Io, &Charging);
-    if (Supply == T70ChargerSupplyOnline) {
-      PowerOffTried = FALSE;
-    }
-    if ((Supply != T70ChargerSupplyOffline) || (Io.BatteryMillivolts == 0U) ||
-        (Io.BatteryMillivolts >= T70_NORMAL_BOOT_MIN_MV)) {
-      OfflineSince = T70_CHARGER_NEVER;
-    } else if (OfflineSince == T70_CHARGER_NEVER) {
-      OfflineSince = Now;
-    } else if (!PowerOffTried && (Now - OfflineSince >= T70_CHARGER_UNPLUGGED_OFF_MS)) {
-      DEBUG ((DEBUG_INFO, "T70 normal boot: low battery with no input, switching off\n"));
-      SetBacklight (&Io, FALSE);
-      gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
-      PowerOffTried = TRUE;
+    if (!LowVoltageSeen) {
+      if (Supply != T70ChargerSupplyOnline) {
+        AdapterReadySince = T70_CHARGER_NEVER;
+      } else if (AdapterReadySince == T70_CHARGER_NEVER) {
+        AdapterReadySince = Now;
+      } else if (Now - AdapterReadySince >= T70_NORMAL_BOOT_SAMPLE_MS) {
+        DEBUG ((DEBUG_WARN, "T70 normal boot: battery unreadable, continuing with qualified input\n"));
+        break;
+      }
+      if (Now >= T70_CHARGER_UNPLUGGED_OFF_MS) {
+        DEBUG ((DEBUG_ERROR, "T70 normal boot: battery and charger unavailable, switching off\n"));
+        gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+        DEBUG ((DEBUG_ERROR, "T70 normal boot: shutdown returned, allowing boot recovery\n"));
+        break;
+      }
+    } else {
+      if (Supply == T70ChargerSupplyOnline) {
+        PowerOffTried = FALSE;
+      }
+      if ((Supply != T70ChargerSupplyOffline) || (Io.BatteryMillivolts >= T70_NORMAL_BOOT_MIN_MV)) {
+        OfflineSince = T70_CHARGER_NEVER;
+      } else if (OfflineSince == T70_CHARGER_NEVER) {
+        if (Io.BatteryMillivolts != 0U) {
+          OfflineSince = Now;
+        }
+      } else if (!PowerOffTried && (Now - OfflineSince >= T70_CHARGER_UNPLUGGED_OFF_MS)) {
+        DEBUG ((DEBUG_INFO, "T70 normal boot: low battery with no input, switching off\n"));
+        gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+        PowerOffTried = TRUE;
+      }
     }
     SetBacklight (&Io, FALSE);
     WaitPowerSample (Tick, T70_NORMAL_BOOT_SAMPLE_MS);
+    ReadBootVoltage (&Io);
   }
 
   if (Tick != NULL) {
@@ -421,7 +519,9 @@ HoldLowBatteryNormalBoot (
   if (WasBacklightOn && LkPanelPowerIsOn (&Io)) {
     SetBacklight (&Io, TRUE);
   }
-  DEBUG ((DEBUG_INFO, "T70 normal boot: stable battery at %u mV, continuing\n", Io.BatteryMillivolts));
+  if (Io.BatteryMillivolts != 0U) {
+    DEBUG ((DEBUG_INFO, "T70 normal boot: battery at %u mV, continuing\n", Io.BatteryMillivolts));
+  }
 }
 
 VOID
@@ -451,7 +551,8 @@ T70ChargerMode (
   if (!ReadLkBootMode (&BootMode)) {
     return;
   }
-  if (BootMode == T70_LK_NORMAL_BOOT) {
+  // The slotless selector launches UEFI with LK's recovery mode intact.
+  if ((BootMode == T70_LK_NORMAL_BOOT) || (BootMode == T70_LK_RECOVERY_BOOT)) {
     HoldLowBatteryNormalBoot ();
     return;
   }

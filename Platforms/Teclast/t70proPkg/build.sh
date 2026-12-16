@@ -96,6 +96,13 @@ export PATH="$native_bin:$PATH"
 # firmware shows the Silicium logo instead.
 logo="$repo/Platforms/Teclast/t70proPkg/Drivers/T70PlatformLogoDxe/Logo.bmp"
 [ -f "$logo" ] || cp "$repo/Silicon/Silicium/SiliciumPkg/Include/Resources/BootLogo.bmp" "$logo"
+# Select a fixed URS profile or per-loader USB profile selection.
+if [[ ${T70_WINDOWS_URS:-} == 1 && ${T70_WINDOWS_URS_AUTO:-} == 1 ]]; then
+  echo "Choose one of T70_WINDOWS_URS and T70_WINDOWS_URS_AUTO" >&2
+  exit 1
+fi
+[[ ${T70_WINDOWS_URS:-} != 1 ]] || host_args+=(-D T70_WINDOWS_URS=TRUE)
+[[ ${T70_WINDOWS_URS_AUTO:-} != 1 ]] || host_args+=(-D T70_WINDOWS_URS_AUTO=TRUE)
 # T70_GPU_POWER_ON=1 builds GpuPowerDxe that powers the Mali at ReadyToBoot.
 [ "${T70_GPU_POWER_ON:-}" = 1 ] && host_args+=(-D T70_GPU_POWER_ON=TRUE)
 build -p "Platforms/Teclast/t70proPkg/$platform" -a AARCH64 -t CLANGPDB -b "$mode" -n 6 ${host_args[@]+"${host_args[@]}"} ${xnu_args[@]+"${xnu_args[@]}"} ${module_args[@]+"${module_args[@]}"} ${output_args[@]+"${output_args[@]}"} "${BUILD_ACTION:-all}"

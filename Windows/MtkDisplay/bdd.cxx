@@ -48,6 +48,13 @@ BASIC_DISPLAY_DRIVER::BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceOb
     m_ShadowValid = m_PathBound = FALSE;
     m_Deferred = m_Dropped = m_Restored = m_Presents = 0;
     KeInitializeMutex(&m_PresentMutex,0);
+    m_References = 1;
+    m_Backlight = NULL;
+    m_BacklightLevels = m_BacklightDefault = m_BacklightSavedLevel = 0;
+    m_BacklightLevelSaved = m_BacklightInhibited = FALSE;
+    m_SmoothBrightness = TRUE;
+    m_BrightnessGeneration = 0;
+    m_BacklightState = {};
     m_SystemDisplaySourceId = D3DDDI_ID_UNINITIALIZED;
     m_PowerTransition = 1;
     m_LastResumeStatus = STATUS_DEVICE_NOT_READY;
@@ -58,16 +65,6 @@ BASIC_DISPLAY_DRIVER::BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceOb
         m_HardwareBlt[i].Initialize(this,i);
     }
 }
-
-BASIC_DISPLAY_DRIVER::~BASIC_DISPLAY_DRIVER()
-{
-    PAGED_CODE();
-
-
-    CleanUp();
-    FreeShadow();
-}
-
 
 NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartInfo,
                                            _In_  DXGKRNL_INTERFACE* pDxgkInterface,
@@ -193,9 +190,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StopDevice(VOID)
     MTK_DISPLAY_GUARD guard(&m_PresentMutex);
     if (!guard.Acquired) return STATUS_DEVICE_BUSY;
 
+    (VOID)RestoreBacklight();
     InterlockedExchange(&m_PowerTransition,1);
     CleanUp();
     FreeShadow();
+    CloseBacklight();
     m_LastResumeStatus = STATUS_DEVICE_NOT_READY;
     m_Flags.DriverStarted = FALSE;
 
@@ -362,13 +361,18 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_ ULONG HardwareUid,
     // do not unmap and blank a desktop that may not be presented again soon.
     if (DevicePowerState==PowerDeviceD0 && IsScanoutReady() &&
         (HardwareUid==DISPLAY_ADAPTER_HW_ID ? m_AdapterPowerState : m_MonitorPowerState)==PowerDeviceD0) {
+        if (!m_CurrentModes[0].Flags.SourceNotVisible) (VOID)RestoreBacklight();
         WritePowerRecord(guard,r);
         return STATUS_SUCCESS;
     }
-    // This DOD owns inherited scanout only. Logical low power blanks and gates
-    // CPU access; panel/clock rail management remains the platform's job.
-    if (DevicePowerState!=PowerDeviceD0 && IsScanoutReady()) BlackOutScreen(0);
+    // Save the brightness and turn off the owned PWM while its clocks are
+    // still available. Panel and clock rails remain under platform control.
+    if (DevicePowerState!=PowerDeviceD0) {
+        if (IsScanoutReady()) BlackOutScreen(0);
+        BlankBacklight();
+    }
     InterlockedExchange(&m_PowerTransition,1);
+    ++m_BrightnessGeneration;
     if (HardwareUid==DISPLAY_ADAPTER_HW_ID) m_AdapterPowerState=DevicePowerState;
     else m_MonitorPowerState=DevicePowerState;
     CleanUp(TRUE);
@@ -378,6 +382,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_ ULONG HardwareUid,
         if (NT_SUCCESS(m_LastResumeStatus) && m_MonitorPowerState==PowerDeviceD0) {
             InterlockedExchange(&m_PowerTransition,0);
             RestoreVisibleFrame();
+            if (!m_CurrentModes[0].Flags.SourceNotVisible) (VOID)RestoreBacklight();
         } else if (!NT_SUCCESS(m_LastResumeStatus))
             DbgPrintEx(DPFLTR_IHVVIDEO_ID,DPFLTR_ERROR_LEVEL,
                 "MtkDisplay: D0 scanout revalidation failed: 0x%08x\n",m_LastResumeStatus);

@@ -32,6 +32,9 @@ WLAN_COMMAND = PORT / "WlanCommand.c"
 WLAN_FIRMWARE = PORT / "WlanFirmware.c"
 RADIO_CHANNELS = PORT / "RadioChannels.c"
 RADIO_PDO = PORT / "RadioPdo.c"
+SCO_PACKET = PORT / "ScoPacket.c"
+SCO_STREAM = PORT / "ScoStream.c"
+SCO_CVSD = PORT / "ScoCvsd.c"
 PMIC = WINDOWS / "MtkBtif/ConnPmic.c"
 CONN_CORE = [CORE / f"MtkConn{name}.c" for name in ("Boot", "Power", "Rails", "Rom")]
 CONN_CORE.append(CORE / "MtkVcn28Core.c")
@@ -58,6 +61,16 @@ def firmware_names():
     return sorted(names)
 
 
+def attempt_version():
+    match = re.search(r"(?m)^DriverVer=[^,]+,([0-9]+(?:\.[0-9]+){3})\s*$", INF.read_text())
+    if not match:
+        raise ValueError("CONN INF DriverVer is not a four-component version")
+    components = [int(part) for part in match.group(1).split(".")]
+    if any(part > 255 for part in components):
+        raise ValueError("CONN INF DriverVer cannot fit the start-attempt cookie")
+    return "0x" + "".join(f"{part:02x}" for part in components) + "U"
+
+
 def verify_driver(image, link_map):
     info = subprocess.check_output(["llvm-readobj", "--file-headers", "--coff-imports", image], text=True)
     required = ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_NATIVE", "IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER",
@@ -77,6 +90,8 @@ def verify_driver(image, link_map):
     if (symbols["FxDriverEntry"] != hex_field("ImageBase") + hex_field("AddressOfEntryPoint")
             or symbols["DriverEntry"] == symbols["FxDriverEntry"]
             or "ConnScoInterrupt" not in symbols or "ConnWlanInterrupt" not in symbols
+            or "MtkScoStreamInterrupt" not in symbols or "MtkScoDecodePacket" not in symbols
+            or "MtkHfpCvsdEncode" not in symbols or "MtkHfpCvsdDecode" not in symbols
             or "MtkConnStageWlanEmi" not in symbols or "MtkWlanRamPlan" not in symbols
             or "ConnD0EntryPostInterruptsEnabled" not in symbols):
         raise ValueError("Invalid KMDF framework entry")
@@ -92,6 +107,7 @@ def main():
     parser.add_argument("--wlan-firmware-dir", type=Path, help="directory with both stock WLAN RAM images (defaults to --stock-firmware)")
     parser.add_argument("--output-dir", type=Path, help="new directory for the unsigned driver and stock ROM files")
     args = parser.parse_args()
+    version_flag = "MTK_CONN_ATTEMPT_VERSION=" + attempt_version()
     if args.output_dir and args.output_dir.exists():
         parser.error("output directory must not exist")
     includes = [WDK / f"Include/{VERSION}/km", WDK / f"Include/{VERSION}/shared",
@@ -108,6 +124,7 @@ def main():
         shutil.copyfile(INF, package / INF.name)
         test_flags = ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-g", "-O1",
                       "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wno-multichar",
+                      "-D" + version_flag,
                       "-I", PORT / "Tests/include", "-I", WINDOWS / "MtkBtif/Tests/include",
                       "-I", SILICON / "Include"]
         bootstrap_test = work / "bootstrap-test"
@@ -115,12 +132,18 @@ def main():
             *CONN_CORE, "-lcrypto", "-o", bootstrap_test)
         run(bootstrap_test, package)
         driver_test = work / "driver-test"
-        run(*test_flags, PORT / "Tests/DriverTest.c", RADIO_CHANNELS, "-o", driver_test)
+        run(*test_flags, PORT / "Tests/DriverTest.c", RADIO_CHANNELS, SCO_PACKET, SCO_STREAM, SCO_CVSD,
+            "-o", driver_test)
         run(driver_test)
         sco_packet_test = work / "sco-packet-test"
-        run(*test_flags, PORT / "ScoPacket.c", PORT / "Tests/ScoPacketTest.c",
-            "-o", sco_packet_test)
+        run(*test_flags, SCO_PACKET, PORT / "Tests/ScoPacketTest.c", "-o", sco_packet_test)
         run(sco_packet_test)
+        sco_stream_test = work / "sco-stream-test"
+        run(*test_flags, SCO_PACKET, SCO_STREAM, PORT / "Tests/ScoStreamTest.c", "-o", sco_stream_test)
+        run(sco_stream_test)
+        sco_cvsd_test = work / "sco-cvsd-test"
+        run(*test_flags, SCO_CVSD, PORT / "Tests/ScoCvsdTest.c", "-lm", "-o", sco_cvsd_test)
+        run(sco_cvsd_test)
         radio_test = work / "radio-channels-test"
         run(*test_flags, RADIO_CHANNELS, CORE / "MtkStpFull.c",
             PORT / "Tests/RadioChannelsTest.c", "-o", radio_test)
@@ -150,7 +173,8 @@ def main():
                 for path in folder.rglob("*") if path.is_file()]} for folder in includes]}))
         flags = ["clang", "--driver-mode=cl", "--target=arm64-pc-windows-msvc",
                  "/nologo", "/c", "/kernel", "/O2", "/GS", "/Zl", "/W4", "/WX", "/Gy",
-                 "/D_ARM64_", "/DWIN64", "/DWINVER=0x0A00", "/D_WIN32_WINNT=0x0A00",
+                 "/D_ARM64_", "/DWIN64", "/D" + version_flag,
+                 "/DWINVER=0x0A00", "/D_WIN32_WINNT=0x0A00",
                  "/DNTDDI_VERSION=0x0A000010",
                  # wdffuncenum.h sets WdfMinimumVersionRequired from KMDF_VERSION_MINOR;
                  # without it the value is (ULONG)-1 and the framework refuses to bind.
@@ -158,11 +182,11 @@ def main():
                  "/clang:-Wno-nonportable-include-path", "/clang:-Wno-ignored-attributes",
                  "/clang:-ivfsoverlay", "/clang:" + str(overlay), "/I" + str(SILICON / "Include"),
                  *["/imsvc" + str(folder) for folder in includes]]
-        sco_packet_object = work / "ScoPacket.obj"
-        run(*flags, "/Tc" + str(PORT / "ScoPacket.c"), "/Fo" + str(sco_packet_object))
         run(*flags, "/Tc" + str(WLAN_COMMAND), "/Fo" + str(work / "WlanCommand.obj"))
+        sources = (DRIVER, BOOTSTRAP, FIRMWARE, WLAN_FIRMWARE, RADIO_CHANNELS,
+                   RADIO_PDO, SCO_PACKET, SCO_STREAM, SCO_CVSD, PMIC, *CONN_CORE)
         objects = []
-        for source in (DRIVER, BOOTSTRAP, FIRMWARE, WLAN_FIRMWARE, RADIO_CHANNELS, RADIO_PDO, PMIC, *CONN_CORE):
+        for source in sources:
             obj = work / (source.stem + ".obj")
             run(*flags, "/Tc" + str(source), "/Fo" + str(obj))
             objects.append(obj)
@@ -182,18 +206,37 @@ def main():
                 "files_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                                  for path in sorted(package.iterdir())},
                 "sco_packet_core": {
-                    "arm64_coff_bytes": sco_packet_object.stat().st_size,
-                    "sha256": hashlib.sha256((PORT / "ScoPacket.c").read_bytes()).hexdigest(),
-                    "runtime_linked": False,
-                    "scope": "SCO packet snapshot/SRAM batch-copy object; WCN binds GSIV 439 and ACKs status only while masked, but packet transfer and audio endpoint are not connected",
+                    "arm64_coff_bytes": (work / "ScoPacket.obj").stat().st_size,
+                    "sha256": hashlib.sha256(SCO_PACKET.read_bytes()).hexdigest(),
+                    "runtime_linked": True,
+                    "scope": "SCO packet geometry and validity checks used for encoded SRAM transfer",
                 },
                 "sco_irq": {
                     "gsiv": 439,
                     "wdf_isr_linked": True,
                     "handler": "ConnScoInterrupt",
-                    "acknowledges_status_only": True,
-                    "packet_transfer_linked": False,
+                    "acknowledges_status_only": False,
+                    "packet_transfer_linked": True,
                     "hfp_audio_endpoint": False,
+                },
+                "sco_pcm": {
+                    "runtime_linked": True,
+                    "codec": "CVSD",
+                    "rate_hz": 8000,
+                    "channels": 1,
+                    "bits_per_sample": 16,
+                    "tx_block_frames": 60,
+                    "rx_block_frames": 30,
+                },
+                "sco_source_sha256": {
+                    str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in (DRIVER, BOOTSTRAP, SCO_PACKET, SCO_STREAM, SCO_CVSD,
+                                 PORT / "ScoInterface.h", PORT / "ScoPacket.h", PORT / "ScoStream.h",
+                                 PORT / "BtifInterface.h", PORT / "BtifDeviceInterface.h",
+                                 PORT / "ScoCvsd.h", PORT / "Tests/DriverTest.c",
+                                 PORT / "Tests/ScoPacketTest.c", PORT / "Tests/ScoStreamTest.c", PORT / "Tests/ScoCvsdTest.c",
+                                 PORT / "Tests/include/wdf.h", PORT / "Tests/include/wdm.h",
+                                 Path(__file__).resolve())
                 },
                 "wlan_irq": {
                     "gsiv": 441,

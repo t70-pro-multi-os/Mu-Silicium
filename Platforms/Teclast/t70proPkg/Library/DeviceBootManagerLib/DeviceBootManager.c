@@ -11,6 +11,10 @@
 #include <Library/IoLib.h>
 #include "../PlatformSecLib/RamBootWatchdog.h"
 #include "ChargerMode.h"
+#ifdef T70_WINDOWS_URS_AUTO
+#include <Library/PcdLib.h>
+#include "UsbBootProfile.h"
+#endif
 #include <Library/DxeServicesLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -511,10 +515,18 @@ VOID EFIAPI DeviceBootManagerBdsEntry (VOID)
     MemoryFence ();
     WriteBackDataCacheRange ((VOID *)(UINTN)0x43F7F800, sizeof (UINT64));
   }
+#ifdef T70_WINDOWS_URS_AUTO
+  T70UsbBootProfileInitialize ((CONST EFI_GUID *)PcdGetPtr (PcdBootManagerMenuFile));
+#endif
   RecordBdsProgress (1);
 }
 VOID EFIAPI DeviceBootManagerProcessBootCompletion (IN EFI_BOOT_MANAGER_LOAD_OPTION *BootOption)
-{ (VOID)BootOption; }
+{
+  (VOID)BootOption;
+#ifdef T70_WINDOWS_URS_AUTO
+  T70UsbBootProfileFinish ();
+#endif
+}
 EFI_STATUS EFIAPI DeviceBootManagerPriorityBoot (IN EFI_BOOT_MANAGER_LOAD_OPTION *BootOption)
 { (VOID)BootOption; return EFI_NOT_FOUND; }
 VOID EFIAPI
@@ -527,6 +539,9 @@ DeviceBootManagerUnableToBoot (VOID)
   EFI_LOADED_IMAGE_PROTOCOL *LoadedImage;
 
   if (mRecoveryShellActive) return;
+#ifdef T70_WINDOWS_URS_AUTO
+  T70UsbBootProfileFinish ();
+#endif
   ShowBootDiagnostic ();
   Path = NULL;
   Status = GetFileDevicePathFromAnyFv (&mRecoveryShellGuid, EFI_SECTION_PE32, 0, &Path);

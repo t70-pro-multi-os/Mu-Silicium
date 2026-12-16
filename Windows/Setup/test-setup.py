@@ -35,7 +35,7 @@ main = setup[:setup.index('\n:NotInstalled\n')]
 for banned in ('drvload', 'pnputil.exe /add-driver', 'ping.exe', 'for /l', 'LabConfig'):
     assert banned not in setup.lower() if banned.islower() else banned not in setup, banned
 # The one registry value added after Setup: the hardware clock keeps UTC.
-clock = section(setup, 'UtcClock', 'NotInstalled')
+clock = section(setup, 'UtcClock', 'UsbBootProfile')
 assert setup.lower().count('reg.exe add') == 1 and clock.count('reg.exe add') == 1
 assert ('reg.exe add "HKLM\\WOASYS\\ControlSet00%controlSet%\\Control\\TimeZoneInformation" '
         '/v RealTimeIsUniversal /t REG_DWORD /d 1') in clock
@@ -173,13 +173,31 @@ assert '!' not in update and 'EnableDelayedExpansion' not in update
 assert 'set "HERE=%~dp0"' in update and 'DisableDelayedExpansion' in update
 assert update.count('-File "%HERE%Stage-Set.ps1"') == 1
 assert 'set "RC=%errorlevel%"' in update and 'exit /b %RC%' in update
-for text in (update, stage, remove):
+repair_start = stage.index('function Repair-RadioBindings')
+repair_end = stage.index('function Load-SetApi', repair_start)
+repair = stage[repair_start:repair_end]
+stage_only = stage[:repair_start] + stage[repair_end:]
+for text in (update, stage_only, remove):
     for option in ('/install', '/uninstall', '/restart-device', '/reboot'):
         assert option not in text.lower(), option
+# Only the explicit radio recovery path can request live binding, and it
+# does so for present Code 28 devices using Windows driver ranking.
+assert '"/repair-radios" set "T70INSTALLMODE=-RepairRadios"' in update
+assert stage.count('Repair-RadioBindings $infs $flat $sys') == 1
+before('certutil.exe', 'Repair-RadioBindings $infs $flat $sys', stage)
+assert "if ($RepairRadios) {\n            Repair-RadioBindings" in stage
+assert "HardwareId='ACPI\\HANA67B0'; Service='MtkWlan'; Inf='MtkWlan.inf'" in repair
+assert "HardwareId='ACPI\\HANA67B8'; Service='MtkMdm'; Inf='MtkMdm.inf'" in repair
+assert 'Present = TRUE AND PNPDeviceID LIKE' in stage
+before('$devices.Count -ne 1', 'pnputil.exe', repair)
+before('$problem -ne 28', 'pnputil.exe', repair)
+assert '/add-driver $infPath /install' in repair
+assert all(option not in repair.lower() for option in ('/force', '/remove-device', '/restart-device', '/reboot'))
+assert '$after[0].ConfigManagerErrorCode -eq 0' in repair and '$after[0].Service -eq $target.Service' in repair
 # When the display is held, add the signed package to the Driver Store
 # without requesting a live driver install or adding it to the restart set.
 assert '/add-driver' not in update.lower() and '/add-driver' not in remove.lower()
-assert stage.lower().count('/add-driver') == 1
+assert stage_only.lower().count('/add-driver') == 1
 before('if ($hold) {', '/add-driver ($gpu[0].File.FullName)', stage)
 before('/add-driver ($gpu[0].File.FullName)', '[IO.File]::Delete', stage)
 assert 'const uint DIIRFLAG_INSTALL_AS_SET = 0x40;' in stage
@@ -280,7 +298,7 @@ with tempfile.TemporaryDirectory() as tmp:
              f'%P%=Models,NTarm64.10.0...26100\r\n[Models.NTarm64.10.0...26100]\r\n{models}').encode('utf-16'))
     for n, ids in (('MtkGpio', ['ACPI\\HANA6781']), ('MtkI2c', ['ACPI\\HANA6782']),
                    ('MtkUfs', ['ACPI\\HANA678B']), ('MtkSd', ['ACPI\\HANA678C']),
-                   ('MtkUsb', ['ACPI\\HANA67AC']), ('HimaxTouch', ['ACPI\\HANA67A0'])):
+                   ('MtkUsb', ['ACPI\\HANA67AC']), ('HimaxTouch', ['ACPI\\HANA67A1'])):  # Synthetic HID distinct from SNS0 HANA67A0.
         pkg(n, ids)
     pkg('MtkUfsPower', ['ACPI\\hana678b'], extension=True)
     pkg('MtkAudio', ['ACPI\\HANA67AD'])                    # new Windows only
@@ -302,6 +320,25 @@ with tempfile.TemporaryDirectory() as tmp:
             pass
     pkg('MtkBattery', ['ACPI\\HANA67AE'])
     packages['MtkBattery'] = 'MtkBattery.inf'
+    gpio_inf = src / "MtkGpio" / packages["MtkGpio"]
+    original_gpio = gpio_inf.read_text(encoding="utf-16")
+    without_sd = {name: inf for name, inf in packages.items() if name != "MtkSd"}
+    for start, flags, acceptable in (("3", "0x80", True), ("3", "0x88", False),
+                                     ("3", "0136", False), ("0", "0x80", False),
+                                     ("%Demand%", "%WinPE%", True), ("%Demand%", "%SdAndWinPE%", False)):
+        gpio_inf.write_text(
+            original_gpio + "\n[Install.NT.Services]\nAddService=%GpioName%,0x2,%GpioSection%\n"
+            f"[GpioService]\nStartType={start}\nBootFlags={flags}\n"
+            "[Strings]\nGpioName=MtkGpio\nGpioSection=GpioService\n"
+            "Demand=3\nWinPE=0x80\nSdAndWinPE=0x88\n", encoding="utf-16")
+        try:
+            make_kit.check_sd_boot_gpio(src, packages)
+        except SystemExit as error:
+            assert not acceptable and "GPIOClx0101 is demand-start" in str(error), error
+        else:
+            assert acceptable, (start, flags)
+        make_kit.check_sd_boot_gpio(src, without_sd)
+    gpio_inf.write_text(original_gpio, encoding="utf-16")
     charger_order = make_kit.winpe_packages(src, packages)
     assert charger_order == [
         'MtkGpio', 'MtkI2c', 'MtkBattery', 'MtkUsb', 'MtkUfsPower', 'MtkUfs', 'MtkSd', 'HimaxTouch',
@@ -326,13 +363,108 @@ with tempfile.TemporaryDirectory() as tmp:
         except SystemExit as error:
             assert diagnostic in str(error), error
     battery_inf.write_text(battery_inf_text, encoding='utf-16')
+    pkg('MtkSensors', [r'ACPI\HANA67A0'])
+    packages['MtkSensors'] = 'MtkSensors.inf'
+    sensor_inf = src / 'MtkSensors' / packages['MtkSensors']
+    sensor_inf.write_text(sensor_inf.read_text(encoding='utf-16').replace('00.2.03.0', '0.2.4.2'),
+                          encoding='utf-16')
+    sensor_dll = bytearray(70)
+    sensor_dll[:2] = b'MZ'
+    struct.pack_into('<I', sensor_dll, 0x3c, 64)
+    sensor_dll[64:] = b'PE\0\0\x64\xaa'
+    (src / 'MtkSensors' / 'MtkSensors.dll').write_bytes(sensor_dll)
+    pkg('MtkPmicWake', [r'ACPI\HANA67C9'])
+    packages['MtkPmicWake'] = 'MtkPmicWake.inf'
+    wake_inf = src / 'MtkPmicWake' / packages['MtkPmicWake']
+    wake_inf.write_text(wake_inf.read_text(encoding='utf-16').replace('00.2.03.0', '0.1.0.0'),
+                        encoding='utf-16')
+    wake_sys = src / 'MtkPmicWake' / 'MtkPmicWake.sys'
+    wake_sys.write_bytes(sensor_dll)
     paired_ids = {value[5:] for name, inf in packages.items()
                   for value in make_kit.hardware_ids(src / name / inf)}
+
     battery_contract = {'MtkBattery': '0.1.5.4', 'MtkUsb': '0.3.11.4', 'MtkGpio': '0.1.7.2'}
     for name, version in battery_contract.items():
         inf = src / name / packages[name]
         inf.write_text(inf.read_text(encoding='utf-16').replace('00.2.03.0', version), encoding='utf-16')
     make_kit.paired_driver_report(src, packages, paired_ids)
+
+    # AML markers identify the devices and resources in their own tables.
+    rtc_hid = b'RTC0\x08_HID\x0dACPI000E\0'
+    calendar_aml = rtc_hid + b'\x08_GCP\x0a\x04'
+    timer_aml = rtc_hid + b'RTMR_STV_CWS'
+    calendar_features = make_kit.peripheral_features('T70RTC', calendar_aml)
+    timer_features = make_kit.peripheral_features('T70RTC', timer_aml)
+    assert calendar_features == {'rtc_calendar'}
+    assert timer_features == {'rtc_timer'}
+    assert make_kit.peripheral_features('DSDT', timer_aml) == set()
+    pmic_aml = b'PWK0\x08_HID\x0dHANA67C9\0'
+    pmic_features = make_kit.peripheral_features('T70PWK', pmic_aml)
+    assert pmic_features == {'pmic_wake'}
+    assert make_kit.peripheral_features('DSDT', pmic_aml) == set()
+    sensor_hid = b'SNS0\x08_HID\x0dHANA67A0\0'
+    legacy_irq = bytes.fromhex('89 06 00 01 01 f6 01 00 00')
+    wake_irq = bytes.fromhex('89 06 00 11 01 f6 01 00 00')
+    legacy_sensor_features = make_kit.peripheral_features('T70SENS', sensor_hid + legacy_irq)
+    wake_sensor_features = make_kit.peripheral_features('T70SENS', sensor_hid + wake_irq)
+    assert legacy_sensor_features == {'scp_sensors'}
+    assert wake_sensor_features == {'scp_sensors', 'scp_sensor_wake'}
+    assert make_kit.peripheral_features('DSDT', sensor_hid + wake_irq) == set()
+    assert make_kit.peripheral_features('T70SENS', b'OTHER' + wake_irq) == set()
+
+    calendar_features |= pmic_features
+    timer_features |= pmic_features
+    report = make_kit.paired_driver_report(src, packages, paired_ids,
+                                           features=calendar_features | legacy_sensor_features)
+    assert {'MtkPmicWake', 'MtkSensors'} <= set(report['windows_target_peripherals'])
+    assert 'MtkPmicWake' in report['windows_target_platform']
+    assert 'MtkPmicWake' not in make_kit.winpe_packages(src, packages)
+    without_pmic = {name: inf for name, inf in packages.items() if name != 'MtkPmicWake'}
+    try:
+        make_kit.paired_driver_report(src, without_pmic, paired_ids,
+                                      features=calendar_features | legacy_sensor_features)
+        raise AssertionError('accepted PWK0 HANA67C9 without MtkPmicWake')
+    except SystemExit as error:
+        assert 'requires MtkPmicWake for HANA67C9' in str(error), error
+    wake_sys.unlink()
+    try:
+        make_kit.paired_driver_report(src, packages, paired_ids, features=calendar_features)
+        raise AssertionError('accepted an INF without the PMIC wake driver')
+    except SystemExit as error:
+        assert 'MtkPmicWake is missing MtkPmicWake.sys' in str(error), error
+    wake_sys.write_bytes(sensor_dll)
+    try:
+        make_kit.paired_driver_report(src, packages, paired_ids,
+                                      features=timer_features | legacy_sensor_features)
+        raise AssertionError('accepted an old MtkPmicWake for timer-capable RTC AML')
+    except SystemExit as error:
+        assert 'requires MtkPmicWake 0.1.0.2' in str(error), error
+    wake_inf_text = wake_inf.read_text(encoding='utf-16')
+    wake_inf.write_text(wake_inf_text.replace('0.1.0.0', '0.1.0.2'), encoding='utf-16')
+    make_kit.paired_driver_report(src, packages, paired_ids,
+                                  features=timer_features | legacy_sensor_features)
+
+    sensor_inf_text = sensor_inf.read_text(encoding='utf-16')
+    sensor_inf.write_text(sensor_inf_text.replace('0.2.4.2', '0.2.4.1'), encoding='utf-16')
+    try:
+        make_kit.paired_driver_report(src, packages, paired_ids,
+                                      features=calendar_features | legacy_sensor_features)
+        raise AssertionError('accepted MtkSensors below the existing non-wake floor')
+    except SystemExit as error:
+        assert 'requires MtkSensors 0.2.4.2' in str(error), error
+    sensor_inf.write_text(sensor_inf_text, encoding='utf-16')
+    for version in ('0.2.4.2', '0.2.4.3'):
+        sensor_inf.write_text(sensor_inf_text.replace('0.2.4.2', version), encoding='utf-16')
+        try:
+            make_kit.paired_driver_report(src, packages, paired_ids,
+                                          features=timer_features | wake_sensor_features)
+            raise AssertionError(f'accepted wake-capable SNS0 with MtkSensors {version}')
+        except SystemExit as error:
+            assert 'requires MtkSensors 0.2.4.4' in str(error), error
+    sensor_inf.write_text(sensor_inf_text.replace('0.2.4.2', '0.2.4.4'), encoding='utf-16')
+    make_kit.paired_driver_report(src, packages, paired_ids,
+                                  features=timer_features | wake_sensor_features)
+
     # The old image remains compatible with the original BAT0 package.
     assert not make_kit.uses_charger_cooling(b'\x08_TZD\x12\x0c\x01\\._SB_GPU0')
     assert make_kit.uses_charger_cooling(b'\x08_TZD\x12\x16\x02\\._SB_GPU0\\._SB_BAT0')
@@ -390,6 +522,72 @@ with tempfile.TemporaryDirectory() as tmp:
         raise AssertionError('accepted an ARM64 driver for a different BAT0')
     except SystemExit as error:
         assert 'HANA67AE' in str(error), error
+    # Setup stages the appropriate camera packages on both firmware revisions.
+    pkg('MtkCameraHub', [r'ACPI\HANA67AB'])
+    pkg('MtkCamera', [r'ACPI\HANA67A9', r'ACPI\HANA67AA'])
+    camera_packages = dict(packages, MtkCameraHub='MtkCameraHub.inf', MtkCamera='MtkCamera.inf')
+    for driver in ('MtkCameraHub', 'MtkCamera', 'MtkI2c'):
+        pe = bytearray(70)
+        pe[:2] = b'MZ'
+        struct.pack_into('<I', pe, 0x3c, 64)
+        pe[64:] = b'PE\0\0\x64\xaa'
+        (src / driver / f'{driver}.sys').write_bytes(pe)
+    i2c_inf = src / 'MtkI2c' / camera_packages['MtkI2c']
+    original_i2c = i2c_inf.read_text(encoding='utf-16')
+    i2c_inf.write_text(original_i2c.replace('HANA6782', 'HANA6789'), encoding='utf-16')
+    old_camera_ids = (paired_ids - {'HANA6782'}) | {'HANA6789', 'HANA67AB', 'HANA67A9', 'HANA67AA'}
+    new_camera_ids = (old_camera_ids - {'HANA67AB'}) | {'HANA67AF', 'HANA67B1'}
+    hub_aml = b'CAMS\x08_HID\x0dHANA67AF\0'
+    aux_aml = b'CAM2\x08_HID\x0dHANA67B1\0'
+    lens_aml = b'\x0c\0\\_SB.I2C8\0\x0e\0\\_SB.I2C8\0'
+    bus_aml = b'I2C2\x08_HID\x0dHANA6789\0'
+    old_features = make_kit.peripheral_features('T70CAM', lens_aml + bus_aml)
+    new_features = make_kit.peripheral_features('T70CAM', hub_aml + aux_aml + lens_aml + bus_aml)
+    assert new_features == old_features | {'rear_aux'}
+    for partial in (hub_aml, aux_aml):
+        try:
+            make_kit.peripheral_features('T70CAM', partial)
+        except SystemExit as error:
+            assert 'must appear together' in str(error), error
+        else:
+            raise AssertionError('accepted a partial auxiliary camera contract')
+
+    def pair_camera(ids, features):
+        return make_kit.paired_driver_report(src, camera_packages, ids, features=features)
+
+    def reject_camera(ids, features, diagnostic):
+        try:
+            pair_camera(ids, features)
+        except SystemExit as error:
+            assert diagnostic in str(error), error
+        else:
+            raise AssertionError(diagnostic)
+
+    assert pair_camera(old_camera_ids, old_features)['driver_bindings']['MtkCameraHub'] == ['HANA67AB']
+    reject_camera(new_camera_ids, new_features, 'MtkCameraHub')
+    hub_inf = src / 'MtkCameraHub' / camera_packages['MtkCameraHub']
+    hub_inf.write_text(hub_inf.read_text(encoding='utf-16') + r'%AuxHub%=Install,ACPI\HANA67AF' + '\n',
+                       encoding='utf-16')
+    reject_camera(new_camera_ids, new_features, 'MtkCamera for HANA67B1')
+    capture_inf = src / 'MtkCamera' / camera_packages['MtkCamera']
+    capture_inf.write_text(capture_inf.read_text(encoding='utf-16') + r'%Aux%=Aux,ACPI\HANA67B1' + '\n',
+                           encoding='utf-16')
+    old_camera = pair_camera(old_camera_ids, old_features)
+    new_camera = pair_camera(new_camera_ids, new_features)
+    assert old_camera['driver_bindings']['MtkCameraHub'] == ['HANA67AB']
+    assert old_camera['driver_bindings']['MtkCamera'] == ['HANA67A9', 'HANA67AA']
+    assert new_camera['driver_bindings']['MtkCameraHub'] == ['HANA67AF']
+    assert new_camera['driver_bindings']['MtkCamera'] == ['HANA67A9', 'HANA67AA', 'HANA67B1']
+    assert {'MtkI2c', 'MtkCameraHub', 'MtkCamera'} <= set(new_camera['windows_target_peripherals'])
+    assert not {'MtkCameraHub', 'MtkCamera'} & set(make_kit.winpe_packages(src, camera_packages))
+    hub_models = hub_inf.read_text(encoding='utf-16')
+    hub_inf.write_text(hub_models.replace(r'%D%=Install,ACPI\HANA67AB', r'%D%=Install,ACPI\HANA67A8'),
+                       encoding='utf-16')
+    reject_camera(new_camera_ids, new_features, 'must also bind HANA67AB')
+    hub_inf.write_text(hub_models + r'%Other%=Install,ACPI\HANA67A8' + '\n', encoding='utf-16')
+    reject_camera(new_camera_ids, new_features, 'IDs absent from boot_b: HANA67A8')
+    i2c_inf.write_text(original_i2c, encoding='utf-16')
+
     radios = (
         ('MtkSpm', 'HANA679A', '0.1.2.2'), ('MtkConn', 'HANA6796', '0.1.9.2'),
         ('MtkBtif', 'HANA6795', '1.0.7.0'), ('MtkWlan', 'HANA67B0', '0.1.0.2'),

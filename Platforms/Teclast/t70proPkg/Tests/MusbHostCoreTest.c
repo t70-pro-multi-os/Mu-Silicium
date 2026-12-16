@@ -12,6 +12,7 @@
 
 #define TEST_REG_BYTES 0x500U
 #define REG_INTRUSB 0x00AU
+#define REG_FRAME 0x00CU
 #define REG_INDEX 0x00EU
 #define REG_DEVCTL 0x060U
 #define REG_POWER 0x001U
@@ -20,6 +21,12 @@
 #define REG_RXCSR 0x006U
 #define REG_TXCSR 0x002U
 #define REG_RXCOUNT 0x008U
+#define REG_RXMAXP 0x004U
+#define REG_TXMAXP 0x000U
+#define REG_RXTYPE 0x00CU
+#define REG_TXTYPE 0x00AU
+#define REG_RXINTERVAL 0x00DU
+#define REG_TXINTERVAL 0x00BU
 #define CSR0_RXPKTRDY 0x0001U
 #define CSR0_TXPKTRDY 0x0002U
 #define CSR0_H_REQPKT 0x0020U
@@ -51,13 +58,14 @@ static unsigned Checks;
 typedef struct {
   uint8_t Registers[TEST_REG_BYTES];
   uint8_t Indexed[16][16];
-  uint8_t Index;
+  uint8_t IsoFifoRegisters[16][6];
+  uint8_t Index, IgnoreIndexWrites, IgnoreIsoMaxpMultiplier;
   uint8_t TxFifo[4096];
   uint32_t TxFifoLength;
   uint16_t TxPacketLengths[8];
   uint8_t TxPacketCount;
   uint16_t CurrentTxPacketLength;
-  uint8_t RxFifo[1024];
+  uint8_t RxFifo[4096];
   uint32_t RxFifoLength;
   uint32_t RxFifoPosition;
   uint8_t ControlResponse[64];
@@ -92,6 +100,14 @@ typedef struct {
   uint32_t FifoWrite32Count;
   uint32_t ToggleWriteCount;
   uint32_t DevCtlWriteCount;
+  uint32_t IsoTxStarts;
+  uint32_t IsoRxStarts;
+  uint16_t IsoTxLength;
+  uint8_t IsoLateEndpoint;
+  uint8_t IsoLatePackets;
+  uint8_t IsoAdvanceFrameOnWrite;
+  uint8_t IsoFailFrameOnWrite;
+  uint32_t IsoFifoWriteUs;
   uint32_t TxFlushWriteCount;
   uint32_t RxFlushWriteCount;
   uint32_t RxFlushAtCancel;
@@ -144,7 +160,8 @@ IsIndexedOffset(uint32_t Offset)
 static int
 IsFifoOffset(uint32_t Offset)
 {
-  return (Offset == REG_FIFO_BASE) || (Offset == REG_FIFO_BASE + 4U);
+  return (Offset >= REG_FIFO_BASE) && (Offset <= REG_FIFO_BASE + 4U * 8U) &&
+         ((Offset - REG_FIFO_BASE) % 4U == 0U);
 }
 
 static uint32_t
@@ -179,6 +196,8 @@ FakeRead8(void *Context, uint32_t Offset, uint8_t *Value)
     *Value = Bus->Index;
   } else if (Offset == REG_INTRUSB) {
     *Value = Bus->Registers[Offset];
+  } else if (Offset >= 0x62U && Offset < 0x68U) {
+    *Value = Bus->IsoFifoRegisters[Bus->Index][Offset - 0x62U];
   } else if (IsIndexedOffset(Offset)) {
     *Value = Bus->Indexed[Bus->Index][Offset - REG_EP_BASE];
   } else if (IsFifoOffset(Offset)) {
@@ -217,7 +236,10 @@ FakeRead16(void *Context, uint32_t Offset, uint16_t *Value)
   if (Offset + 2U > TEST_REG_BYTES) {
     return 0;
   }
-  if (IsIndexedOffset(Offset)) {
+  if (Offset == 0x64U || Offset == 0x66U) {
+    *Value = (uint16_t)Bus->IsoFifoRegisters[Bus->Index][Offset - 0x62U] |
+             (uint16_t)((uint16_t)Bus->IsoFifoRegisters[Bus->Index][Offset - 0x61U] << 8);
+  } else if (IsIndexedOffset(Offset)) {
     *Value = (uint16_t)Bus->Indexed[Bus->Index][Offset - REG_EP_BASE] |
              (uint16_t)((uint16_t)Bus->Indexed[Bus->Index][Offset + 1U - REG_EP_BASE] << 8);
   } else if (IsFifoOffset(Offset)) {
@@ -272,6 +294,13 @@ FakeRead32(void *Context, uint32_t Offset, uint32_t *Value)
   return 1;
 }
 
+static void
+FakeSetFrame(FAKE_MUSB *Bus, uint16_t Frame)
+{
+  Bus->Registers[REG_FRAME] = (uint8_t)Frame;
+  Bus->Registers[REG_FRAME + 1U] = (uint8_t)(Frame >> 8);
+}
+
 static int
 FakeWriteFifo(FAKE_MUSB *Bus, uint32_t Offset, const uint8_t *Bytes,
               uint32_t Length, uint32_t Width)
@@ -290,11 +319,23 @@ FakeWriteFifo(FAKE_MUSB *Bus, uint32_t Offset, const uint8_t *Bytes,
   for (Index = 0U; Index < Length; ++Index) {
     Bus->TxFifo[Bus->TxFifoLength++] = Bytes[Index];
   }
-  if (FifoEndpoint(Offset) == 1U) {
+  if (FifoEndpoint(Offset) != 0U) {
     Bus->CurrentTxPacketLength = (uint16_t)(Bus->CurrentTxPacketLength + Length);
+    Bus->Indexed[FifoEndpoint(Offset)][REG_TXCSR] |= TXCSR_FIFONOTEMPTY;
   }
-  if (FifoEndpoint(Offset) == 1U) {
-    Bus->Indexed[1][REG_TXCSR] |= TXCSR_FIFONOTEMPTY;
+  if (FifoEndpoint(Offset) >= 2U) {
+    Bus->TimeUs += Bus->IsoFifoWriteUs;
+    if (Bus->IsoAdvanceFrameOnWrite) {
+      uint16_t Frame = (uint16_t)(Bus->Registers[REG_FRAME] |
+                                 ((uint16_t)Bus->Registers[REG_FRAME + 1U] << 8U));
+      FakeSetFrame(Bus, (uint16_t)((Frame + 1U) & 0x07FFU));
+      Bus->IsoAdvanceFrameOnWrite = 0U;
+    }
+    if (Bus->IsoFailFrameOnWrite) {
+      Bus->FailOffset = REG_FRAME;
+      Bus->FailEnabled = 1U;
+      Bus->IsoFailFrameOnWrite = 0U;
+    }
   }
   return 1;
 }
@@ -365,7 +406,7 @@ FakeWrite8(void *Context, uint32_t Offset, uint8_t Value)
     Value &= (uint8_t)~Bus->DropPowerBits;
   }
   if (Offset == REG_INDEX) {
-    Bus->Index = Value;
+    if (!Bus->IgnoreIndexWrites) Bus->Index = Value;
   } else if (IsFifoOffset(Offset)) {
     return FakeWriteFifo(Bus, Offset, &Value, 1U, 1U);
   } else if (Offset == REG_INTRUSB) {
@@ -376,6 +417,46 @@ FakeWrite8(void *Context, uint32_t Offset, uint8_t Value)
     Bus->Registers[Offset] = Value;
   }
   return 1;
+}
+
+static void
+FakeIsoRx(FAKE_MUSB *Bus, uint8_t Endpoint, const uint8_t *Packet, uint16_t Length)
+{
+  CHECK(Length <= sizeof(Bus->RxFifo));
+  if (Length) memcpy(Bus->RxFifo, Packet, Length);
+  Bus->Indexed[Endpoint][REG_RXCOUNT] = (uint8_t)Length;
+  Bus->Indexed[Endpoint][REG_RXCOUNT + 1U] = (uint8_t)(Length >> 8);
+  Bus->RxFifoLength = Length;
+  Bus->RxFifoPosition = 0U;
+  Bus->Indexed[Endpoint][REG_RXCSR] = RXCSR_RXPKTRDY;
+}
+
+static void
+FakeIsoCsr(FAKE_MUSB *Bus, unsigned Register, uint16_t Value)
+{
+  uint8_t *Csr = &Bus->Indexed[Bus->Index][Register];
+  if (Register == REG_TXCSR) {
+    if (Value & TXCSR_FLUSHFIFO) {
+      ++Bus->TxFlushWriteCount;
+      Bus->CurrentTxPacketLength = 0U;
+      Value = 0U;
+    } else if (Value & TXCSR_TXPKTRDY) {
+      ++Bus->IsoTxStarts;
+      Bus->IsoTxLength = Bus->CurrentTxPacketLength;
+      Bus->CurrentTxPacketLength = 0U;
+      if (Bus->IsoTxLength) Value |= TXCSR_FIFONOTEMPTY;
+    }
+  } else if (Value & RXCSR_FLUSHFIFO) {
+    ++Bus->RxFlushWriteCount;
+    Bus->RxFifoLength = Bus->RxFifoPosition = 0U;
+    Value = 0U;
+  } else {
+    const uint16_t Wzc = RXCSR_H_RXSTALL | RXCSR_DATAERROR | 0x04U | RXCSR_RXPKTRDY;
+    Value = (Value & (uint16_t)~Wzc) | (Csr[0] & Value & Wzc);
+    if (Value & RXCSR_H_REQPKT) ++Bus->IsoRxStarts;
+  }
+  Csr[0] = (uint8_t)Value;
+  Csr[1] = (uint8_t)(Value >> 8);
 }
 
 static int
@@ -392,6 +473,9 @@ FakeWrite16(void *Context, uint32_t Offset, uint16_t Value)
   if (Offset + 2U > TEST_REG_BYTES) {
     return 0;
   }
+  if (Bus->IgnoreIsoMaxpMultiplier &&
+      (Offset == REG_EP_BASE + REG_RXMAXP || Offset == REG_EP_BASE + REG_TXMAXP))
+    Value &= (uint16_t)~0x1800U;
   Bytes[0] = (uint8_t)Value;
   Bytes[1] = (uint8_t)(Value >> 8);
   if (IsFifoOffset(Offset)) {
@@ -526,6 +610,9 @@ FakeWrite16(void *Context, uint32_t Offset, uint16_t Value)
           FakeIssueRx(Bus);
         }
       }
+    } else if ((Bus->Index >= 2U) &&
+               (Offset == REG_EP_BASE + REG_RXCSR || Offset == REG_EP_BASE + REG_TXCSR)) {
+      FakeIsoCsr(Bus, Offset - REG_EP_BASE, Value);
     } else {
       uint8_t Index;
 
@@ -589,6 +676,12 @@ FakeDelayUs(void *Context, uint32_t Microseconds)
 
   Bus->TimeUs += Microseconds;
   ++Bus->DelayCount;
+  if (Bus->IsoLateEndpoint) {
+    const uint8_t Late = 0xE1U;
+    FakeIsoRx(Bus, Bus->IsoLateEndpoint, &Late, 1U);
+    Bus->IsoLateEndpoint = 0U;
+    ++Bus->IsoLatePackets;
+  }
   if (Microseconds == Bus->EventDelayUs) {
     Bus->Registers[REG_DEVCTL] = Bus->DevCtlOnDelay;
     Bus->Registers[REG_INTRUSB] |= Bus->UsbEventOnDelay;
@@ -2138,9 +2231,443 @@ TestPortChangesDuringSuspendAndResume(void)
   }
 }
 
+
+static void
+TestIsoIn(void)
+{
+  FAKE_MUSB Bus;
+  MUSB_HOST Host;
+  MUSB_HOST_ISO_PIPE Pipe = {
+    .HardwareEndpoint = 3U, .DeviceAddress = 7U, .DeviceSpeed = MUSB_SPEED_FULL,
+    .EndpointAddress = 0x85U, .MaximumPacket = 512U, .Interval = 4U,
+    .Route = {9U, 2U, 1U, 0U}
+  };
+  MUSB_HOST_ISO_PIPE Other = Pipe;
+  const uint8_t Packet[] = {1U, 3U, 5U, 7U, 9U, 11U, 13U};
+  uint8_t Buffer[sizeof(Packet)] = {0};
+  uint16_t Actual;
+  uint32_t Delays, Starts;
+
+  InitFakeHost(&Bus, &Host);
+  Bus.Registers[REG_POWER] |= 0x10U; // high-speed root link for the FS TT
+  CHECK(MusbHostSetState(&Host, MUSB_HOST_STATE_OPERATIONAL) == MusbOk);
+  CHECK(MusbHostSetPortFeature(&Host, 0U, MUSB_PORT_FEATURE_RESET) == MusbOk);
+  Delays = Bus.DelayCount;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbOk);
+  CHECK(Bus.Index == 3U);
+  CHECK(Bus.Indexed[3][REG_RXTYPE] == 0x95U && Bus.Indexed[3][REG_RXINTERVAL] == 4U);
+  CHECK(Bus.Indexed[3][REG_RXMAXP] == 0U && Bus.Indexed[3][REG_RXMAXP + 1U] == 2U);
+  CHECK(Bus.Registers[0x49CU] == 7U && Bus.Registers[0x49DU] == 0U);
+  CHECK(Bus.Registers[0x49EU] == 0x89U && Bus.Registers[0x49FU] == 2U);
+  CHECK(MusbHostIsoOpen(&Host, &Other) == MusbBusy);
+
+  CHECK(MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbOk);
+  CHECK(MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbBusy);
+  CHECK(MusbHostIsoResult(&Host, &Other, Buffer, sizeof(Buffer), &Actual) == MusbInvalid);
+  CHECK(MusbHostIsoResult(&Host, &Pipe, Buffer, sizeof(Buffer), &Actual) == MusbBusy);
+  CHECK(Bus.IsoRxStarts == 1U && Actual == 0U && Bus.DelayCount == Delays);
+  FakeIsoRx(&Bus, 3U, Packet, sizeof(Packet));
+  CHECK(MusbHostIsoResult(&Host, &Pipe, Buffer, sizeof(Buffer), &Actual) == MusbOk);
+  CHECK(Actual == sizeof(Packet) && memcmp(Buffer, Packet, sizeof(Packet)) == 0);
+  CHECK(Bus.Indexed[3][REG_RXCSR] == 0U && Bus.IsoRxStarts == 1U && Bus.ToggleWriteCount == 2U);
+  CHECK(Bus.FifoRead32Count == 1U && Bus.FifoRead16Count == 1U && Bus.FifoRead8Count == 1U);
+  CHECK(MusbHostIsoResult(&Host, &Pipe, Buffer, sizeof(Buffer), &Actual) == MusbNotReady);
+
+  CHECK(MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbOk);
+  FakeIsoRx(&Bus, 3U, NULL, 0U);
+  CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbOk && Actual == 0U);
+
+  CHECK(MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbOk);
+  FakeIsoRx(&Bus, 3U, Packet, sizeof(Packet));
+  Buffer[0] = 0xCFU;
+  CHECK(MusbHostIsoResult(&Host, &Pipe, Buffer, 1U, &Actual) == MusbBufferOverflow);
+  CHECK(Actual == 0U && Buffer[0] == 0xCFU && Bus.RxFifoLength == 0U);
+  CHECK(MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbOk);
+  Starts = Bus.IsoRxStarts;
+  Bus.Indexed[3][REG_RXCSR] = RXCSR_DATAERROR;
+  CHECK(MusbHostIsoResult(&Host, &Pipe, Buffer, sizeof(Buffer), &Actual) == MusbProtocolError);
+  CHECK(Bus.IsoRxStarts == Starts && Bus.Indexed[3][REG_RXCSR] == 0U && Bus.DelayCount == Delays);
+
+  CHECK(MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbOk);
+  Bus.IsoLateEndpoint = 3U;
+  CHECK(MusbHostIsoStop(&Host, &Pipe) == MusbOk);
+  CHECK(Bus.DelayCount == Delays + 1U && Bus.IsoLatePackets == 1U);
+  CHECK(Bus.Indexed[3][REG_RXCSR] == 0U && Bus.RxFifoLength == 0U);
+  CHECK(Bus.Registers[0x49CU] == 0U && Bus.Registers[0x49EU] == 0U &&
+        Bus.Registers[0x49FU] == 0U && Bus.Indexed[3][REG_RXINTERVAL] == 0U);
+  CHECK(MusbHostIsoOpen(&Host, &Other) == MusbOk);
+  CHECK(MusbHostIsoStop(&Host, &Pipe) == MusbInvalid);
+  CHECK(MusbHostIsoArm(&Host, &Other, NULL, 0U) == MusbOk);
+  CHECK(MusbHostIsoResult(&Host, &Other, Buffer, sizeof(Buffer), &Actual) == MusbBusy && Actual == 0U);
+  CHECK(MusbHostIsoStop(&Host, &Other) == MusbOk);
+
+  Pipe.HardwareEndpoint = 8U;
+  Pipe.MaximumPacket = 65U;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbInvalid);
+  Pipe.MaximumPacket = 64U;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbOk);
+  CHECK(MusbHostIsoStop(&Host, &Pipe) == MusbOk);
+  Pipe.DeviceSpeed = MUSB_SPEED_LOW;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbInvalid);
+}
+
+static void
+TestIsoOut(void)
+{
+  FAKE_MUSB Bus;
+  MUSB_HOST Host;
+  MUSB_HOST_ISO_PIPE Pipe = {
+    .HardwareEndpoint = 8U, .DeviceAddress = 6U, .DeviceSpeed = MUSB_SPEED_FULL,
+    .EndpointAddress = 0x02U, .MaximumPacket = 512U, .Interval = 1U,
+    .Route = {11U, 4U, 0U, 0U}
+  };
+  const uint8_t Packet[] = {0x9DU, 0x23U, 0x45U, 0x92U, 0x61U};
+  uint8_t Full[MUSB_HOST_DATA_FIFO_BYTES];
+  uint16_t Actual;
+  uint32_t Delays, Starts;
+
+  InitFakeHost(&Bus, &Host);
+  CHECK(MusbHostSetState(&Host, MUSB_HOST_STATE_OPERATIONAL) == MusbOk);
+  CHECK(MusbHostSetPortFeature(&Host, 0U, MUSB_PORT_FEATURE_RESET) == MusbOk);
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbNotReady); // no high-speed root link
+  Bus.Registers[REG_POWER] |= 0x10U;
+  CHECK(MusbHostSetPortFeature(&Host, 0U, MUSB_PORT_FEATURE_RESET) == MusbOk);
+  Delays = Bus.DelayCount;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbOk);
+  CHECK(Bus.Indexed[8][REG_TXTYPE] == 0x92U && Bus.Indexed[8][REG_TXINTERVAL] == 1U);
+  CHECK(Bus.Indexed[8][REG_TXMAXP] == 0U && Bus.Indexed[8][REG_TXMAXP + 1U] == 2U);
+  CHECK(Bus.Registers[0x4C0U] == 6U && Bus.Registers[0x4C1U] == 1U);
+  CHECK(Bus.Registers[0x4C2U] == 11U && Bus.Registers[0x4C3U] == 4U);
+
+  CHECK(MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbOk);
+  CHECK(Bus.IsoTxStarts == 1U && Bus.IsoTxLength == 0U && Bus.TxFifoLength == 0U);
+  CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbBusy && Actual == 0U);
+  Bus.Indexed[8][REG_TXCSR] = 0U;
+  CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbOk && Actual == 0U);
+
+  CHECK(MusbHostIsoArm(&Host, &Pipe, Packet, sizeof(Packet)) == MusbOk);
+  CHECK(Bus.IsoTxStarts == 2U && Bus.IsoTxLength == sizeof(Packet) &&
+        memcmp(Bus.TxFifo, Packet, sizeof(Packet)) == 0);
+  CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbBusy);
+  Bus.Indexed[8][REG_TXCSR] = 0U;
+  CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbOk && Actual == sizeof(Packet));
+
+  memset(Full, 0xA5, sizeof(Full));
+  CHECK(MusbHostIsoArm(&Host, &Pipe, Full, sizeof(Full) + 1U) == MusbInvalid);
+  CHECK(MusbHostIsoArm(&Host, &Pipe, Full, sizeof(Full)) == MusbOk);
+  CHECK(Bus.IsoTxLength == sizeof(Full) && Bus.ToggleWriteCount == 2U);
+  Bus.Indexed[8][REG_TXCSR] = 0U;
+  CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbOk && Actual == sizeof(Full));
+
+  CHECK(MusbHostIsoArm(&Host, &Pipe, Packet, sizeof(Packet)) == MusbOk);
+  Starts = Bus.IsoTxStarts;
+  Bus.Indexed[8][REG_TXCSR] |= TXCSR_H_NAKTIMEOUT;
+  CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbTimeout && Actual == 0U);
+  CHECK(MusbHostIsoArm(&Host, &Pipe, Packet, sizeof(Packet)) == MusbBusy);
+  CHECK(Starts == Bus.IsoTxStarts && Bus.DelayCount == Delays);
+  Bus.TimeUs += 2000U;
+  CHECK(MusbHostIsoArm(&Host, &Pipe, Packet, sizeof(Packet)) == MusbOk);
+  EnableCancellation(&Host);
+  Bus.CancelImmediately = 1U;
+  CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbCancelled && Actual == 0U);
+
+  Bus.FailEnabled = 1U;
+  Bus.FailOffset = 0x4C2U;
+  CHECK(MusbHostIsoStop(&Host, &Pipe) == MusbIoError);
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbBusy);
+  Bus.FailEnabled = 0U;
+  CHECK(MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbInvalid);
+  CHECK(MusbHostIsoStop(&Host, &Pipe) == MusbOk);
+  CHECK(Bus.Registers[0x4C0U] == 0U && Bus.Registers[0x4C1U] == 0U &&
+        Bus.Registers[0x4C2U] == 0U && Bus.Registers[0x4C3U] == 0U);
+  CHECK(Bus.Indexed[8][REG_TXTYPE] == 0U && Bus.Indexed[8][REG_TXINTERVAL] == 0U);
+
+  Bus.CancelImmediately = 0U;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbOk);
+  CHECK(MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbOk);
+  Bus.Registers[REG_DEVCTL] = 0U;
+  CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbDisconnected);
+  CHECK(MusbHostIsoStop(&Host, &Pipe) == MusbOk);
+}
+
+static void
+TestIsoTimedArm(void)
+{
+  FAKE_MUSB Bus;
+  MUSB_HOST Host;
+  MUSB_HOST_ISO_PIPE Pipe = {
+    .HardwareEndpoint = 3U, .DeviceAddress = 7U, .DeviceSpeed = MUSB_SPEED_HIGH,
+    .EndpointAddress = 0x02U, .MaximumPacket = 512U, .Interval = 1U
+  };
+  const uint8_t Packet[] = {3U, 1U, 4U, 1U, 5U};
+  uint8_t Rx[sizeof(Packet)];
+  uint16_t Actual;
+  uint32_t Starts, BeforeBytes, Delays;
+  uint64_t Deadline;
+
+  InitFakeHost(&Bus, &Host);
+  Bus.Registers[REG_POWER] |= 0x10U;
+  CHECK(MusbHostSetState(&Host, MUSB_HOST_STATE_OPERATIONAL) == MusbOk);
+  CHECK(MusbHostSetPortFeature(&Host, 0U, MUSB_PORT_FEATURE_RESET) == MusbOk);
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbOk);
+  Delays = Bus.DelayCount;
+  FakeSetFrame(&Bus, 0xFFFFU); // upper register bits are ignored
+
+  CHECK(MusbHostIsoArmTimed(&Host, &Pipe, Packet, sizeof(Packet), 0x800U,
+                            Bus.TimeUs + 3U) == MusbInvalid);
+  CHECK(MusbHostIsoArmTimed(&Host, &Pipe, Packet, sizeof(Packet), 0x7FFU,
+                            Bus.TimeUs) == MusbTimeout);
+  CHECK(MusbHostIsoArmTimed(&Host, &Pipe, Packet, sizeof(Packet), 0U,
+                            Bus.TimeUs + 3U) == MusbTimeout);
+  CHECK(Bus.TxFifoLength == 0U && Bus.IsoTxStarts == 0U);
+  CHECK(MusbHostIsoArmTimed(&Host, &Pipe, NULL, 0U, 0U, Bus.TimeUs + 3U) == MusbTimeout);
+  CHECK(MusbHostIsoArmTimed(&Host, &Pipe, NULL, 0U, 0x7FFU, Bus.TimeUs + 3U) == MusbOk);
+  Bus.Indexed[3][REG_TXCSR] = 0U;
+  CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbOk && Actual == 0U);
+
+  Bus.IsoFifoWriteUs = 1U;
+  Deadline = Bus.TimeUs + 3U;
+  CHECK(MusbHostIsoArmTimed(&Host, &Pipe, Packet, sizeof(Packet), 0x7FFU, Deadline) == MusbOk);
+  CHECK(Bus.TimeUs == Deadline - 1U && Bus.IsoTxStarts == 2U);
+  Bus.Indexed[3][REG_TXCSR] = 0U;
+  CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbOk && Actual == sizeof(Packet));
+
+  // The two FIFO writes consume the rest of the window. No TXPKTRDY write.
+  Bus.IsoFifoWriteUs = 2U;
+  Deadline = Bus.TimeUs + 4U;
+  BeforeBytes = Bus.TxFifoLength;
+  Starts = Bus.IsoTxStarts;
+  CHECK(MusbHostIsoArmTimed(&Host, &Pipe, Packet, sizeof(Packet), 0x7FFU, Deadline) == MusbTimeout);
+  CHECK(Bus.TimeUs == Deadline && Bus.IsoTxStarts == Starts && Bus.DelayCount == Delays);
+  CHECK(Bus.TxFifoLength == BeforeBytes + sizeof(Packet) &&
+        (Bus.Indexed[3][REG_TXCSR] & TXCSR_FIFONOTEMPTY) != 0U);
+  CHECK(MusbHostIsoArm(&Host, &Pipe, Packet, sizeof(Packet)) == MusbInvalid);
+  CHECK(MusbHostIsoStop(&Host, &Pipe) == MusbOk && Bus.Indexed[3][REG_TXCSR] == 0U);
+
+  // A frame roll during the FIFO writes also closes the window, even if the
+  // microsecond deadline is still in the future.
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbOk);
+  Delays = Bus.DelayCount;
+  Bus.IsoFifoWriteUs = 0U;
+  Bus.IsoAdvanceFrameOnWrite = 1U;
+  CHECK(MusbHostIsoArmTimed(&Host, &Pipe, Packet, sizeof(Packet), 0x7FFU,
+                            Bus.TimeUs + 50U) == MusbTimeout);
+  CHECK(Bus.Registers[REG_FRAME] == 0U && Bus.Registers[REG_FRAME + 1U] == 0U &&
+        Bus.IsoTxStarts == Starts && Bus.DelayCount == Delays);
+  CHECK(MusbHostIsoStop(&Host, &Pipe) == MusbOk);
+
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbOk);
+  Bus.IsoFailFrameOnWrite = 1U;
+  CHECK(MusbHostIsoArmTimed(&Host, &Pipe, Packet, sizeof(Packet), 0U,
+                            Bus.TimeUs + 50U) == MusbIoError);
+  CHECK(Bus.IsoTxStarts == Starts && MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbInvalid);
+  CHECK(MusbHostIsoStop(&Host, &Pipe) == MusbOk);
+  Bus.FailEnabled = 0U;
+
+  Pipe.EndpointAddress = 0x82U;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbOk);
+  Delays = Bus.DelayCount;
+  FakeSetFrame(&Bus, 1U);
+  CHECK(MusbHostIsoArmTimed(&Host, &Pipe, NULL, 0U, 1U, Bus.TimeUs) == MusbTimeout);
+  CHECK(MusbHostIsoArmTimed(&Host, &Pipe, NULL, 0U, 0U, Bus.TimeUs + 10U) == MusbTimeout);
+  CHECK(Bus.IsoRxStarts == 0U && Bus.DelayCount == Delays);
+  CHECK(MusbHostIsoArmTimed(&Host, &Pipe, NULL, 0U, 1U, Bus.TimeUs + 10U) == MusbOk);
+  FakeIsoRx(&Bus, 3U, Packet, sizeof(Packet));
+  CHECK(MusbHostIsoResult(&Host, &Pipe, Rx, sizeof(Rx), &Actual) == MusbOk);
+  CHECK(Actual == sizeof(Rx) && memcmp(Rx, Packet, sizeof(Rx)) == 0 && Bus.DelayCount == Delays);
+
+  // Untimed Arm still does not depend on a FRAME read.
+  Bus.FailOffset = REG_FRAME;
+  Bus.FailEnabled = 1U;
+  CHECK(MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbOk);
+  FakeIsoRx(&Bus, 3U, NULL, 0U);
+  CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbOk && Actual == 0U);
+  CHECK(MusbHostIsoStop(&Host, &Pipe) == MusbOk);
+}
+
+static void
+FakeSetIsoFifo(FAKE_MUSB *Bus, uint8_t Endpoint, int In, uint8_t SizeCode, uint16_t Address)
+{
+  uint8_t *Regs = Bus->IsoFifoRegisters[Endpoint];
+  unsigned Base = In ? 4U : 2U;
+  Regs[In ? 1U : 0U] = SizeCode;
+  Regs[Base] = (uint8_t)Address;
+  Regs[Base + 1U] = (uint8_t)(Address >> 8U);
+}
+
+static void
+StartHighSpeedIso(FAKE_MUSB *Bus, MUSB_HOST *Host)
+{
+  InitFakeHost(Bus, Host);
+  Bus->Registers[REG_POWER] |= 0x10U;
+  CHECK(MusbHostSetState(Host, MUSB_HOST_STATE_OPERATIONAL) == MusbOk);
+  CHECK(MusbHostSetPortFeature(Host, 0U, MUSB_PORT_FEATURE_RESET) == MusbOk);
+}
+
+static void
+TestIsoHighBandwidthAdmission(void)
+{
+  FAKE_MUSB Bus;
+  MUSB_HOST Host;
+  MUSB_HOST_ISO_PIPE Pipe = {
+    .HardwareEndpoint = 3U, .DeviceAddress = 6U, .DeviceSpeed = MUSB_SPEED_HIGH,
+    .EndpointAddress = 0x02U, .MaximumPacket = 513U, .Interval = 1U,
+    .Transactions = 2U, .FifoBytes = 2048U
+  };
+  const uint8_t All = MUSB_HOST_ISO_CAP_DYNAMIC_FIFO | MUSB_HOST_ISO_CAP_HB_IN |
+                      MUSB_HOST_ISO_CAP_HB_OUT;
+  uint8_t Flags;
+  StartHighSpeedIso(&Bus, &Host);
+  Bus.Indexed[0][0x0f] = (uint8_t)(All | 0x81U);
+  Bus.Index = 4U;
+  CHECK(MusbHostIsoCapabilities(&Host, &Flags) == MusbOk);
+  CHECK(Flags == All && Bus.Index == 4U);
+  Bus.IgnoreIndexWrites = 1U;
+  Flags = 0xFFU;
+  CHECK(MusbHostIsoCapabilities(&Host, &Flags) == MusbIoError);
+  CHECK(Flags == 0xFFU && Bus.Index == 4U);
+  Bus.IgnoreIndexWrites = 0U;
+
+  FakeSetIsoFifo(&Bus, 3U, 0, 8U, 264U);
+  Pipe.Interval = 2U;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbInvalid);
+  CHECK(Bus.Indexed[3][REG_TXTYPE] == 0U);
+  Pipe.Interval = 1U;
+  Pipe.MaximumPacket = 512U;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbInvalid);
+  Pipe.MaximumPacket = 682U;
+  Pipe.Transactions = 3U;
+  Pipe.FifoBytes = 4096U;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbInvalid);
+  Pipe.MaximumPacket = 513U;
+  Pipe.Transactions = 2U;
+  Pipe.FifoBytes = 0U;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbInvalid);
+  Pipe.FifoBytes = 3072U;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbInvalid);
+  Pipe.FifoBytes = 2048U;
+
+  Bus.Indexed[0][0x0f] = MUSB_HOST_ISO_CAP_DYNAMIC_FIFO | MUSB_HOST_ISO_CAP_HB_IN;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbUnsupported);
+  Bus.Indexed[0][0x0f] = MUSB_HOST_ISO_CAP_HB_OUT;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbUnsupported);
+  Bus.Indexed[0][0x0f] = All;
+  Bus.Registers[REG_POWER] &= (uint8_t)~0x10U;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbNotReady);
+  Bus.Registers[REG_POWER] |= 0x10U;
+
+  FakeSetIsoFifo(&Bus, 3U, 0, 7U, 264U);
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbIoError);
+  FakeSetIsoFifo(&Bus, 3U, 0, 0x18U, 264U); // unexpected double buffering
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbIoError);
+  FakeSetIsoFifo(&Bus, 3U, 0, 8U, 4U); // overlaps EP0
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbIoError);
+  FakeSetIsoFifo(&Bus, 3U, 0, 8U, 769U); // ends beyond the 8 KiB window
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbIoError);
+  CHECK(Bus.Indexed[3][REG_TXTYPE] == 0U);
+
+  FakeSetIsoFifo(&Bus, 3U, 0, 8U, 264U);
+  Bus.IgnoreIsoMaxpMultiplier = 1U;
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbIoError);
+  CHECK(MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbInvalid && Bus.IsoTxStarts == 0U);
+  CHECK(MusbHostIsoStop(&Host, &Pipe) == MusbOk);
+  Bus.IgnoreIsoMaxpMultiplier = 0U;
+
+  // A single 1024-byte packet needs a verified lease but no HB capability.
+  Pipe.MaximumPacket = 1024U;
+  Pipe.FifoBytes = 1024U;
+  Pipe.Transactions = 1U;
+  Bus.Indexed[0][0x0f] = MUSB_HOST_ISO_CAP_DYNAMIC_FIFO;
+  FakeSetIsoFifo(&Bus, 3U, 0, 7U, 264U);
+  CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbOk);
+  CHECK(Bus.Indexed[3][REG_TXMAXP] == 0U && Bus.Indexed[3][REG_TXMAXP + 1U] == 4U);
+  CHECK(MusbHostIsoStop(&Host, &Pipe) == MusbOk);
+}
+
+static void
+TestIsoHighBandwidthPackets(void)
+{
+  static const struct {
+    uint8_t Transactions, Receive, SizeCode;
+    uint16_t MaximumPacket, FifoBytes;
+  } Cases[] = {
+    {2U, 0U, 8U, 513U, 2048U}, {3U, 0U, 9U, 1024U, 4096U},
+    {2U, 1U, 8U, 1024U, 2048U}, {3U, 1U, 9U, 1024U, 4096U}
+  };
+  FAKE_MUSB Bus;
+  MUSB_HOST Host;
+  uint8_t Packet[3072], Received[3072];
+
+  for (unsigned I = 0U; I < sizeof(Cases) / sizeof(Cases[0]); ++I) {
+    const int In = Cases[I].Receive;
+    const uint16_t Bytes = (uint16_t)(Cases[I].MaximumPacket * Cases[I].Transactions);
+    const uint16_t Maxp = (uint16_t)(Cases[I].MaximumPacket | ((Cases[I].Transactions - 1U) << 11U));
+    const unsigned Reg = In ? REG_RXMAXP : REG_TXMAXP;
+    MUSB_HOST_ISO_PIPE Pipe = {
+      .HardwareEndpoint = 3U, .DeviceAddress = 7U, .DeviceSpeed = MUSB_SPEED_HIGH,
+      .EndpointAddress = In ? 0x85U : 0x05U, .MaximumPacket = Cases[I].MaximumPacket,
+      .Interval = 1U, .Transactions = Cases[I].Transactions, .FifoBytes = Cases[I].FifoBytes
+    };
+    uint16_t Actual;
+    uint32_t Delays;
+
+    StartHighSpeedIso(&Bus, &Host);
+    Delays = Bus.DelayCount;
+    Bus.Indexed[0][0x0f] = MUSB_HOST_ISO_CAP_DYNAMIC_FIFO |
+                          (In ? MUSB_HOST_ISO_CAP_HB_IN : MUSB_HOST_ISO_CAP_HB_OUT);
+    FakeSetIsoFifo(&Bus, 3U, In, Cases[I].SizeCode, 264U);
+    for (unsigned J = 0U; J < Bytes; ++J) Packet[J] = (uint8_t)(J ^ (J >> 8U));
+    CHECK(MusbHostIsoOpen(&Host, &Pipe) == MusbOk);
+    CHECK(Bus.Indexed[3][Reg] == (uint8_t)Maxp &&
+          Bus.Indexed[3][Reg + 1U] == (uint8_t)(Maxp >> 8U));
+
+    if (In) {
+      CHECK(MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbOk);
+      // One REQPKT per opportunity. AUTOREQ, AUTOCLEAR, and DMA stay off.
+      CHECK(Bus.Indexed[3][REG_RXCSR] == RXCSR_H_REQPKT &&
+            Bus.Indexed[3][REG_RXCSR + 1U] == 0U && Bus.IsoRxStarts == 1U);
+      CHECK(MusbHostIsoResult(&Host, &Pipe, Received, Bytes, &Actual) == MusbBusy);
+      FakeIsoRx(&Bus, 3U, Packet, Bytes);
+      CHECK(MusbHostIsoResult(&Host, &Pipe, Received, Bytes, &Actual) == MusbOk);
+      CHECK(Actual == Bytes && memcmp(Received, Packet, Bytes) == 0);
+      CHECK(Bus.IsoRxStarts == 1U && Bus.Indexed[3][REG_RXCSR] == 0U);
+      for (unsigned Fault = 0U; Fault != 2U; ++Fault) {
+        CHECK(MusbHostIsoArm(&Host, &Pipe, NULL, 0U) == MusbOk);
+        FakeIsoRx(&Bus, 3U, Packet, Bytes - 1U);
+        Bus.Indexed[3][REG_RXCSR + 1U] = Fault ? 0x01U : 0x10U; // INCOMPRX / PID error
+        CHECK(MusbHostIsoResult(&Host, &Pipe, Received, Bytes, &Actual) == MusbProtocolError);
+        CHECK(Actual == 0U && Bus.RxFifoLength == 0U);
+      }
+    } else {
+      CHECK(MusbHostIsoArm(&Host, &Pipe, Packet, Bytes + 1U) == MusbInvalid);
+      CHECK(MusbHostIsoArm(&Host, &Pipe, Packet, Bytes) == MusbOk);
+      CHECK(Bus.IsoTxStarts == 1U && Bus.IsoTxLength == Bytes &&
+            Bus.Indexed[3][REG_TXCSR + 1U] == 0U &&
+            Bus.TxFifoLength == Bytes && memcmp(Bus.TxFifo, Packet, Bytes) == 0);
+      CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbBusy);
+      Bus.Indexed[3][REG_TXCSR] = 0U;
+      CHECK(MusbHostIsoResult(&Host, &Pipe, NULL, 0U, &Actual) == MusbOk && Actual == Bytes);
+    }
+    CHECK(MusbHostIsoStop(&Host, &Pipe) == MusbOk);
+    CHECK(Bus.Indexed[3][Reg] == 0U && Bus.Indexed[3][Reg + 1U] == 0U &&
+          Bus.IsoFifoRegisters[3][In ? 1U : 0U] == Cases[I].SizeCode &&
+          Bus.IsoFifoRegisters[3][In ? 4U : 2U] == 8U &&
+          Bus.IsoFifoRegisters[3][In ? 5U : 3U] == 1U && Bus.DelayCount == Delays);
+  }
+}
+
 int
 main(int Argc, char **Argv)
 {
+  if ((Argc == 2) && (strcmp(Argv[1], "iso") == 0)) {
+    TestIsoIn();
+    TestIsoOut();
+    TestIsoTimedArm();
+    TestIsoHighBandwidthAdmission();
+    TestIsoHighBandwidthPackets();
+    fprintf(stderr, "MUSB host ISO packet checks: %u\n", Checks);
+    return 0;
+  }
   if ((Argc == 2) && (strcmp(Argv[1], "rx-toggle") == 0)) {
     TestBulkInNakShortAndOverflow();
     TestBulkInZeroLength();
@@ -2159,9 +2686,14 @@ main(int Argc, char **Argv)
     return 0;
   }
   if (Argc != 1) {
-    fprintf(stderr, "usage: %s [rx-toggle|rx-cancel|ep0-no-data]\n", Argv[0]);
+    fprintf(stderr, "usage: %s [iso|rx-toggle|rx-cancel|ep0-no-data]\n", Argv[0]);
     return 2;
   }
+  TestIsoIn();
+  TestIsoOut();
+  TestIsoTimedArm();
+  TestIsoHighBandwidthAdmission();
+  TestIsoHighBandwidthPackets();
   TestCompletedResetCanBeCleared();
   TestMissedConnectAndHotplug();
   TestPortPowerLoss();

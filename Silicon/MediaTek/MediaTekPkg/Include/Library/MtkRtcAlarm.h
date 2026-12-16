@@ -46,9 +46,8 @@ static inline EFI_STATUS MtkRtcReadComparator(const MTK_RTC_IO *Io,EFI_TIME *Tim
   return MtkRtcDecodeCalendar(Fields,Time);
 }
 
-static inline EFI_STATUS MtkRtcReadWakeAlarm(const MTK_RTC_IO *Io,MTK_RTC_WAKE_ALARM *Alarm) {
-  MTK_RTC_WAKE_ALARM Snapshot={0};
-  UINT16 Enable, PowerOn, Pending;
+static inline EFI_STATUS MtkRtcReadWakeState(const MTK_RTC_IO *Io,BOOLEAN *Enabled,BOOLEAN *Pending) {
+  UINT16 Enable, PowerOn, Sck;
   EFI_STATUS Status;
 
   Status=Io->Read(Io->Context,MTK_RTC_IRQ_ENABLE,&Enable);
@@ -57,13 +56,20 @@ static inline EFI_STATUS MtkRtcReadWakeAlarm(const MTK_RTC_IO *Io,MTK_RTC_WAKE_A
   if (EFI_ERROR(Status)) return Status;
   // The parent latch and power-on marker survive a query. RTC_IRQ_STATUS
   // clears on read and is reserved for acknowledging a disabled comparator.
-  Status=Io->Read(Io->Context,MTK_RTC_SCK_IRQ_STATUS,&Pending);
+  Status=Io->Read(Io->Context,MTK_RTC_SCK_IRQ_STATUS,&Sck);
+  if (EFI_ERROR(Status)) return Status;
+  *Enabled=(Enable&MTK_RTC_ALARM_ENABLE)!=0;
+  *Pending=(PowerOn&MTK_RTC_POWERON_PENDING)!=0 ||
+           (!(Enable&~MTK_RTC_ALARM_ONESHOT) && (Sck&MTK_RTC_SCK_ALARM));
+  return EFI_SUCCESS;
+}
+
+static inline EFI_STATUS MtkRtcReadWakeAlarm(const MTK_RTC_IO *Io,MTK_RTC_WAKE_ALARM *Alarm) {
+  MTK_RTC_WAKE_ALARM Snapshot={0};
+  EFI_STATUS Status=MtkRtcReadWakeState(Io,&Snapshot.Enabled,&Snapshot.Pending);
   if (EFI_ERROR(Status)) return Status;
   Status=MtkRtcReadComparator(Io,&Snapshot.Time);
   if (EFI_ERROR(Status)) return Status;
-  Snapshot.Enabled=(Enable&MTK_RTC_ALARM_ENABLE)!=0;
-  Snapshot.Pending=(PowerOn&MTK_RTC_POWERON_PENDING)!=0 ||
-                   (!(Enable&~MTK_RTC_ALARM_ONESHOT) && (Pending&MTK_RTC_SCK_ALARM));
   *Alarm=Snapshot;
   return EFI_SUCCESS;
 }
@@ -134,7 +140,7 @@ static inline INT64 MtkRtcCalendarSeconds(const EFI_TIME *Time) {
 }
 
 static inline EFI_STATUS MtkRtcVerifyAlarmDate(const MTK_RTC_IO *Io,INT64 Deadline,
-  UINT16 DateBits,UINT16 DayTime,UINT16 Seconds) {
+  BOOLEAN PowerOnWake,UINT16 DateBits,UINT16 DayTime,UINT16 Seconds) {
   EFI_TIME Comparator={0};
   UINT16 Value;
   EFI_STATUS Status=MtkRtcReadComparator(Io,&Comparator);
@@ -143,6 +149,7 @@ static inline EFI_STATUS MtkRtcVerifyAlarmDate(const MTK_RTC_IO *Io,INT64 Deadli
   Status=Io->Read(Io->Context,MTK_RTC_ALARM_MASK,&Value);
   if (EFI_ERROR(Status)) return Status;
   if (Value!=MTK_RTC_ALARM_IGNORE_DOW) return EFI_DEVICE_ERROR;
+  if (!PowerOnWake) return EFI_SUCCESS;
   Status=Io->Read(Io->Context,MTK_RTC_POWERON_YEAR_MONTH,&Value);
   if (EFI_ERROR(Status)) return Status;
   if ((Value&MTK_RTC_POWERON_DATE_MASK)!=DateBits) return EFI_DEVICE_ERROR;
@@ -154,10 +161,12 @@ static inline EFI_STATUS MtkRtcVerifyAlarmDate(const MTK_RTC_IO *Io,INT64 Deadli
   return ((Value&0x3F)==Seconds)?EFI_SUCCESS:EFI_DEVICE_ERROR;
 }
 
-static inline EFI_STATUS MtkRtcSetWakeAlarm(const MTK_RTC_IO *Io,BOOLEAN Enable,
-  const EFI_TIME *Time,BOOLEAN *WriteFault) {
+// The runtime ACPI timer uses the comparator without the LK power-on date.
+static inline EFI_STATUS MtkRtcProgramWakeAlarm(const MTK_RTC_IO *Io,BOOLEAN Enable,
+  BOOLEAN PowerOnWake,const EFI_TIME *Time,BOOLEAN *WriteFault) {
   EFI_TIME Current={0};
-  UINT16 Date[MTK_RTC_FIELDS], Old[MTK_RTC_FIELDS],IrqEnable,Flags,PowerOn,Seconds,DayTime,DateBits;
+  UINT16 Date[MTK_RTC_FIELDS], Old[MTK_RTC_FIELDS],IrqEnable,Flags,PowerOn;
+  UINT16 Seconds=0,DayTime=0,DateBits=0;
   EFI_STATUS Status;
   INT64 Deadline=0;
 
@@ -186,8 +195,10 @@ static inline EFI_STATUS MtkRtcSetWakeAlarm(const MTK_RTC_IO *Io,BOOLEAN Enable,
     Status=Io->Read(Io->Context,MTK_RTC_ALARM_SECONDS+2*Index,&Old[Index]);
     if (EFI_ERROR(Status)) return Status;
   }
-  Status=Io->Read(Io->Context,MTK_RTC_POWERON_SECONDS,&Seconds);
-  if (EFI_ERROR(Status)) return Status;
+  if (PowerOnWake) {
+    Status=Io->Read(Io->Context,MTK_RTC_POWERON_SECONDS,&Seconds);
+    if (EFI_ERROR(Status)) return Status;
+  }
   Status=MtkRtcWriteReady(Io);
   if (EFI_ERROR(Status)) return Status;
 
@@ -200,18 +211,20 @@ static inline EFI_STATUS MtkRtcSetWakeAlarm(const MTK_RTC_IO *Io,BOOLEAN Enable,
   }
   Status=Io->Write(Io->Context,MTK_RTC_ALARM_MASK,MTK_RTC_ALARM_IGNORE_DOW);
   if (EFI_ERROR(Status)) return Status;
-  Status=Io->Write(Io->Context,MTK_RTC_POWERON_SECONDS,(Seconds&~0x3FU)|Date[0]);
-  if (EFI_ERROR(Status)) return Status;
-  DayTime=Date[1]|(Date[2]<<6)|(Date[3]<<11);
-  DateBits=(Date[6]<<8)|Date[5];
-  Status=Io->Write(Io->Context,MTK_RTC_POWERON_DAY_TIME,DayTime);
-  if (EFI_ERROR(Status)) return Status;
-  Status=Io->Write(Io->Context,MTK_RTC_POWERON_YEAR_MONTH,
-                   (PowerOn&~(MTK_RTC_POWERON_DATE_MASK|MTK_RTC_POWERON_PENDING))|DateBits);
-  if (EFI_ERROR(Status)) return Status;
+  if (PowerOnWake) {
+    Status=Io->Write(Io->Context,MTK_RTC_POWERON_SECONDS,(Seconds&~0x3FU)|Date[0]);
+    if (EFI_ERROR(Status)) return Status;
+    DayTime=Date[1]|(Date[2]<<6)|(Date[3]<<11);
+    DateBits=(Date[6]<<8)|Date[5];
+    Status=Io->Write(Io->Context,MTK_RTC_POWERON_DAY_TIME,DayTime);
+    if (EFI_ERROR(Status)) return Status;
+    Status=Io->Write(Io->Context,MTK_RTC_POWERON_YEAR_MONTH,
+                     (PowerOn&~(MTK_RTC_POWERON_DATE_MASK|MTK_RTC_POWERON_PENDING))|DateBits);
+    if (EFI_ERROR(Status)) return Status;
+  }
   Status=MtkRtcCommit(Io,WriteFault);
   if (EFI_ERROR(Status)) return Status;
-  Status=MtkRtcVerifyAlarmDate(Io,Deadline,DateBits,DayTime,Date[0]);
+  Status=MtkRtcVerifyAlarmDate(Io,Deadline,PowerOnWake,DateBits,DayTime,Date[0]);
   if (EFI_ERROR(Status)) return Status;
 
   // Arm only after both copies of the date are verified. A failed date
@@ -223,8 +236,10 @@ static inline EFI_STATUS MtkRtcSetWakeAlarm(const MTK_RTC_IO *Io,BOOLEAN Enable,
   if (EFI_ERROR(Status)) return Status;
 
   *WriteFault=TRUE;
-  Status=Io->Write(Io->Context,MTK_RTC_POWERON_FLAGS,Flags|MTK_RTC_POWERON_VALID);
-  if (EFI_ERROR(Status)) return Status;
+  if (PowerOnWake) {
+    Status=Io->Write(Io->Context,MTK_RTC_POWERON_FLAGS,Flags|MTK_RTC_POWERON_VALID);
+    if (EFI_ERROR(Status)) return Status;
+  }
   Status=Io->Write(Io->Context,MTK_RTC_IRQ_ENABLE,IrqEnable|MTK_RTC_ALARM_ONESHOT);
   if (EFI_ERROR(Status)) return Status;
   Status=MtkRtcCommit(Io,WriteFault);
@@ -234,20 +249,27 @@ static inline EFI_STATUS MtkRtcSetWakeAlarm(const MTK_RTC_IO *Io,BOOLEAN Enable,
   if (EFI_ERROR(Status)) return Status;
   Status=Io->Read(Io->Context,MTK_RTC_POWERON_FLAGS,&Flags);
   if (EFI_ERROR(Status)) return Status;
+  BOOLEAN PowerOnModeMatches=((Flags&MTK_RTC_POWERON_VALID)!=0)==(PowerOnWake!=FALSE);
   if ((IrqEnable&MTK_RTC_ALARM_ONESHOT)==MTK_RTC_ALARM_ONESHOT &&
-      (Flags&MTK_RTC_POWERON_VALID)) return EFI_SUCCESS;
+      PowerOnModeMatches) return EFI_SUCCESS;
 
   Status=Io->Read(Io->Context,MTK_RTC_POWERON_YEAR_MONTH,&PowerOn);
   if (EFI_ERROR(Status)) return Status;
-  if (!(IrqEnable&~MTK_RTC_ALARM_ONESHOT) && (Flags&MTK_RTC_POWERON_VALID)) {
+  if (!(IrqEnable&~MTK_RTC_ALARM_ONESHOT) && PowerOnModeMatches) {
     UINT16 Pending;
     Status=Io->Read(Io->Context,MTK_RTC_SCK_IRQ_STATUS,&Pending);
     if (EFI_ERROR(Status)) return Status;
     // The one-shot can expire while the hardware state is being read back.
-    if ((Pending&MTK_RTC_SCK_ALARM) || (PowerOn&MTK_RTC_POWERON_PENDING)) return EFI_SUCCESS;
+    if ((Pending&MTK_RTC_SCK_ALARM) ||
+        (PowerOnWake && (PowerOn&MTK_RTC_POWERON_PENDING))) return EFI_SUCCESS;
   }
   Status=MtkRtcDisarmWakeAlarm(Io,IrqEnable,Flags,PowerOn,WriteFault);
   return EFI_ERROR(Status)?Status:EFI_DEVICE_ERROR;
+}
+
+static inline EFI_STATUS MtkRtcSetWakeAlarm(const MTK_RTC_IO *Io,BOOLEAN Enable,
+  const EFI_TIME *Time,BOOLEAN *WriteFault) {
+  return MtkRtcProgramWakeAlarm(Io,Enable,TRUE,Time,WriteFault);
 }
 
 #endif

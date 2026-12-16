@@ -27,17 +27,16 @@ import struct
 import sys
 
 MAGIC = 0x4748434D
-VERSION = 1
-SIZE = 0x230
+SIZES = {1: 0x230, 2: 0x250}
 EVENTS = 16
-HID = "HANA67AB"
+HIDS = ("HANA67AB", "HANA67AF")
 VALUE = "MtkCameraHubDiag"
 
 REASONS = {1: "DeviceAdd", 2: "Prepare", 3: "PrepareFailed", 4: "D0Entry", 5: "D0Exit",
            6: "Release", 7: "Stage", 8: "Start", 9: "StartFailed", 10: "Stop",
            11: "Interface", 12: "Flash", 13: "QueryRemove"}
 FLAGS = ["prepared", "in D0", "CAM lease held", "streaming", "flash on", "flash timer armed",
-         "rear open", "front open", "a stream ran"]
+         "rear open", "front open", "a stream ran", "auxiliary resources", "auxiliary open"]
 STAGES = {0: "DeviceAdd", 1: "Resources", 2: "Mapped", 3: "Interrupt", 4: "Targets",
           5: "Lease", 6: "Quiesced", 7: "Probed", 8: "Buffers", 9: "Prepared",
           10: "D0Entry", 11: "Opened", 12: "Frame"}
@@ -50,16 +49,17 @@ SOC_STAGES = ["None", "SpmKey", "DisplayDomain", "CamClock", "CamOn", "CamOn2nd"
               "SeninfClock", "Smi", "Mclk", "CsiReset", "Phy", "Csi", "SeninfMux", "CamMux",
               "Signal", "CamsvReset", "Camsv", "Frame", "Stop", "PowerOff"]
 SOC_STATUS = ["Ok", "Invalid", "IoError", "Timeout", "NoDisplay", "NoSignal", "NoFrame"]
-SENSOR_STATUS = ["Ok", "Invalid", "IoError", "NotFound", "State"]
+SENSOR_STATUS = ["Ok", "Invalid", "IoError", "NotFound", "State", "Unsupported"]
 SENSOR_STEPS = ["None", "PowerOn", "Identify", "Init", "Mode", "ModeRmw", "StreamOn",
                 "StreamOff", "Exposure", "PowerOff"]
-SENSORS = {0x560D42: "ov13b10", 0xD855: "ov13855", 0x885A: "ov8856", 0x5608: "ov08d10"}
+SENSORS = {0x560D42: "ov13b10", 0xD855: "ov13855", 0x885A: "ov8856", 0x5608: "ov08d10",
+           0x6153: "gc6153", 0x030A: "gc030a"}
 BAYER = {0: "RGGB", 1: "GRBG", 2: "GBRG", 3: "BGGR", 0xFF: "-"}
 LINES = ["AVDD", "DVDD", "DOVDD", "AFVDD", "rear PDN", "rear RST", "front PDN", "front RST",
-         "flash"]
-SLOTS = {0: "rear", 1: "front", 0xFF: "-"}
+         "flash", "aux PDN", "aux RST", "aux AVDD", "aux DVDD"]
+SLOTS = {0: "rear", 1: "front", 2: "auxiliary", 0xFF: "-"}
 EVENT_KINDS = {1: "probe", 2: "start", 3: "stop", 4: "open", 5: "close", 6: "flash",
-               7: "lease", 8: "target", 9: "exposure", 10: "buffers", 11: "focus"}
+               7: "lease", 8: "target", 9: "exposure", 10: "buffers", 11: "focus", 12: "presence"}
 STATUS = {0: "SUCCESS", 0x102: "TIMEOUT", 0xC000000D: "INVALID_PARAMETER",
           0xC00000A3: "DEVICE_NOT_READY", 0xC0000184: "INVALID_DEVICE_STATE",
           0xC00000B5: "IO_TIMEOUT", 0xC00000BB: "NOT_SUPPORTED",
@@ -72,9 +72,10 @@ STATUS = {0: "SUCCESS", 0x102: "TIMEOUT", 0xC000000D: "INVALID_PARAMETER",
           0x8000001A: "NO_MORE_ENTRIES", 0xC0000056: "DELETE_PENDING",
           0xC00002B6: "DEVICE_REMOVED", 0xC0000225: "NOT_FOUND"}
 TARGETS = {**{i: f"I2C {n}" for i, n in enumerate(("rear 0x36", "rear 0x10", "front 0x21",
-                                                     "front 0x36", "front 0x10", "DW9714AF", "CN3969PAF"))},
+                                                     "front 0x36", "front 0x10", "DW9714AF", "CN3969PAF",
+                                                     "auxiliary 0x40", "auxiliary 0x21"))},
            **{16 + i: f"GPIO {n}" for i, n in enumerate(LINES)},
-           32: "rear MCLK pin", 33: "front MCLK pin"}
+           32: "rear MCLK pin", 33: "front MCLK pin", 34: "auxiliary MCLK pin"}
 
 HEADER = struct.Struct("<8I8I8I")
 SLOT = struct.Struct("<8I")
@@ -123,14 +124,16 @@ def route(v):
 
 
 def decode(data):
-    if len(data) < SIZE:
-        raise ValueError(f"{len(data)} bytes, expected {SIZE:#x}")
+    if len(data) < HEADER.size:
+        raise ValueError(f"{len(data)} bytes, expected a camera record header")
     r = dict(zip(HEADER_FIELDS, HEADER.unpack_from(data, 0)))
     if r["Magic"] != MAGIC:
         raise ValueError(f"magic {r['Magic']:#010x}, expected {MAGIC:#010x}")
-    if r["Version"] != VERSION or r["Size"] != SIZE:
-        raise ValueError(f"version {r['Version']} size {r['Size']:#x}, expected {VERSION} {SIZE:#x}")
-    r["Slots"] = [dict(zip(SLOT_FIELDS, SLOT.unpack_from(data, 0x60 + i * 0x20))) for i in range(2)]
+    size = SIZES.get(r["Version"])
+    if size is None or r["Size"] != size or len(data) < size:
+        raise ValueError(f"version {r['Version']} declares {r['Size']:#x} bytes, got {len(data):#x}")
+    slots = (0x60, 0x80, 0x230) if r["Version"] == 2 else (0x60, 0x80)
+    r["Slots"] = [dict(zip(SLOT_FIELDS, SLOT.unpack_from(data, offset))) for offset in slots]
     r.update(zip(HUB_FIELDS, HUB.unpack_from(data, 0xA0)))
     r.update(zip(COUNTER_FIELDS, COUNTERS.unpack_from(data, 0xC0)))
     b = BUFFERS.unpack_from(data, 0x100)
@@ -179,6 +182,8 @@ def event_line(e):
         return f"{head} lens {d:#04x}, focus code {v}, {st(e['Status'])}"
     if kind == 10:
         return f"{head} {d} buffers of {v} bytes: {st(e['Status'])}"
+    if kind == 12:
+        return f"{head} ACPI presence {d} requested, {st(e['Status'])}"
     return f"{head} {st(e['Status'])}"
 
 
@@ -190,15 +195,22 @@ def hints(r):
                    "system stopped here, that step hung")
     if r["FailStatus"]:
         out.append(f"failed in {stage(r['FailStage'])} with {st(r['FailStatus'])}")
-    if r["MemoryCount"] != 6 or r["I2cCount"] not in (5, 7) or r["GpioCount"] != 9 or r["FunctionCount"] != 2:
-        out.append("the ACPI _CRS does not match the hub contract (6 memory, 1 interrupt, "
-                   "5 or 7 I2C, 9 GPIO, 2 function config)")
+    expected = {(5, 9, 2), (7, 9, 2)}
+    if r["Version"] == 2:
+        expected.add((9, 13, 3))
+    connections = (r["I2cCount"], r["GpioCount"], r["FunctionCount"])
+    if r["MemoryCount"] != 6 or connections not in expected:
+        out.append("unexpected camera hub ACPI resources")
     if r["LeaseStatus"] and r["StageMask"] & (1 << 5):
         out.append(f"the SPM CAM lease failed ({st(r['LeaseStatus'])}): MtkSpm too old or not started")
     for i, s in enumerate(r["Slots"]):
+        if i == 2 and not flags & 0x200:
+            continue
         if not s["Probe"] & 0xFF and r["StageMask"] & (1 << 7):
             ids = ", ".join(f"{x:#x}" for x in (s["ProbedId0"], s["ProbedId1"]))
             out.append(f"{SLOTS[i]} sensor not found; IDs read per candidate: {ids}")
+        elif r["Version"] == 2 and s["Probe"] & 0xFF and not s["Reserved"]:
+            out.append(f"{SLOTS[i]} sensor answered its chip ID and has no verified stream mode")
     soc = r["SocStage"]
     if soc >> 16 & 0xFF:
         out.append(f"SoC failed in {name(SOC_STAGES, soc >> 8 & 0xFF)}: "
@@ -248,7 +260,8 @@ def report(r, f):
     p(f"  capture {'found' if c & 0xFF else 'not found'}: cam mux {c >> 8 & 0xFF}, IMGO layout "
       f"{c >> 16 & 0xFF}; route tries {r['Tries'] & 0xFFFF}, capture tries {r['Tries'] >> 16}")
     lines = [n for i, n in enumerate(LINES) if r["Lines"] >> i & 1]
-    clocks = [n for i, n in enumerate(("rear MCLK", "front MCLK")) if r["Lines"] >> (16 + i) & 1]
+    clocks = [n for i, n in enumerate(("rear MCLK", "front MCLK", "auxiliary MCLK"))
+              if r["Lines"] >> (16 + i) & 1]
     p(f"  lines high: {', '.join(lines) or 'none'}; clocks on: {', '.join(clocks) or 'none'}")
     p(f"interrupts {r['IsrCalls']}, DPCs {r['DpcCalls']}; SOF {r['Sofs']}, DONE {r['Dones']}, "
       f"errors {r['Errors']}, overruns {r['Overruns']}")
@@ -297,26 +310,23 @@ def from_hive(path):
     for cs in hive.root.iter_subkeys():
         if not cs.name.lower().startswith("controlset"):
             continue
-        base = f"\\{cs.name}\\Enum\\ACPI\\{HID}"
-        try:
-            device = hive.get_key(base)
-        except Exception:
-            continue
-        for instance in device.iter_subkeys():
+        for hid in HIDS:
+            base = f"\\{cs.name}\\Enum\\ACPI\\{hid}"
             try:
-                key = hive.get_key(f"{base}\\{instance.name}\\Device Parameters")
+                device = hive.get_key(base)
             except Exception:
                 continue
-            values = {v.name: v.value for v in key.iter_values(trim_values=False)}
-            raw = values.pop(VALUE, None)
-            if raw is None:
-                found.append((f"{base}\\{instance.name}", None, values))
-                continue
-            if isinstance(raw, str):
-                raw = bytes.fromhex(raw)
-            elif isinstance(raw, list):
-                raw = bytes(raw)
-            found.append((f"{base}\\{instance.name}", bytes(raw), values))
+            for instance in device.iter_subkeys():
+                label = f"{base}\\{instance.name}"
+                try:
+                    key = hive.get_key(f"{label}\\Device Parameters")
+                except Exception:
+                    continue
+                values = {v.name: v.value for v in key.iter_values(trim_values=False)}
+                raw = values.pop(VALUE, None)
+                if isinstance(raw, str):
+                    raw = bytes.fromhex(raw)
+                found.append((label, bytes(raw) if raw is not None else None, values))
     return found
 
 
@@ -332,7 +342,7 @@ def main(argv=None):
     if a.hive:
         records = from_hive(a.hive)
         if not records:
-            sys.exit(f"no ACPI\\{HID} Device Parameters key in this hive")
+            sys.exit("no camera hub Device Parameters key in this hive")
     else:
         if a.input == "-":
             text = sys.stdin.read()

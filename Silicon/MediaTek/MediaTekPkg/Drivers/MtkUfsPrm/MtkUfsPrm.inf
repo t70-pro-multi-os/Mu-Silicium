@@ -9,6 +9,7 @@
 
 [Sources]
   MtkUfsPrm.c
+  MtkBatteryTrip.c
   MtkPmicBroker.c
 
 [Packages]

@@ -27,4 +27,18 @@
   gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorRevision|1
 
 [Components]
+!ifdef T70_WINDOWS_URS
+  t70pro/AcpiTables.inf {
+    <BuildOptions>
+      *_*_*_ASLPP_FLAGS = -DT70_WINDOWS_URS=1
+  }
+!else
+!ifdef T70_WINDOWS_URS_AUTO
+  t70pro/AcpiTables.inf {
+    <BuildOptions>
+      *_*_*_ASLPP_FLAGS = -DT70_WINDOWS_URS_AUTO=1
+  }
+!else
   t70pro/AcpiTables.inf
+!endif
+!endif

@@ -7,6 +7,16 @@
 #include "../../../../Silicon/MediaTek/MediaTekPkg/Drivers/MtkUfsPrm/MtkUfsPrm.c"
 
 #define TEST_VIRTUAL_BASE 0x70000000U
+#define TEST_BM_ENABLE    0x0C32U
+#define TEST_BM_STATUS    0x0C4AU
+#define TEST_BM_RAW       0x0C4EU
+#define TEST_FG_CTRL      0x0D0AU
+#define TEST_CAR_LOW      0x0D14U
+#define TEST_CAR_HIGH     0x0D16U
+#define TEST_CAR_TRIP     0x0D20U
+#define TEST_BAT1_LOW     0x0040U
+#define TEST_BAT1_HIGH    0x0020U
+#define TEST_BAT1_MASK    (TEST_BAT1_LOW | TEST_BAT1_HIGH)
 
 EFI_GUID gEfiRtPropertiesTableGuid=EFI_RT_PROPERTIES_TABLE_GUID;
 EFI_GUID gFdtTableGuid={1},gEfiEventExitBootServicesGuid={2},gMediaTekPmicWrapperProtocolGuid={3};
@@ -29,6 +39,8 @@ static UINT16 Data, WriteData, Calendar[MTK_RTC_FIELDS], Shadow[MTK_RTC_FIELDS];
 static UINT16 AlarmRegisters[(MTK_RTC_TRIGGER-MTK_RTC_BBPU)/2];
 static UINT16 AlarmShadow[ARRAY_SIZE(AlarmRegisters)];
 static UINT16 SckEnable, SckPending, PscPending, OtherSummary, DropAlarmWrite;
+static UINT16 BmEnable, BmPending, BmAcknowledged, FgControl, BatteryThresholds[4];
+static UINT32 CarValue;
 static BOOLEAN FireOnArm;
 static unsigned ChildStatusReads, SckAcks;
 
@@ -36,7 +48,10 @@ static unsigned ChildStatusReads, SckAcks;
 #define ALARM_SHADOW(Reg) AlarmShadow[((Reg)-MTK_RTC_BBPU)/2]
 static UFS_RUNTIME_RANGES ConvertedRanges;
 static MTK_RTC_ACPI_HANDOFF AcpiHandoff;
-static unsigned AcpiHandoffFlushes;
+static unsigned AcpiHandoffFlushes, AcpiPageFlushes, AmlBufferFlushes;
+static BOOLEAN AcpiAllocationFails, ModelAmlCache;
+static _Alignas(EFI_PAGE_SIZE) UINT8 AcpiPage[EFI_PAGE_SIZE];
+static MTK_RTC_ACPI_BUFFER AmlView;
 
 BOOLEAN EFIAPI CompareGuid(CONST GUID *A, CONST GUID *B) {
   return !memcmp(A,B,sizeof(*A));
@@ -80,14 +95,29 @@ UINT64 EFIAPI MmioWrite64(UINTN Address, UINT64 Value) {
   CHECK(!AfterExit && !AcpiHandoff.Signature);
   if (Address==MTK_RTC_ACPI_HANDOFF_ADDRESS+OFFSET_OF(MTK_RTC_ACPI_HANDOFF,PmicRoute)) {
     CHECK(Value==0 || (Value==MTK_RTC_ACPI_PMIC_ROUTE_READY &&
-                      AcpiHandoff.BufferAddress==(UINTN)&mRtcAcpiBuffer));
+                      AcpiHandoff.BufferAddress==(UINTN)mRtcAcpiBufferAddress));
     AcpiHandoff.PmicRoute=Value;
   } else {
     CHECK(Address==MTK_RTC_ACPI_HANDOFF_ADDRESS+OFFSET_OF(MTK_RTC_ACPI_HANDOFF,BufferAddress));
-    CHECK(AcpiHandoff.Length==sizeof(mRtcAcpiBuffer));
+    CHECK(AcpiHandoff.Length==sizeof(MTK_RTC_ACPI_BUFFER));
     AcpiHandoff.BufferAddress=Value;
   }
   return Value;
+}
+
+VOID *EFIAPI WriteBackInvalidateDataCacheRange(VOID *Address, UINTN Bytes) {
+  CHECK(Address==AcpiPage);
+  if (!AfterExit) {
+    CHECK(Bytes==sizeof(AcpiPage) && !AcpiHandoff.Signature);
+    AcpiPageFlushes++;
+  } else {
+    CHECK(ModelAmlCache && Bytes==sizeof(AmlView));
+    // Model the AML view and the firmware's cached copy separately.
+    if (AmlBufferFlushes & 1U) CopyMem(&AmlView,Address,Bytes);
+    else CopyMem(Address,&AmlView,Bytes);
+    AmlBufferFlushes++;
+  }
+  return Address;
 }
 
 VOID *EFIAPI WriteBackDataCacheRange(VOID *Address, UINTN Bytes) {
@@ -99,13 +129,23 @@ VOID *EFIAPI WriteBackDataCacheRange(VOID *Address, UINTN Bytes) {
 
 UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
   if (Address==MTK_RTC_ACPI_HANDOFF_ADDRESS) {
-    CHECK(!AfterExit && (Value==0 || AcpiHandoff.BufferAddress==(UINTN)&mRtcAcpiBuffer));
+    CHECK(!AfterExit && (Value==0 || AcpiHandoff.BufferAddress==(UINTN)mRtcAcpiBufferAddress));
     AcpiHandoff.Signature=Value;
     return Value;
   }
   if (Address==MTK_RTC_ACPI_HANDOFF_ADDRESS+4) {
     CHECK(!AfterExit && !AcpiHandoff.Signature);
     AcpiHandoff.Length=Value;
+    return Value;
+  }
+  if (Address==MTK_RTC_ACPI_HANDOFF_ADDRESS+OFFSET_OF(MTK_RTC_ACPI_HANDOFF,TimerAbi)) {
+    CHECK(!AfterExit && !AcpiHandoff.Signature && Value<=MTK_RTC_ACPI_TIMER_ABI);
+    AcpiHandoff.TimerAbi=Value;
+    return Value;
+  }
+  if (Address==MTK_RTC_ACPI_HANDOFF_ADDRESS+OFFSET_OF(MTK_RTC_ACPI_HANDOFF,Reserved)) {
+    CHECK(!AfterExit && !AcpiHandoff.Signature && !Value);
+    AcpiHandoff.Reserved=Value;
     return Value;
   }
   UINT16 Reg=(UINT16)Value;
@@ -145,6 +185,19 @@ UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
       CHECK(WriteData==MTK_RTC_SCK_ALARM);
       SckPending&=~WriteData;
       SckAcks++;
+    } else if (Reg==TEST_BM_ENABLE) {
+      CHECK(((BmEnable^WriteData)&~TEST_BAT1_MASK)==0);
+      BmEnable=WriteData;
+    } else if (Reg==TEST_BM_STATUS) {
+      CHECK(WriteData && (WriteData&~TEST_BAT1_MASK)==0 && (BmEnable&WriteData)==0);
+      BmPending&=~WriteData;
+      BmAcknowledged|=WriteData;
+    } else if (Reg==TEST_FG_CTRL) {
+      CHECK(WriteData==0 || WriteData==1 || WriteData==8);
+      FgControl=WriteData==1 ? 0x8001 : WriteData;
+    } else if (Reg>=TEST_CAR_TRIP && Reg<TEST_CAR_TRIP+8 && !(Reg&1)) {
+      CHECK(!(BmEnable&(Reg<TEST_CAR_TRIP+4?TEST_BAT1_LOW:TEST_BAT1_HIGH)));
+      BatteryThresholds[(Reg-TEST_CAR_TRIP)/2]=WriteData;
     } else if (RtcCalendarRegister(Reg)) {
       Shadow[(Reg-MTK_RTC_SECONDS)/2]=WriteData;
     } else {
@@ -161,7 +214,21 @@ UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
     } else if (Reg==MTK_RTC_SCK_IRQ_STATUS) {
       Data=SckPending;
     } else if (Reg==PMIC_IRQ_SUMMARY) {
-      Data=OtherSummary|(SckPending?PMIC_SCK_PENDING:0)|(PscPending?PMIC_PSC_PENDING:0);
+      Data=OtherSummary|(SckPending?PMIC_SCK_PENDING:0)|(PscPending?PMIC_PSC_PENDING:0)|
+          ((BmEnable&BmPending)?PMIC_BM_PENDING:0);
+    } else if (Reg==TEST_BM_ENABLE) {
+      Data=BmEnable;
+    } else if (Reg==TEST_BM_STATUS) {
+      Data=BmPending&BmEnable;
+    } else if (Reg==TEST_BM_RAW) {
+      Data=BmPending;
+    } else if (Reg==TEST_FG_CTRL) {
+      Data=FgControl;
+    } else if (Reg==TEST_CAR_LOW || Reg==TEST_CAR_HIGH) {
+      CHECK(FgControl==0x8001);
+      Data=Reg==TEST_CAR_LOW ? (UINT16)CarValue : (UINT16)(CarValue>>16);
+    } else if (Reg>=TEST_CAR_TRIP && Reg<TEST_CAR_TRIP+8 && !(Reg&1)) {
+      Data=BatteryThresholds[(Reg-TEST_CAR_TRIP)/2];
     } else if (Reg==PMIC_PSC_STATUS) {
       Data=PscPending;
     } else if (RtcCalendarRegister(Reg)) {
@@ -263,6 +330,19 @@ static EFI_STATUS EFIAPI Close(EFI_EVENT Event) { (VOID)Event; CHECK(FALSE); ret
 static EFI_TPL EFIAPI Raise(EFI_TPL Tpl) { (VOID)Tpl; CHECK(FALSE); return TPL_APPLICATION; }
 static VOID EFIAPI Restore(EFI_TPL Tpl) { (VOID)Tpl; CHECK(FALSE); }
 
+static EFI_STATUS EFIAPI AllocateAcpiPage(EFI_ALLOCATE_TYPE Type, EFI_MEMORY_TYPE MemoryType,
+                                          UINTN Pages, EFI_PHYSICAL_ADDRESS *Address) {
+  CHECK(!AfterExit && Type==AllocateAnyPages && MemoryType==EfiRuntimeServicesData && Pages==1);
+  if (AcpiAllocationFails) return EFI_OUT_OF_RESOURCES;
+  *Address=(UINTN)AcpiPage;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI FreeAcpiPage(EFI_PHYSICAL_ADDRESS Address, UINTN Pages) {
+  CHECK(!AfterExit && Address==(UINTN)AcpiPage && Pages==1);
+  return EFI_SUCCESS;
+}
+
 static VOID Boot(VOID *Fdt, UINT32 Supported) {
   EFI_RUNTIME_SERVICES Rt={.ConvertPointer=Convert};
   // Time services retain the runtime table for the later virtual event.
@@ -277,7 +357,8 @@ static VOID Boot(VOID *Fdt, UINT32 Supported) {
   Runtime=Rt;
   *gBS=(EFI_BOOT_SERVICES){
     .InstallConfigurationTable=Publish,.InstallProtocolInterface=InstallProtocol,
-    .LocateProtocol=Locate,.CreateEventEx=Create,.CloseEvent=Close,.RaiseTPL=Raise,.RestoreTPL=Restore
+    .LocateProtocol=Locate,.CreateEventEx=Create,.CloseEvent=Close,.RaiseTPL=Raise,.RestoreTPL=Restore,
+    .AllocatePages=AllocateAcpiPage,.FreePages=FreeAcpiPage
   };
   gDS->GetMemorySpaceDescriptor=Descriptor;
   mRtcEnded=mRtcReading=mRtcWriteFault=mRuntimeRtcWriteFault=FALSE;
@@ -308,18 +389,33 @@ static VOID Boot(VOID *Fdt, UINT32 Supported) {
   ALARM_WORD(MTK_RTC_POWERON_SECONDS)=BIT14;
   CopyMem(AlarmShadow,AlarmRegisters,sizeof(AlarmShadow));
   SckEnable=SckPending=PscPending=OtherSummary=DropAlarmWrite=0;
+  BmEnable=BmPending=BmAcknowledged=FgControl=0;
+  CarValue=0;
+  ZeroMem(BatteryThresholds,sizeof(BatteryThresholds));
   FireOnArm=FALSE;
   ChildStatusReads=SckAcks=0;
   AcpiHandoff=(MTK_RTC_ACPI_HANDOFF){
-    .Signature=MTK_RTC_ACPI_HANDOFF_SIGNATURE,.PmicRoute=MTK_RTC_ACPI_PMIC_ROUTE_READY
+    .Signature=MTK_RTC_ACPI_HANDOFF_SIGNATURE,.PmicRoute=MTK_RTC_ACPI_PMIC_ROUTE_READY,
+    .TimerAbi=MTK_RTC_ACPI_TIMER_ABI,.Reserved=1
   };
-  AcpiHandoffFlushes=0;
+  AcpiHandoffFlushes=AcpiPageFlushes=AmlBufferFlushes=0;
+  ModelAmlCache=FALSE;
+  memset(AcpiPage,0x5a,sizeof(AcpiPage));
   CHECK(MtkUfsPrmInitialize(NULL,&System)==EFI_SUCCESS && Provider);
-  CHECK(!AcpiHandoff.Signature && !AcpiHandoff.PmicRoute && AcpiHandoffFlushes==1 && !mRtcAcpiEnabled);
-  CHECK(mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptorCount==1);
-  CHECK(mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptors==&mRtcParamDescriptor);
-  CHECK(mRtcParamDescriptor.AcpiParameterBufferAddress==(UINTN)&mRtcAcpiBuffer);
-  CHECK(CompareGuid(&mRtcParamDescriptor.HandlerGuid,&mContextBuffers[2].HandlerGuid));
+  CHECK(!AcpiHandoff.Signature && !AcpiHandoff.PmicRoute && !AcpiHandoff.TimerAbi &&
+        !AcpiHandoff.Reserved && AcpiHandoffFlushes==1 && !mRtcAcpiEnabled);
+  if (AcpiAllocationFails) {
+    CHECK(!mRtcAcpiBufferAddress && !AcpiPageFlushes);
+    CHECK(!mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptorCount);
+    CHECK(!mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptors);
+  } else {
+    CHECK(mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptorCount==1);
+    CHECK(mConfiguration.ModuleContextBuffers.AcpiParameterBufferDescriptors==&mRtcParamDescriptor);
+    CHECK(mRtcParamDescriptor.AcpiParameterBufferAddress==(UINTN)AcpiPage && AcpiPageFlushes==1);
+    CHECK(CompareGuid(&mRtcParamDescriptor.HandlerGuid,&mContextBuffers[3].HandlerGuid));
+    CHECK(!CompareGuid(&mRtcParamDescriptor.HandlerGuid,&mContextBuffers[2].HandlerGuid));
+    CHECK(AcpiPage[EFI_PAGE_SIZE-1]==0);
+  }
   ConvertedRanges=mRuntimeRanges;
   for (size_t I=0;I<RUNTIME_BANK_COUNT;I++) {
     ConvertedRanges.Range[I].VirtualBaseAddress=
@@ -375,8 +471,8 @@ static VOID AcpiCalendar(VOID *Fdt) {
   CHECK(MtkRtcPrmHandler(&Request,&mContextBuffers[2])==EFI_UNSUPPORTED && !Commands);
   EnterRuntime(TRUE);
   CHECK(AcpiHandoff.Signature==MTK_RTC_ACPI_HANDOFF_SIGNATURE && AcpiHandoffFlushes==2);
-  CHECK(AcpiHandoff.Length==sizeof(mRtcAcpiBuffer));
-  CHECK(AcpiHandoff.BufferAddress==(UINTN)&mRtcAcpiBuffer && !Commands);
+  CHECK(AcpiHandoff.Length==sizeof(MTK_RTC_ACPI_BUFFER));
+  CHECK(AcpiHandoff.BufferAddress==(UINTN)mRtcAcpiBufferAddress && !Commands);
 
   CHECK(MtkRtcPrmHandler(&Request,&mContextBuffers[0])==EFI_INVALID_PARAMETER && !Commands);
   Request.Length--;
@@ -412,6 +508,33 @@ static VOID AcpiCalendar(VOID *Fdt) {
   EnterRuntime(TRUE);
   CHECK(!AcpiHandoff.Signature && AcpiHandoffFlushes==1);
   CHECK(MtkRtcPrmHandler(&Request,&mContextBuffers[2])==EFI_UNSUPPORTED && !Commands);
+}
+
+static VOID AcpiMailbox(VOID *Fdt) {
+  Boot(Fdt,ALL_SERVICES);
+  EnterRuntime(TRUE);
+  CHECK(mRtcAcpiBufferAddress==(UINTN)AcpiPage && !(mRtcAcpiBufferAddress & EFI_PAGE_MASK));
+  CHECK(AcpiHandoff.BufferAddress==(UINTN)AcpiPage);
+  MTK_RTC_ACPI_BUFFER *Mailbox=(MTK_RTC_ACPI_BUFFER *)AcpiPage;
+  AmlView=*Mailbox;
+  AmlView.Command=MtkRtcAcpiGetTime;
+  ModelAmlCache=TRUE;
+  CHECK(MtkRtcAmlPrmHandler(AcpiPage+4,&mContextBuffers[3])==EFI_INVALID_PARAMETER);
+  CHECK(MtkRtcAmlPrmHandler(Mailbox,&mContextBuffers[2])==EFI_INVALID_PARAMETER);
+  CHECK(!AmlBufferFlushes && !Commands && !Mailbox->Command);
+  CHECK(MtkRtcAmlPrmHandler(Mailbox,&mContextBuffers[3])==EFI_SUCCESS);
+  CHECK(AmlBufferFlushes==2 && Commands==8 && AmlView.Time.Valid==1 && AmlView.Time.Second==59);
+  MTK_RTC_ACPI_BUFFER Client=AmlView;
+  CHECK(MtkRtcPrmHandler(&Client,&mContextBuffers[2])==EFI_SUCCESS);
+  CHECK(AmlBufferFlushes==2 && Commands==16);
+
+  AcpiAllocationFails=TRUE;
+  Boot(Fdt,ALL_SERVICES);
+  EnterRuntime(TRUE);
+  CHECK(!AcpiHandoff.Signature && !AcpiHandoff.BufferAddress && !Commands);
+  CHECK(MtkRtcAmlPrmHandler(Mailbox,&mContextBuffers[3])==EFI_UNSUPPORTED);
+  ReadCalendar();
+  AcpiAllocationFails=FALSE;
 }
 
 static VOID RuntimeWakeAlarm(VOID *Fdt) {
@@ -602,11 +725,167 @@ static VOID PmicRtcEvents(VOID *Fdt) {
   Interrupts[7]=1;
   Boot(Fdt,ALL_SERVICES);
   EnterRuntime(TRUE);
-  CHECK(mRtcAcpiEnabled && !mRtcPmicEventRoute && !AcpiHandoff.PmicRoute);
+  CHECK(mRtcAcpiEnabled && !mRtcPmicEventRoute && !AcpiHandoff.PmicRoute && !AcpiHandoff.TimerAbi);
   CHECK(AcpiHandoff.Signature==MTK_RTC_ACPI_HANDOFF_SIGNATURE);
   CHECK(PmicEventRequest(MtkRtcAcpiReadPmicEvents,0,&Events)==EFI_UNSUPPORTED && !Commands);
   ReadCalendar();
   Interrupts[7]=4;
+}
+
+static EFI_STATUS TadRequest(UINT32 Command, UINT32 Input, UINT32 *Result) {
+  MTK_RTC_TAD_REQUEST Request={
+    .Signature=MTK_RTC_ACPI_BUFFER_SIGNATURE,.Length=sizeof(Request),.Command=Command,
+    .Data.Value=Input
+  };
+  EFI_STATUS Status=MtkRtcPrmHandler(&Request,&mContextBuffers[2]);
+  if (!EFI_ERROR(Status)) {
+    CHECK(!Request.Data.Reserved[0] && !Request.Data.Reserved[1] && !Request.Data.Reserved[2]);
+    if (Result) *Result=Request.Data.Value;
+  }
+  return Status;
+}
+
+static VOID PmicTad(VOID *Fdt) {
+  EFI_TIME Date={.Year=2028,.Month=2,.Day=28,.Hour=23,.Minute=59,.Second=59};
+  EFI_TIME Alarm={0};
+  BOOLEAN Enabled,Pending;
+  MTK_RTC_PMIC_EVENTS Events;
+  UINT32 Value=0,Token,Generation;
+  unsigned Before;
+
+  Boot(Fdt,ALL_SERVICES);
+  EnterRuntime(TRUE);
+  CHECK(AcpiHandoff.TimerAbi==MTK_RTC_ACPI_TIMER_ABI);
+  mPowerLock=1;
+  CHECK(TadRequest(MtkRtcTadGetAbi,0,&Value)==EFI_SUCCESS && Value==MTK_RTC_ACPI_TIMER_ABI);
+  CHECK(!Commands && mPowerLock==1);
+  mPowerLock=0;
+
+  MTK_RTC_TAD_REQUEST Bad={
+    .Signature=MTK_RTC_ACPI_BUFFER_SIGNATURE,.Length=sizeof(Bad),.Command=MtkRtcTadSetTimer,
+    .Data={.Value=8,.Reserved={0,0,1}}
+  };
+  CHECK(MtkRtcPrmHandler(&Bad,&mContextBuffers[2])==EFI_INVALID_PARAMETER && !Commands);
+  CHECK(TadRequest(MtkRtcTadGetTimer,1,NULL)==EFI_INVALID_PARAMETER && !Commands);
+  CHECK(TadRequest(MtkRtcTadGetTimer,0,&Value)==EFI_SUCCESS && Value==MTK_RTC_TAD_DISABLED);
+  CHECK(TadRequest(MtkRtcTadSetTimer,8,NULL)==EFI_NOT_READY);
+  CHECK(PmicEventRequest(MtkRtcAcpiAcquireEventRoute,0,&Events)==EFI_SUCCESS);
+  Token=Events.Generation;
+  CHECK(Token&MTK_RTC_ROUTE_TOKEN);
+
+  CHECK(LibSetTime(&Date)==EFI_SUCCESS);
+  CHECK(TadRequest(MtkRtcTadSetTimer,8,NULL)==EFI_SUCCESS);
+  CHECK(TadRequest(MtkRtcTadGetTimer,0,&Value)==EFI_SUCCESS && Value==8);
+  CHECK(!(ALARM_WORD(MTK_RTC_POWERON_FLAGS)&MTK_RTC_POWERON_VALID));
+  CHECK(LibGetWakeupTime(&Enabled,&Pending,&Alarm)==EFI_SUCCESS && Enabled && !Pending);
+  CHECK(Alarm.Year==2028 && Alarm.Month==2 && Alarm.Day==29 && Alarm.Hour==0 && Alarm.Second==7);
+
+  Date.Year=2032;
+  CHECK(LibSetTime(&Date)==EFI_SUCCESS);
+  CHECK(TadRequest(MtkRtcTadGetTimer,0,&Value)==EFI_SUCCESS && Value==8);
+  CHECK(LibGetWakeupTime(&Enabled,&Pending,&Alarm)==EFI_SUCCESS && Enabled && !Pending);
+  CHECK(Alarm.Year==2032 && Alarm.Month==2 && Alarm.Day==29 && Alarm.Hour==0 && Alarm.Second==7);
+  CHECK(!(ALARM_WORD(MTK_RTC_POWERON_FLAGS)&MTK_RTC_POWERON_VALID));
+  CHECK(TadRequest(MtkRtcTadSetPolicy,37,NULL)==EFI_SUCCESS);
+  CHECK(TadRequest(MtkRtcTadGetPolicy,0,&Value)==EFI_SUCCESS && Value==37);
+
+  ALARM_WORD(MTK_RTC_IRQ_STATUS)=MTK_RTC_ALARM_STATUS;
+  SckPending=MTK_RTC_SCK_ALARM;
+  PscPending=5;
+  Before=ChildStatusReads;
+  CHECK(TadRequest(MtkRtcTadGetWakeStatus,0,&Value)==EFI_SUCCESS && Value==MTK_RTC_TAD_EXPIRED);
+  CHECK(ChildStatusReads==Before && PscPending==5);
+  CHECK(TadRequest(MtkRtcTadGetTimer,0,&Value)==EFI_SUCCESS && Value==MTK_RTC_TAD_DISABLED);
+  CHECK(TadRequest(MtkRtcTadGetPolicy,0,&Value)==EFI_SUCCESS && Value==MTK_RTC_TAD_DISABLED);
+  CHECK(PmicEventRequest(MtkRtcAcpiServiceRtcEvent,Token,&Events)==EFI_SUCCESS);
+  Generation=Events.Generation;
+  CHECK(Generation && Events.KeyStatus==5 && ChildStatusReads==Before+1);
+  CHECK(TadRequest(MtkRtcTadMarkWake,Generation+1,NULL)==EFI_NOT_FOUND);
+  CHECK(TadRequest(MtkRtcTadMarkWake,Generation,NULL)==EFI_SUCCESS);
+  CHECK(TadRequest(MtkRtcTadGetWakeStatus,0,&Value)==EFI_SUCCESS &&
+        Value==(MTK_RTC_TAD_EXPIRED|MTK_RTC_TAD_WOKE));
+  CHECK(TadRequest(MtkRtcTadClearWakeStatus,0,NULL)==EFI_SUCCESS);
+  CHECK(TadRequest(MtkRtcTadGetWakeStatus,0,&Value)==EFI_SUCCESS && Value==0 && PscPending==5);
+  CHECK(TadRequest(MtkRtcTadMarkWake,Generation,NULL)==EFI_NOT_FOUND);
+
+  CHECK(TadRequest(MtkRtcTadSetTimer,0,NULL)==EFI_SUCCESS);
+  CHECK(TadRequest(MtkRtcTadGetTimer,0,&Value)==EFI_SUCCESS && Value==1);
+  CHECK(TadRequest(MtkRtcTadSetTimer,MTK_RTC_TAD_DISABLED,NULL)==EFI_SUCCESS);
+  CHECK(TadRequest(MtkRtcTadGetTimer,0,&Value)==EFI_SUCCESS && Value==MTK_RTC_TAD_DISABLED);
+  CHECK(PmicEventRequest(MtkRtcAcpiReleaseEventRoute,Token,&Events)==EFI_SUCCESS);
+  CHECK(PscPending==5 && !(ALARM_WORD(MTK_RTC_POWERON_FLAGS)&MTK_RTC_POWERON_VALID));
+  puts("ACPI RTC timer: lease, relative deadline and rebase, S0 comparator, expiration, wake generation and cancel passed");
+}
+
+static EFI_STATUS BatteryTripRequest(UINT32 Command,MTK_PMIC_BATTERY_TRIP *Data) {
+  MTK_PMIC_BATTERY_TRIP_REQUEST Request={
+    .Signature=MTK_RTC_ACPI_BUFFER_SIGNATURE,.Length=sizeof(Request),.Command=Command,.Data=*Data
+  };
+  EFI_STATUS Status=MtkRtcPrmHandler(&Request,&mContextBuffers[2]);
+  if (!EFI_ERROR(Status)) *Data=Request.Data;
+  return Status;
+}
+
+static VOID PmicBatteryTripEvents(VOID *Fdt) {
+  static CONST UINT16 Inherited[]={0x1551,0x2662,0x3773,0x4884};
+  MTK_PMIC_BATTERY_TRIP Trip={.Program={.LowMahTenth=100,.HighMahTenth=200}};
+  MTK_RTC_PMIC_EVENTS Events;
+  UINT32 Token,Generation;
+  unsigned Before;
+
+  Boot(Fdt,ALL_SERVICES);
+  CHECK(BatteryTripRequest(MtkPmicBatteryTripProgram,&Trip)==EFI_UNSUPPORTED && !Commands);
+  EnterRuntime(TRUE);
+  CopyMem(BatteryThresholds,Inherited,sizeof(Inherited));
+  CarValue=(UINT32)(INT32)-170000;
+  BmEnable=TEST_BAT1_LOW|BIT3; /* Inherited owner cannot be stolen. */
+  Before=Writes;
+  CHECK(BatteryTripRequest(MtkPmicBatteryTripProgram,&Trip)==EFI_ACCESS_DENIED && Writes==Before);
+  BmEnable=BIT3;
+  BmPending=BIT3;
+  mPmicBroker.GaugeLeaseToken=11;
+  CHECK(BatteryTripRequest(MtkPmicBatteryTripProgram,&Trip)==EFI_NOT_READY && Writes==Before);
+  mPmicBroker.GaugeLeaseToken=0;
+
+  CHECK(BatteryTripRequest(MtkPmicBatteryTripProgram,&Trip)==EFI_SUCCESS);
+  Token=Trip.Program.Token;
+  CHECK(Token && BmEnable==(TEST_BAT1_MASK|BIT3) && BmPending==BIT3 && !FgControl);
+  CHECK((((UINT32)BatteryThresholds[1]<<16)|BatteryThresholds[0])==(UINT32)(INT32)(-170000-93435));
+  CHECK((((UINT32)BatteryThresholds[3]<<16)|BatteryThresholds[2])==(UINT32)(INT32)(-170000+186871));
+  Before=Writes;
+  Trip.Program.Token=0;
+  CHECK(BatteryTripRequest(MtkPmicBatteryTripProgram,&Trip)==EFI_SUCCESS &&
+        Trip.Program.Token==Token && Writes==Before);
+
+  BmPending|=TEST_BAT1_LOW;
+  SckPending=MTK_RTC_SCK_ALARM;
+  PscPending=5;
+  CHECK(PmicEventRequest(MtkRtcAcpiReadPmicEvents,0,&Events)==EFI_SUCCESS &&
+        Events.Summary==(PMIC_BM_PENDING|PMIC_SCK_PENDING|PMIC_PSC_PENDING));
+
+  Trip=(MTK_PMIC_BATTERY_TRIP){0};
+  mRuntimeRtcWriteFault=TRUE; /* The gauge owner's IRQ service stays available. */
+  CHECK(BatteryTripRequest(MtkPmicBatteryTripService,&Trip)==EFI_SUCCESS);
+  CHECK(Trip.Event.Token==Token && Trip.Event.Generation && Trip.Event.Causes==MTK_BATTERY_TRIP_LOW &&
+        Trip.Event.Summary==(PMIC_BM_PENDING|PMIC_SCK_PENDING|PMIC_PSC_PENDING));
+  CHECK(BmEnable==(TEST_BAT1_HIGH|BIT3) && BmPending==BIT3 &&
+        BmAcknowledged==TEST_BAT1_LOW && PscPending==5 && SckPending==MTK_RTC_SCK_ALARM);
+  Generation=Trip.Event.Generation;
+  Before=Writes;
+  Trip=(MTK_PMIC_BATTERY_TRIP){0};
+  CHECK(BatteryTripRequest(MtkPmicBatteryTripRead,&Trip)==EFI_SUCCESS && Writes==Before &&
+        Trip.Event.Generation==Generation && Trip.Event.Causes==MTK_BATTERY_TRIP_LOW);
+  Trip=(MTK_PMIC_BATTERY_TRIP){.Event={.Token=Token,.Generation=Generation+1}};
+  CHECK(BatteryTripRequest(MtkPmicBatteryTripAcknowledge,&Trip)==EFI_NOT_FOUND);
+  Trip.Event.Generation=Generation;
+  CHECK(BatteryTripRequest(MtkPmicBatteryTripAcknowledge,&Trip)==EFI_SUCCESS && !Trip.Event.Generation);
+
+  Trip=(MTK_PMIC_BATTERY_TRIP){.Program={.Token=Token}};
+  CHECK(BatteryTripRequest(MtkPmicBatteryTripRelease,&Trip)==EFI_SUCCESS && !Trip.Event.Token);
+  CHECK(BmEnable==BIT3 && BmPending==BIT3 && !memcmp(BatteryThresholds,Inherited,sizeof(Inherited)));
+  Before=Writes;
+  Trip=(MTK_PMIC_BATTERY_TRIP){.Program={.Token=Token}};
+  CHECK(BatteryTripRequest(MtkPmicBatteryTripRelease,&Trip)==EFI_SUCCESS && Writes==Before);
 }
 
 int main(int argc, char **argv) {
@@ -623,9 +902,12 @@ int main(int argc, char **argv) {
   CHECK(fclose(File)==0);
 
   AcpiCalendar(Fdt);
+  AcpiMailbox(Fdt);
   RuntimeWakeAlarm(Fdt);
   PmicRtcEvents(Fdt);
   PmicRtcRouteLease(Fdt);
+  PmicTad(Fdt);
+  PmicBatteryTripEvents(Fdt);
   Boot(Fdt,ALL_SERVICES);
   EnterRuntime(FALSE);
   CHECK(Published->RuntimeServicesSupported==ALL_SERVICES);

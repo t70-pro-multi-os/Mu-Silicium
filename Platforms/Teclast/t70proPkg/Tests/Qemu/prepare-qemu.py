@@ -54,6 +54,7 @@ def main():
                 link.unlink();link.symlink_to(candidates[0])
     shutil.copyfile(tests/"t70-test.c",src/"hw/arm/t70-test.c")
     shutil.copyfile(tests/"t70-usb-board.inc",src/"hw/arm/t70-usb-board.inc")
+    shutil.copyfile(tests/"t70-conn-board.inc",src/"hw/arm/t70-conn-board.inc")
     shutil.copyfile(tests/"t70-musb.c",src/"hw/usb/t70-musb.c")
     shutil.copyfile(tests/"t70-msdc.c",src/"hw/sd/t70-msdc.c")
     core=src/"hw/usb/t70-musb-core.inc"
@@ -100,7 +101,7 @@ config T70_TEST
                 sources_sha256=sha(tests/"sources.json"),patch_sha256=sha(tests/"musb-v8.2.0.patch"),
                 qemu_patches={item["path"]:item["sha256"] for item in manifest.get("qemu_patches",[])})
     result['board_source_sha256']={name:sha(tests/name) for name in
-        ('t70-test.c','t70-musb.c','t70-msdc.c','t70-usb-board.inc')}
+        ('t70-test.c','t70-musb.c','t70-msdc.c','t70-usb-board.inc','t70-conn-board.inc')}
     (q/"build-provenance.json").write_text(json.dumps(result,indent=2)+"\n")
     print(json.dumps(result),flush=True)
 

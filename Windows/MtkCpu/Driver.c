@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <ntddk.h>
+#define T70_TRACE_DRIVER "MtkCpu"
+#include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #define PEP_KERNEL_INFORMATION_VERSION PEP_KERNEL_INFORMATION_V3
 #include <pep_x.h>
@@ -171,17 +173,24 @@ static VOID CpuInitializePpm(VOID) {
     CpuPpmRefreshCursor = 0;
 }
 
+static NTSTATUS CpuLifecycleStatus(PCSTR Stage,ULONG Detail,NTSTATUS Status) {
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID,Status==STATUS_SUCCESS?DPFLTR_INFO_LEVEL:DPFLTR_ERROR_LEVEL,
+               "MtkCpu: %s detail %lu status 0x%08lx\n",Stage,Detail,(ULONG)Status);
+    return Status;
+}
+
 NTSTATUS CpuPrepare(WDFDEVICE Handle, WDFCMRESLIST Raw, WDFCMRESLIST Translated) {
+    T70_TRACE_ENTRY();
     CPU_DEVICE *Device = CpuDevice(Handle);
     if (Device->Region[0] || WdfCmResourceListGetCount(Raw) != ARRAYSIZE(CpuResources) ||
         WdfCmResourceListGetCount(Translated) != ARRAYSIZE(CpuResources)) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("prepare resources",0,STATUS_DEVICE_CONFIGURATION_ERROR));
     }
 
     for (ULONG Index = 0; Index < ARRAYSIZE(CpuResources); ++Index) {
         if (!CpuResourceMatches(WdfCmResourceListGetDescriptor(Raw, Index), Index) ||
             !CpuResourceMatches(WdfCmResourceListGetDescriptor(Translated, Index), Index)) {
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
+            return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("prepare descriptor",Index,STATUS_DEVICE_CONFIGURATION_ERROR));
         }
     }
     for (ULONG Index = 0; Index < ARRAYSIZE(CpuResources); ++Index) {
@@ -192,7 +201,7 @@ NTSTATUS CpuPrepare(WDFDEVICE Handle, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
             Protection | PAGE_NOCACHE);
         if (!Device->Region[Index]) {
             CpuUnmap(Device);
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("prepare MMIO, unwound",Index,STATUS_INSUFFICIENT_RESOURCES));
         }
     }
     KIRQL OldIrql;
@@ -200,11 +209,11 @@ NTSTATUS CpuPrepare(WDFDEVICE Handle, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
     if (CpuPpmDevice != NULL) {
         KeReleaseSpinLock(&CpuPpmLock, OldIrql);
         CpuUnmap(Device);
-        return STATUS_DEVICE_BUSY;
+        return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("prepare existing owner, unwound",0,STATUS_DEVICE_BUSY));
     }
     CpuPpmDevice = Device;
     KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("prepare complete",ARRAYSIZE(CpuResources),STATUS_SUCCESS));
 }
 
 NTSTATUS CpuRelease(WDFDEVICE Handle, WDFCMRESLIST Translated) {
@@ -217,7 +226,7 @@ NTSTATUS CpuRelease(WDFDEVICE Handle, WDFCMRESLIST Translated) {
     }
     KeReleaseSpinLock(&CpuPpmLock, OldIrql);
     CpuUnmap(Device);
-    return STATUS_SUCCESS;
+    return CpuLifecycleStatus("release",0,STATUS_SUCCESS);
 }
 
 static BOOLEAN CpuReady(PULONG Registers) {
@@ -518,7 +527,7 @@ VOID CpuDvfsTimer(WDFTIMER Timer) {
 }
 
 NTSTATUS CpuD0Entry(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE PreviousState) {
-    UNREFERENCED_PARAMETER(PreviousState);
+    T70_TRACE_POWER(PreviousState);
     CPU_DEVICE *Device = CpuDevice(Handle);
     KIRQL OldIrql;
     KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
@@ -527,11 +536,11 @@ NTSTATUS CpuD0Entry(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE PreviousState) {
     CpuDvfsPollLocked(Device);
     KeReleaseSpinLock(&CpuPpmLock, OldIrql);
     CpuPpmRequestNextRefresh();
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("D0 entry, readiness polling started",(ULONG)PreviousState,STATUS_SUCCESS));
 }
 
 NTSTATUS CpuD0Exit(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE TargetState) {
-    UNREFERENCED_PARAMETER(TargetState);
+    T70_TRACE_POWER(TargetState);
     CPU_DEVICE *Device = CpuDevice(Handle);
     KIRQL OldIrql;
     KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
@@ -543,7 +552,7 @@ NTSTATUS CpuD0Exit(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE TargetState) {
     Device->TimerScheduled = FALSE;
     KeReleaseSpinLock(&CpuPpmLock, OldIrql);
     WdfTimerStop(Device->ReadyTimer, TRUE);
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("D0 exit, timer stopped",(ULONG)TargetState,STATUS_SUCCESS));
 }
 
 static BOOLEAN CpuDpmNotify(ULONG Notification, PVOID Data) {
@@ -961,13 +970,13 @@ static const UNICODE_STRING CpuResidentSddl = {
 EVT_WDF_DEVICE_SHUTDOWN_NOTIFICATION CpuIdleShutdown;
 static NTSTATUS CpuKeepResident(WDFDRIVER Driver) {
     PWDFDEVICE_INIT Init = WdfControlDeviceInitAllocate(Driver, &CpuResidentSddl);
-    if (Init == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    if (Init == NULL) return CpuLifecycleStatus("allocate resident control",0,STATUS_INSUFFICIENT_RESOURCES);
     WdfControlDeviceInitSetShutdownNotification(Init, CpuIdleShutdown, WdfDeviceShutdown);
     WDFDEVICE Control;
     NTSTATUS Status = WdfDeviceCreate(&Init, WDF_NO_OBJECT_ATTRIBUTES, &Control);
     if (!NT_SUCCESS(Status)) {
         if (Init != NULL) WdfDeviceInitFree(Init);
-        return Status;
+        return CpuLifecycleStatus("create resident control",0,Status);
     }
     WdfControlFinishInitializing(Control);
     return STATUS_SUCCESS;
@@ -1131,6 +1140,16 @@ static NTSTATUS CpuIdleMapRecord(volatile UCHAR **Page) {
     return *Page != NULL ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
+/* This release does not override the firmware's WFI-only ACPI _LPI.
+ * Older packages stored Policy=3 automatically, so a registry value cannot
+ * be an opt-in to CPU_SUSPEND. Keep accounting for a previous armed boot
+ * for diagnostics, but never let it advertise or enable deep states. */
+static ULONG CpuIdleStableBootLevel(MTK_IDLE_GUARD *Guard, uint32_t *Flags, BOOLEAN TimerActive) {
+    (VOID)MtkIdleGuardBoot(Guard, Flags);
+    if (!TimerActive) *Flags |= MTK_IDLE_GUARD_NO_TIMER;
+    return MTK_IDLE_STATE_WFI;
+}
+
 /* PASSIVE_LEVEL, before the PEP registers: decides what this boot offers. */
 static VOID CpuIdleInitialize(PCUNICODE_STRING Path) {
     static const WCHAR Suffix[] = L"\\Parameters";
@@ -1164,11 +1183,7 @@ static VOID CpuIdleInitialize(PCUNICODE_STRING Path) {
         CpuIdleWritePage(Key, L"DeepIdlePrevious");
     }
     CpuIdleReadGuard(Key);
-    Level = MtkIdleGuardBoot(&CpuIdleGuard, &Flags);
-    if (!TimerActive) {
-        Flags |= MTK_IDLE_GUARD_NO_TIMER;
-        Level = 0;
-    }
+    Level = CpuIdleStableBootLevel(&CpuIdleGuard, &Flags, TimerActive);
     CpuIdleWriteGuard(Key);
     CpuIdleWriteValue(Key, L"DeepIdleBootFlags", REG_DWORD, &Flags, sizeof(Flags));
     CpuIdleWriteValue(Key, L"DeepIdleBootLevel", REG_DWORD, &Level, sizeof(Level));
@@ -1194,16 +1209,17 @@ static VOID CpuIdleStartArming(VOID) {
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Path) {
+    T70_TRACE_ENTRY();
     WDF_DRIVER_CONFIG Config;
     WDF_DRIVER_CONFIG_INIT(&Config, CpuAdd);
     KeInitializeSpinLock(&CpuPpmLock);
     CpuInitializePpm();
     WDFDRIVER WdfDriver;
     NTSTATUS Status = WdfDriverCreate(Driver, Path, WDF_NO_OBJECT_ATTRIBUTES, &Config, &WdfDriver);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("driver create",0,Status));
     // Before the PEP exists: if this fails, nothing is registered yet.
     Status = CpuKeepResident(WdfDriver);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
     CpuIdleInitialize(Path);
 
     PEP_INFORMATION PepInformation = {0};
@@ -1219,5 +1235,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Path) {
         CpuPpmKernelInformation = KernelInformation;
         CpuIdleStartArming();
     }
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("PEP register",0,Status));
 }
+
+#undef T70_TRACE_DRIVER

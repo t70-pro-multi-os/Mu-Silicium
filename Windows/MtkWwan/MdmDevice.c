@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "MdmDeviceContext.h"
+#define T70_TRACE_DRIVER "MtkMdm"
+#include "../Tools/T70DriverTrace.h"
 
 typedef struct {
     MDM_DEVICE *Device;
@@ -38,6 +40,118 @@ static EVT_WDF_INTERRUPT_ISR Interrupt;
 static EVT_WDF_INTERRUPT_DPC InterruptDpc;
 static EVT_WDF_INTERRUPT_SYNCHRONIZE FenceInterrupt;
 static EVT_WDFDEVICE_WDM_IRP_PREPROCESS QueryRelations;
+
+static void WriteRegDword(HANDLE Key, PCWSTR Name, uint32_t Value)
+{
+    UNICODE_STRING Entry;
+    RtlInitUnicodeString(&Entry, Name);
+    ULONG Data = Value;
+    (void)ZwSetValueKey(Key, &Entry, 0, REG_DWORD, &Data, sizeof(Data));
+}
+
+static void WriteRegQword(HANDLE Key, PCWSTR Name, uint64_t Value)
+{
+    UNICODE_STRING Entry;
+    RtlInitUnicodeString(&Entry, Name);
+    ULONGLONG Data = Value;
+    (void)ZwSetValueKey(Key, &Entry, 0, REG_QWORD, &Data, sizeof(Data));
+}
+
+static void MdmRecordDiag(PDEVICE_OBJECT Pdo, const MDM_DIAG *Diag)
+{
+    if (!Pdo || !Diag)
+        return;
+    T70_TRACE_STAGE(Diag->Stage, Diag->Status, Diag->Substep);
+    if (Diag->SmemReason != MdmDiagSmemNone)
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkMdm: SMEM reason=%lu plan=%lu index=%lu region=%lu base=%I64x bytes=%lu\n",
+                   (ULONG)Diag->SmemReason, (ULONG)Diag->SmemPlanResult,
+                   (ULONG)Diag->SmemIndex, (ULONG)Diag->SmemRegion,
+                   (ULONGLONG)Diag->SmemBase, (ULONG)Diag->SmemBytes);
+    HANDLE Key = NULL;
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key)))
+        return;
+    WriteRegDword(Key, L"MtkMdmStage", Diag->Stage);
+    WriteRegDword(Key, L"MtkMdmStatus", Diag->Status);
+    WriteRegDword(Key, L"MtkMdmSubstep", Diag->Substep);
+    WriteRegDword(Key, L"MtkMdmPrmStatus", Diag->PrmStatus);
+    WriteRegQword(Key, L"MtkMdmPrmEfiStatus", Diag->PrmEfiStatus);
+    WriteRegDword(Key, L"MtkMdmPrmCompleted", Diag->PrmCompleted);
+    WriteRegDword(Key, L"MtkMdmPrmRequest", Diag->PrmRequest);
+    WriteRegDword(Key, L"MtkMdmPrmArgument", Diag->PrmArgument);
+    WriteRegDword(Key, L"MtkMdmAcquireStatus", Diag->AcquireStatus);
+    WriteRegDword(Key, L"MtkMdmPowerReleaseCount", Diag->PowerReleaseCount);
+    WriteRegDword(Key, L"MtkMdmPowerReleaseStatus", Diag->PowerReleaseStatus);
+    WriteRegDword(Key, L"MtkMdmFirstPowerReleaseFailureStatus", Diag->FirstPowerReleaseFailureStatus);
+    WriteRegDword(Key, L"MtkMdmBootResult", Diag->BootResult);
+    WriteRegDword(Key, L"MtkMdmRuntimeStatus", Diag->RuntimeStatus);
+    WriteRegDword(Key, L"MtkMdmBootState", Diag->BootState);
+    WriteRegDword(Key, L"MtkMdmBootDetail", Diag->BootDetail);
+    WriteRegDword(Key, L"MtkMdmPowerStep", Diag->PowerStep);
+    WriteRegDword(Key, L"MtkMdmPowerStatus", Diag->PowerStatus);
+    WriteRegDword(Key, L"MtkMdmLastValue", Diag->LastValue);
+    WriteRegDword(Key, L"MtkMdmBromResult", Diag->BromResult);
+    WriteRegDword(Key, L"MtkMdmBootStatus0", Diag->BootStatus0);
+    WriteRegDword(Key, L"MtkMdmSmemReason", Diag->SmemReason);
+    WriteRegDword(Key, L"MtkMdmSmemPlanResult", Diag->SmemPlanResult);
+    WriteRegDword(Key, L"MtkMdmSmemIndex", Diag->SmemIndex);
+    WriteRegDword(Key, L"MtkMdmSmemRegion", Diag->SmemRegion);
+    WriteRegQword(Key, L"MtkMdmSmemBase", Diag->SmemBase);
+    WriteRegDword(Key, L"MtkMdmSmemBytes", Diag->SmemBytes);
+    (void)ZwFlushKey(Key);
+    ZwClose(Key);
+}
+
+/* The only callers are the boot work item and the D0 exit callback;
+ * no registry access in MMIO callbacks, timers, or interrupt execution. */
+static void MdmRecordDpmaif(MDM_DEVICE *D, BOOLEAN Stop, uint64_t UptimeMs,
+                          NTSTATUS Data, NTSTATUS Reset, NTSTATUS Power,
+                          NTSTATUS ResetRelease, NTSTATUS PowerRelease)
+{
+    const MDM_DATA_DIAG *Trace = Stop ? &D->Data.StopDiag : &D->Data.StartDiag;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID,
+               Trace->Step == MdmDataDiagApplyPlan ? DPFLTR_ERROR_LEVEL : DPFLTR_INFO_LEVEL,
+               "MtkMdm: DPMAIF %s step=%lu result=%lu BAT=%lu/%lu op=%lu/%lu region=%u kind=%u offset=%03lx value=%08lx valid=%lu\n",
+               Stop ? "stop" : "start", (ULONG)Trace->Step, (ULONG)Trace->Result,
+               (ULONG)Trace->BatKind, (ULONG)Trace->BatIndex, (ULONG)Trace->Exec.Index,
+               (ULONG)Trace->PlanCount, (unsigned)Trace->Operation.Region,
+               (unsigned)Trace->Operation.Kind, (ULONG)Trace->Operation.Offset,
+               (ULONG)Trace->Exec.LastValue, (ULONG)Trace->Exec.LastValueValid);
+    HANDLE Key;
+    PDEVICE_OBJECT Pdo = WdfDeviceWdmGetPhysicalDevice(D->Device);
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key)))
+        return;
+#define FIELD(Name, Value) WriteRegDword(Key, Stop ? L"MtkMdmDpmaifStop" Name : L"MtkMdmDpmaifStart" Name, (uint32_t)(Value))
+    FIELD(L"Step", Trace->Step);
+    FIELD(L"Result", Trace->Result);
+    FIELD(L"BatKindDetail", Trace->BatKind);
+    FIELD(L"BatIndexDetail", Trace->BatIndex);
+    FIELD(L"OperationStep", Trace->Exec.Index);
+    FIELD(L"OperationCount", Trace->PlanCount);
+    FIELD(L"RegionDetail", Trace->Operation.Region);
+    FIELD(L"KindDetail", Trace->Operation.Kind);
+    FIELD(L"OffsetDetail", Trace->Operation.Offset);
+    FIELD(L"MaskDetail", Trace->Operation.Mask);
+    FIELD(L"ExpectedDetail", Trace->Operation.Value);
+    FIELD(L"LastValue", Trace->Exec.LastValue);
+    FIELD(L"LastValueValidState", Trace->Exec.LastValueValid);
+#undef FIELD
+    WriteRegQword(Key, Stop ? L"MtkMdmDpmaifStopUptimeDetail" : L"MtkMdmDpmaifStartUptimeDetail", UptimeMs);
+    if (Stop) {
+        WriteRegDword(Key, L"MtkMdmDataStopOriginalStatus", (uint32_t)Data);
+        WriteRegDword(Key, L"MtkMdmDataResetStatus", (uint32_t)Reset);
+        WriteRegDword(Key, L"MtkMdmPowerStopStatus", (uint32_t)Power);
+        WriteRegDword(Key, L"MtkMdmDataResetReleaseStatus", (uint32_t)ResetRelease);
+        WriteRegDword(Key, L"MtkMdmPowerStopReleaseStatus", (uint32_t)PowerRelease);
+        WriteRegDword(Key, L"MtkMdmDpmaifCleanupFinalArmedState", D->Data.Armed);
+        WriteRegDword(Key, L"MtkMdmCleanupNeedsPowerOffState", D->Control.NeedsPowerOff);
+    }
+    NTSTATUS Flush = ZwFlushKey(Key);
+    if (!NT_SUCCESS(Flush))
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkMdm: DPMAIF %s diagnostic flush=%08lx\n", Stop ? "stop" : "start", (ULONG)Flush);
+    ZwClose(Key);
+}
 
 static uint64_t NowMs(void)
 {
@@ -503,6 +617,7 @@ static NTSTATUS QueryRelations(WDFDEVICE Device, PIRP Irp)
 
 static NTSTATUS PrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
     static const uint64_t Addresses[] = {0x10209000, 0x1020a000, 0x10014000, 0x1022d000, 0x1022c000,
                                        0x1022e000, 0x0d0cf000, MTK_CCCI_MEMORY_HANDOFF_ADDRESS,
                                        MTK_CCCI_RUNTIME_ADDRESS};
@@ -511,12 +626,12 @@ static NTSTATUS PrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST
     const ULONG Count = WdfCmResourceListGetCount(Raw);
     ULONG SeenMem = 0, SeenIrq = 0;
     if (Count != WdfCmResourceListGetCount(Translated) || D->Data.Armed)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
     for (ULONG Index = 0; Index < Count; ++Index) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR R = WdfCmResourceListGetDescriptor(Raw, Index);
         PCM_PARTIAL_RESOURCE_DESCRIPTOR T = WdfCmResourceListGetDescriptor(Translated, Index);
         if (!R || !T || R->Type != T->Type)
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
+            return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
         if (R->Type == CmResourceTypeMemory) {
             unsigned Slot;
             for (Slot = 0; Slot < RTL_NUMBER_OF(Addresses); ++Slot)
@@ -525,12 +640,12 @@ static NTSTATUS PrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST
             if (Slot == RTL_NUMBER_OF(Addresses) || (SeenMem & (1U << Slot)) ||
                 R->u.Memory.Length != (Slot < 7 ? 0x1000U : 0x40U) ||
                 T->u.Memory.Length != R->u.Memory.Length)
-                return STATUS_DEVICE_CONFIGURATION_ERROR;
+                return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
             ULONG Access = Slot < 6 ? PAGE_READWRITE : PAGE_READONLY;
             D->Views[Slot] = (MDM_VIEW){MmMapIoSpaceEx(T->u.Memory.Start, T->u.Memory.Length,
                                                        Access | PAGE_NOCACHE), T->u.Memory.Length};
             if (!D->Views[Slot].Va)
-                return STATUS_INSUFFICIENT_RESOURCES;
+                return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
             SeenMem |= 1U << Slot;
         } else if (R->Type == CmResourceTypeInterrupt) {
             unsigned Slot;
@@ -539,7 +654,7 @@ static NTSTATUS PrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST
                     break;
             if (Slot == RTL_NUMBER_OF(Lines) || (SeenIrq & (1U << Slot)) ||
                 ((T->Flags & CM_RESOURCE_INTERRUPT_LATCHED) != 0) != (Slot == 3))
-                return STATUS_DEVICE_CONFIGURATION_ERROR;
+                return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
             WDF_INTERRUPT_CONFIG Config;
             WDF_INTERRUPT_CONFIG_INIT(&Config, Interrupt, InterruptDpc);
             Config.InterruptRaw = R;
@@ -548,24 +663,39 @@ static NTSTATUS PrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST
             WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, MDM_IRQ);
             NTSTATUS Status = WdfInterruptCreate(Device, &Config, &Attr, &D->Irqs[Slot]);
             if (!NT_SUCCESS(Status))
-                return Status;
+                return (NTSTATUS)T70_TRACE_RESULT(Status);
             ModemInterrupt(D->Irqs[Slot])->Line = Slot;
             SeenIrq |= 1U << Slot;
         }
     }
-    if (SeenMem != ((1U << RTL_NUMBER_OF(Addresses)) - 1U) || SeenIrq != 0xfU)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (SeenMem != ((1U << RTL_NUMBER_OF(Addresses)) - 1U) || SeenIrq != 0xfU) {
+        MDM_DIAG Diag = {.Stage = MdmDiagStagePrepareResources,
+                         .Status = (uint32_t)STATUS_DEVICE_CONFIGURATION_ERROR,
+                         .Substep = (SeenIrq << 16) | SeenMem};
+        MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(Device), &Diag);
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
+    }
     for (unsigned I = 0; I < RTL_NUMBER_OF(D->Data.Registers); ++I)
         D->Data.Registers[I] = (volatile ULONG *)D->Views[I + 2].Va;
     NTSTATUS Status = MdmControlPrepare(&D->Control, Device, D->Views[0], D->Views[1],
                                        &D->Views[7], &D->Views[8]);
-    if (NT_SUCCESS(Status))
+    if (NT_SUCCESS(Status)) {
+        D->Control.Diag.Stage = MdmDiagStagePrepareData;
         Status = MdmDataPrepare(&D->Data, WdfDeviceWdmGetPhysicalDevice(Device));
-    if (!NT_SUCCESS(Status))
-        return Status;
+        if (!NT_SUCCESS(Status))
+            D->Control.Diag.Status = (uint32_t)Status;
+    }
+    if (!NT_SUCCESS(Status)) {
+        MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(Device), &D->Control.Diag);
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
+    }
     PDEVICE_OBJECT PowerPdo = WdfIoTargetWdmGetTargetPhysicalDevice(D->Control.PowerTarget);
-    if (!PowerPdo)
-        return STATUS_DEVICE_NOT_READY;
+    if (!PowerPdo) {
+        D->Control.Diag.Stage = MdmDiagStagePreparePowerPdo;
+        D->Control.Diag.Status = (uint32_t)STATUS_DEVICE_NOT_READY;
+        MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(Device), &D->Control.Diag);
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
+    }
     ObReferenceObject(PowerPdo);
     KIRQL Irql;
     KeAcquireSpinLock(&D->ObjectLock, &Irql);
@@ -576,7 +706,7 @@ static NTSTATUS PrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST
     MBB_DEVICE_MBIM_PARAMETERS_INIT(&Params, MbbMbimVersion1Dot0, MDM_CONTROL_MTU,
                                      MbbMbimExtendedVersion1Dot0);
     MbbDeviceSetMbimParameters(Device, &Params);
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static VOID BootWork(WDFWORKITEM Item)
@@ -584,9 +714,13 @@ static VOID BootWork(WDFWORKITEM Item)
     MDM_DEVICE *D = ModemDevice((WDFDEVICE)WdfWorkItemGetParentObject(Item));
     if (!D->Active)
         return;
+    RtlZeroMemory(&D->Data.StartDiag, sizeof(D->Data.StartDiag));
     NTSTATUS Status = MdmControlStart(&D->Control);
     if (!D->Active)
         return;
+    MdmRecordDpmaif(D, FALSE, NowMs(), STATUS_PENDING, STATUS_PENDING,
+                    STATUS_PENDING, STATUS_PENDING, STATUS_PENDING);
+    MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(D->Device), &D->Control.Diag);
     WdfWaitLockAcquire(D->ControlLock, NULL);
     MbimCoreSetModemState(&D->Mbim, NT_SUCCESS(Status) ? MbimModemReady : MbimModemFailed, NowMs());
     InterlockedExchange(&D->Ready, NT_SUCCESS(Status));
@@ -608,10 +742,17 @@ static VOID ServiceWork(WDFWORKITEM Item)
     BOOLEAN Tx;
     ULONG Rx = MdmDataService(&D->Data, &Tx);
     WdfWaitLockAcquire(D->ControlLock, NULL);
-    BOOLEAN Fault = D->Data.Failed || !MdmControlService(&D->Control);
+    BOOLEAN DataFailed = D->Data.Failed;
+    BOOLEAN Fault = DataFailed || !MdmControlService(&D->Control);
+    MDM_DIAG FaultDiag = {0};
     if (Fault) {
         InterlockedExchange(&D->Ready, 0);
         MbimCoreSetModemState(&D->Mbim, MbimModemFailed, NowMs());
+        FaultDiag = D->Control.Diag;
+        FaultDiag.Stage = MdmDiagStageServiceFault;
+        FaultDiag.Status = (uint32_t)STATUS_DEVICE_HARDWARE_ERROR;
+        FaultDiag.Substep = DataFailed ? MdmDiagSubServiceDataFailed : MdmDiagSubServiceControlFault;
+        FaultDiag.BootState = (uint32_t)D->Control.Boot.State;
     } else {
         ULONGLONG Now = NowMs();
         MbimCoreTick(&D->Mbim, Now);
@@ -621,16 +762,24 @@ static VOID ServiceWork(WDFWORKITEM Item)
     Publish(D);
     // Poll pending TX as a retry for a busy MMIO doorbell with no completion.
     NotifyQueues(D, Rx, Tx || !Fault);
-    if (Fault)
+    if (Fault) {
+        MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(D->Device), &FaultDiag);
         WdfDeviceSetFailed(D->Device, WdfDeviceFailedNoRestart);
+    }
 }
 
 static NTSTATUS StartDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
+    T70_TRACE_POWER(PreviousState);
     UNREFERENCED_PARAMETER(PreviousState);
     MDM_DEVICE *D = ModemDevice(Device);
-    if (D->Data.Armed || D->Control.NeedsPowerOff)
-        return STATUS_DEVICE_HARDWARE_ERROR;
+    if (D->Data.Armed || D->Control.NeedsPowerOff) {
+        MDM_DIAG Diag = {.Stage = MdmDiagStageStartDeviceBusy,
+                         .Status = (uint32_t)STATUS_DEVICE_HARDWARE_ERROR,
+                         .Substep = (D->Data.Armed ? 1U : 0U) | (D->Control.NeedsPowerOff ? 2U : 0U)};
+        MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(Device), &Diag);
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_HARDWARE_ERROR);
+    }
     InterlockedExchange(&D->Control.Stopping, 0);
     InterlockedExchange(&D->Active, 1);
     WdfWaitLockAcquire(D->ControlLock, NULL);
@@ -640,11 +789,12 @@ static NTSTATUS StartDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     WdfWaitLockRelease(D->ControlLock);
     WdfWorkItemEnqueue(D->BootWork);
     WdfTimerStart(D->Timer, WDF_REL_TIMEOUT_IN_MS(MDM_POLL_MS));
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
+    T70_TRACE_POWER(TargetState);
     UNREFERENCED_PARAMETER(TargetState);
     MDM_DEVICE *D = ModemDevice(Device);
     InterlockedExchange(&D->Active, 0);
@@ -661,11 +811,15 @@ static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     WdfWaitLockRelease(D->ControlLock);
     Publish(D);
     if (D->Removed)
-        return STATUS_SUCCESS;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
     BOOLEAN Armed = D->Data.Armed;
     NTSTATUS Data = MdmDataStop(&D->Data);
+    NTSTATUS OriginalData = Data, Reset = STATUS_PENDING, ResetRelease = STATUS_PENDING;
+    ULONG Before = D->Control.Diag.PowerReleaseCount;
     if (Armed) {
-        NTSTATUS Reset = MdmControlResetData(&D->Control);
+        Reset = MdmControlResetData(&D->Control);
+        if (D->Control.Diag.PowerReleaseCount != Before)
+            ResetRelease = (NTSTATUS)D->Control.Diag.PowerReleaseStatus;
         if (NT_SUCCESS(Reset)) {
             D->Data.Armed = FALSE;
             Data = STATUS_SUCCESS;
@@ -673,8 +827,16 @@ static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
             Data = Reset;
         }
     }
+    Before = D->Control.Diag.PowerReleaseCount;
     NTSTATUS Power = MdmControlStop(&D->Control);
-    return NT_SUCCESS(Data) ? Power : Data;
+    NTSTATUS PowerRelease = D->Control.Diag.PowerReleaseCount != Before ?
+                            (NTSTATUS)D->Control.Diag.PowerReleaseStatus : STATUS_PENDING;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "MtkMdm: cleanup data=%08lx reset=%08lx power=%08lx reset-release=%08lx power-release=%08lx armed=%u\n",
+               (ULONG)OriginalData, (ULONG)Reset, (ULONG)Power, (ULONG)ResetRelease,
+               (ULONG)PowerRelease, (unsigned)D->Data.Armed);
+    MdmRecordDpmaif(D, TRUE, NowMs(), OriginalData, Reset, Power, ResetRelease, PowerRelease);
+    return (NTSTATUS)T70_TRACE_RESULT(NT_SUCCESS(Data) ? Power : Data);
 }
 
 static VOID SurpriseRemoval(WDFDEVICE Device)
@@ -688,6 +850,7 @@ static VOID SurpriseRemoval(WDFDEVICE Device)
 
 static NTSTATUS ReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
     UNREFERENCED_PARAMETER(Translated);
     MDM_DEVICE *D = ModemDevice(Device);
     KIRQL Irql;
@@ -700,7 +863,7 @@ static NTSTATUS ReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
         IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(Device), PowerRelations);
     }
     MdmDataRelease(&D->Data);
-    MdmControlRelease(&D->Control);
+    NTSTATUS Lease = MdmControlRelease(&D->Control);
     for (unsigned I = 0; I < RTL_NUMBER_OF(D->Irqs); ++I) {
         if (D->Irqs[I])
             WdfObjectDelete(D->Irqs[I]);
@@ -712,17 +875,18 @@ static NTSTATUS ReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
         D->Views[I].Va = NULL;
         D->Views[I].Bytes = 0;
     }
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(Lease);
 }
 
 static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 {
+    T70_TRACE_ENTRY();
     UNREFERENCED_PARAMETER(Driver);
     NTSTATUS Status = NetDeviceInitConfig(Init);
     if (NT_SUCCESS(Status))
         Status = MbbDeviceInitConfig(Init);
     if (!NT_SUCCESS(Status))
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
 
     WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Pnp);
@@ -735,7 +899,7 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     UCHAR Minor = IRP_MN_QUERY_DEVICE_RELATIONS;
     Status = WdfDeviceInitAssignWdmIrpPreprocessCallback(Init, QueryRelations, IRP_MJ_PNP, &Minor, 1);
     if (!NT_SUCCESS(Status))
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
     WDF_OBJECT_ATTRIBUTES Attr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, MDM_DEVICE);
     Attr.ExecutionLevel = WdfExecutionLevelPassive;
@@ -743,7 +907,7 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDFDEVICE Device;
     Status = WdfDeviceCreate(&Init, &Attr, &Device);
     if (!NT_SUCCESS(Status))
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
 
     MDM_DEVICE *D = ModemDevice(Device);
     D->Device = Device;
@@ -761,7 +925,7 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Attr.ParentObject = Device;
     Status = WdfWaitLockCreate(&Attr, &D->ControlLock);
     if (!NT_SUCCESS(Status))
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
 
     WDF_WORKITEM_CONFIG Work;
     WDF_WORKITEM_CONFIG_INIT(&Work, BootWork);
@@ -779,7 +943,7 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     if (NT_SUCCESS(Status))
         Status = WdfTimerCreate(&Timer, &Attr, &D->Timer);
     if (!NT_SUCCESS(Status))
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
 
     THERMAL_COOLING_INTERFACE Cooling = {0};
     WDF_QUERY_INTERFACE_CONFIG Query;
@@ -792,16 +956,19 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, (PINTERFACE)&Cooling, &GUID_THERMAL_COOLING_INTERFACE, NULL);
     Status = WdfDeviceAddQueryInterface(Device, &Query);
     if (!NT_SUCCESS(Status))
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
 
     MBB_DEVICE_CONFIG Mbb;
     MBB_DEVICE_CONFIG_INIT(&Mbb, SendFragment, ReceiveFragment, SendService, CreateAdapter);
-    return MbbDeviceInitialize(Device, &Mbb);
+    return (NTSTATUS)T70_TRACE_RESULT(MbbDeviceInitialize(Device, &Mbb));
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Registry)
 {
+    T70_TRACE_ENTRY();
     WDF_DRIVER_CONFIG Config;
     WDF_DRIVER_CONFIG_INIT(&Config, AddDevice);
-    return WdfDriverCreate(Driver, Registry, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
+    return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(Driver, Registry, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE));
 }
+
+#undef T70_TRACE_DRIVER

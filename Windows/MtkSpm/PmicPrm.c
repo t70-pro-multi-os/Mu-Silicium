@@ -27,6 +27,7 @@ static ULONGLONG PmicNow(void)
 #define PMIC_PRM_TIMEOUT_100NS 100000ULL
 #define PMIC_PRM_POLL_DELAY_US 10U
 #define PMIC_PRM_MAX_POLLS 1000U
+#define PMIC_PRM_MAX_RESUMES MTK_PMIC_BROKER_MAX_RESUMES
 #define PMIC_PRM_CONTENDED_PAUSE_100NS 10000LL
 #define PMIC_PRM_CONTENDED_LIMIT_100NS 500000ULL
 #define PMIC_KEY_STATUS_ADDRESS 0x91CU
@@ -39,6 +40,7 @@ static ULONGLONG PmicNow(void)
 #define PMIC_AUXADC_BIF_CONTROL_ADDRESS 0x0FA8U
 #define PMIC_AUXADC_BIF_DISABLE 0x0002U
 #define PMIC_AUXADC_DIE_TEMP_TRIM 0x11CEU
+#define PMIC_FG_AL_SOC_ADDRESS 0x0D9AU
 #define PMIC_AUXADC_TEMP_REF_TRIM 0x11D0U
 #define PMIC_AUXADC_TEMP_SLOPE_TRIM 0x11D2U
 #define PMIC_OTP_ROW 0x038AU
@@ -72,7 +74,9 @@ static MTK_GAUGE_CORE PmicBatteryGaugeCore;
 static volatile LONG PmicBatteryCurrentBusy;
 typedef struct {
     uint64_t LeaseToken;
-    MALI_RESULT LastStatus;
+    /* A failing sample can be followed by successful cleanup I/O. Keep
+       the first transport error for result classification. */
+    MALI_RESULT FirstFailure;
 } PMIC_BATTERY_CURRENT_CONTEXT;
 static PMIC_BATTERY_CURRENT_CONTEXT PmicBatteryCurrentContext;
 static int PmicBatteryCurrentRead16(void *Context,uint16_t Address,uint16_t *Value);
@@ -80,6 +84,86 @@ static int PmicBatteryCurrentWrite16(void *Context,uint16_t Address,uint16_t Val
 static volatile LONG PmicBatteryBifRestoreFault;
 static volatile LONG PmicBatteryTrimRestoreFault;
 static MTK_GAUGE_VOLTAGE_TRIM PmicBatteryVoltageTrim;
+/*
+ * Busy boundary trace. Diagnostic only: plain counters without a lock, so a
+ * torn count is possible and harmless. Nothing here changes a decision.
+ * An event is one Busy answer seen at a boundary, retried ones included.
+ */
+static MTK_PMIC_BUSY_TRACE PmicBusyTrace;
+static void PmicBusyBump(uint32_t *Counter) {
+    if(*Counter!=0xffffffffU)++*Counter;
+}
+static uint8_t PmicBusyPhaseOf(uint32_t Operation) {
+    switch(Operation) {
+    case MtkPmicBrokerQuery:return MtkPmicBusyPhaseQuery;
+    case MtkPmicBrokerAcquireKeyLease:
+    case MtkPmicBrokerAcquireSdPower:
+    case MtkPmicBrokerAcquireConnRails:
+    case MtkPmicBrokerAcquireGaugeLease:
+    case MtkPmicBrokerAcquireAudioLease:return MtkPmicBusyPhaseAcquire;
+    case MtkPmicBrokerAck:
+    case MtkPmicBrokerAckKeySnapshot:return MtkPmicBusyPhaseAck;
+    case MtkPmicBrokerReleaseKeyLease:
+    case MtkPmicBrokerReleaseSdPower:
+    case MtkPmicBrokerReleaseConnRails:
+    case MtkPmicBrokerReleaseGaugeLease:
+    case MtkPmicBrokerReleaseAudioLease:return MtkPmicBusyPhaseRelease;
+    default:return MtkPmicBusyPhaseOperation;
+    }
+}
+static void PmicBusyNote(uint8_t Source,uint8_t Phase,uint8_t Operation,uint8_t Wire,uint32_t Detail) {
+    MTK_PMIC_BUSY_EVENT Event;
+    Event.Source=Source;Event.Phase=Phase;Event.Operation=Operation;Event.Wire=Wire;Event.Detail=Detail;
+    if(PmicBusyTrace.Total==0U)PmicBusyTrace.First=Event;
+    PmicBusyTrace.Last=Event;
+    PmicBusyBump(&PmicBusyTrace.Total);
+    if(Source<MtkPmicBusySourceCount)PmicBusyBump(&PmicBusyTrace.BySource[Source]);
+    if(Phase<MtkPmicBusyPhaseCount)PmicBusyBump(&PmicBusyTrace.ByPhase[Phase]);
+}
+static void PmicBusyNoteLock(NTSTATUS Status,BOOLEAN Busy) {
+    if(Status==STATUS_SUCCESS) {PmicBusyBump(&PmicBusyTrace.LockOk);return;}
+    PmicBusyBump(&PmicBusyTrace.LockRefused);
+    PmicBusyTrace.LastLockStatus=(uint32_t)Status;
+    if(Busy)PmicBusyNote(MtkPmicBusySourcePrm,MtkPmicBusyPhaseLock,0xffU,0xffU,(uint32_t)Status);
+}
+static void PmicBusyNoteUnlock(NTSTATUS Status,BOOLEAN Busy) {
+    if(Status==STATUS_SUCCESS) {PmicBusyBump(&PmicBusyTrace.UnlockOk);return;}
+    PmicBusyBump(&PmicBusyTrace.UnlockRefused);
+    PmicBusyTrace.LastUnlockStatus=(uint32_t)Status;
+    if(Busy)PmicBusyNote(MtkPmicBusySourcePrm,MtkPmicBusyPhaseUnlock,0xffU,0xffU,(uint32_t)Status);
+}
+/* The handler did not run. Busy means prm.sys refused the call itself. */
+static NTSTATUS PmicBusyInvokeStatus(uint32_t Operation,NTSTATUS Status,BOOLEAN Busy) {
+    if(Busy) {
+        PmicBusyNote(MtkPmicBusySourcePrm,PmicBusyPhaseOf(Operation),(uint8_t)Operation,0xffU,(uint32_t)Status);
+        return STATUS_DEVICE_BUSY;
+    }
+    PmicBusyBump(&PmicBusyTrace.InvokeNotRun);
+    PmicBusyTrace.LastInvokeStatus=(uint32_t)Status;
+    return STATUS_DEVICE_NOT_READY;
+}
+static void PmicBusyNoteWire(uint32_t Operation,uint32_t State,uint32_t Result,uint32_t Detail) {
+    PmicBusyNote(MtkPmicBusySourceWire,PmicBusyPhaseOf(Operation),(uint8_t)Operation,
+        (uint8_t)(((State&0xfU)<<4)|(Result&0xfU)),Detail);
+}
+/* A Busy reply from the firmware broker. Detail 1: its echoed fields changed. */
+static NTSTATUS PmicBusyWireStatus(uint32_t Operation,const MTK_PMIC_BROKER_REQUEST *Request,BOOLEAN Unchanged) {
+    PmicBusyNoteWire(Operation,(uint32_t)Request->State,(uint32_t)Request->Result,Unchanged?0U:1U);
+    return Unchanged?STATUS_DEVICE_BUSY:STATUS_DATA_ERROR;
+}
+static MALI_RESULT PmicBusyLocal(uint8_t Source,uint32_t Site) {
+    PmicBusyNote(Source,MtkPmicBusyPhaseNone,0xffU,0xffU,Site);
+    return MaliBusy;
+}
+static MALI_RESULT PmicBusyFromResult(uint32_t Result) {
+    PmicBusyNote(MtkPmicBusySourceWireResult,MtkPmicBusyPhaseOperation,0xffU,
+        (uint8_t)(0xf0U|(Result&0xfU)),0U);
+    return MaliBusy;
+}
+static MALI_RESULT PmicBusyRegister(uint32_t Site,uint16_t Value) {
+    PmicBusyNote(MtkPmicBusySourceRegister,MtkPmicBusyPhaseNone,0xffU,0xffU,(Site<<16)|Value);
+    return MaliBusy;
+}
 static BOOLEAN PmicBatteryVoltageTrimValid;
 
 static NTSTATUS PmicPrmExact(NTSTATUS Status) {
@@ -130,12 +214,23 @@ static NTSTATUS PmicPrmLock(PRM_INTERFACE *Interface) {
     ULONGLONG Since=MAXULONGLONG;
     NTSTATUS Status;
     do Status=Interface->LockModule((GUID *)&PmicHandlerGuid); while(PmicPrmContended(Status,&Since));
+    PmicBusyNoteLock(Status,PmicPrmIsBusy(Status));
     return PmicPrmSession(Status);
 }
 static NTSTATUS PmicPrmUnlock(PRM_INTERFACE *Interface) {
     ULONGLONG Since=MAXULONGLONG;
     NTSTATUS Status;
     do Status=Interface->UnlockModule((GUID *)&PmicHandlerGuid); while(PmicPrmContended(Status,&Since));
+    /* Inaccessible is an explicit not-run, not an ambiguous result. Refresh
+       the interface once and retry only the release, never the PMIC job. */
+    if(Status==STATUS_PRM_INTERFACE_INACCESSIBLE && KeGetCurrentIrql()==PASSIVE_LEVEL) {
+        PRM_INTERFACE Fresh;
+        if(PmicPrmGet(&Fresh)==STATUS_SUCCESS && Fresh.Version==PRM_INTERFACE_V1 &&
+           Fresh.UnlockModule) {
+            Status=Fresh.UnlockModule((GUID *)&PmicHandlerGuid);
+        }
+    }
+    PmicBusyNoteUnlock(Status,PmicPrmIsBusy(Status));
     Status=PmicPrmSession(Status);
     PmicPrmLockKept=PmicPrmNotRun(Status);
     return Status;
@@ -164,9 +259,9 @@ static MALI_RESULT PmicPrmStatus(NTSTATUS Status) {
 static MALI_RESULT PmicBrokerResult(uint32_t Result) {
     switch(Result) {
     case MtkPmicBrokerResultSuccess:return MaliOk;
-    case MtkPmicBrokerResultInProgress:return MaliBusy;
+    case MtkPmicBrokerResultInProgress:return PmicBusyFromResult(Result);
     case MtkPmicBrokerResultInvalid:return MaliInvalid;
-    case MtkPmicBrokerResultBusy:return MaliBusy;
+    case MtkPmicBrokerResultBusy:return PmicBusyFromResult(Result);
     case MtkPmicBrokerResultWrongState:return MaliFault;
     case MtkPmicBrokerResultIoError:return MaliFault;
     case MtkPmicBrokerResultTimeout:return MaliTimeout;
@@ -197,7 +292,7 @@ static NTSTATUS PmicPrmInvokeLocked(PRM_INTERFACE *Interface,
     }
     if(PmicPrmNotRun(Status)) {
         *Request=Input;
-        return PmicPrmIsBusy(Status)?STATUS_DEVICE_BUSY:STATUS_DEVICE_NOT_READY;
+        return PmicBusyInvokeStatus(Input.Operation,Status,PmicPrmIsBusy(Status));
     }
     Status=PmicPrmExact(Status);
     *Invoked=TRUE;
@@ -228,11 +323,31 @@ static NTSTATUS PmicPrmCall(PRM_INTERFACE *Interface,
     if(Status!=STATUS_SUCCESS)return Status;
     if(!PmicWireBaseValid(Request,Operation,0))return STATUS_DATA_ERROR;
     if(Request->Result==MtkPmicBrokerResultBusy)
-        return PmicBusyUnchanged(Request,Operation,Generation,Address,Value)?STATUS_DEVICE_BUSY:STATUS_DATA_ERROR;
+        return PmicBusyWireStatus(Operation,Request,PmicBusyUnchanged(Request,Operation,Generation,Address,Value));
     if(Request->Reserved0 || Request->State>MtkPmicBrokerStateFault ||
        Request->Result>MtkPmicBrokerResultExhausted)return STATUS_DATA_ERROR;
     return STATUS_SUCCESS;
 }
+/* Asks the firmware to re-arm the deadline of the unfinished job this
+ * driver owns. Nothing is replayed: the job continues from its journal on
+ * the next Step. Firmware without this operation answers Invalid, which
+ * keeps the previous behaviour. */
+static BOOLEAN PmicPrmResume(PRM_INTERFACE *Interface,uint64_t Generation)
+{
+    MTK_PMIC_BROKER_REQUEST Request;
+    BOOLEAN Invoked=FALSE;
+    NTSTATUS Status;
+
+    RtlZeroMemory(&Request,sizeof(Request));
+    Request.Size=sizeof(Request);Request.Version=MTK_PMIC_BROKER_VERSION;
+    Request.Operation=MtkPmicBrokerResume;Request.Generation=Generation;
+    Status=PmicPrmCall(Interface,&Request,MtkPmicBrokerResume,Generation,0,0,&Invoked);
+    return (BOOLEAN)(Status==STATUS_SUCCESS &&
+                     Request.Result==MtkPmicBrokerResultInProgress &&
+                     Request.State==MtkPmicBrokerStatePending &&
+                     Request.Generation==Generation);
+}
+
 static MALI_RESULT PmicBrokerTransaction(uint32_t Operation,uint32_t Address,
                                          uint16_t WriteValue,uint16_t *ReadValue,
                                          MTK_PMIC_KEY_SNAPSHOT *KeySnapshot) {
@@ -240,7 +355,7 @@ static MALI_RESULT PmicBrokerTransaction(uint32_t Operation,uint32_t Address,
     MTK_PMIC_BROKER_REQUEST Request;
     ULONGLONG Started;
     uint64_t Generation=0;
-    uint32_t Polls;
+    uint32_t Polls,Resumes=0;
     BOOLEAN IsRead=Operation==MtkPmicBrokerBeginRead;
     BOOLEAN IsWrite=Operation==MtkPmicBrokerBeginWrite;
     BOOLEAN IsKeySnapshot=Operation==MtkPmicBrokerBeginKeySnapshot;
@@ -261,7 +376,7 @@ static MALI_RESULT PmicBrokerTransaction(uint32_t Operation,uint32_t Address,
        (IsKeySnapshot && (!KeySnapshot || Address || WriteValue)) ||
        (!IsRead && !IsWrite && !IsKeySnapshot))return MaliInvalid;
     ClientState=InterlockedCompareExchange(&PmicClientState,1,0);
-    if(ClientState!=0)return ClientState==2?MaliFault:MaliBusy;
+    if(ClientState!=0)return ClientState==2?MaliFault:PmicBusyLocal(MtkPmicBusySourceLocalClient,1U);
     Status=PmicPrmGet(&Interface);
     if(Status!=STATUS_SUCCESS) {Result=PmicPrmStatus(Status);goto Exit;}
     if(Interface.Version!=PRM_INTERFACE_V1 || !Interface.LockModule || !Interface.UnlockModule ||
@@ -307,23 +422,31 @@ static MALI_RESULT PmicBrokerTransaction(uint32_t Operation,uint32_t Address,
     }
     if(!Generation) {Result=MaliBusy;goto Exit;}
 
+StepAgain:
     for(;Polls<PMIC_PRM_MAX_POLLS;Polls++) {
         RtlZeroMemory(&Request,sizeof(Request));
         Request.Size=sizeof(Request);Request.Version=MTK_PMIC_BROKER_VERSION;
         Request.Operation=MtkPmicBrokerStep;Request.Generation=Generation;
         Status=PmicPrmCall(&Interface,&Request,MtkPmicBrokerStep,Generation,0,0,&Invoked);
         if(Status==STATUS_DEVICE_BUSY) {
-            if(PmicNow()-Started>=PMIC_PRM_TIMEOUT_100NS) {Result=MaliTimeout;goto Exit;}
+            if(PmicNow()-Started>=PMIC_PRM_TIMEOUT_100NS)goto StepExpired;
             KeStallExecutionProcessor(PMIC_PRM_POLL_DELAY_US);continue;
         }
         if(Status!=STATUS_SUCCESS) {Result=MaliFault;goto Exit;}
-        if(Request.State==MtkPmicBrokerStateFault) {Result=MaliFault;goto Exit;}
+        if(Request.State==MtkPmicBrokerStateFault) {
+            /* A deadline fault of the job this driver owns can be resumed. */
+            if(Request.Result==MtkPmicBrokerResultTimeout && Request.Generation==Generation &&
+               Resumes<PMIC_PRM_MAX_RESUMES && PmicPrmResume(&Interface,Generation)) {
+                Resumes++;Started=PmicNow();Polls=0;goto StepAgain;
+            }
+            Result=MaliFault;goto Exit;
+        }
         if(Request.Generation!=Generation || Request.Address!=ResponseAddress ||
            (IsWrite && Request.Value!=ExpectedValue)) {Result=MaliFault;goto Exit;}
         if(Request.Result==MtkPmicBrokerResultInProgress && Request.State==MtkPmicBrokerStatePending) {
             if(((IsRead || IsKeySnapshot) && Request.Value!=0) ||
                (IsWrite && Request.Value!=ExpectedValue)) {Result=MaliFault;goto Exit;}
-            if(PmicNow()-Started>=PMIC_PRM_TIMEOUT_100NS) {Result=MaliTimeout;goto Exit;}
+            if(PmicNow()-Started>=PMIC_PRM_TIMEOUT_100NS)goto StepExpired;
             KeStallExecutionProcessor(PMIC_PRM_POLL_DELAY_US);continue;
         }
         if(Request.State!=MtkPmicBrokerStateDone) {Result=MaliFault;goto Exit;}
@@ -346,7 +469,16 @@ static MALI_RESULT PmicBrokerTransaction(uint32_t Operation,uint32_t Address,
         }
         Done=TRUE;break;
     }
-    if(!Done) {Result=MaliTimeout;goto Exit;}
+    if(Done)goto StepDone;
+StepExpired:
+    /* The firmware job is still unfinished. Ask the firmware to re-arm its
+     * deadline and keep stepping, instead of abandoning the job and pinning
+     * the PRM module for the rest of the boot. Nothing is replayed. */
+    if(Resumes<PMIC_PRM_MAX_RESUMES && PmicPrmResume(&Interface,Generation)) {
+        Resumes++;Started=PmicNow();Polls=0;goto StepAgain;
+    }
+    Result=MaliTimeout;goto Exit;
+StepDone:
     OperationResult=Result;
 
     for(Polls=0;Polls<PMIC_PRM_MAX_POLLS;Polls++) {
@@ -399,7 +531,7 @@ static MALI_RESULT PmicKeyClientEnter(void) {
     LONG ClientState;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return MaliInvalid;
     ClientState=InterlockedCompareExchange(&PmicClientState,1,0);
-    if(ClientState!=0)return ClientState==2?MaliFault:MaliBusy;
+    if(ClientState!=0)return ClientState==2?MaliFault:PmicBusyLocal(MtkPmicBusySourceLocalClient,2U);
     return MaliOk;
 }
 static void PmicKeyClientLeave(void) {
@@ -409,6 +541,31 @@ static void PmicKeyClientLeave(void) {
 static MALI_RESULT PmicKeyClientQuarantine(void) {
     InterlockedExchange(&PmicClientState,2);
     return MaliFault;
+}
+
+/* A passive teardown may drain the pin only if a previous Unlock
+   explicitly did not run and no uncertain firmware job owns the journal. */
+MALI_RESULT MtkSpmPmicPrmDrainKnownLock(void) {
+    MALI_RESULT Result=PmicKeyClientEnter();
+    PRM_INTERFACE Interface;
+    NTSTATUS Status;
+    if(Result!=MaliOk)return Result;
+    if(!PmicPrmLockKept)goto Exit;
+    Status=PmicPrmGet(&Interface);
+    if(Status==STATUS_SUCCESS) {
+        if(Interface.Version!=PRM_INTERFACE_V1 || !Interface.UnlockModule) {
+            Result=MaliUnsupported;
+            goto Exit;
+        }
+        Status=PmicPrmUnlock(&Interface);
+        if(Status!=STATUS_SUCCESS && !PmicPrmLockKept)
+            return PmicKeyClientQuarantine();
+    }
+    Result=PmicPrmStatus(Status);
+    if(Status==STATUS_SUCCESS)Result=MaliOk;
+Exit:
+    PmicKeyClientLeave();
+    return Result;
 }
 
 /* Open and pin the PRM handler while the caller owns PmicClientState. */
@@ -495,8 +652,7 @@ static NTSTATUS PmicV2Call(PRM_INTERFACE *Interface,
        Request->Result>MtkPmicBrokerResultSiblingPending)
         return STATUS_DATA_ERROR;
     if(Request->Result==MtkPmicBrokerResultBusy)
-        return PmicV2BusyUnchanged(Request,Version,Operation,Generation,Address,Value)?
-            STATUS_DEVICE_BUSY:STATUS_DATA_ERROR;
+        return PmicBusyWireStatus(Operation,Request,PmicV2BusyUnchanged(Request,Version,Operation,Generation,Address,Value));
     return STATUS_SUCCESS;
 }
 static MALI_RESULT PmicV2Rejected(uint32_t Result) {
@@ -543,6 +699,7 @@ static MALI_RESULT PmicV2QueryLocked(PRM_INTERFACE *Interface,uint16_t Version,
        Request.State==MtkPmicBrokerStateIdle)
         return MaliUnsupported;
     if(Request.Result==MtkPmicBrokerResultBusy) {
+        PmicBusyNoteWire(MtkPmicBrokerQuery,Request.State,Request.Result,0U);
         if(PmicV2BusyUnchanged(&Request,Version,MtkPmicBrokerQuery,0,0,0))
             return MaliBusy;
         *Pinned=TRUE;
@@ -894,7 +1051,7 @@ MALI_RESULT MtkSpmPmicPrmAckKeyIrqSnapshot(
         Result=MaliFault;
         goto Exit;
     }
-    Result=FinalResult==MtkPmicBrokerResultSiblingPending?MaliBusy:MaliOk;
+    Result=FinalResult==MtkPmicBrokerResultSiblingPending?PmicBusyFromResult(FinalResult):MaliOk;
 Exit:
     Result=PmicKeyClose(&Interface,&Locked,Pinned,Result);
     if(Result==MaliOk && FinalResult==MtkPmicBrokerResultSuccess) {
@@ -912,7 +1069,7 @@ static BOOLEAN PmicFuseRowAllowed(uint16_t Row) {
 }
 
 static BOOLEAN PmicGaugeReadAddressAllowed(uint32_t Address) {
-    return Address==0x0D0AU || Address==0x0D8AU || Address==0x1108U ||
+    return Address==0x0D0AU || Address==0x0D8AU || Address==0x0D9AU || Address==0x1108U ||
            Address==0x110AU || Address==0x10D4U || Address==0x10D6U || Address==0x10D8U ||
            Address==0x1088U || Address==0x108EU || Address==0x1090U ||
            Address==PMIC_AUXADC_BIF_VOLTAGE_ADDRESS ||
@@ -1276,10 +1433,10 @@ static MALI_RESULT PmicReadCellWithLease(
     }
     Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_OTP_READ_ENABLE,&Value);
     if(Status!=MaliOk)goto Restore;
-    if(Value!=0U) {Status=MaliBusy;goto Restore;}
+    if(Value!=0U) {Status=PmicBusyRegister(1U,Value);goto Restore;}
     Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_OTP_READ_BUSY,&Value);
     if(Status!=MaliOk)goto Restore;
-    if((Value&1U)!=0U) {Status=MaliBusy;goto Restore;}
+    if((Value&1U)!=0U) {Status=PmicBusyRegister(2U,Value);goto Restore;}
     Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_OTP_READ_TRIGGER,&Trigger);
     if(Status!=MaliOk)goto Restore;
     if(Trigger>1U) {Status=MaliFault;goto Restore;}
@@ -1355,7 +1512,7 @@ MALI_RESULT MtkSpmPmicPrmReadThermalSite(uint32_t Site,uint16_t *Raw,uint16_t *T
     ULONGLONG Started;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Raw || Site>=RTL_NUMBER_OF(Outputs))
         return MaliInvalid;
-    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return PmicBusyLocal(MtkPmicBusySourceLocalBattery,1U);
     if(PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned ||
        InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0) {
         Status=MaliFault;
@@ -1403,7 +1560,7 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryVoltageMv(uint16_t *Millivolts) {
     BOOLEAN Retain=FALSE,TrimLoaded=FALSE;
     MALI_RESULT Status,ReleaseStatus;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Millivolts)return MaliInvalid;
-    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return PmicBusyLocal(MtkPmicBusySourceLocalBattery,2U);
     if(InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0 ||
        PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned) {
         Status=MaliFault;
@@ -1447,8 +1604,19 @@ Exit:
     return Status;
 }
 
+MALI_RESULT MtkSpmPmicPrmReadBatterySnapshotEx(
+    MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid,uint8_t *VoltageOnly) {
+    return MtkSpmPmicPrmReadBatterySnapshotSeed(Snapshot,TemperatureInvalid,VoltageOnly,NULL);
+}
+
 MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
     MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid) {
+    return MtkSpmPmicPrmReadBatterySnapshotEx(Snapshot,TemperatureInvalid,NULL);
+}
+
+static MALI_RESULT PmicBatterySnapshotSeedInner(
+    MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid,uint8_t *VoltageOnly,
+    uint8_t *StoredSocPercent) {
     static const MTK_GAUGE_IO Io={
         &PmicBatteryCurrentContext,NULL,NULL,PmicBatteryCurrentRead16,PmicBatteryCurrentWrite16
     };
@@ -1456,12 +1624,15 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
     MTK_GAUGE_VOLTAGE_TRIM Trim;
     uint64_t Lease=0;
     BOOLEAN Retain=FALSE,TrimLoaded=FALSE;
-    BOOLEAN TemperatureConversionFailed=FALSE;
+    BOOLEAN TemperatureConversionFailed=FALSE,Partial=FALSE;
     MTK_GAUGE_RESULT GaugeStatus;
     MALI_RESULT Status,ReleaseStatus;
     if(TemperatureInvalid)*TemperatureInvalid=0;
+    if(VoltageOnly)*VoltageOnly=0;
+    if(StoredSocPercent)*StoredSocPercent=UINT8_MAX;
+    uint8_t Seed=UINT8_MAX;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Snapshot)return MaliInvalid;
-    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return PmicBusyLocal(MtkPmicBusySourceLocalBattery,3U);
     if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
        InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0 ||
        PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned) {
@@ -1471,7 +1642,7 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
     Status=MtkSpmPmicPrmAcquireGaugeLease(&Lease);
     if(Status!=MaliOk)goto Exit;
     PmicBatteryCurrentContext.LeaseToken=Lease;
-    PmicBatteryCurrentContext.LastStatus=MaliOk;
+    PmicBatteryCurrentContext.FirstFailure=MaliOk;
     if(PmicBatteryVoltageTrimValid) {
         Trim=PmicBatteryVoltageTrim;
     } else {
@@ -1495,13 +1666,25 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
         Retain=TRUE;
         Status=MaliFault;
     } else if(GaugeStatus==MtkGaugeBusy) {
-        Status=PmicBatteryCurrentContext.LastStatus==MaliOk?MaliBusy:PmicBatteryCurrentContext.LastStatus;
+        Status=PmicBatteryCurrentContext.FirstFailure==MaliOk?PmicBusyLocal(MtkPmicBusySourceGauge,2U):PmicBatteryCurrentContext.FirstFailure;
+        if(VoltageOnly && PmicBatteryCurrentContext.FirstFailure==MaliOk &&
+           !PmicBatteryGaugeCore.Owned && !PmicBatteryGaugeCore.Quarantined &&
+           MtkGaugeCalibrateVoltage(Sample.BatteryAdcRaw,Sample.ChipTemperatureAdcRaw,
+                                    &Trim,&Sample.BatteryVoltageMv)==MtkGaugeOk) {
+            /* The successful FG control read saw a foreign latch. The
+               gauge core did not write it; do not acquire it or run BIF. */
+            Partial=TRUE;
+            Sample.ThermistorAdcRaw=0;
+            Sample.CurrentRaw=0;
+            Status=MaliOk;
+            goto Release;
+        }
     } else if(GaugeStatus==MtkGaugeTimeout) {
         Status=MaliTimeout;
     } else if(GaugeStatus==MtkGaugeInvalid) {
         Status=MaliInvalid;
     } else if(GaugeStatus!=MtkGaugeOk) {
-        Status=PmicBatteryCurrentContext.LastStatus==MaliOk?MaliFault:PmicBatteryCurrentContext.LastStatus;
+        Status=PmicBatteryCurrentContext.FirstFailure==MaliOk?MaliFault:PmicBatteryCurrentContext.FirstFailure;
     } else {
         Status=MaliOk;
     }
@@ -1526,6 +1709,15 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
         Status=MaliInvalid;
     }
 Release:
+    /* The stock mt6358_battery.ko writes its calculated SOC here. This
+       is retained state, not a hardware measurement. Only request it
+       for a cold anchor after an otherwise complete sample, and keep it
+       inside the existing gauge lease. Zero can also mean no seed. */
+    if(Status==MaliOk && !Retain && !Partial && StoredSocPercent) {
+        uint16_t Saved=0;
+        if(MtkSpmPmicPrmGaugeRead16(Lease,PMIC_FG_AL_SOC_ADDRESS,&Saved)==MaliOk &&
+           (Saved>>9)>0U && (Saved>>9)<=100U) Seed=(uint8_t)(Saved>>9);
+    }
     if(Retain) {
         InterlockedExchange(&PmicBatteryCurrentBusy,0);
         return Status;
@@ -1541,8 +1733,11 @@ Release:
         PmicBatteryVoltageTrim=Trim;
         PmicBatteryVoltageTrimValid=TRUE;
     }
-    if(Status==MaliOk)*Snapshot=Sample;
-    else if(TemperatureConversionFailed && TemperatureInvalid)*TemperatureInvalid=1;
+    if(Status==MaliOk) {
+        *Snapshot=Sample;
+        if(Partial && VoltageOnly)*VoltageOnly=1;
+        if(StoredSocPercent)*StoredSocPercent=Seed;
+    } else if(TemperatureConversionFailed && TemperatureInvalid)*TemperatureInvalid=1;
 Exit:
     InterlockedExchange(&PmicBatteryCurrentBusy,0);
     return Status;
@@ -1560,7 +1755,7 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryAdcRaw(
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Sample ||
        !PmicBatteryAdcParameters(Channel,&Request,&Address,&Mask,&ConversionUs))
         return MaliInvalid;
-    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return PmicBusyLocal(MtkPmicBusySourceLocalBattery,4U);
     if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
        InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0 ||
        PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned) {
@@ -1627,7 +1822,7 @@ MALI_RESULT MtkSpmPmicPrmReadAccdetTrim(uint8_t *Trim) {
     BOOLEAN Retain=FALSE;
     MALI_RESULT Result;
     if(!Trim || KeGetCurrentIrql()!=PASSIVE_LEVEL)return MaliInvalid;
-    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return PmicBusyLocal(MtkPmicBusySourceLocalBattery,5U);
     if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
        InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0 ||
        PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned) {
@@ -1702,9 +1897,9 @@ MALI_RESULT MtkSpmPmicPrmConfigureAccdet(uint8_t Enable,uint8_t *RestorePending)
     MALI_RESULT Result;
     if(!RestorePending || Enable>1 || *RestorePending>1 ||
        KeGetCurrentIrql()!=PASSIVE_LEVEL)return MaliInvalid;
-    if(Enable && *RestorePending)return MaliBusy;
+    if(Enable && *RestorePending)return PmicBusyLocal(MtkPmicBusySourceLocalBattery,0x20U);
     if(!Enable && !*RestorePending)return MaliOk;
-    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return PmicBusyLocal(MtkPmicBusySourceLocalBattery,6U);
     if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
        InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0 ||
        PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned) {
@@ -1743,7 +1938,7 @@ MALI_RESULT MtkSpmPmicPrmReadAccdetState(uint8_t *Ab) {
     uint16_t Enable=0,Before=0,Memory=0,After=0;
     MALI_RESULT Result;
     if(!Ab || KeGetCurrentIrql()!=PASSIVE_LEVEL)return MaliInvalid;
-    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return PmicBusyLocal(MtkPmicBusySourceLocalBattery,7U);
     if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
        InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0 ||
        PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned) {
@@ -1777,7 +1972,7 @@ MALI_RESULT MtkSpmPmicPrmReadAccdetMv(uint16_t *Millivolts) {
     ULONGLONG Start,Now;
     MALI_RESULT Result;
     if(!Millivolts || KeGetCurrentIrql()!=PASSIVE_LEVEL)return MaliInvalid;
-    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return PmicBusyLocal(MtkPmicBusySourceLocalBattery,8U);
     if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
        InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0 ||
        PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned) {
@@ -1816,42 +2011,38 @@ Exit:
 static int PmicBatteryCurrentAcquire(void *Context) {
     PMIC_BATTERY_CURRENT_CONTEXT *Battery=Context;
     if(!Battery || Battery->LeaseToken) {
-        if(Battery)Battery->LastStatus=MaliBusy;
+        if(Battery)Battery->FirstFailure=PmicBusyLocal(MtkPmicBusySourceGauge,1U);
         return 0;
     }
-    Battery->LastStatus=MtkSpmPmicPrmAcquireGaugeLease(&Battery->LeaseToken);
-    return Battery->LastStatus==MaliOk;
+    Battery->FirstFailure=MtkSpmPmicPrmAcquireGaugeLease(&Battery->LeaseToken);
+    return Battery->FirstFailure==MaliOk;
 }
 
 static int PmicBatteryCurrentRelease(void *Context) {
     PMIC_BATTERY_CURRENT_CONTEXT *Battery=Context;
-    if(!Battery || !Battery->LeaseToken) {
-        if(Battery)Battery->LastStatus=MaliFault;
-        return 0;
-    }
-    Battery->LastStatus=MtkSpmPmicPrmReleaseGaugeLease(Battery->LeaseToken);
-    if(Battery->LastStatus==MaliOk)Battery->LeaseToken=0;
-    return Battery->LastStatus==MaliOk;
+    if(!Battery || !Battery->LeaseToken)return 0;
+    MALI_RESULT Status=MtkSpmPmicPrmReleaseGaugeLease(Battery->LeaseToken);
+    if(Status==MaliOk)Battery->LeaseToken=0;
+    /* The gauge core independently quarantines any failed release. */
+    return Status==MaliOk;
 }
 
 static int PmicBatteryCurrentRead16(void *Context,uint16_t Address,uint16_t *Value) {
     PMIC_BATTERY_CURRENT_CONTEXT *Battery=Context;
-    if(!Battery || !Battery->LeaseToken) {
-        if(Battery)Battery->LastStatus=MaliFault;
-        return 0;
-    }
-    Battery->LastStatus=MtkSpmPmicPrmGaugeRead16(Battery->LeaseToken,Address,Value);
-    return Battery->LastStatus==MaliOk;
+    if(!Battery)return 0;
+    MALI_RESULT Status=Battery->LeaseToken?
+        MtkSpmPmicPrmGaugeRead16(Battery->LeaseToken,Address,Value):MaliFault;
+    if(Battery->FirstFailure==MaliOk)Battery->FirstFailure=Status;
+    return Status==MaliOk;
 }
 
 static int PmicBatteryCurrentWrite16(void *Context,uint16_t Address,uint16_t Value) {
     PMIC_BATTERY_CURRENT_CONTEXT *Battery=Context;
-    if(!Battery || !Battery->LeaseToken) {
-        if(Battery)Battery->LastStatus=MaliFault;
-        return 0;
-    }
-    Battery->LastStatus=MtkSpmPmicPrmGaugeWrite16(Battery->LeaseToken,Address,Value);
-    return Battery->LastStatus==MaliOk;
+    if(!Battery)return 0;
+    MALI_RESULT Status=Battery->LeaseToken?
+        MtkSpmPmicPrmGaugeWrite16(Battery->LeaseToken,Address,Value):MaliFault;
+    if(Battery->FirstFailure==MaliOk)Battery->FirstFailure=Status;
+    return Status==MaliOk;
 }
 
 MALI_RESULT MtkSpmPmicPrmReadBatteryTemperatureDeciC(int32_t *DeciCelsius) {
@@ -1865,7 +2056,7 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryTemperatureDeciC(int32_t *DeciCelsius) {
     MTK_GAUGE_RESULT GaugeStatus;
     MALI_RESULT Status,ReleaseStatus;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !DeciCelsius)return MaliInvalid;
-    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return PmicBusyLocal(MtkPmicBusySourceLocalBattery,9U);
     if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
        InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0 ||
        PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned) {
@@ -1874,7 +2065,7 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryTemperatureDeciC(int32_t *DeciCelsius) {
     Status=MtkSpmPmicPrmAcquireGaugeLease(&Lease);
     if(Status!=MaliOk)goto Exit;
     PmicBatteryCurrentContext.LeaseToken=Lease;
-    PmicBatteryCurrentContext.LastStatus=MaliOk;
+    PmicBatteryCurrentContext.FirstFailure=MaliOk;
 
     Status=PmicBatteryAdcReadWithLease(Lease,MtkPmicBatteryAdcTemperature,&Thermistor,&Retain);
     if(Status!=MaliOk)goto Release;
@@ -1884,11 +2075,11 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryTemperatureDeciC(int32_t *DeciCelsius) {
         Status=MaliFault;
         goto Release;
     }
-    if(GaugeStatus==MtkGaugeBusy)Status=MaliBusy;
+    if(GaugeStatus==MtkGaugeBusy)Status=PmicBusyLocal(MtkPmicBusySourceGauge,4U);
     else if(GaugeStatus==MtkGaugeTimeout)Status=MaliTimeout;
     else if(GaugeStatus==MtkGaugeInvalid)Status=MaliInvalid;
     else if(GaugeStatus!=MtkGaugeOk)
-        Status=PmicBatteryCurrentContext.LastStatus==MaliOk?MaliFault:PmicBatteryCurrentContext.LastStatus;
+        Status=PmicBatteryCurrentContext.FirstFailure==MaliOk?MaliFault:PmicBatteryCurrentContext.FirstFailure;
     else Status=MaliOk;
     if(Status!=MaliOk)goto Release;
 
@@ -1926,18 +2117,18 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryCurrentRaw(uint16_t *Raw) {
     MTK_GAUGE_RESULT Status;
     MALI_RESULT Result;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Raw)return MaliInvalid;
-    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return PmicBusyLocal(MtkPmicBusySourceLocalBattery,10U);
     Status=MtkGaugeReadCurrent(&PmicBatteryGaugeCore,&Io,&Sample);
     switch(Status) {
     case MtkGaugeOk: Result=MaliOk;break;
     case MtkGaugeInvalid: Result=MaliInvalid;break;
     case MtkGaugeBusy:
-        Result=PmicBatteryCurrentContext.LastStatus==MaliOk?MaliBusy:PmicBatteryCurrentContext.LastStatus;
+        Result=PmicBatteryCurrentContext.FirstFailure==MaliOk?PmicBusyLocal(MtkPmicBusySourceGauge,3U):PmicBatteryCurrentContext.FirstFailure;
         break;
     case MtkGaugeTimeout: Result=MaliTimeout;break;
     case MtkGaugeQuarantined: Result=MaliFault;break;
     default:
-        Result=PmicBatteryCurrentContext.LastStatus==MaliOk?MaliFault:PmicBatteryCurrentContext.LastStatus;
+        Result=PmicBatteryCurrentContext.FirstFailure==MaliOk?MaliFault:PmicBatteryCurrentContext.FirstFailure;
         break;
     }
     if(Result==MaliOk)*Raw=Sample;
@@ -1958,4 +2149,31 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryCurrentStockUnits(int32_t *StockUnits) {
         return MaliInvalid;
     *StockUnits=Sample;
     return MaliOk;
+}
+
+/* Same call as before, plus a note of what made a snapshot answer Busy. */
+MALI_RESULT MtkSpmPmicPrmReadBatterySnapshotSeed(
+    MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid,uint8_t *VoltageOnly,
+    uint8_t *StoredSocPercent) {
+    MTK_PMIC_BUSY_EVENT Event={MtkPmicBusySourceOther,MtkPmicBusyPhaseNone,0xffU,0xffU,0U};
+    uint32_t Before=PmicBusyTrace.Total;
+    MALI_RESULT Result=PmicBatterySnapshotSeedInner(Snapshot,TemperatureInvalid,VoltageOnly,StoredSocPercent);
+    PmicBusyBump(&PmicBusyTrace.BatteryCalls);
+    PmicBusyTrace.BatteryLastResult=(uint32_t)Result;
+    if(Result!=MaliBusy)return Result;
+    if(PmicBusyTrace.Total!=Before)Event=PmicBusyTrace.Last;
+    else PmicBusyBump(&PmicBusyTrace.BatteryBusyUnattributed);
+    if(PmicBusyTrace.BatteryBusy==0U)PmicBusyTrace.BatteryFirst=Event;
+    PmicBusyTrace.BatteryLast=Event;
+    PmicBusyBump(&PmicBusyTrace.BatteryBusy);
+    return Result;
+}
+void MtkSpmPmicPrmReadBusyTrace(MTK_PMIC_BUSY_TRACE *Trace) {
+    if(!Trace)return;
+    *Trace=PmicBusyTrace;
+    Trace->Magic=MTK_PMIC_BUSY_TRACE_MAGIC;
+    Trace->Version=(uint16_t)MTK_PMIC_BUSY_TRACE_VERSION;
+    Trace->Size=(uint16_t)sizeof(*Trace);
+    Trace->ClientState=(uint32_t)PmicClientState;
+    Trace->LockKept=PmicPrmLockKept?1U:0U;
 }

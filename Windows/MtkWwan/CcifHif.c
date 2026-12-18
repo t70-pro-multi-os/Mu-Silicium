@@ -138,6 +138,23 @@ uint32_t MtkCcifHifWriteRoom(const MTK_CCIF_HIF *Hif, uint32_t Queue) {
   return MtkCcciTransmitFreeBytes(&Set->View[Queue], &Free) == MtkCcciSuccess ? Free : 0;
 }
 
+static MTK_CCIF_HIF_STATUS NotifyRing(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap, uint32_t Queue) {
+  MTK_CCCI_CCIF_STATUS Notify = MtkCcciCcifSend(Ap, Queue);
+  if (Notify == MtkCcciCcifBusy) {
+    Hif->BusySkips++;
+    return MtkCcifHifOk;
+  }
+  return Notify == MtkCcciCcifSuccess ? MtkCcifHifOk : MtkCcifHifPosted;
+}
+
+MTK_CCIF_HIF_STATUS MtkCcifHifRetryPosted(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap, uint32_t Queue) {
+  if (!Hif || !Hif->Ready || !Ap || Queue >= MTK_CCIF_QUEUES || !ActiveSet(Hif)->TxBytes[Queue])
+    return MtkCcifHifInvalid;
+  for (unsigned Retry = 0; Retry < 2; ++Retry)
+    if (NotifyRing(Hif, Ap, Queue) == MtkCcifHifOk) return MtkCcifHifOk;
+  return MtkCcifHifPosted;
+}
+
 MTK_CCIF_HIF_STATUS MtkCcifHifSend(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap, uint32_t Queue,
                                    void *Message, uint32_t Bytes, int WaitingForHs2) {
   uint8_t *Header = (uint8_t *)Message;
@@ -145,7 +162,6 @@ MTK_CCIF_HIF_STATUS MtkCcifHifSend(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap
   uint16_t Channel, Sequence;
   uint8_t Assert = 1;
   MTK_CCCI_STATUS Ring;
-  MTK_CCCI_CCIF_STATUS Notify;
   if (!Hif || !Hif->Ready || !Ap || Queue >= MTK_CCIF_QUEUES || !Message || Bytes < HEADER_BYTES)
     return MtkCcifHifInvalid;
   Set = ActiveSet(Hif);
@@ -162,12 +178,7 @@ MTK_CCIF_HIF_STATUS MtkCcifHifSend(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap
   if (Ring != MtkCcciSuccess) return MtkCcifHifCorrupt;
   Hif->TxSequence[Channel] = (uint16_t)((Sequence + 1U) & 0x7FFFU);
   Hif->TxPackets++;
-  Notify = MtkCcciCcifSend(Ap, Queue);
-  if (Notify == MtkCcciCcifBusy) {
-    Hif->BusySkips++;
-    return MtkCcifHifOk;
-  }
-  return Notify == MtkCcciCcifSuccess ? MtkCcifHifOk : MtkCcifHifIoError;
+  return NotifyRing(Hif, Ap, Queue);
 }
 
 /* /md-cooler/pa1/mutt-pa1 is the first and only amplifier (index 0).
@@ -192,15 +203,14 @@ MTK_CCIF_HIF_STATUS MtkCcifThermalUpdate(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_
   Store32(Packet + 4, 0x112U);
   Store32(Packet + 8, 3U);
   Store32(Packet + 12, State ? 3U | ((State - 1U) << 16) : 0x103U);
-  uint32_t Before = Hif->TxPackets;
   MTK_CCIF_HIF_STATUS Status = MtkCcifHifSend(Hif, Ap, 0, Packet, sizeof(Packet), 0);
-  if (Hif->TxPackets != Before) {
+  if (Status == MtkCcifHifOk || Status == MtkCcifHifPosted) {
     /* A failed doorbell follows a successful enqueue. Retry the doorbell
      * only. A full ring, in contrast, has not consumed the request. */
     Cooling->SentState = State;
-    Cooling->NotifyPending = Status == MtkCcifHifIoError;
+    Cooling->NotifyPending = Status == MtkCcifHifPosted;
   }
-  return Status;
+  return Status == MtkCcifHifPosted ? MtkCcifHifIoError : Status;
 }
 
 static MTK_CCIF_HIF_STATUS CheckSequence(MTK_CCIF_HIF *Hif, MTK_CCIF_PACKET *Packet) {
@@ -270,12 +280,19 @@ MTK_CCIF_HIF_STATUS MtkCcifHifWriteHandshake2(MTK_CCIF_HIF *Hif, const MTK_CCCI_
                                               uint32_t QueryBytes, const void *Payload,
                                               uint32_t PayloadBytes, uint32_t TxChannel) {
   const uint8_t *In = (const uint8_t *)Payload;
-  uint32_t Up = MTK_CCIF_SRAM_OFFSET + HEADER_BYTES + QueryBytes, Offset;
+  uint32_t Up = MTK_CCIF_SRAM_OFFSET + HEADER_BYTES + QueryBytes, Offset, Busy;
   MTK_CCCI_CCIF_STATUS Notify;
-  if (!Hif || !Ap || !Ap->Write32 || !Payload || (QueryBytes & 3U) || (PayloadBytes & 3U) ||
+  if (!Hif || !Ap || !Ap->Read32 || !Ap->Write32 || !Payload || (QueryBytes & 3U) || (PayloadBytes & 3U) ||
       (uint64_t)2 * HEADER_BYTES + QueryBytes + PayloadBytes >
           MTK_CCIF_SRAM_BYTES - MTK_CCIF_SRAM_TRACE_BYTES)
     return MtkCcifHifInvalid;
+  /* The modem may still be consuming the previous SRAM payload. Do not
+   * overwrite it. This channel is only submitted by the boot worker. */
+  if (Ap->Read32(Ap->Context, 0x04U, &Busy)) return MtkCcifHifIoError;
+  if (Busy & (1U << MTK_CCIF_CH_SRAM)) {
+    Hif->BusySkips++;
+    return MtkCcifHifBusy;
+  }
   /* up_header: data[0] = 0, data[1] = packet size, the channel word holds
    * only tx_ch, reserved = MD_INIT_CHK_ID. */
   if (Ap->Write32(Ap->Context, Up, 0) ||
@@ -287,9 +304,7 @@ MTK_CCIF_HIF_STATUS MtkCcifHifWriteHandshake2(MTK_CCIF_HIF *Hif, const MTK_CCCI_
     if (Ap->Write32(Ap->Context, Up + HEADER_BYTES + Offset, Load32(In + Offset)))
       return MtkCcifHifIoError;
   Notify = MtkCcciCcifSend(Ap, MTK_CCIF_CH_SRAM);
-  if (Notify == MtkCcciCcifBusy) {
-    Hif->BusySkips++;
-    return MtkCcifHifOk;
-  }
+  /* Busy after a write has ambiguous ownership; do not auto-retry. */
+  if (Notify == MtkCcciCcifBusy) Hif->BusySkips++;
   return Notify == MtkCcciCcifSuccess ? MtkCcifHifOk : MtkCcifHifIoError;
 }

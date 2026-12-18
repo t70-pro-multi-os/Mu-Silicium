@@ -59,6 +59,24 @@ PmicWrapperRead(
   return MmioRead32 (mPmicWrapperRegion.Address + gPlatformInfo.RegMap[Reg]);
 }
 
+// Older wrappers expose a dedicated INIT_DONE register. On MT6789,
+// the stock kernel tests the INIT_DONE bit in AP SWINF2 channel status;
+// offset zero is not a channel-ready register.
+STATIC
+BOOLEAN
+PmicWrapperChannelReady (
+  VOID
+  )
+{
+  UINT32 Status = PmicWrapperRead (PmicWrapperInitDone2);
+
+  if (gPlatformInfo.InitReadyMask != 0) {
+    return (Status != MAX_UINT32) &&
+           ((Status & gPlatformInfo.InitReadyMask) == gPlatformInfo.InitReadyMask);
+  }
+  return Status == 1U;
+}
+
 STATIC
 VOID
 PmicWrapperWrite(
@@ -69,22 +87,26 @@ PmicWrapperWrite(
 }
 
 STATIC
-WACS_FSM_STATE
-WacsGetFsm ()
+EFI_STATUS
+WacsGetFsm (
+  OUT WACS_FSM_STATE *Fsm
+  )
 {
-  UINT32 Value;
+  UINT32 Value = PmicWrapperRead (PmicWrapperWacs2RData);
 
-  // Read Data
-  Value = PmicWrapperRead (PmicWrapperWacs2RData);
-
-  // Get FSM State
   if (gPlatformInfo.ArbCapabilities) {
-    Value = (Value >> 1) & 0x7;
+    if (Value == MAX_UINT32) {
+      return EFI_DEVICE_ERROR;
+    }
+    if ((Value & gPlatformInfo.InitReadyMask) != gPlatformInfo.InitReadyMask) {
+      return EFI_NOT_READY;
+    }
+    *Fsm = (Value >> 1) & 0x7;
   } else {
-    Value = (Value >> 16) & 0x7;
+    *Fsm = (Value >> 16) & 0x7;
   }
 
-  return Value;
+  return EFI_SUCCESS;
 }
 
 #define PWRAP_TIMEOUT_US        10000U
@@ -98,9 +120,15 @@ WacsWaitFor (
   IN UINTN          Timeout)
 {
   UINTN Elapsed;
+  WACS_FSM_STATE Observed;
+  EFI_STATUS Status;
 
   for (Elapsed = 0; Elapsed < Timeout; Elapsed += 10) {
-    if (WacsGetFsm () == Fsm) {
+    Status = WacsGetFsm (&Observed);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+    if (Observed == Fsm) {
       return EFI_SUCCESS;
     }
     MicroSecondDelay (10);
@@ -118,12 +146,17 @@ WacsCommand (
 {
   EFI_STATUS Status;
   UINT32 Command;
+  WACS_FSM_STATE Fsm;
 
   if ((Address & 1) != 0) {
     return EFI_INVALID_PARAMETER;
   }
-  // Recover an unread response before issuing a new transaction.
-  if (WacsGetFsm () == WacsFsmWfVldClr) {
+  Status = WacsGetFsm (&Fsm);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  // Retire a valid inherited response only on a readable, ready channel.
+  if (Fsm == WacsFsmWfVldClr) {
     PmicWrapperWrite (PmicWrapperWacs2VldClr, 1);
   }
   Status = WacsWaitFor (WacsFsmIdle, Timeout);
@@ -151,6 +184,7 @@ WacsReadLocked (
   IN  UINTN   Timeout)
 {
   EFI_STATUS Status;
+  UINT16     Sample;
 
   Status = WacsCommand (Address, 0, FALSE, Timeout);
   if (EFI_ERROR (Status)) {
@@ -160,9 +194,18 @@ WacsReadLocked (
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  *Value = (UINT16)PmicWrapperRead (
+  Sample = (UINT16)PmicWrapperRead (
     gPlatformInfo.ArbCapabilities ? PmicWrapperSwinf2RData31 : PmicWrapperWacs2RData);
   PmicWrapperWrite (PmicWrapperWacs2VldClr, 1);
+  // Match the runtime path: an MT6789 read is not complete until SWINF2
+  // retires the response. Keep the caller's value unchanged on failure.
+  if (gPlatformInfo.ArbCapabilities && gPlatformInfo.InitReadyMask != 0) {
+    Status = WacsWaitFor (WacsFsmIdle, Timeout);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+  }
+  *Value = Sample;
   return EFI_SUCCESS;
 }
 
@@ -297,7 +340,7 @@ PmicGaugeReadCurrent (
   if (InterlockedCompareExchange32 (&mWacsBusy, 0, 1) != 0) {
     return EFI_NOT_READY;
   }
-  if (PmicWrapperRead (PmicWrapperInitDone2) == 1) {
+  if (PmicWrapperChannelReady ()) {
     Status = ReadGaugeCurrentLocked (Raw);
   }
   (VOID)InterlockedCompareExchange32 (&mWacsBusy, 1, 0);
@@ -512,7 +555,16 @@ ReadAuxAdcLocked (
     }
     MicroSecondDelay (26);
   } while (GetTimeInNanoSecond (GetPerformanceCounter () - Start) < AUXADC_POLL_TIMEOUT_NS);
-  return EFI_TIMEOUT;
+
+  Status = WacsReadLocked (Channel->Output, &Sample, PWRAP_GAUGE_TIMEOUT_US);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  if ((Sample & AUXADC_READY) == 0U) {
+    return EFI_TIMEOUT;
+  }
+  *Raw = Sample & Channel->Mask;
+  return EFI_SUCCESS;
 }
 
 STATIC
@@ -619,7 +671,7 @@ PmicBatteryAdcRead (
   if (InterlockedCompareExchange32 (&mWacsBusy, 0, 1) != 0) {
     return EFI_NOT_READY;
   }
-  if (PmicWrapperRead (PmicWrapperInitDone2) == 1) {
+  if (PmicWrapperChannelReady ()) {
     if (Channel == MtkPmicBatteryAdcCalibratedVoltage) {
       Status = ReadCalibratedBatteryVoltageLocked (Sample);
     } else if (Channel == MtkPmicBatteryAdcTemperatureDeciK) {
@@ -647,7 +699,6 @@ InitPmicWrapper (
   IN EFI_SYSTEM_TABLE *SystemTable)
 {
   EFI_STATUS Status;
-  UINT32     InitState;
 
   // Locate PMIC Wrapper Memory Region
   Status = LocateMemoryRegionByName ("PMIC Wrapper", &mPmicWrapperRegion);
@@ -657,10 +708,14 @@ InitPmicWrapper (
   }
 
   // Read init state of PMIC Wrapper
-  InitState = PmicWrapperRead (PmicWrapperInitDone2);
-  if (InitState != 1) {
-    DEBUG ((EFI_D_ERROR, "PMIC Wrapper Not Initialized!\n"));
-    return EFI_NOT_READY;
+  if (!PmicWrapperChannelReady ()) {
+    if (!gPlatformInfo.ArbCapabilities || (gPlatformInfo.InitReadyMask == 0)) {
+      DEBUG ((EFI_D_ERROR, "PMIC Wrapper Not Initialized!\n"));
+      return EFI_NOT_READY;
+    }
+    // The inherited arbiter can become ready after DXE dispatch. Publish
+    // the providers now; each request validates SWINF2 before touching it.
+    DEBUG ((DEBUG_WARN, "PMIC Wrapper waiting for inherited SWINF2 readiness\n"));
   }
 
   // Register PMIC Wrapper Protocol

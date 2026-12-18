@@ -12,6 +12,7 @@
 #include "MdBoot.h"
 #include "MdPower.h"
 #include "MdRuntime.h"
+#include "MdmDiag.h"
 #include "MdmFs.h"
 
 typedef struct {
@@ -26,6 +27,7 @@ typedef struct {
     PRM_INTERFACE Prm;
     MTK_MD_POWER_OPS Ops;
     MTK_MD_POWER_TRACE Trace;
+    MDM_DIAG Diag;
     MTK_MD_SMEM_LAYOUT Layout;
     MTK_CCCI_RUNTIME_HANDOFF Runtime;
     MTK_CCCI_CCIF_IO Ap, Md;
@@ -49,7 +51,7 @@ NTSTATUS MdmControlPrepare(MDM_CONTROL *Control, WDFDEVICE Device, MDM_VIEW Ap, 
 NTSTATUS MdmControlStart(MDM_CONTROL *Control);
 NTSTATUS MdmControlStop(MDM_CONTROL *Control);
 NTSTATUS MdmControlResetData(MDM_CONTROL *Control);
-void MdmControlRelease(MDM_CONTROL *Control);
+NTSTATUS MdmControlRelease(MDM_CONTROL *Control);
 BOOLEAN MdmControlInterrupt(MDM_CONTROL *Control, unsigned Line);
 BOOLEAN MdmControlService(MDM_CONTROL *Control);
 bool MdmControlSendAt(MDM_CONTROL *Control, const uint8_t *Data, size_t Length);

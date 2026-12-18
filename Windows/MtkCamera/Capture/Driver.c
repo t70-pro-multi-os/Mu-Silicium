@@ -8,6 +8,8 @@
  * before it goes. Frames are pulled on a system thread that the hub's
  * frame-ready callback wakes. */
 #include "Capture.h"
+#define T70_TRACE_DRIVER "MtkCameraCapture"
+#include "../../Tools/T70DriverTrace.h"
 
 DRIVER_INITIALIZE DriverEntry;
 
@@ -17,6 +19,7 @@ NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable, 
 #define WORK_ATTACH 0x1u   /* look for the hub and connect */
 #define WORK_DROP 0x2u     /* disconnect and forget the target registration */
 #define WORK_DISABLE 0x4u  /* hide the filter while the hub is gone */
+#define CAPTURE_START_RETRY_100NS (-2000000LL) /* 200 ms */
 
 /* wdmguid.h */
 static const GUID CaptureInterfaceArrival =
@@ -55,6 +58,7 @@ NTSTATUS CaptureNtStatus(MTK_CAPTURE_STATUS Status)
     case MtkCaptureOk: return STATUS_SUCCESS;
     case MtkCaptureEmpty: return STATUS_NO_MORE_ENTRIES;
     case MtkCaptureBusy: return STATUS_DEVICE_BUSY;
+    case MtkCaptureNotReady: return STATUS_DEVICE_NOT_READY;
     case MtkCaptureNoDevice: return STATUS_DEVICE_NOT_CONNECTED;
     case MtkCaptureInvalid: return STATUS_INVALID_PARAMETER;
     case MtkCaptureUnsupported: return STATUS_NOT_SUPPORTED;
@@ -69,6 +73,7 @@ static MTK_CAPTURE_STATUS CaptureFromNt(NTSTATUS Status)
     switch (Status) {
     case STATUS_NO_MORE_ENTRIES: return MtkCaptureEmpty;
     case STATUS_DEVICE_BUSY: return MtkCaptureBusy;
+    case STATUS_DEVICE_NOT_READY: return MtkCaptureNotReady;
     case STATUS_NO_SUCH_DEVICE:
     case STATUS_DEVICE_NOT_CONNECTED:
     case STATUS_DELETE_PENDING:
@@ -181,6 +186,11 @@ static const MTK_CAPTURE_OPS CaptureOps = {
 
 /* ---- Frame worker ------------------------------------------------------- */
 
+void CaptureWakeForStart(CAPTURE_DEVICE *Dev)
+{
+    if (Dev->Engine->StartDeferred) KeSetEvent(&Dev->FrameEvent, IO_NO_INCREMENT, FALSE);
+}
+
 static KSTART_ROUTINE CaptureWorker;
 
 static VOID CaptureWorker(PVOID Context)
@@ -190,10 +200,22 @@ static VOID CaptureWorker(PVOID Context)
     Objects[0] = &Dev->ExitEvent;
     Objects[1] = &Dev->FrameEvent;
     for (;;) {
-        NTSTATUS Status = KeWaitForMultipleObjects(2, Objects, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
-        if (Status != STATUS_WAIT_1) break;
+        LARGE_INTEGER Delay;
+        PLARGE_INTEGER Timeout = NULL;
         CaptureLock(Dev);
-        if (Dev->EngineReady) MtkCaptureProcess(Dev->Engine);
+        if (Dev->EngineReady && Dev->Engine->StartDeferred) {
+            Delay.QuadPart = CAPTURE_START_RETRY_100NS;
+            Timeout = &Delay;
+        }
+        CaptureUnlock(Dev);
+        NTSTATUS Status = KeWaitForMultipleObjects(2, Objects, WaitAny, Executive, KernelMode, FALSE, Timeout, NULL);
+        if (Status != STATUS_WAIT_1 && Status != STATUS_TIMEOUT) break;
+        CaptureLock(Dev);
+        if (Dev->EngineReady) {
+            /* A wake to arm recovery is not itself a retry tick. */
+            if (Dev->Engine->StartDeferred ? Status == STATUS_TIMEOUT : Status == STATUS_WAIT_1)
+                MtkCaptureProcess(Dev->Engine);
+        }
         CaptureUnlock(Dev);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -453,6 +475,7 @@ static void CaptureAttachHub(CAPTURE_DEVICE *Dev)
         Copy = NULL;
         Target = NULL;
         MtkCaptureAttach(Dev->Engine);
+        CaptureWakeForStart(Dev);
     }
     CaptureUnlock(Dev);
     if (NT_SUCCESS(Status) && !Dev->Factory) {
@@ -565,26 +588,27 @@ static NTSTATUS CaptureSlot(PDEVICE_OBJECT Pdo, ULONG *Slot)
 
 static NTSTATUS CaptureAdd(PKSDEVICE KsDevice)
 {
+    T70_TRACE_ENTRY();
     CAPTURE_DEVICE *Dev;
     LARGE_INTEGER Frequency;
     NTSTATUS Status;
     Dev = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Dev), CAPTURE_TAG);
-    if (!Dev) return STATUS_INSUFFICIENT_RESOURCES;
+    if (!Dev) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
     Status = KsAddItemToObjectBag(KsDevice->Bag, Dev, NULL);
     if (!NT_SUCCESS(Status)) {
         ExFreePoolWithTag(Dev, CAPTURE_TAG);
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     Dev->Engine = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Dev->Engine), CAPTURE_TAG);
-    if (!Dev->Engine) return STATUS_INSUFFICIENT_RESOURCES;
+    if (!Dev->Engine) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
     Status = KsAddItemToObjectBag(KsDevice->Bag, Dev->Engine, NULL);
     if (!NT_SUCCESS(Status)) {
         ExFreePoolWithTag(Dev->Engine, CAPTURE_TAG);
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     Dev->KsDevice = KsDevice;
     Status = CaptureSlot(KsDevice->PhysicalDeviceObject, &Dev->Slot);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
     (void)KeQueryPerformanceCounter(&Frequency);
     Dev->QpcFrequency = Frequency.QuadPart;
     KeInitializeMutex(&Dev->Lock, 0);
@@ -594,13 +618,14 @@ static NTSTATUS CaptureAdd(PKSDEVICE KsDevice)
     KeInitializeEvent(&Dev->ExitEvent, NotificationEvent, FALSE);
     for (ULONG I = 0; I < MTK_CAPTURE_PINS; ++I) KeInitializeSpinLock(&Dev->Pins[I].QueueLock);
     Dev->WorkItem = IoAllocateWorkItem(KsDevice->FunctionalDeviceObject);
-    if (!Dev->WorkItem) return STATUS_INSUFFICIENT_RESOURCES;
+    if (!Dev->WorkItem) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
     KsDevice->Context = Dev;
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS CapturePostStart(PKSDEVICE KsDevice)
 {
+    T70_TRACE_ENTRY();
     CAPTURE_DEVICE *Dev = CaptureDevice(KsDevice);
     KIRQL Irql;
     NTSTATUS Status;
@@ -608,7 +633,7 @@ static NTSTATUS CapturePostStart(PKSDEVICE KsDevice)
     Dev->ShuttingDown = FALSE;
     KeReleaseSpinLock(&Dev->WorkLock, Irql);
     Status = CaptureStartWorker(Dev);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
     if (!Dev->InterfaceNotification) {
         /* Existing interfaces are reported at once, so an already started
          * hub is found here as well as one that arrives later. */
@@ -619,10 +644,10 @@ static NTSTATUS CapturePostStart(PKSDEVICE KsDevice)
         if (!NT_SUCCESS(Status)) {
             Dev->InterfaceNotification = NULL;
             CaptureStopWorker(Dev);
-            return Status;
+            return (NTSTATUS)T70_TRACE_RESULT(Status);
         }
     }
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 /* Stop listening, finish queued work, release the hub, stop the worker. */
@@ -647,8 +672,10 @@ static void CaptureTeardown(CAPTURE_DEVICE *Dev)
 
 static void CaptureStop(PKSDEVICE KsDevice, PIRP Irp)
 {
+    T70_TRACE_ENTRY();
     UNREFERENCED_PARAMETER(Irp);
     if (KsDevice->Context) CaptureTeardown(CaptureDevice(KsDevice));
+    T70_TRACE_DONE();
 }
 
 static void CaptureSurpriseRemoval(PKSDEVICE KsDevice, PIRP Irp)
@@ -682,7 +709,10 @@ static void CaptureSetPower(PKSDEVICE KsDevice, PIRP Irp, DEVICE_POWER_STATE To,
     CaptureLock(Dev);
     if (Dev->EngineReady) {
         if (To > PowerDeviceD0 && From == PowerDeviceD0) MtkCaptureSuspend(Dev->Engine);
-        else if (To == PowerDeviceD0 && From > PowerDeviceD0) MtkCaptureResume(Dev->Engine);
+        else if (To == PowerDeviceD0 && From > PowerDeviceD0) {
+            MtkCaptureResume(Dev->Engine);
+            CaptureWakeForStart(Dev);
+        }
     }
     CaptureUnlock(Dev);
 }
@@ -710,5 +740,8 @@ static const KSDEVICE_DESCRIPTOR CaptureDeviceDescriptor = {
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
-    return KsInitializeDriver(DriverObject, RegistryPath, &CaptureDeviceDescriptor);
+    T70_TRACE_ENTRY();
+    return (NTSTATUS)T70_TRACE_RESULT(KsInitializeDriver(DriverObject, RegistryPath, &CaptureDeviceDescriptor));
 }
+
+#undef T70_TRACE_DRIVER

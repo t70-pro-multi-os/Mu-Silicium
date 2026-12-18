@@ -94,6 +94,8 @@ python Mu-Silicium/Platforms/Teclast/t70proPkg/verify-boot.py \
   --preloader /mnt/mac/Users/you/.tmp/teclast-t70pro/device-backup/images/ufs-lu0.img
 ```
 
+실기 화면이 확인된 EFI를 재현할 때는 [고정 빌드 기준](Tools/README-display-baseline.md)을 사용한다.
+
 빌드 스크립트는 공용 `build.lock`을 잡고 최대 6개 작업으로 실행한다.
 `BUILD_ACTION=genc`로 먼저 설정과 의존성만 검사할 수 있다.
 출력의 `FV/SILICIUM_UEFI.fd`는 4MiB UEFI 본체이며, `T70Pro-UEFI.Image`는 시작 코드를

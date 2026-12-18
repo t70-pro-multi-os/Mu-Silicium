@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Package a selector as a full boot_a image. Offline; no device access."""
+"""Package a T70 selector or full UEFI boot_b image without device access."""
 import argparse
 import hashlib
 import importlib.util
@@ -88,7 +88,7 @@ def verify_hash(data, meta):
     return h
 
 
-def package(stock_path, kernel_path, raw_path, avbtool, output, *, boot_b=False):
+def package(stock_path, kernel_path, raw_path, avbtool, output, *, boot_b=False, uefi_fd=None):
     stock = stock_path.read_bytes()
     if stock[:8] != b"ANDROID!" or (not boot_b and digest(stock) != STOCK_SHA):
         raise ValueError("Invalid Android header or stock boot_a differs from the verified original")
@@ -108,6 +108,10 @@ def package(stock_path, kernel_path, raw_path, avbtool, output, *, boot_b=False)
     kernel, raw = kernel_path.read_bytes(), raw_path.read_bytes()
     if build.legacy_lz4(kernel) != raw or build.image(raw) != len(raw):
         raise ValueError("Compressed selector does not match its ARM64 Image")
+    if uefi_fd is not None:
+        fd = uefi_fd.read_bytes()
+        if not boot_b or len(fd) != 0x400000 or len(raw) != 0x401000 or raw[4096:] != fd:
+            raise ValueError("Full UEFI packaging requires boot_b and the exact 4 MiB built FV")
     if len(raw) >= 0x3f7f000:
         raise ValueError("Selector exceeds the verified bootstrap window")
     header = bytearray(stock[:4096])
@@ -152,7 +156,7 @@ def package(stock_path, kernel_path, raw_path, avbtool, output, *, boot_b=False)
               "avb_footer_verified": True, "oem_signed": False, "requires_unlocked_bootloader": True,
               "root_vbmeta_modified": False, "init_boot_modified": False,
               "public_build_properties_preserved": True, "rollback_metadata_preserved": True,
-              "hardware_boot_verified": False, "avbtool_sha256": digest(avbtool.read_bytes()),
+              "hardware_boot_verified": False, "full_uefi": uefi_fd is not None, "avbtool_sha256": digest(avbtool.read_bytes()),
               "metadata": new, "source_sha256": digest(Path(__file__).read_bytes())}
     return report
 
@@ -162,13 +166,14 @@ def main():
     template = p.add_mutually_exclusive_group(required=True)
     template.add_argument("--stock-boot", type=Path, help="verified stock boot_a for the selector image")
     template.add_argument("--boot-b-template", type=Path, help="previous developer boot_b for the UEFI image")
+    p.add_argument("--uefi-fd", type=Path, help="require a complete boot_b UEFI payload matching this built FV")
     p.add_argument("--kernel", type=Path, required=True)
     p.add_argument("--raw-image", type=Path, required=True)
     p.add_argument("--avbtool", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
     report = package(a.boot_b_template or a.stock_boot, a.kernel, a.raw_image, a.avbtool,
-                     a.out, boot_b=a.boot_b_template is not None)
+                     a.out, boot_b=a.boot_b_template is not None, uefi_fd=a.uefi_fd)
     a.out.with_suffix(".json").write_text(json.dumps(report, indent=2)+"\n")
     print(json.dumps({k: report[k] for k in ("bytes", "sha256", "avb_footer_verified", "oem_signed")}))
 

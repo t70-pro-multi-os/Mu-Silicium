@@ -9,6 +9,10 @@ typedef struct {
   unsigned TraceCount;
   SP_U8 FailRegister;
   SP_U8 FailEnabled;
+  unsigned Reg03Reads;
+  SP_U8 SecondReg03Enabled;
+  SP_U8 SecondReg03Value;
+  SP_U8 FailSecondReg03;
 } FAKE_BUS;
 
 static SP_POWER_STATUS
@@ -28,11 +32,19 @@ FakeRead(
   Bus->TraceRegister[Bus->TraceCount] = FirstRegister;
   Bus->TraceLength[Bus->TraceCount] = Length;
   Bus->TraceCount++;
+  if (FirstRegister == SP_SC8989X_REG_BOOST_CONTROL) {
+    Bus->Reg03Reads++;
+    if (Bus->FailSecondReg03 && (Bus->Reg03Reads == 2U)) {
+      return SpPowerIoError;
+    }
+  }
   if (Bus->FailEnabled && (FirstRegister == Bus->FailRegister)) {
     return SpPowerIoError;
   }
   CHECK(((unsigned)FirstRegister + Length) <= sizeof(Bus->Registers));
-  Bytes[0] = Bus->Registers[FirstRegister];
+  Bytes[0] = ((FirstRegister == SP_SC8989X_REG_BOOST_CONTROL) &&
+              Bus->SecondReg03Enabled && (Bus->Reg03Reads >= 2U))
+    ? Bus->SecondReg03Value : Bus->Registers[FirstRegister];
   if (Length == 2) {
     Bytes[1] = Bus->Registers[(unsigned)FirstRegister + 1U];
   }
@@ -92,6 +104,7 @@ main(void)
   SP_SC8989X_IDENTITY ScIdentity;
   SP_SC8989X_STATUS ScStatus, ScBefore;
   SP_SC8989X_BOOST_STATE BoostState, BoostBefore;
+  SP_SC8989X_CHARGE_SNAPSHOT Snapshot, SnapshotBefore;
   SP_HUSB311_IDENTITY HUsbIdentity;
   SP_HUSB311_POWER_STATUS PowerStatus;
   SP_HUSB311_CC_STATUS CcStatus;
@@ -201,6 +214,102 @@ main(void)
   CHECK(SpReadSc8989xIdentity(FakeRead, &Bus, 0) == SpPowerInvalid);
   CHECK(SpReadSc8989xBoostState(0, &Bus, &BoostState) == SpPowerInvalid);
   CHECK(SpReadSc8989xBoostState(FakeRead, &Bus, 0) == SpPowerInvalid);
+  CHECK(SpReadSc8989xChargeSnapshot(0, &Bus, &Snapshot) == SpPowerInvalid);
+  CHECK(SpReadSc8989xChargeSnapshot(FakeRead, &Bus, 0) == SpPowerInvalid);
+
+  {
+    unsigned Code;
+    static const SP_U16 ExpectedSysMin[] = {
+      2600U, 2800U, 3000U, 3200U, 3400U, 3500U, 3600U, 3700U
+    };
+    static const SP_U8 NoPowerPathCodes[] = {7U};
+    static const SP_U8 PowerPathCodes[] = {2U, 4U};
+    static const SP_U8 PowerPathDiffs[] = {0x02U, 0x10U, 0x20U};
+
+    for (Code = 0; Code < sizeof(PowerPathCodes); ++Code) {
+      for (I = 0; I < 8U; ++I) {
+      ResetBus(&Bus);
+      memset(&Snapshot, 0xA5, sizeof(Snapshot));
+      Bus.Registers[SP_SC8989X_REG_PART_ID] = (SP_U8)(PowerPathCodes[Code] << 3);
+      Bus.Registers[SP_SC8989X_REG_BOOST_CONTROL] = (SP_U8)(SP_SC89890H_CHARGE_ENABLE | (I << 1));
+      Bus.Registers[SP_SC8989X_REG_STATUS_B] = 0x74U;
+      CHECK(SpReadSc8989xChargeSnapshot(FakeRead, &Bus, &Snapshot) == SpPowerOk);
+      CHECK(Snapshot.Charge.PartCode == PowerPathCodes[Code] && Snapshot.Charge.StatusB == 0x74U);
+      CHECK(Snapshot.Charge.PowerGood == 1U && Snapshot.Charge.ChargeStateCode == 2U);
+      CHECK(Snapshot.PowerPath.SystemMinimumMillivolts == ExpectedSysMin[I]);
+      CHECK(Snapshot.PowerPath.Control3 == (SP_U8)(SP_SC89890H_CHARGE_ENABLE | (I << 1)));
+      CHECK(Bus.TraceCount == 4U);
+      ExpectTrace(&Bus, 0, SP_SC8989X_REG_PART_ID, 1U);
+      ExpectTrace(&Bus, 1, SP_SC8989X_REG_BOOST_CONTROL, 1U);
+      ExpectTrace(&Bus, 2, SP_SC8989X_REG_STATUS_B, 1U);
+      ExpectTrace(&Bus, 3, SP_SC8989X_REG_BOOST_CONTROL, 1U);
+    }
+    }
+
+    for (I = 0; I < sizeof(NoPowerPathCodes); ++I) {
+      ResetBus(&Bus);
+      memset(&Snapshot, 0xA5, sizeof(Snapshot));
+      Bus.Registers[SP_SC8989X_REG_PART_ID] = (SP_U8)(NoPowerPathCodes[I] << 3);
+      Bus.Registers[SP_SC8989X_REG_BOOST_CONTROL] = 0x1AU;
+      Bus.Registers[SP_SC8989X_REG_STATUS_B] = 0x74U;
+      CHECK(SpReadSc8989xChargeSnapshot(FakeRead, &Bus, &Snapshot) == SpPowerOk);
+      CHECK(Snapshot.Charge.PartCode == NoPowerPathCodes[I] && Snapshot.Charge.PowerGood == 1U);
+      CHECK(Snapshot.PowerPath.SystemMinimumMillivolts == 0U && Snapshot.PowerPath.Control3 == 0U);
+      CHECK(Bus.TraceCount == 2U);
+      ExpectTrace(&Bus, 0, SP_SC8989X_REG_PART_ID, 1U);
+      ExpectTrace(&Bus, 1, SP_SC8989X_REG_STATUS_B, 1U);
+    }
+
+    ResetBus(&Bus);
+    Bus.Registers[SP_SC8989X_REG_PART_ID] = (SP_U8)(4U << 3);
+    Bus.Registers[SP_SC8989X_REG_STATUS_B] = 0x74U;
+    Bus.FailEnabled = 1U;
+    Bus.FailRegister = SP_SC8989X_REG_BOOST_CONTROL;
+    CHECK(SpReadSc8989xChargeSnapshot(FakeRead, &Bus, &Snapshot) == SpPowerOk);
+    CHECK(Snapshot.Charge.PowerGood == 1U && Snapshot.PowerPath.SystemMinimumMillivolts == 0U &&
+          Snapshot.PowerPath.Control3 == 0U);
+    CHECK(Bus.TraceCount == 3U);
+
+    ResetBus(&Bus);
+    Bus.Registers[SP_SC8989X_REG_PART_ID] = (SP_U8)(4U << 3);
+    Bus.Registers[SP_SC8989X_REG_BOOST_CONTROL] = 0x1AU;
+    Bus.Registers[SP_SC8989X_REG_STATUS_B] = 0x74U;
+    Bus.FailSecondReg03 = 1U;
+    CHECK(SpReadSc8989xChargeSnapshot(FakeRead, &Bus, &Snapshot) == SpPowerOk);
+    CHECK(Snapshot.Charge.PowerGood == 1U && Snapshot.PowerPath.SystemMinimumMillivolts == 0U &&
+          Snapshot.PowerPath.Control3 == 0U);
+    CHECK(Bus.TraceCount == 4U);
+
+    for (I = 0; I < sizeof(PowerPathDiffs); ++I) {
+      ResetBus(&Bus);
+      Bus.Registers[SP_SC8989X_REG_PART_ID] = (SP_U8)(4U << 3);
+      Bus.Registers[SP_SC8989X_REG_BOOST_CONTROL] = 0x1AU;
+      Bus.Registers[SP_SC8989X_REG_STATUS_B] = 0x74U;
+      Bus.SecondReg03Enabled = 1U;
+      Bus.SecondReg03Value = (SP_U8)(0x1AU ^ PowerPathDiffs[I]);
+      CHECK(SpReadSc8989xChargeSnapshot(FakeRead, &Bus, &Snapshot) == SpPowerOk);
+      CHECK(Snapshot.Charge.PowerGood == 1U && Snapshot.PowerPath.SystemMinimumMillivolts == 0U &&
+            Snapshot.PowerPath.Control3 == 0U);
+    }
+
+    ResetBus(&Bus);
+    Bus.Registers[SP_SC8989X_REG_PART_ID] = (SP_U8)(4U << 3);
+    Bus.Registers[SP_SC8989X_REG_BOOST_CONTROL] = 0x5AU;
+    Bus.Registers[SP_SC8989X_REG_STATUS_B] = 0x74U;
+    Bus.SecondReg03Enabled = 1U;
+    Bus.SecondReg03Value = 0x1BU; /* WD_RST/VBATMIN_SEL outside power-path mask */
+    CHECK(SpReadSc8989xChargeSnapshot(FakeRead, &Bus, &Snapshot) == SpPowerOk);
+    CHECK(Snapshot.PowerPath.SystemMinimumMillivolts == 3500U && Snapshot.PowerPath.Control3 == 0x1BU);
+
+    ResetBus(&Bus);
+    memset(&Snapshot, 0xA5, sizeof(Snapshot));
+    SnapshotBefore = Snapshot;
+    Bus.Registers[SP_SC8989X_REG_PART_ID] = (SP_U8)(4U << 3);
+    Bus.FailEnabled = 1U;
+    Bus.FailRegister = SP_SC8989X_REG_STATUS_B;
+    CHECK(SpReadSc8989xChargeSnapshot(FakeRead, &Bus, &Snapshot) == SpPowerIoError);
+    CHECK(memcmp(&Snapshot, &SnapshotBefore, sizeof(Snapshot)) == 0);
+  }
 
   CHECK(SpSc8989xDecodeAdc(2, 123, &Scaled, &Unit) == SpPowerOk);
   CHECK(Scaled == 123000U && Unit == SpAdcMicroVolts);

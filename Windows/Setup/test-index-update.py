@@ -71,13 +71,41 @@ class SetTests(unittest.TestCase):
         new_model = b'%Aux%=Install,ACPI\\HANA67AF\r\n'
         self.assertEqual(index(self.root)[1], 4)
         inf.write_bytes(old_inf + new_model)
-        self.assertEqual(index(self.root)[1], 4)
+        with self.assertRaisesRegex(ValueError, 'requires matching mtkcamerahub.inf'):
+            index(self.root)
         inf.write_bytes(old_inf.replace(b'HANA67AB', b'HANA67AF'))
         with self.assertRaisesRegex(ValueError, 'hardware ID'):
             index(self.root)
         inf.write_bytes(old_inf + new_model + b'%Obsolete%=Install,ACPI\\HANA67A8\r\n')
         with self.assertRaisesRegex(ValueError, 'hardware ID'):
             index(self.root)
+
+    def test_aux_camera_requires_matching_capture_hub_and_i2c(self):
+        hub = ("MtkCameraHub", "0.1.3.1", ("HANA67AB", "HANA67AF"))
+        capture = ("MtkCamera", "0.1.0.2", ("HANA67A9", "HANA67AA", "HANA67B1"))
+        i2c = ("MtkI2c", "0.1.4.4", ("HANA6789",))
+
+        def write(package, version=None):
+            name, minimum, ids = package
+            self.add_driver(name)
+            text = f"CatalogFile={name}.cat\nDriverVer=12/17/2026,{version or minimum}\n"
+            for n, device in enumerate(ids):
+                text += f"%Model{n}%=Install,ACPI\\{device}\n"
+            self.file(f"Drivers/{name}/{name}.inf", text.encode())
+
+        write(hub)
+        with self.assertRaisesRegex(ValueError, "requires matching mtkcamera.inf"):
+            index(self.root)
+        write(capture)
+        with self.assertRaisesRegex(ValueError, "requires matching mtki2c.inf"):
+            index(self.root)
+        write(i2c)
+        self.assertEqual(index(self.root)[1], 6)
+        for package, old in zip((hub, capture, i2c), ("0.1.3.0", "0.1.0.1", "0.1.4.3")):
+            write(package, old)
+            with self.assertRaisesRegex(ValueError, "requires matching"):
+                index(self.root)
+            write(package)
 
     def test_usb_requires_output_provider(self):
         import shutil
@@ -191,6 +219,7 @@ class SetTests(unittest.TestCase):
         second = "Drivers/MtkWlan/wifi_ram_code_soc2_2_1d_1.BIN"
         self.file(first, b"same firmware")
         other = self.file(second, b"same firmware")
+        self.file("Drivers/MtkConn/WIFI_RAM_CODE_soc2_2_1e_1.bin", b"1e firmware")
         manifest, count = index(self.root)
         self.assertEqual(count, 5)
         self.assertIn(first.encode(), manifest)
@@ -198,6 +227,29 @@ class SetTests(unittest.TestCase):
         other.write_bytes(b"different firmware")
         with self.assertRaisesRegex(ValueError, "collision"):
             index(self.root)
+
+    def test_wlan_requires_conn_and_both_firmware_bins(self):
+        self.add_driver("MtkWlan")
+        with self.assertRaisesRegex(ValueError, "requires MtkConn"):
+            index(self.root)
+        self.add_driver("MtkConn")
+        with self.assertRaisesRegex(ValueError, r"WIFI_RAM_CODE_soc2_2_1d_1\.bin"):
+            index(self.root)
+        self.file("Drivers/MtkConn/WIFI_RAM_CODE_soc2_2_1d_1.bin", b"1d")
+        with self.assertRaisesRegex(ValueError, r"WIFI_RAM_CODE_soc2_2_1e_1\.bin"):
+            index(self.root)
+        # Shared staging in MtkConn satisfies MtkWlan without duplicating files in MtkWlan/.
+        self.file("Drivers/MtkConn/WIFI_RAM_CODE_soc2_2_1e_1.bin", b"1e")
+        self.assertEqual(index(self.root)[1], 5)
+        self.file("Drivers/MtkWlan/WIFI_RAM_CODE_soc2_2_1e_1.bin", b"1e")
+        self.assertEqual(index(self.root)[1], 5)
+
+    def test_modem_requires_spm(self):
+        self.add_driver("MtkMdm")
+        with self.assertRaisesRegex(ValueError, "requires MtkSpm"):
+            index(self.root)
+        self.add_driver("MtkSpm")
+        self.assertEqual(index(self.root)[1], 5)
 
     def test_gnss_engine_and_unicode_audio_inf(self):
         self.add_driver('MtkGnss')

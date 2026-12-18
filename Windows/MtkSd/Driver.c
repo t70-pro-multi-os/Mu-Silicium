@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <ntifs.h>
+#define T70_TRACE_DRIVER "MtkSd"
+#include "../Tools/T70DriverTrace.h"
 #include <acpiioct.h>
 #include <sdport.h>
 #include <initguid.h>
@@ -311,6 +313,29 @@ SdMark(PCWSTR Name, ULONG Value)
         (void)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"MtkSd", Name, REG_DWORD,
                                     &Value, sizeof(Value));
     }
+}
+
+enum {
+    SdInitResources = 1,
+    SdInitAcpi,
+    SdInitPower,
+    SdInitDma,
+    SdInitCardDetect
+};
+
+static NTSTATUS
+SdInitResult(ULONG Stage, ULONG Detail, NTSTATUS Status)
+{
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        SdMark(L"MtkSdInitStage", Stage);
+        SdMark(L"MtkSdInitDetail", Detail);
+        SdMark(L"MtkSdInitStatus", (ULONG)Status);
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID,
+                   Status == STATUS_SUCCESS ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+                   "MtkSd: initialize stage %lu status 0x%08lx detail %lu\n",
+                   Stage, (ULONG)Status, Detail);
+    }
+    return Status;
 }
 
 static ULONG
@@ -1252,6 +1277,18 @@ RecordCompletion(MTK_SD_SLOT *Slot, const SDPORT_REQUEST *Request, NTSTATUS Stat
 
     RecordTransfer(Slot, Request, Status);
 
+    /* A valid transport response can still report a card-side failure.
+     * Do not change SDPORT's status/response contract for CMD12 or CMD13,
+     * but don't discard their full R1/R1b as routine traffic either. */
+    if (Status == STATUS_SUCCESS && Request->Type == SdRequestTypeCommandNoTransfer &&
+        (Index == 12 || Index == 13) &&
+        (Request->Command.ResponseType == SdResponseTypeR1 ||
+         Request->Command.ResponseType == SdResponseTypeR1B) &&
+        (Response & SD_R1_ERRORS) != 0) {
+        SdNote(Slot, Index, Response);
+        return;
+    }
+
     if (Status == STATUS_MORE_PROCESSING_REQUIRED ||
         (Status == STATUS_SUCCESS && (Request->Type == SdRequestTypeStartTransfer ||
          Index == 12 || Index == 13 || Index == 17 || Index == 18 || Index == 24 || Index == 25))) {
@@ -1885,6 +1922,16 @@ NotePower(MTK_SD_SLOT *Slot, BOOLEAN On)
     }
 }
 
+/* Separate raw Windows PRM unlock status from a firmware Busy/adoption note. */
+static VOID
+NotePowerClose(MTK_SD_SLOT *Slot)
+{
+    if (Slot->Power.ModuleLocked) {
+        SdNote(Slot, Slot->Power.UnlockRawStatus,
+               0x53504C00U | (Slot->Power.UnlockUncertain ? 2U : 1U));
+    }
+}
+
 /* In dump mode the rails stay as the live driver left them, on (the PMIC
  * broker's baseline for the card it booted from), so power is only the card
  * clock and a card stays in its state for CMD0 to reset. */
@@ -1899,6 +1946,7 @@ SetCardPower(MTK_SD_SLOT *Slot, BOOLEAN On)
         }
         Status = Slot->CrashdumpMode ? STATUS_SUCCESS : MtkSdPowerSet(&Slot->Power, TRUE);
         NotePower(Slot, TRUE);
+        if (!Slot->CrashdumpMode) NotePowerClose(Slot);
         if (Status != STATUS_SUCCESS) {
             return Status;
         }
@@ -1917,6 +1965,7 @@ SetCardPower(MTK_SD_SLOT *Slot, BOOLEAN On)
     }
     Status = MtkSdPowerSet(&Slot->Power, FALSE);
     NotePower(Slot, FALSE);
+    NotePowerClose(Slot);
     if (Status == STATUS_SUCCESS) {
         Slot->HostReady = FALSE;
     }
@@ -2083,11 +2132,31 @@ Exit:
 
 /* SDPORT permits these callbacks at DISPATCH_LEVEL. The normal bus
  * operations own the ACPI clocks, pad setup and PMIC power lease. */
+/* Power callback messages reuse the bounded MtkSlot ring, consumed by the
+ * normal passive worker. Only actual suspend/resume transitions are noted. */
+enum {
+    SdSavedHost = 1, SdSaveBusy, SdSaveDma, SdSaveRejected, SdSaveNoHost,
+    SdRestoredHost, SdRestoreRejected, SdRestoreNoHost, SdRestoreNeedsReset
+};
+static VOID
+SdPowerTransition(MTK_SD_SLOT *Slot, ULONG Step, NTSTATUS Status)
+{
+    if (Step == 0) return;
+    SdNote(Slot, Status, 0x53500000U | Step);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID,
+            Status == STATUS_SUCCESS ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+            "MtkSd: power context step %lu status 0x%08lx\n", Step, (ULONG)Status);
+    }
+}
+
 static VOID
 SlotSaveContext(PVOID PrivateExtension)
 {
     MTK_SD_SLOT *Slot = PrivateExtension;
     KIRQL Irql;
+    ULONG Step = 0;
+    NTSTATUS Status = STATUS_SUCCESS;
 
     if (Slot->CrashdumpMode) {
         return;
@@ -2095,9 +2164,14 @@ SlotSaveContext(PVOID PrivateExtension)
     KeAcquireSpinLock(&Slot->Lock, &Irql);
     if (!Slot->Removing && !Slot->Suspended) {
         Slot->Suspended = TRUE;
+        Step = SdSaveNoHost;
         if (Slot->Busy) {
+            Step = SdSaveBusy;
+            Status = STATUS_DEVICE_BUSY;
             Slot->ResumeFailed = TRUE;
         } else if (Slot->ActiveRequest != NULL || Slot->DataBytes != 0 || Slot->Dma.Phase != MtkSdDmaIdle) {
+            Step = SdSaveDma;
+            Status = STATUS_DEVICE_BUSY;
             Slot->ResumeFailed = TRUE;
             CancelPoll(Slot);
             /* A draining DMA keeps its mapping until a bus reset or cleanup
@@ -2111,9 +2185,15 @@ SlotSaveContext(PVOID PrivateExtension)
             Slot->ContextValid = !Slot->Faulted &&
                 MtkSdSaveHostState(&Slot->Host, Slot->CardClockHz != 0, &Slot->SavedHost);
             Slot->ResumeFailed = !Slot->ContextValid;
+            Step = Slot->ContextValid ? SdSavedHost : SdSaveRejected;
+            Status = Slot->ContextValid ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+        } else if (Slot->ResumeFailed) {
+            Step = SdSaveRejected;
+            Status = STATUS_DEVICE_NOT_READY;
         }
     }
     KeReleaseSpinLock(&Slot->Lock, Irql);
+    SdPowerTransition(Slot, Step, Status);
 }
 
 static VOID
@@ -2121,6 +2201,8 @@ SlotRestoreContext(PVOID PrivateExtension)
 {
     MTK_SD_SLOT *Slot = PrivateExtension;
     KIRQL Irql;
+    ULONG Step = 0;
+    NTSTATUS Status = STATUS_SUCCESS;
 
     if (Slot->CrashdumpMode) {
         return;
@@ -2129,11 +2211,17 @@ SlotRestoreContext(PVOID PrivateExtension)
     if (!Slot->Removing && Slot->Suspended) {
         if (Slot->ContextValid) {
             Slot->ResumeFailed = !MtkSdRestoreHostState(&Slot->Host, &Slot->SavedHost);
+            Step = Slot->ResumeFailed ? SdRestoreRejected : SdRestoredHost;
+            Status = Slot->ResumeFailed ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
+        } else {
+            Step = Slot->ResumeFailed ? SdRestoreNeedsReset : SdRestoreNoHost;
+            Status = Slot->ResumeFailed ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
         }
         Slot->ContextValid = FALSE;
         Slot->Suspended = FALSE;
     }
     KeReleaseSpinLock(&Slot->Lock, Irql);
+    SdPowerTransition(Slot, Step, Status);
 }
 
 /* The boot slot uses SDCD when SDPORT requests a presence sample. The
@@ -2264,11 +2352,12 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
     PSDPORT_SLOT_EXTENSION Extension;
     PDEVICE_OBJECT Fdo;
     NTSTATUS Status;
-    ULONG Refused;
+    ULONG Refused, Step = SdInitPower;
 
     if (CrashdumpMode) {
         return DumpInitialize(Slot, PhysicalBase, VirtualBase, Length);
     }
+    T70_TRACE_ENTRY();
     Extension = CONTAINING_RECORD(PrivateExtension, SDPORT_SLOT_EXTENSION, PrivateExtension);
     Fdo = Extension->Miniport->ConfigurationInfo.DeviceObject;
     SdMark(L"MtkSlotInit", 0x80U);
@@ -2277,7 +2366,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
               Fdo == NULL ? 5U : 0U;
     if (Refused != 0) {
         SdMark(L"MtkSlotInit", Refused);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        return (NTSTATUS)T70_TRACE_RESULT(SdInitResult(SdInitResources, Refused, STATUS_DEVICE_CONFIGURATION_ERROR));
     }
     RtlZeroMemory(Slot, sizeof(*Slot));
     Slot->Registers = VirtualBase;
@@ -2286,7 +2375,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
     Slot->AcpiDevice = IoGetLowerDeviceObject(Fdo);
     if (Slot->AcpiDevice == NULL) {
         SdMark(L"MtkSlotInit", 6U);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        return (NTSTATUS)T70_TRACE_RESULT(SdInitResult(SdInitAcpi, 6U, STATUS_DEVICE_CONFIGURATION_ERROR));
     }
     Slot->Record.Version = 1;
     Slot->RecordWork = IoAllocateWorkItem(Fdo);
@@ -2299,6 +2388,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
     ResetDataState(Slot);
     Status = MtkSdPowerInitialize(&Slot->Power);
     if (Status == STATUS_SUCCESS) {
+        Step = SdInitDma;
         Status = AllocateDma(Slot, Fdo);
     }
     if (Status != STATUS_SUCCESS) {
@@ -2312,7 +2402,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
         }
         ObDereferenceObject(Slot->AcpiDevice);
         Slot->AcpiDevice = NULL;
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(SdInitResult(Step, 0, Status));
     }
     KeWaitForSingleObject(&Slot->Control, Executive, KernelMode, FALSE, NULL);
     OpenCardDetect(Slot, Fdo);
@@ -2320,8 +2410,9 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
     Slot->CardPresent = AcpiResult(Slot, "SDCD", false, 0, 1);
     SdNote(Slot, STATUS_SUCCESS, Slot->CardPresent);
     SdMark(L"MtkSlotInit", 0x100U | (Slot->CardPresent ? 1U : 0U));
+    Refused = Slot->CardPresent ? 1U : 0U;
     KeReleaseMutex(&Slot->Control, FALSE);
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(SdInitResult(SdInitCardDetect, Refused, STATUS_SUCCESS));
 }
 
 static VOID
@@ -2350,6 +2441,12 @@ Cleanup(PSD_MINIPORT Miniport)
     if (Idle && SetCardPower(Slot, FALSE) == STATUS_SUCCESS && Slot->HostClockOpen &&
         AcpiResult(Slot, "SCOP", true, 3, 1)) {
         Slot->HostClockOpen = FALSE;
+    }
+    /* The OS module pin is separate from the rails. It must be closed even
+     * when stopping DMA or the SD clock prevented the rail-off request. */
+    if (!Slot->CrashdumpMode && Slot->Power.ModuleLocked) {
+        (void)MtkSdPowerDrain(&Slot->Power);
+        NotePowerClose(Slot);
     }
     KeReleaseMutex(&Slot->Control, FALSE);
     if (Slot->PollTimer != NULL) {
@@ -2508,6 +2605,7 @@ SlotRequestDpc(PVOID PrivateExtension, PSDPORT_REQUEST Request, ULONG Events, UL
 NTSTATUS
 DriverEntry(PVOID DriverObject, PVOID RegistryPath)
 {
+    T70_TRACE_ENTRY();
     SDPORT_INITIALIZATION_DATA Initialization = {0};
 
     // crashdmp loads the dump copy at HIGH_LEVEL with no driver object.
@@ -2532,5 +2630,7 @@ DriverEntry(PVOID DriverObject, PVOID RegistryPath)
     Initialization.Cleanup = Cleanup;
     Initialization.PrivateExtensionSize = sizeof(MTK_SD_SLOT);
     Initialization.CrashdumpSupported = TRUE;
-    return SdPortInitialize(DriverObject, RegistryPath, &Initialization);
+    return (NTSTATUS)T70_TRACE_RESULT(SdPortInitialize(DriverObject, RegistryPath, &Initialization));
 }
+
+#undef T70_TRACE_DRIVER

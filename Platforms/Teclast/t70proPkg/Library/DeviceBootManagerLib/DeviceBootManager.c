@@ -9,8 +9,8 @@
 #include <Library/BaseLib.h>
 #include <Library/CacheMaintenanceLib.h>
 #include <Library/IoLib.h>
+#include <Library/MtkPanelCore.h>
 #include "../PlatformSecLib/RamBootWatchdog.h"
-#include "ChargerMode.h"
 #include "DvfsrcStartup.h"
 #ifdef T70_WINDOWS_URS_AUTO
 #include <Library/PcdLib.h>
@@ -29,8 +29,9 @@
 #include <Protocol/GraphicsOutput.h>
 #include <Protocol/T70UsbBootReady.h>
 #include <Protocol/LoadedImage.h>
+#include <Protocol/MtkGpio.h>
 
-STATIC BOOLEAN mBootPowerAdmitted;
+STATIC BOOLEAN mBootDevicesReady;
 STATIC EFI_HANDLE mUsbBootReadyHandle;
 STATIC CONST UINT32 mUsbBootReadyRevision = T70_USB_BOOT_READY_REVISION;
 STATIC BOOLEAN mConnecting;
@@ -399,7 +400,7 @@ ConnectBoardDevices (VOID)
     mOutputRescanPending = TRUE;
     return;
   }
-  if (mBootPowerAdmitted && (mUsbBootReadyHandle == NULL)) {
+  if (mBootDevicesReady && (mUsbBootReadyHandle == NULL)) {
     EFI_HANDLE Handle = NULL;
     EFI_STATUS Status = gBS->InstallProtocolInterface (&Handle, &gT70UsbBootReadyProtocolGuid,
                         EFI_NATIVE_INTERFACE, (VOID *)&mUsbBootReadyRevision);
@@ -429,11 +430,9 @@ DeviceBootManagerBeforeConsole (
 {
   if (DevicePath != NULL) *DevicePath = NULL;
   if (PlatformConsoles != NULL) *PlatformConsoles = NULL;
-  // Charge-only boots stay here. A normal boot with measured low battery
-  // waits for recovery before connection can add USB and OS load.
-  T70ChargerMode ();
+  // Inherit LK display state and do not gate boot on charger telemetry.
   T70PrepareDvfsrc ();
-  mBootPowerAdmitted = TRUE;
+  mBootDevicesReady = TRUE;
   RecordBdsProgress (2);
   ConnectBoardDevices ();
   RecordBdsProgress (3);
@@ -475,13 +474,58 @@ HaveUsbBootOption (VOID)
   return Found;
 }
 
+// Restore only the enable signal for LK's already-powered panel. This is
+// display handoff, not charging policy: do not set mux/direction, cycle the
+// panel rails, poll battery telemetry, or blank a screen LK left lit.
+STATIC BOOLEAN
+LkPanelOutputMatches (MTK_GPIO_PROTOCOL *Gpio, UINT32 Pin, BOOLEAN Expected)
+{
+  BOOLEAN Output;
+  BOOLEAN High;
+  UINTN ModeReg = 0x10005300U + (Pin / 8U) * 0x10U;
+  UINTN Shift = (Pin % 8U) * 4U;
+
+  return ((MmioRead32 (ModeReg) >> Shift) & 7U) == 0 &&
+         !EFI_ERROR (Gpio->GetDir (Pin, &Output)) && Output &&
+         !EFI_ERROR (Gpio->GetState (Pin, &High)) && (High == Expected);
+}
+
+STATIC VOID
+RestoreLkLogoBacklight (VOID)
+{
+  STATIC CONST UINT32 Rails[] = {
+    MTK_PANEL_GPIO_AVDD, MTK_PANEL_GPIO_VDD18, MTK_PANEL_GPIO_VDD33,
+    MTK_PANEL_GPIO_AVEE, MTK_PANEL_GPIO_VDD12
+  };
+  MTK_GPIO_PROTOCOL *Gpio = NULL;
+
+  if (EFI_ERROR (gBS->LocateProtocol (&gMediaTekGpioProtocolGuid, NULL, (VOID **)&Gpio)) ||
+      Gpio == NULL || Gpio->GetDir == NULL || Gpio->GetState == NULL || Gpio->SetState == NULL ||
+      !LkPanelOutputMatches (Gpio, MTK_PANEL_GPIO_BACKLIGHT, FALSE)) {
+    return;
+  }
+  for (UINTN Index = 0; Index < ARRAY_SIZE (Rails); Index++) {
+    if (!LkPanelOutputMatches (Gpio, Rails[Index], TRUE)) {
+      return;
+    }
+  }
+  if (!LkPanelOutputMatches (Gpio, MTK_PANEL_GPIO_EDP_RESET, FALSE)) {
+    return;
+  }
+
+  // The GPIO protocol rejects writes if another driver already leased GPIO15.
+  (VOID)Gpio->SetState (MTK_PANEL_GPIO_BACKLIGHT, TRUE);
+}
+
 EFI_DEVICE_PATH_PROTOCOL ** EFIAPI
 DeviceBootManagerAfterConsole (VOID)
 {
   RecordBdsProgress (4);
   if (gST != NULL && gST->ConOut != NULL && gST->ConOut->ClearScreen != NULL)
     (VOID)gST->ConOut->ClearScreen (gST->ConOut);
-  (VOID)BootLogoEnableLogo ();
+  if (BootLogoEnableLogo () == EFI_SUCCESS) {
+    RestoreLkLogoBacklight ();
+  }
   ConnectBoardDevices ();
   // The generic policy registered its defaults before the board devices were
   // connected. Enumerate the actual filesystems now, including removable EFI.

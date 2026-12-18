@@ -748,8 +748,8 @@ MtkSc8989xOtgEnableCold(MTK_SC8989X_OTG_CORE *Core)
   return EnableSource(Core, 1U);
 }
 
-MTK_SC8989X_OTG_STATUS
-MtkSc8989xOtgAdopt(MTK_SC8989X_OTG_CORE *Core)
+static MTK_SC8989X_OTG_STATUS
+Adopt(MTK_SC8989X_OTG_CORE *Core, uint8_t RequireLiveSource)
 {
   MTK_SC8989X_OTG_EVIDENCE Evidence;
   MTK_SC8989X_OTG_STATUS Status;
@@ -769,6 +769,12 @@ MtkSc8989xOtgAdopt(MTK_SC8989X_OTG_CORE *Core)
   }
   if ((Status == MtkSc8989xOtgSuccess) &&
       (!GpioUsable(&Evidence.Gpio48) || !GpioUsable(&Evidence.Gpio86))) {
+    Status = MtkSc8989xOtgNotReady;
+  }
+  if ((Status == MtkSc8989xOtgSuccess) && RequireLiveSource &&
+      (((Evidence.ScReg03 & (MTK_SC8989X_OTG_REG03_BOOST_MASK | MTK_SC8989X_OTG_REG03_CLEAR_MASK)) !=
+        MTK_SC8989X_OTG_REG03_BOOST_MASK) ||
+       Evidence.Gpio48.PhysicalValue != 1U || Evidence.Gpio86.PhysicalValue != 1U)) {
     Status = MtkSc8989xOtgNotReady;
   }
   if (Status != MtkSc8989xOtgSuccess) {
@@ -805,6 +811,18 @@ MtkSc8989xOtgAdopt(MTK_SC8989X_OTG_CORE *Core)
                               : MtkSc8989xOtgStateIdle;
   Core->LastStatus = MtkSc8989xOtgSuccess;
   return MtkSc8989xOtgSuccess;
+}
+
+MTK_SC8989X_OTG_STATUS
+MtkSc8989xOtgAdopt(MTK_SC8989X_OTG_CORE *Core)
+{
+  return Adopt(Core, 0U);
+}
+
+MTK_SC8989X_OTG_STATUS
+MtkSc8989xOtgAdoptLiveSource(MTK_SC8989X_OTG_CORE *Core)
+{
+  return Adopt(Core, 1U);
 }
 
 MTK_SC8989X_OTG_STATUS

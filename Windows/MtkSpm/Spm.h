@@ -38,6 +38,7 @@ typedef struct {
     LONG VcodecReferences;
     ULONGLONG VcodecGeneration,VcodecToken;
     ULONG VcodecQuarantined,VcodecEntered,VcodecParent;
+    ULONG VcodecGceSaved,VcodecGceActive;
     ULONG VcoreHeld,VcoreBaseline,VcoreVote;
     LONG MdReferences;
     ULONGLONG MdGeneration,MdToken;
@@ -52,7 +53,7 @@ NTSTATUS MtkSpmStart(MTK_SPM_PROVIDER *,const CM_RESOURCE_LIST *,const CM_RESOUR
 NTSTATUS MtkSpmGetConnPower(MTK_SPM_PROVIDER *,MTK_CONN_POWER_INTERFACE *);
 NTSTATUS MtkSpmGetMfgPower(MTK_SPM_PROVIDER *,MTK_MFG_POWER_INTERFACE *);
 NTSTATUS MtkSpmGetCamPower(MTK_SPM_PROVIDER *,MTK_CAM_POWER_INTERFACE *);
-NTSTATUS MtkSpmGetVcodecPower(MTK_SPM_PROVIDER *,MTK_VCODEC_POWER_INTERFACE *);
+NTSTATUS MtkSpmGetVcodecPower(MTK_SPM_PROVIDER *,USHORT Version,MTK_VCODEC_POWER_INTERFACE *);
 NTSTATUS MtkSpmGetMdPower(MTK_SPM_PROVIDER *,MTK_MD_POWER_INTERFACE *);
 NTSTATUS MtkSpmSetStopping(MTK_SPM_PROVIDER *,ULONG Minor);
 NTSTATUS MtkSpmCancelStopping(MTK_SPM_PROVIDER *,ULONG Minor);

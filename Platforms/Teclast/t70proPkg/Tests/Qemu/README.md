@@ -92,3 +92,28 @@ build -p Platforms/Teclast/t70proPkg/t70pro.dsc -f Build/acpi-probe-test.fdf \
 ## SIM 설정 소비자 실행
 
 순정 CCCI의 실제 ARM64 함수만 Unicorn에서 실행한다. OF·문자열·로그 응답은 대체하며 모뎀 기동·SIM 이벤트·IMEI 조회는 실행하지 않는다. 동일 프로젝트 잠금 아래 builder에서 Tests/verify-sim-eint-binary.py --output <새 결과 파일>을 프로젝트 Python으로 실행한다. 원본 모듈과 유효 DTB의 해시가 고정되어 있다.
+
+### MT6789 wireless control-plane fixture
+
+The `t70-test,conn-board=on` option adds the CONN aperture at `0x18000000`,
+the keyed CONN reset, SPM dual power status, INFRACFG AXI protection and
+clock-gate aliases, BTIF at `0x1100c000`, and the two APDMA control
+windows at `0x10217b00` and `0x10217b80`. It reuses the board's
+existing GPIO digital/alias behavior. The GIC exposes the six original
+GSIV lines (439, 441, 442, 222, 216, 217); the default board is unchanged.
+The test-only stimulus at `0x1f000000` is outside the device declarations
+and is not a MediaTek register interface.
+
+`test-conn-board.py --qemu /path/to/qemu-system-aarch64` compiles the production
+`MtkConnPower.c` and `MtkBtifCore.c` and connects them to the model over
+synchronous qtest. It exercises start/stop, powered-off reads, the reset
+key, GPIO SET/CLR and readback, BTIF byte transfers, TX/RX status and all
+six interrupt assertions and acknowledgements. The BTIF RX stimulus is
+a single byte and APDMA does not transfer data. There is no RF, real
+rom patch execution, WLAN DMA, Windows provider driver or Windows PRM
+emulation in this test.
+
+For firmware-level testing, pass `--conn-board` to `verify-qemu.py` and use
+a trial build that includes `WirelessReady.aml`. The unchanged EDK2 build
+publishes the original wireless SSDTs (T70WCON, T70WLAN, T70BTIF, T70WRDY)
+and PRMT. This is not a Windows driver-load or PRM service test.

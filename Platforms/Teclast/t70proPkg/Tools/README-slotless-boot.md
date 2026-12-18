@@ -2,6 +2,8 @@
 
 2026-11-16. Android를 보존하는 UEFI 첫 시험용 설치 묶음을 만들었다. Mac에서 계획 확인·복구 모듈 검사를 통과했다. 실제 기기 쓰기·부팅·원본 복구는 미실행이다.
 
+실기 화면이 확인된 EFI를 재현할 때는 [고정 빌드 기준](README-display-baseline.md)을 사용한다.
+
 ## 바로 사용할 파일
 
 Mac: /Users/you/.tmp/teclast-t70pro/install-ready/

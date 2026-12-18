@@ -50,7 +50,14 @@
 #define T70_NORMAL_BOOT_MIN_MV      3450U
 #define T70_NORMAL_BOOT_SAMPLE_MS  500U
 #define T70_NORMAL_BOOT_ADC_READS   3U
+#define T70_BACKLIGHT_RESTORE_TRIES 4U
+#define T70_BACKLIGHT_RESTORE_US    20000U
+
+STATIC BOOLEAN mBootDisplayAdmitted;
 #define T70_CHARGER_MAX_DRAW_RETRY_MS 30000U
+
+// SC89890H REG0B CHRG_STAT code 2 is fast charge, followed by charge termination.
+#define T70_SC8989X_FAST_CHARGE 2U
 
 typedef struct {
   EFI_GRAPHICS_OUTPUT_PROTOCOL    *Gop;
@@ -171,6 +178,54 @@ SetBacklight (
   }
   if (!EFI_ERROR (Io->Gpio->SetState (T70_BACKLIGHT_PIN, On))) {
     Io->BacklightOn = On;
+  }
+}
+
+// Only called after the normal boot gate admits boot. Never drive an
+// unverified panel or pin.
+STATIC
+VOID
+RestoreBootBacklight (
+  IN OUT T70_CHARGER_IO *Io
+  )
+{
+  UINTN   Attempt;
+  BOOLEAN High;
+
+  for (Attempt = 0; Attempt < T70_BACKLIGHT_RESTORE_TRIES; Attempt++) {
+    if (Attempt != 0U) {
+      MicroSecondDelay (T70_BACKLIGHT_RESTORE_US);
+    }
+    TakeBacklight (Io);
+    if (!Io->BacklightOwned || !LkPanelPowerIsOn (Io)) {
+      continue;
+    }
+    if (Io->BacklightOn) {
+      return;
+    }
+    SetBacklight (Io, TRUE);
+    if (!EFI_ERROR (Io->Gpio->GetState (T70_BACKLIGHT_PIN, &High)) && High) {
+      return;
+    }
+  }
+}
+
+// A successful platform-logo Blt is the second point at which we can
+// restore the existing panel, even if LK handed it off with GPIO15 low.
+VOID
+T70BootLogoDrawn (
+  VOID
+  )
+{
+  T70_CHARGER_IO Io;
+
+  if (!mBootDisplayAdmitted) {
+    return;
+  }
+  ZeroMem (&Io, sizeof (Io));
+  if (!EFI_ERROR (gBS->LocateProtocol (&gMediaTekGpioProtocolGuid, NULL, (VOID **)&Io.Gpio)) &&
+      (Io.Gpio != NULL)) {
+    RestoreBootBacklight (&Io);
   }
 }
 
@@ -329,32 +384,43 @@ HasTypecSinkVbus (
 STATIC
 T70_CHARGER_SUPPLY
 ReadSupply (
-  IN  T70_CHARGER_IO *Io,
-  OUT BOOLEAN        *Charging
+  IN  T70_CHARGER_IO             *Io,
+  IN  BOOLEAN                    ReadPowerPath,
+  OUT SP_SC8989X_CHARGE_SNAPSHOT *Snapshot
   )
 {
-  SP_SC8989X_CHARGE_STATE Status;
-  T70_CHARGER_SUPPLY      Supply;
+  T70_CHARGER_SUPPLY Supply;
+  EFI_STATUS         Status;
 
-  *Charging = FALSE;
-  // Classify the charger from REG0B and leave its fault latch unread.
-  if ((Io->Supply == NULL) ||
-      (Io->Supply->Revision < STOCK_POWER_READ_ONLY_CHARGE_STATE_REVISION) ||
-      (Io->Supply->GetSc8989xChargeState == NULL) ||
-      EFI_ERROR (Io->Supply->GetSc8989xChargeState (Io->Supply, &Status))) {
+  // The snapshot is usable only when this returns Online.
+  ZeroMem (Snapshot, sizeof (*Snapshot));
+  if (Io->Supply == NULL) {
     return T70ChargerSupplyUnknown;
   }
-  *Charging = Status.ChargeStatus == SpPowerSupplyCharging;
-  Supply = T70ChargerSupplyFromStatus (Status.PowerGood != 0, Status.VbusStateCode);
-  // The SC89890H updates PG and the input type after source qualification.
-  // A powered Type-C attachment vetoes unplug shutdown while qualification
-  // is pending or fails. Keep it unknown for display and restart decisions.
-  if ((Supply == T70ChargerSupplyOffline) &&
-      (Status.VbusStateCode == T70_CHARGER_SC_VBUS_NONE) &&
-      HasTypecSinkVbus (Io->Supply)) {
-    return T70ChargerSupplyUnknown;
+
+  Supply = T70ChargerSupplyUnknown;
+  Status = EFI_UNSUPPORTED;
+  // Classify REG0B without reading the fault latch. Only the unreadable-pack
+  // fallback needs the extra reads of the power-path setting in REG03.
+  if (ReadPowerPath &&
+      (Io->Supply->Revision >= STOCK_POWER_READ_ONLY_CHARGE_SNAPSHOT_REVISION) &&
+      (Io->Supply->GetSc8989xChargeSnapshot != NULL)) {
+    Status = Io->Supply->GetSc8989xChargeSnapshot (Io->Supply, Snapshot);
+  } else if ((Io->Supply->Revision >= STOCK_POWER_READ_ONLY_CHARGE_STATE_REVISION) &&
+             (Io->Supply->GetSc8989xChargeState != NULL)) {
+    Status = Io->Supply->GetSc8989xChargeState (Io->Supply, &Snapshot->Charge);
   }
-  return Supply;
+  if (!EFI_ERROR (Status)) {
+    Supply = T70ChargerSupplyFromStatus (Snapshot->Charge.PowerGood != 0, Snapshot->Charge.VbusStateCode);
+    if ((Supply == T70ChargerSupplyOnline) ||
+        (Snapshot->Charge.VbusStateCode == T70_CHARGER_SC_VBUS_OTG)) {
+      return Supply;
+    }
+  }
+
+  // A settled Type-C sink attachment is enough to keep waiting while the
+  // SC89890H qualifies VBUS or its status is temporarily unreadable.
+  return HasTypecSinkVbus (Io->Supply) ? T70ChargerSupplyPending : Supply;
 }
 
 STATIC
@@ -407,16 +473,18 @@ HoldLowBatteryNormalBoot (
   VOID
   )
 {
+  SP_SC8989X_CHARGE_SNAPSHOT Snapshot;
   T70_CHARGER_IO     Io;
   EFI_EVENT          Tick;
   BOOLEAN            WasBacklightOn;
-  BOOLEAN            Charging;
+  BOOLEAN            UnknownPowerOffTried;
   BOOLEAN            PowerOffTried;
   BOOLEAN            LowVoltageSeen;
   UINTN              Attempt;
   INT64              OfflineSince;
   INT64              ReadySince;
   INT64              AdapterReadySince;
+  INT64              NoSupplySince;
   INT64              Now;
   UINT64             Start;
   T70_CHARGER_SUPPLY Supply;
@@ -432,6 +500,7 @@ HoldLowBatteryNormalBoot (
     }
   }
   if (Io.BatteryMillivolts >= T70_NORMAL_BOOT_MIN_MV) {
+    mBootDisplayAdmitted = TRUE;
     return;
   }
 
@@ -454,7 +523,9 @@ HoldLowBatteryNormalBoot (
   OfflineSince = T70_CHARGER_NEVER;
   ReadySince = T70_CHARGER_NEVER;
   AdapterReadySince = T70_CHARGER_NEVER;
+  NoSupplySince = T70_CHARGER_NEVER;
   PowerOffTried = FALSE;
+  UnknownPowerOffTried = FALSE;
   for ( ; ; ) {
     Now = ElapsedMs (Start);
     if ((Io.BatteryMillivolts != 0U) && (Io.BatteryMillivolts < T70_NORMAL_BOOT_MIN_MV)) {
@@ -476,9 +547,16 @@ HoldLowBatteryNormalBoot (
     if (Io.Supply == NULL) {
       (VOID)gBS->LocateProtocol (&gStockPowerReadOnlyProtocolGuid, NULL, (VOID **)&Io.Supply);
     }
-    Supply = ReadSupply (&Io, &Charging);
+    Supply = ReadSupply (&Io, !LowVoltageSeen, &Snapshot);
     if (!LowVoltageSeen) {
-      if (Supply != T70ChargerSupplyOnline) {
+      // The VSYS comparator only proves reserve against its live threshold.
+      // Fast charge can start below the minimum safe boot voltage.
+      if ((Supply != T70ChargerSupplyOnline) ||
+          (Snapshot.Charge.ChargeStateCode < T70_SC8989X_FAST_CHARGE) ||
+          ((Snapshot.Charge.StatusB & SP_SC89890H_STATUS_VSYS_MIN) != 0U) ||
+          (Snapshot.PowerPath.SystemMinimumMillivolts < T70_CHARGER_RESTART_MIN_MV) ||
+          ((Snapshot.PowerPath.Control3 & SP_SC89890H_CHARGE_ENABLE) == 0U) ||
+          ((Snapshot.PowerPath.Control3 & SP_SC8989X_BOOST_ENABLE_MASK) != 0U)) {
         AdapterReadySince = T70_CHARGER_NEVER;
       } else if (AdapterReadySince == T70_CHARGER_NEVER) {
         AdapterReadySince = Now;
@@ -486,12 +564,22 @@ HoldLowBatteryNormalBoot (
         DEBUG ((DEBUG_WARN, "T70 normal boot: battery unreadable, continuing with qualified input\n"));
         break;
       }
-      if (Now >= T70_CHARGER_UNPLUGGED_OFF_MS) {
-        DEBUG ((DEBUG_ERROR, "T70 normal boot: battery and charger unavailable, switching off\n"));
-        gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
-        DEBUG ((DEBUG_ERROR, "T70 normal boot: shutdown returned, allowing boot recovery\n"));
-        break;
+      if ((Supply == T70ChargerSupplyOnline) || (Supply == T70ChargerSupplyPending)) {
+        NoSupplySince = T70_CHARGER_NEVER;
+        // A present but unqualified source may still recover under LK's
+        // autonomous charging configuration. Do not restart that recovery.
+      } else {
+        if (NoSupplySince == T70_CHARGER_NEVER) {
+          NoSupplySince = Now;
+        } else if (!UnknownPowerOffTried &&
+                   (Now - NoSupplySince >= T70_CHARGER_UNPLUGGED_OFF_MS)) {
+          UnknownPowerOffTried = TRUE;
+          DEBUG ((DEBUG_ERROR, "T70 normal boot: battery and charger unavailable, switching off\n"));
+          gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+        }
       }
+      // A shutdown service returning is not evidence of safe power. Keep
+      // sampling without reissuing it or falling through to BDS.
     } else {
       if (Supply == T70ChargerSupplyOnline) {
         PowerOffTried = FALSE;
@@ -516,8 +604,9 @@ HoldLowBatteryNormalBoot (
   if (Tick != NULL) {
     (VOID)gBS->CloseEvent (Tick);
   }
-  if (WasBacklightOn && LkPanelPowerIsOn (&Io)) {
-    SetBacklight (&Io, TRUE);
+  mBootDisplayAdmitted = TRUE;
+  if (WasBacklightOn) {
+    RestoreBootBacklight (&Io);
   }
   if (Io.BatteryMillivolts != 0U) {
     DEBUG ((DEBUG_INFO, "T70 normal boot: battery at %u mV, continuing\n", Io.BatteryMillivolts));
@@ -548,6 +637,7 @@ T70ChargerMode (
   BOOLEAN             RestartDue;
   BOOLEAN             PowerOffTried;
 
+  mBootDisplayAdmitted = FALSE;
   if (!ReadLkBootMode (&BootMode)) {
     return;
   }
@@ -646,10 +736,14 @@ T70ChargerMode (
     if (RestartDue || (Input.Now - LastSupply >= T70_CHARGER_SUPPLY_EVERY_MS) ||
         (!PowerOffTried && (State.NextPowerCheck != T70_CHARGER_NEVER) &&
          (Input.Now >= State.NextPowerCheck))) {
+      SP_SC8989X_CHARGE_SNAPSHOT Snapshot;
+
       if (Io.Supply == NULL) {
         (VOID)gBS->LocateProtocol (&gStockPowerReadOnlyProtocolGuid, NULL, (VOID **)&Io.Supply);
       }
-      Input.Supply = ReadSupply (&Io, &Input.Charging);
+      Input.Supply = ReadSupply (&Io, FALSE, &Snapshot);
+      Input.Charging = (Input.Supply == T70ChargerSupplyOnline) &&
+                       (Snapshot.Charge.ChargeStatus == SpPowerSupplyCharging);
       LastSupply = Input.Now;
     }
     // A valid charging input and a measured battery are required before

@@ -13,10 +13,11 @@ static unsigned Checks, Failures;
 #define NORMAL_BYTES (16U * 40U + (392U + 328U) * 1024U)
 #define EXCEPTION_BYTES (16U * 40U + 120U * 1024U)
 
-typedef struct { uint32_t Regs[0x400 / 4]; unsigned Writes; uint32_t LastChannel; int Fail; } BLOCK;
+typedef struct { uint32_t Regs[0x400 / 4]; unsigned Writes, Reads; uint32_t LastChannel; int Fail; } BLOCK;
 static BLOCK ApBlock, MdBlock;
 static int BlockRead(void *Context, uint32_t Offset, uint32_t *Value) {
   BLOCK *B = Context;
+  B->Reads++;
   if (B->Fail || Offset >= 0x400 || (Offset & 3)) return 1;
   *Value = B->Regs[Offset / 4];
   return 0;
@@ -122,11 +123,21 @@ static void SendPath(void) {
   unsigned Sent = 0;
   while (MtkCcifHifSend(&Hif, &Ap, 8, Big, sizeof(Big), 0) == MtkCcifHifOk) Sent++;
   CHECK(Sent == 2 && MtkCcifHifSend(&Hif, &Ap, 8, Big, sizeof(Big), 0) == MtkCcifHifFull);
-  /* Register failure. */
+  /* A posted FS reply is not safe to retry as a fresh frame. */
   ApBlock.Fail = 1;
-  Message(M, 32, MTK_CCCI_CONTROL_TX, 0, 0, 32);
-  CHECK(MtkCcifHifSend(&Hif, &Ap, 0, M, 32, 0) == MtkCcifHifIoError);
+  Message(M, 32, MTK_CCCI_FS_TX, 0, 0, 32);
+  uint32_t Before = Hif.TxPackets;
+  CHECK(MtkCcifHifSend(&Hif, &Ap, 4, M, 32, 0) == MtkCcifHifPosted);
+  uint32_t RingWrite = Hif.Normal.View[4].Shared->Transmit.Write;
+  unsigned Reads = ApBlock.Reads, Writes = ApBlock.Writes;
+  CHECK(MtkCcifHifRetryPosted(&Hif, &Ap, 4) == MtkCcifHifPosted);
+  CHECK(ApBlock.Reads == Reads + 2 && ApBlock.Writes == Writes);
   ApBlock.Fail = 0;
+  ApBlock.Regs[1] = 0;
+  CHECK(MtkCcifHifRetryPosted(&Hif, &Ap, 4) == MtkCcifHifOk);
+  CHECK(ApBlock.LastChannel == 4 && ApBlock.Writes == Writes + 2);
+  CHECK(Hif.TxPackets == Before + 1 && Hif.TxSequence[MTK_CCCI_FS_TX] == 3);
+  CHECK(Hif.Normal.View[4].Shared->Transmit.Write == RingWrite);
 }
 
 static void ReceivePath(void) {
@@ -220,7 +231,12 @@ static void Sram(void) {
   CHECK(MtkCcifHifWriteHandshake2(&Hif, &Ap, 40, Payload, 62, 1) == MtkCcifHifInvalid);
   static uint8_t Large[512];
   CHECK(MtkCcifHifWriteHandshake2(&Hif, &Ap, 40, Large, 432, 1) == MtkCcifHifInvalid);
+  ApBlock.LastChannel = 0;
+  CHECK(MtkCcifHifWriteHandshake2(&Hif, &Ap, 40, Large, 420, 1) == MtkCcifHifBusy);
+  CHECK(Up[1] == 16 + sizeof(Payload) && Up[4] == Le32(Payload) && !ApBlock.LastChannel);
+  ApBlock.Regs[1] &= ~(1U << MTK_CCIF_CH_SRAM);
   CHECK(MtkCcifHifWriteHandshake2(&Hif, &Ap, 40, Large, 420, 1) == MtkCcifHifOk);
+  CHECK(Up[1] == 16 + 420 && ApBlock.LastChannel == MTK_CCIF_CH_SRAM);
 }
 
 static void CoolingPath(void) {

@@ -14,7 +14,7 @@ import runpy
 import subprocess
 
 import capstone
-from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_HOOK_CODE, UC_HOOK_BLOCK, UC_HOOK_MEM_INVALID, UC_MEM_WRITE, UcError, UC_ERR_EXCEPTION
+from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_HOOK_CODE, UC_HOOK_BLOCK, UC_HOOK_MEM_INVALID, UC_MEM_READ, UC_MEM_WRITE, UcError, UC_ERR_EXCEPTION
 from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3, UC_ARM64_REG_X4, UC_ARM64_REG_X30, UC_ARM64_REG_SP, UC_ARM64_REG_PC, UC_ARM64_REG_PSTATE
 
 BASE, DEST, HANDOFF, DTB_BASE, DTB_END = (
@@ -1131,6 +1131,7 @@ def prm_runtime_cases(build):
         struct.pack("<QQI",p,v,n) for p,v,n in zip(physical,virtual,mapped))
     request_bytes = struct.pack("<IHHIIQII4Q",64,1,0,0,0,0,0,0,0,0,0,0)
     captured, mmio, smcs = [], [], []
+    init_done = 1 << 15
     pmic_hw = {"enabled":False, "registers":{}, "active_address":0, "now_ns":1234567890,
                "write_data":0, "fsm":0, "hold_clear":False,
                "hold_write":False, "commands":[], "data_writes":[], "clears":[]}
@@ -1192,12 +1193,12 @@ def prm_runtime_cases(build):
                 uc.mem_write(virtual[3]+0x894,struct.pack(
                     "<I",pmic_hw["registers"].get(pmic_hw["active_address"],0)))
                 pmic_hw["fsm"] = 6
-            uc.mem_write(virtual[3]+0x8A8,struct.pack("<I",pmic_hw["fsm"] << 1))
+            uc.mem_write(virtual[3]+0x8A8,struct.pack("<I",init_done | (pmic_hw["fsm"] << 1)))
         elif offset == 0x8A4 and value == 1:
             pmic_hw["clears"].append(value)
             if not pmic_hw["hold_clear"]:
                 pmic_hw["fsm"] = 0
-                uc.mem_write(virtual[3]+0x8A8,struct.pack("<I",0))
+                uc.mem_write(virtual[3]+0x8A8,struct.pack("<I",init_done | 0))
     for address, length in zip(virtual,mapped):
         engine.hook_add(UC_HOOK_MEM_READ|UC_HOOK_MEM_WRITE,memory_event,begin=address,end=address+length-1)
     registers = (UC_ARM64_REG_X0,UC_ARM64_REG_X1,UC_ARM64_REG_X2,UC_ARM64_REG_X3,UC_ARM64_REG_X4)
@@ -1247,10 +1248,12 @@ def prm_runtime_cases(build):
                      ("GaugeLeaseToken",ctypes.c_uint64),("GaugeReleasedToken",ctypes.c_uint64),
                      ("GaugeWriteData",ctypes.c_uint32),
                      ("AudioLeaseToken",ctypes.c_uint64),("AudioReleasedToken",ctypes.c_uint64),
-                     ("AudioWriteData",ctypes.c_uint32),
-                     ("ConnBaseline",ctypes.c_uint16*12)]
+                     ("AudioWriteData",ctypes.c_uint32),("AudioLeaseVersion",ctypes.c_uint32),
+                     ("AccdetInitUs",ctypes.c_uint64),
+                     ("AccdetCaptured",ctypes.c_uint32),("AccdetPhase",ctypes.c_uint32),
+                     ("AccdetBaseline",ctypes.c_uint16*16),("ConnBaseline",ctypes.c_uint16*15)]
     broker_journal_size=ctypes.sizeof(_PmicBrokerLayout)
-    assert broker_journal_size==344
+    assert broker_journal_size==400
     empty_broker_journal=struct.pack("<I",0x504D4231)+bytes(broker_journal_size-4)
     pmic_broker_pointer = base + symbols["mPmicBroker"]
     power_core_pointer = base + symbols["mPowerCore"]
@@ -1276,9 +1279,9 @@ def prm_runtime_cases(build):
         pmic_hw.update({"enabled":True,"registers":dict(registers or {}),"active_address":0,
                         "write_data":0,"fsm":0,"hold_clear":False,"hold_write":False,"now_ns":1234567890,
                         "commands":[],"data_writes":[],"clears":[]})
-        engine.mem_write(virtual[3],struct.pack("<I",1))
+        engine.mem_write(virtual[3],struct.pack("<I",0))
         engine.mem_write(virtual[3]+0x894,struct.pack("<I",0))
-        engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",0))
+        engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",init_done | 0))
         engine.mem_write(context,pmic_context_bytes)
         engine.mem_write(ranges,range_bytes)
         mmio.clear()
@@ -1471,6 +1474,37 @@ def prm_runtime_cases(build):
         assert bytes(engine.mem_read(pmic_broker_pointer,broker_journal_size))==broker_before,stage
         pmic_cases.append("ufs-wacs-stage-%d-blocks-gpu-begin"%stage)
 
+    def only_ready_sample():
+        return mmio == [{"access":UC_MEM_READ,"address":virtual[3]+0x8A8,"bytes":4,"value":0}]
+
+    # Refusing an untouched job must preserve the shared journal, even if
+    # the old init register says ready. Recovery uses the same request.
+    for raw_status in (0, 0xffffffff):
+        reset_pmic_channel({0x1508:0x55})
+        engine.mem_write(virtual[3],struct.pack("<I",1))
+        engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",raw_status))
+        before=bytes(engine.mem_read(pmic_broker_pointer,broker_journal_size))
+        request=broker_request(1,0,0x1508,0)
+        status,response=call_pmic(request)
+        assert status==0 and response==set_pmic_result(request,pmic_busy) and only_ready_sample()
+        assert bytes(engine.mem_read(pmic_broker_pointer,broker_journal_size))==before
+        assert not pmic_hw["commands"] and not pmic_hw["clears"]
+        engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",init_done))
+        mmio.clear()
+        status,response=call_pmic(request)
+        fields=broker_fields(response)
+        assert status==0 and fields[6]==pmic_in_progress and fields[5]==1 and only_ready_sample()
+        # A prepared job which hasn't issued WACS can wait for readiness.
+        engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",0))
+        assert pmic_step(fields[5])[6]==pmic_busy and not pmic_hw["commands"]
+        engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",init_done))
+        assert pmic_step(fields[5])[6]==pmic_in_progress and pmic_hw["commands"]==[0x1508]
+        # But a previously issued command must never be replayed or discarded.
+        engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",0))
+        assert pmic_step(fields[5])[6]==pmic_io_error and pmic_hw["commands"]==[0x1508]
+        assert not pmic_hw["clears"]
+        pmic_cases.append("SWINF2-%08x-first-admission-retry-then-post-command-fault" % raw_status)
+
     # Start a real broker read and accept its WACS command. Stages 1..4 also
     # block later GPU Step calls, preserving both the request and live journal.
     reset_pmic_channel({0x1508:0x55})
@@ -1499,12 +1533,12 @@ def prm_runtime_cases(build):
     # Accepted read command and response clear are each issued once. Delayed
     # WACS status holds their journal; retry polls instead of replaying either.
     pmic_hw["fsm"]=1
-    engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",2))
+    engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",init_done | 2))
     for _ in range(2):
         fields=pmic_step(broker_generation)
         assert fields[6]==pmic_in_progress and pmic_hw["commands"]==[0x1508]
     pmic_hw["fsm"]=6
-    engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",12))
+    engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",init_done | 12))
     assert pmic_step(broker_generation)[6]==pmic_in_progress
     pmic_hw["hold_clear"]=True
     assert pmic_step(broker_generation)[6]==pmic_in_progress
@@ -1513,7 +1547,7 @@ def prm_runtime_cases(build):
     assert pmic_hw["clears"]==[1]
     pmic_hw["hold_clear"]=False
     pmic_hw["fsm"]=0
-    engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",0))
+    engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",init_done | 0))
     fields=pmic_step(broker_generation)
     assert fields[6]==pmic_success and fields[4]==2 and fields[5]==broker_generation and fields[8]==0x55
     assert pmic_hw["commands"]==[0x1508] and pmic_hw["clears"]==[1]
@@ -1535,7 +1569,7 @@ def prm_runtime_cases(build):
     assert pmic_step(broker_generation)[6]==pmic_in_progress
     assert pmic_hw["commands"]==[0x1508]
     pmic_hw["fsm"]=0
-    engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",0))
+    engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",init_done | 0))
     mmio.clear()
     fields=pmic_step(broker_generation)
     assert fields[6]==pmic_io_error and fields[4]==3
@@ -1569,7 +1603,7 @@ def prm_runtime_cases(build):
         assert pmic_hw["data_writes"]==[1]
     pmic_hw["hold_write"]=False
     pmic_hw["fsm"]=0
-    engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",0))
+    engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",init_done | 0))
     assert pmic_step(broker_generation)[6]==pmic_in_progress
     assert pmic_step(broker_generation)[6]==pmic_in_progress
     assert pmic_hw["commands"]==[0x1508,0x20001508,0x1508]
@@ -1581,7 +1615,7 @@ def prm_runtime_cases(build):
     assert pmic_hw["clears"]==[1,1]
     pmic_hw["hold_clear"]=False
     pmic_hw["fsm"]=0
-    engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",0))
+    engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",init_done | 0))
     fields=pmic_step(broker_generation)
     assert fields[6]==pmic_success and fields[4]==2 and fields[8]==1
     assert pmic_hw["commands"]==[0x1508,0x20001508,0x1508]
@@ -1626,7 +1660,7 @@ def prm_runtime_cases(build):
         fields=broker_fields(response)
         generation=fields[5]
         assert status==0 and fields[4]==1 and fields[6]==pmic_in_progress
-        assert generation==1 and fields[7:9]==(0x91c,0) and not mmio
+        assert generation==1 and fields[7:9]==(0x91c,0) and only_ready_sample()
         for _ in range(32):
             fields=pmic_step(generation)
             assert fields[5]==generation and fields[7]==0x91c
@@ -1722,7 +1756,7 @@ def prm_runtime_cases(build):
         assert bytes(engine.mem_read(pmic_broker_pointer,broker_journal_size))==before, version
 
     reset_pmic_channel()
-    for version,capabilities in ((2,3),(3,4),(4,8)):
+    for version,capabilities in ((2,3),(3,4),(4,8),(5,24),(6,32),(7,64),(8,128),(9,256),(10,512),(11,1024),(12,2048)):
         query_capabilities_preserves_journal(version,capabilities)
         pmic_cases.append(f"v{version}-capability-query-idle-no-MMIO-no-journal-mutation")
 
@@ -1890,7 +1924,7 @@ def prm_runtime_cases(build):
 
     reset_pmic_channel({0x1e8c:0x6080,0x1724:0x200,0x1d2a:1})
     for request in (broker_request(11,version=1),broker_request(11,version=2),
-                    broker_request(11,version=3),broker_request(0,version=6)):
+                    broker_request(11,version=3),broker_request(0,version=0xffff)):
         status,response=call_pmic(request)
         assert status==0 and broker_fields(response)[6]==pmic_invalid and not mmio
         assert bytes(engine.mem_read(pmic_broker_pointer,broker_journal_size))==empty_broker_journal
@@ -1992,7 +2026,8 @@ def prm_runtime_cases(build):
         "pmic_broker_runtime_cases":pmic_cases,
         "pmic_broker_runtime_case_count":len(pmic_cases),
         "pmic_broker_journal_bytes":broker_journal_size,
-        "pmic_broker_wire_versions_executed":[1,2,3,4,5],
+        "pmic_broker_transaction_versions_executed":[1,2,4,5],
+        "pmic_broker_capability_query_versions_executed":list(range(2,13)),
         "pmic_broker_sd_power_v3_coverage":"capability query only",
         "captured_key_W1C_and_enable_lease_model":True,
         "converted_virtual_bank_addresses":virtual,

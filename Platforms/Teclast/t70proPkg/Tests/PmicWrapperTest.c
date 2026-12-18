@@ -11,7 +11,9 @@ static BOOLEAN GaugeSupported;
 UINT32 EFIAPI InterlockedCompareExchange32(volatile UINT32 *P,UINT32 Compare,UINT32 Exchange) {
   return __sync_val_compare_and_swap(P,Compare,Exchange);
 }
-static UINT32 Fsm, Data=0x5678, Init=1;
+static UINT32 Fsm, Data=0x5678, Init=1, UnrelatedReg0;
+static BOOLEAN BadStatus, BadStatusAfterCommand, DropReadyOnClear, StuckClear;
+static unsigned DrainPolls;
 static unsigned Commands, Clears, Writes, Reads, Mode;
 static EFI_STATUS NestedStatus;
 static int Nested;
@@ -137,15 +139,22 @@ static EFI_STATUS EFIAPI InstallWrapper(EFI_HANDLE *Handle, ...) {
 UINT32 EFIAPI MmioRead32(UINTN a) {
   Reads++;
   CHECK(a>=0x100000 && a<0x101000);
-  if (a==0x100000) return Init;
-  if (a==0x1008a8) return Fsm<<1;
-  if (a==0x100894) return Mode>=8 ? GaugeData : Data;
+  if (a==0x100000) return UnrelatedReg0;
+  if (a==0x1008a8) {
+    if (DrainPolls && --DrainPolls==0) Fsm=0;
+    return (BadStatus || (BadStatusAfterCommand && Commands))
+      ? MAX_UINT32 : (Init ? BIT15 : 0U) | BIT8 | (Fsm << 1);
+  }
+  if (a==0x100894) return Mode>=8 && Mode<=11 ? GaugeData : Data;
   return 0;
 }
 UINT32 EFIAPI MmioWrite32(UINTN a, UINT32 v) {
   CHECK(a>=0x100000 && a<0x101000); Writes++;
   if (a==0x1008a4) {
-    Clears++; if (Mode!=4) Fsm=0;
+    Clears++;
+    if (DropReadyOnClear) Init=0;
+    if (Mode==12) DrainPolls=4;
+    else if (Mode!=4 && !StuckClear) Fsm=0;
     if (Mode==7 && !Nested) { UINT16 V=0xaaaa; unsigned R=Reads,W=Writes; Nested=1; NestedStatus=mPmicWrapper.Read(0x28,&V); CHECK(V==0xaaaa && Reads==R && Writes==W); }
   }
   if (a==0x100884) WriteData=(UINT16)v;
@@ -265,10 +274,44 @@ static void TestVoltageTrim(void) {
 int main(void) {
   UINT16 value=0xa5a5;
   Services.InstallMultipleProtocolInterfaces=InstallWrapper;
-  Init=0; CHECK(InitPmicWrapper(NULL,NULL)==EFI_NOT_READY && Installs==0);
-  Init=1; CHECK(InitPmicWrapper(NULL,NULL)==EFI_SUCCESS && Installs==1);
+  GaugeSupported=TRUE;
+  Reset(9);
+  UnrelatedReg0=1; Init=0;
+  CHECK(InitPmicWrapper(NULL,NULL)==EFI_SUCCESS && Installs==1);
+  CHECK(!PmicWrapperChannelReady ());
+  CHECK(mBatteryAdc.Read(MtkPmicBatteryAdcVoltage,&value)==EFI_NOT_READY && value==0xa5a5);
+  CHECK(mPmicWrapper.Read(0x28,&value)==EFI_NOT_READY && value==0xa5a5);
+  CHECK(mPmicWrapper.Write(0x28,1)==EFI_NOT_READY && !Writes && !Commands);
+  UnrelatedReg0=0; Init=1; AdcReadyAt=1;
+  CHECK(mBatteryAdc.Read(MtkPmicBatteryAdcVoltage,&value)==EFI_SUCCESS && value==0x5a5b);
+  CHECK(Installs==1 && Commands==2);
+  GaugeSupported=FALSE;
+  Reset(0); value=0xa5a5;
+  BadStatus=TRUE;
+  CHECK(!PmicWrapperChannelReady ());
+  CHECK(mPmicWrapper.Read(0x28,&value)==EFI_DEVICE_ERROR && value==0xa5a5 && !Writes);
+  BadStatus=FALSE; BadStatusAfterCommand=TRUE;
+  CHECK(mPmicWrapper.Read(0x28,&value)==EFI_DEVICE_ERROR && value==0xa5a5 && Commands==1 && !Clears);
+  BadStatusAfterCommand=FALSE;
+  CHECK(gPlatformInfo.RegMap[PmicWrapperWacs2RData]==0x8a8 &&
+        gPlatformInfo.RegMap[PmicWrapperInitDone2]==0x8a8 && gPlatformInfo.InitReadyMask==BIT15);
   Reset(0); CHECK(mPmicWrapper.Read(0x28,&value)==EFI_SUCCESS && value==0x5678 && Clears==1);
   Reset(0); Fsm=6; CHECK(mPmicWrapper.Read(0x28,&value)==EFI_SUCCESS && Clears==2);
+  Reset(12); value=0xa5a5;
+  CHECK(mPmicWrapper.Read(0x28,&value)==EFI_SUCCESS && value==Data &&
+        TimeNs==30000 && !Fsm && !mWacsBusy);
+  Reset(0); DropReadyOnClear=TRUE; value=0xa5a5;
+  CHECK(mPmicWrapper.Read(0x28,&value)==EFI_NOT_READY && value==0xa5a5 &&
+        Commands==1 && Clears==1 && !mWacsBusy);
+  DropReadyOnClear=FALSE; Init=1;
+  CHECK(mPmicWrapper.Read(0x28,&value)==EFI_SUCCESS && value==Data && Commands==2);
+  Reset(0); StuckClear=TRUE; value=0xa5a5;
+  CHECK(mPmicWrapper.Read(0x28,&value)==EFI_TIMEOUT && value==0xa5a5 &&
+        Commands==1 && Clears==1 && TimeNs==10000000 && !mWacsBusy);
+  CHECK(mPmicWrapper.Read(0x28,&value)==EFI_TIMEOUT && value==0xa5a5 &&
+        Commands==1 && Clears==2 && TimeNs==20000000 && !mWacsBusy);
+  StuckClear=FALSE;
+  CHECK(mPmicWrapper.Read(0x28,&value)==EFI_SUCCESS && value==Data && Commands==2 && Clears==4);
   Reset(0); CHECK(mPmicWrapper.Read(0x29,&value)==EFI_INVALID_PARAMETER && Commands==0);
   CHECK(mPmicWrapper.Read(0x28,NULL)==EFI_INVALID_PARAMETER && Commands==0);
   Reset(1); Fsm=2; CHECK(mPmicWrapper.Read(0x28,&value)==EFI_TIMEOUT && Commands==0 && TimeNs==10000000);
@@ -325,6 +368,8 @@ int main(void) {
   CHECK(mBatteryAdc.Read(MtkPmicBatteryAdcTemperature,&value)==EFI_SUCCESS && value==0x0a5b);
   CHECK(AdcRequest==BIT3 && AdcPolls==1 && Commands==2 && !mWacsBusy);
 
+  Reset(9); AdcReadyAt=1232; value=0xa5a5;
+  CHECK(mBatteryAdc.Read(MtkPmicBatteryAdcVoltage,&value)==EFI_SUCCESS && value==0x5a5b && AdcPolls==1232);
   Reset(9); AdcReadyAt=0; value=0xa5a5;
   CHECK(mBatteryAdc.Read(MtkPmicBatteryAdcVoltage,&value)==EFI_TIMEOUT && value==0xa5a5 && !mWacsBusy);
   CHECK(TimeNs>=33280000 && TimeNs<33306000);

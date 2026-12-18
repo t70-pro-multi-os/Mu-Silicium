@@ -9,10 +9,6 @@
 
 [Sources]
   DeviceBootManager.c
-  ChargerCore.c
-  ChargerCore.h
-  ChargerMode.c
-  ChargerMode.h
   UsbBootProfile.c
   UsbBootProfile.h
   DvfsrcStartup.c
@@ -56,16 +52,13 @@
   gEfiSimpleTextInProtocolGuid
   gEfiSimpleTextOutProtocolGuid
   gEfiGraphicsOutputProtocolGuid
+  gMediaTekGpioProtocolGuid ## CONSUMES
   gEfiSimpleTextInputExProtocolGuid
   gEfiSimplePointerProtocolGuid
   gEfiAbsolutePointerProtocolGuid
   gEfiUsbIoProtocolGuid
   gEfiSimpleFileSystemProtocolGuid
-  gMediaTekPmicProtocolGuid
-  gMediaTekPmicBatteryAdcProtocolGuid
-  gMediaTekGpioProtocolGuid
   gT70UsbBootReadyProtocolGuid ## PRODUCES
-  gStockPowerReadOnlyProtocolGuid
 
 [Pcd]
   gEfiMdeModulePkgTokenSpaceGuid.PcdBootManagerMenuFile

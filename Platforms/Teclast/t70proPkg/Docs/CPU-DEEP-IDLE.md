@@ -1,5 +1,7 @@
 # Windows CPU 깊은 절전 (cpuoff · clusteroff · mcusysoff)
 
+> **안정판 MtkCpu 0.1.5.5**: ACPI의 WFI만 사용합니다. 이전 버전이 자동 기록한 정책값과 상시 타이머 등록 여부에 관계없이 깊은 상태는 노출·무장하지 않습니다. CPU 성능 제어(DVFS)는 유지합니다. 아래 깊은 상태 설명과 결과는 실험 설계 기록입니다.
+
 ## 결론
 
 - 순정 DT의 코어 전원 끔(cpuoff), 클러스터 전원 끔(clusteroff), MCUSYS 전원 끔(mcusysoff)을

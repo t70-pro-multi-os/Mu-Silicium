@@ -92,6 +92,27 @@ static void MockFreeUnicode(PUNICODE_STRING);
 #define KeDelayExecutionThread MockDelay
 #define KeQueryInterruptTimePrecise MockInterruptTime
 #define KeStallExecutionProcessor MockStall
+static ULONG DiagData[4],DiagIndex;
+static BOOLEAN DiagFail;
+static NTSTATUS MockDiagOpen(PDEVICE_OBJECT Device,ULONG Type,ACCESS_MASK Access,PHANDLE Key) {
+    CHECK(Device && Type==PLUGPLAY_REGKEY_DEVICE && Access==KEY_SET_VALUE && MockIrql==PASSIVE_LEVEL);
+    DiagIndex=0;*Key=(HANDLE)DiagData;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS MockDiagSet(HANDLE Key,PUNICODE_STRING Name,ULONG Title,ULONG Type,PVOID Value,ULONG Size) {
+    CHECK(Key==(HANDLE)DiagData && Name && !Title && Type==REG_DWORD && Size==sizeof(ULONG) && DiagIndex<4);
+    if(!DiagFail && DiagIndex<4)DiagData[DiagIndex++]=*(ULONG *)Value;
+    return DiagFail?STATUS_ACCESS_DENIED:STATUS_SUCCESS;
+}
+static NTSTATUS MockDiagClose(HANDLE Key) {CHECK(Key==(HANDLE)DiagData);return STATUS_SUCCESS;}
+static ULONG MockDbgPrint(ULONG Component,ULONG Level,PCSTR Format,...) {
+    CHECK(Component==DPFLTR_IHVDRIVER_ID && Format && Level<=DPFLTR_INFO_LEVEL);
+    return 0;
+}
+#define IoOpenDeviceRegistryKey MockDiagOpen
+#define ZwSetValueKey MockDiagSet
+#define ZwClose MockDiagClose
+#define DbgPrintEx MockDbgPrint
 #include "Spm.c"
 #include "Host.c"
 #include "../../Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnPower.c"
@@ -146,7 +167,9 @@ static IRP PnpIrp,PassIrp;
 static IO_STACK_LOCATION PnpStacks[2],PassStacks[2];
 #define SPM_LIST_BYTES (FIELD_OFFSET(CM_RESOURCE_LIST,List)+FIELD_OFFSET(CM_FULL_RESOURCE_DESCRIPTOR,PartialResourceList)+FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST,PartialDescriptors)+(MTK_SPM_REGIONS+2)*sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR))
 #define SPM_MAP_ALL ((1u<<MTK_SPM_REQUIRED_REGIONS)-1u)
+#define VCODEC_GCE_GATE_MASK ((1u<<8)|(1u<<27))
 static ULONG DvfsStalls,DvfsSettles,DvfsStuckSelector;
+static ULONG GceSetStuck,GceClearStuck,GceReadFailAt,GceReadCount;
 static union {CM_RESOURCE_LIST List;UCHAR Bytes[SPM_LIST_BYTES];} RawList,TranslatedList;
 
 static PKTHREAD MockThreadNow(void) {return (PKTHREAD)(uintptr_t)(0x7000u+MockThread*0x100u);}
@@ -222,8 +245,10 @@ static void MockUnmap(void *Address,SIZE_T Bytes) {
 static ULONG MockRead(volatile ULONG *Address) {
     uintptr_t A=(uintptr_t)Address;
     for(ULONG I=0;I<MTK_SPM_REGIONS;I++)if(A>=(uintptr_t)Regs[I] && A<(uintptr_t)Regs[I]+4096) {
+        ULONG Offset=(ULONG)(A-(uintptr_t)Regs[I]);
         CHECK(MapMask&(1u<<I));++HardwareReads;
-        return Regs[I][(A-(uintptr_t)Regs[I])/4];
+        if(I==1 && Offset==0x90 && GceReadFailAt && ++GceReadCount==GceReadFailAt)return MAXULONG;
+        return Regs[I][Offset/4];
     }
     CHECK(0);return 0;
 }
@@ -342,6 +367,11 @@ static void MockWrite(volatile ULONG *Address,ULONG Value) {
             D[Offset/4]=Value;
             D[MTK_DVFSRC_TARGET/4]=1;
             DvfsSettles=Selector==DvfsStuckSelector?0:2;
+            return;
+        }
+        if(I==1 && (Offset==0x80 || Offset==0x84) && Value && !(Value&~VCODEC_GCE_GATE_MASK)) {
+            if(Offset==0x80 && !GceSetStuck)Regs[I][0x90/4]|=Value;
+            if(Offset==0x84 && !GceClearStuck)Regs[I][0x90/4]&=~Value;
             return;
         }
         if(MdModel && MdModelWrite(I,Offset,Value))return;
@@ -545,6 +575,7 @@ static void ResetAll(void) {
     MdModel=MdAckStuck=MdResetPulses=0;
     MockTime=0;ColdAckStuck=FALSE;ColdProtectCount=0;
     DvfsStalls=DvfsSettles=0;DvfsStuckSelector=MAXULONG;
+    GceSetStuck=GceClearStuck=GceReadFailAt=GceReadCount=0;
     MockThread=1;LowerResult=STATUS_SUCCESS;OutstandingIrp=0;
     RtlZeroMemory(LockTags,sizeof(LockTags));QueuedRoutine=0;QueuedContext=0;CurrentEvent=0;
     RtlZeroMemory(Regs,sizeof(Regs));RtlZeroMemory(PmicRegs,sizeof(PmicRegs));
@@ -591,6 +622,7 @@ static void AddAndStart(void) {
     CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS && Attached && RegistrationCount==5);
     CHECK((Device.Flags&(DO_BUFFERED_IO|DO_POWER_PAGABLE|DO_DEVICE_INITIALIZING))==(DO_BUFFERED_IO|DO_POWER_PAGABLE));
     CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && MapMask==SPM_MAP_ALL && Enabled[0] && Enabled[1] && Enabled[2] && Enabled[3] && Enabled[4]);
+    CHECK(DiagIndex==4 && DiagData[0]==5 && DiagData[2]==STATUS_SUCCESS && DiagData[3]==STATUS_PENDING);
     CHECK(!HardwareReads && !HardwareWrites);
 }
 
@@ -606,8 +638,10 @@ static void HostLifecycle(void) {
             CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_DEVICE_BUSY);
             CHECK(Power(PowerDeviceD3,(BOOLEAN)Pending,STATUS_SUCCESS)==STATUS_SUCCESS && Store->Spm.Suspended);
             CHECK(Power(PowerDeviceD0,(BOOLEAN)Pending,STATUS_UNSUCCESSFUL)==STATUS_UNSUCCESSFUL && Store->Spm.Suspended);
+            CHECK(DiagIndex==3 && DiagData[0]==2 && DiagData[1]==(ULONG)STATUS_UNSUCCESSFUL && DiagData[2]==STATUS_PENDING);
             CHECK(Power(PowerDeviceD0,(BOOLEAN)Pending,STATUS_SUCCESS)==STATUS_SUCCESS && !Store->Spm.Suspended);
             CHECK(Power(PowerDeviceD3,(BOOLEAN)Pending,STATUS_UNSUCCESSFUL)==STATUS_UNSUCCESSFUL && !Store->Spm.Suspended);
+            CHECK(DiagIndex==3 && DiagData[0]==2 && DiagData[1]==(ULONG)STATUS_UNSUCCESSFUL && DiagData[2]==STATUS_SUCCESS);
             CHECK(Power(PowerDeviceD2,FALSE,STATUS_SUCCESS)==STATUS_NOT_SUPPORTED && LockCount==1);
             CHECK(Pnp(IRP_MN_QUERY_STOP_DEVICE,(BOOLEAN)Pending,STATUS_SUCCESS)==STATUS_SUCCESS && Store->Spm.Stopping==IRP_MN_QUERY_STOP_DEVICE);
             CHECK(Pnp(IRP_MN_CANCEL_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Store->Spm.Stopping);
@@ -615,6 +649,10 @@ static void HostLifecycle(void) {
             CHECK(Pnp(IRP_MN_CANCEL_STOP_DEVICE,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && !Store->Spm.Stopping);
             CHECK(Pnp(IRP_MN_STOP_DEVICE,(BOOLEAN)Pending,STATUS_SUCCESS)==STATUS_SUCCESS && !MapMask && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4]);
         }
+        DiagFail=TRUE;
+        CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && MapMask==SPM_MAP_ALL);
+        DiagFail=FALSE;
+        CHECK(Pnp(IRP_MN_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && !MapMask);
         CHECK(Pass(IRP_MJ_READ)==STATUS_SUCCESS && LockCount==1);
         InlineWork=Pending;
         CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Detached && LockDrained && !LockCount);
@@ -648,6 +686,8 @@ static void AddFailures(void) {
         ResetAll();EnableFailAt=FailAt;
         CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
         CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_INSUFFICIENT_RESOURCES);
+        CHECK(DiagIndex==4 && DiagData[0]==4 && DiagData[1]==FailAt &&
+              DiagData[2]==(ULONG)STATUS_INSUFFICIENT_RESOURCES && DiagData[3]==(ULONG)STATUS_SUCCESS);
         CHECK(!Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && !MapMask && !Store->Spm.Started);
         EnableFailAt=0;
         CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Enabled[0] && Enabled[1] && Enabled[2] && Enabled[3] && Enabled[4]);
@@ -1317,7 +1357,7 @@ static void VcodecLease(void) {
     ULONG Word=0;
     const GUID *Guid=&GUID_MTK_VCODEC_POWER_INTERFACE_V1;
     ResetAll();AddAndStart();
-    CHECK(Query(Guid,2,sizeof(V),(PINTERFACE)&V)==STATUS_NOT_SUPPORTED);
+    CHECK(Query(Guid,4,sizeof(V),(PINTERFACE)&V)==STATUS_NOT_SUPPORTED);
     CHECK(Query(Guid,1,sizeof(V)-1,(PINTERFACE)&V)==STATUS_BUFFER_TOO_SMALL);
     CHECK(Query(Guid,1,sizeof(V),(PINTERFACE)&V)==STATUS_SUCCESS && DeviceRefs==1);
     void *Context=V.Header.Context;
@@ -1367,6 +1407,37 @@ static void VcodecLease(void) {
     RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==5);
 }
 
+static void VcodecClockInterface(void) {
+    const GUID *Guid=&GUID_MTK_VCODEC_POWER_INTERFACE_V1;
+    MTK_VCODEC_POWER_INTERFACE V={0};
+    ULONGLONG Token=0;
+    ULONG Value=0, Writes=0;
+    ResetAll();AddAndStart();
+    CHECK(Query(Guid,2,sizeof(V),(PINTERFACE)&V)==STATUS_SUCCESS && V.Header.Version==2);
+    PVOID Context=V.Header.Context;
+    CHECK(V.Acquire(Context,&Token)==STATUS_SUCCESS && V.Enter(Context,Token)==STATUS_SUCCESS);
+    Regs[0][0x16c/4]=Regs[0][0x170/4]=1u<<21;
+    Regs[0][0x354/4]=0xd;
+    CHECK(V.ParentGet(Context,Token)==STATUS_SUCCESS);
+    Regs[3][0x340/4]=0xff800001;
+    Regs[3][0x344/4]=0x150000;
+    Regs[3][0x34c/4]=1;
+    CHECK(V.Read32(Context,Token,MtkVcodecPowerApmixed,0x340,&Value)==STATUS_SUCCESS && Value==0xff800001);
+    CHECK(V.Read32(Context,Token,MtkVcodecPowerApmixed,0x344,&Value)==STATUS_SUCCESS && Value==0x150000);
+    CHECK(V.Read32(Context,Token,MtkVcodecPowerApmixed,0x34c,&Value)==STATUS_SUCCESS && Value==1);
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerTopckgen,0xf4,0x400)==STATUS_DEVICE_BUSY && !HardwareWrites);
+    Regs[2][0xf0/4]=0x8000;
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerTopckgen,0xf8,0xf00)==STATUS_SUCCESS);
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerTopckgen,0xf4,0x400)==STATUS_SUCCESS);
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerTopckgen,0x8,1u<<26)==STATUS_SUCCESS);
+    Writes=HardwareWrites;
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerTopckgen,0xf4,2)==STATUS_DEVICE_BUSY && HardwareWrites==Writes);
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerTopckgen,0xf8,0x8400)==STATUS_ACCESS_DENIED && HardwareWrites==Writes);
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerApmixed,0x344,0)==STATUS_ACCESS_DENIED && HardwareWrites==Writes);
+    V.Leave(Context,Token,TRUE);
+    V.Header.InterfaceDereference(Context);
+}
+
 static void AddDvfsrcResource(void) {
     CM_PARTIAL_RESOURCE_LIST *A=&RawList.List.List[0].PartialResourceList;
     CM_PARTIAL_RESOURCE_LIST *B=&TranslatedList.List.List[0].PartialResourceList;
@@ -1378,6 +1449,91 @@ static void AddDvfsrcResource(void) {
     R->u.Memory.Start.QuadPart=MTK_DVFSRC_BASE;
     R->u.Memory.Length=MTK_DVFSRC_BYTES;
     *Entry(FALSE,MTK_SPM_DVFSRC_REGION)=*R;
+}
+
+static void VcodecGceInterface(void) {
+    const GUID *Guid=&GUID_MTK_VCODEC_POWER_INTERFACE_V1;
+    MTK_VCODEC_POWER_INTERFACE Legacy={0};
+    MTK_VCODEC_POWER_GCE_INTERFACE Gce={0};
+    ULONGLONG Token=0;
+    ULONG Value=0,Writes=0,Reads=0;
+    ResetAll();AddAndStart();
+    CHECK(FIELD_OFFSET(MTK_VCODEC_POWER_GCE_INTERFACE,Codec)==0 &&
+          sizeof(Gce)>sizeof(Legacy));
+    CHECK(Query(Guid,1,sizeof(Legacy),(PINTERFACE)&Legacy)==STATUS_SUCCESS &&
+          Legacy.Header.Size==sizeof(Legacy) && Legacy.Header.Version==1);
+    Legacy.Header.InterfaceDereference(Legacy.Header.Context);
+    RtlZeroMemory(&Legacy,sizeof(Legacy));
+    CHECK(Query(Guid,2,sizeof(Legacy),(PINTERFACE)&Legacy)==STATUS_SUCCESS &&
+          Legacy.Header.Size==sizeof(Legacy) && Legacy.Header.Version==2);
+    Legacy.Header.InterfaceDereference(Legacy.Header.Context);
+    CHECK(Query(Guid,3,sizeof(Legacy),(PINTERFACE)&Gce)==STATUS_BUFFER_TOO_SMALL && !DeviceRefs);
+    CHECK(Query(Guid,3,sizeof(Gce)-1,(PINTERFACE)&Gce)==STATUS_BUFFER_TOO_SMALL && !DeviceRefs);
+    CHECK(Query(Guid,4,sizeof(Gce),(PINTERFACE)&Gce)==STATUS_NOT_SUPPORTED && !DeviceRefs);
+    CHECK(Query(Guid,3,sizeof(Gce),(PINTERFACE)&Gce)==STATUS_SUCCESS && DeviceRefs==1);
+    CHECK((PVOID)&Gce.Codec==(PVOID)&Gce && Gce.Codec.Header.Size==sizeof(Gce) &&
+          Gce.Codec.Header.Version==MTK_VCODEC_POWER_GCE_VERSION && Gce.SetGceClocks);
+    PVOID Context=Gce.Codec.Header.Context;
+    CHECK(Gce.Codec.Acquire(Context,&Token)==STATUS_SUCCESS && Token);
+    CHECK(Gce.Codec.Enter(Context,Token)==STATUS_SUCCESS);
+    Regs[0][0x16c/4]=Regs[0][0x170/4]=1u<<21;
+    Regs[0][0x354/4]=0xd;
+    Regs[1][0x90/4]=1u<<8; /* bit 27 was already ungated before this lease */
+    CHECK((Regs[1][0x90/4]&VCODEC_GCE_GATE_MASK)==(1u<<8));
+    CHECK(Gce.Codec.ParentGet(Context,Token)==STATUS_SUCCESS);
+    Regs[3][0x340/4]=0xff800001;
+    CHECK(Gce.Codec.Read32(Context,Token,MtkVcodecPowerApmixed,0x340,&Value)==STATUS_SUCCESS &&
+          Value==0xff800001); /* V3 retains V2 clock permissions */
+
+    GceClearStuck=1;Writes=HardwareWrites;
+    CHECK(Gce.SetGceClocks(Context,Token,TRUE)==STATUS_DEVICE_HARDWARE_ERROR &&
+          HardwareWrites==Writes+2 && Regs[1][0x90/4]==(1u<<8));
+    CHECK(!Store->Spm.VcodecGceActive && !Store->Spm.VcodecGceSaved && !Store->Spm.VcodecQuarantined);
+    GceClearStuck=0;Writes=HardwareWrites;
+    CHECK(Gce.SetGceClocks(Context,Token,TRUE)==STATUS_SUCCESS &&
+          HardwareWrites==Writes+1 && Regs[1][0x90/4]==0 &&
+          Store->Spm.VcodecGceActive && Store->Spm.VcodecGceSaved==(1u<<8));
+    Writes=HardwareWrites;
+    CHECK(Gce.SetGceClocks(Context,Token,TRUE)==STATUS_SUCCESS && HardwareWrites==Writes);
+    CHECK(Gce.Codec.ParentPut(Context,Token)==STATUS_DEVICE_BUSY);
+    Gce.Codec.Leave(Context,Token,FALSE);
+    CHECK(Gce.Codec.Release(Context,Token)==STATUS_DEVICE_BUSY);
+    CHECK(Gce.Codec.Enter(Context,Token)==STATUS_SUCCESS);
+    CHECK(Gce.SetGceClocks(Context,Token,FALSE)==STATUS_SUCCESS &&
+          Regs[1][0x90/4]==(1u<<8) && !Store->Spm.VcodecGceActive && !Store->Spm.VcodecGceSaved);
+    CHECK(Gce.Codec.ParentPut(Context,Token)==STATUS_SUCCESS);
+    Gce.Codec.Leave(Context,Token,FALSE);
+    CHECK(Gce.Codec.Release(Context,Token)==STATUS_SUCCESS);
+    Gce.Codec.Header.InterfaceDereference(Context);
+    CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && WorkQueued);
+    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs);
+
+    /* If the write cannot be confirmed and the snapshot cannot be restored,
+       poison the lease. Withdrawal then revokes it without a late MMIO cleanup. */
+    ResetAll();AddAndStart();RtlZeroMemory(&Gce,sizeof(Gce));Token=0;
+    CHECK(Query(Guid,3,sizeof(Gce),(PINTERFACE)&Gce)==STATUS_SUCCESS);
+    Context=Gce.Codec.Header.Context;
+    CHECK(Gce.Codec.Acquire(Context,&Token)==STATUS_SUCCESS &&
+          Gce.Codec.Enter(Context,Token)==STATUS_SUCCESS);
+    Regs[0][0x16c/4]=Regs[0][0x170/4]=1u<<21;
+    Regs[0][0x354/4]=0xd;
+    Regs[1][0x90/4]=1u<<8;
+    CHECK(Gce.Codec.ParentGet(Context,Token)==STATUS_SUCCESS);
+    GceReadCount=0;GceReadFailAt=2;GceSetStuck=1;
+    CHECK(Gce.SetGceClocks(Context,Token,TRUE)==STATUS_DEVICE_HARDWARE_ERROR &&
+          Store->Spm.VcodecQuarantined && !Store->Spm.VcodecGceActive &&
+          Regs[1][0x90/4]==0);
+    Gce.Codec.Leave(Context,Token,TRUE);
+    Reads=HardwareReads;Writes=HardwareWrites;
+    CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS &&
+          !Store->Spm.VcodecToken && !Store->Spm.VcodecParent &&
+          !Store->Spm.VcodecGceSaved && !Store->Spm.VcodecGceActive);
+    CHECK(HardwareReads==Reads && HardwareWrites==Writes);
+    CHECK(Gce.SetGceClocks(Context,Token,FALSE)==STATUS_DEVICE_REMOVED &&
+          HardwareReads==Reads && HardwareWrites==Writes);
+    CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    Gce.Codec.Header.InterfaceDereference(Context);
+    RunWork();CHECK(!Deleted && Store->Quarantined && Store->CleanupStatus==STATUS_DEVICE_BUSY && !DeviceRefs);
 }
 
 static void VcodecVcoreLease(void) {
@@ -1801,6 +1957,8 @@ int TestMain(void) {
     MfgLease();if(Failure)return (int)Failure;
     CamLease();if(Failure)return (int)Failure;
     VcodecLease();
+    VcodecClockInterface();
+    VcodecGceInterface();
     VcodecVcoreLease();if(Failure)return (int)Failure;
     MdLease();return (int)Failure;
 }

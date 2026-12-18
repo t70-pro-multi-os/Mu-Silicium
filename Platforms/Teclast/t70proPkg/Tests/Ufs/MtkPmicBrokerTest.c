@@ -43,6 +43,7 @@ typedef struct {
 
 typedef struct {
   uint16_t Pmic[0x8000U];
+  unsigned NoInitDone;
   TRACE_EVENT Trace[TRACE_CAP];
   unsigned TraceCount;
   unsigned ReadCalls, WriteCalls, UnexpectedReads, UnexpectedWrites;
@@ -94,7 +95,7 @@ ModelRead32(void *Context, uint32_t Offset, uint32_t *Value)
       Model.ValidPollsRemaining--;
       if (Model.ValidPollsRemaining == 0U && !Model.HoldReadValid) Model.Fsm = 6U;
     }
-    *Value = Model.Fsm << 1;
+    *Value = (Model.NoInitDone ? 0U : (1U<<15)) | (Model.Fsm << 1);
   } else if (Offset == WACS_RDATA) {
     *Value = Model.Address < 0x8000U ? Model.Pmic[Model.Address] : UINT32_MAX;
   } else {
@@ -1368,8 +1369,10 @@ TestConnLease(void)
   ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1E8CU,0xB352U,MtkPmicBrokerResultSuccess);
   CHECK(!Core.ConnDirty);
   unsigned Writes=Model.WriteCalls;
-  CHECK(SendVersion(ConnVersion,MtkPmicBrokerReleaseConnRails,Lease,0,0,1,&Reply)==MtkPmicBrokerResultSuccess);
-  CHECK(!Reply.State && Reply.Generation==Lease && !Reply.Address && !Reply.Value && !Core.ConnLeaseToken);
+  CHECK(SendVersion(ConnVersion,MtkPmicBrokerReleaseConnRails,Lease,0,0,1,&Reply)==MtkPmicBrokerResultBusy);
+  CHECK(!Reply.State && Reply.Generation==Lease && !Reply.Address && !Reply.Value && Core.ConnLeaseToken==Lease);
+  CHECK(SendVersion(ConnVersion,MtkPmicBrokerReleaseConnRails,Lease,0,0,0,&Reply)==MtkPmicBrokerResultSuccess);
+  CHECK(!Core.ConnLeaseToken);
   CHECK(SendVersion(ConnVersion,MtkPmicBrokerReleaseConnRails,Lease,0,0,0,NULL)==MtkPmicBrokerResultSuccess);
   CHECK(Model.WriteCalls==Writes && !MtkPmicBrokerBlocksUfs(&Core));
   uint64_t Next=AcquireConnLease();
@@ -1377,6 +1380,68 @@ TestConnLease(void)
   CHECK(SendVersion(ConnVersion,MtkPmicBrokerReleaseConnRails,Lease,0,0,0,NULL)==MtkPmicBrokerResultStaleGeneration);
   CHECK(Core.ConnLeaseToken==Next);
   CHECK(SendVersion(ConnVersion,MtkPmicBrokerReleaseConnRails,Next,0,0,0,NULL)==MtkPmicBrokerResultSuccess);
+}
+
+static void
+TestConnBusyContract(void)
+{
+  MTK_PMIC_BROKER_REQUEST Reply,Foreign;
+  ResetHarness();
+  CHECK(Send(MtkPmicBrokerBeginRead,0,0x1520U,0,0,&Foreign)==MtkPmicBrokerResultInProgress);
+  CHECK(SendVersion(ConnVersion,MtkPmicBrokerAcquireConnRails,0,0,0,0,&Reply)==MtkPmicBrokerResultBusy);
+  CHECK(Reply.State==MtkPmicBrokerStateIdle && !Reply.Generation && !Reply.Address && !Reply.Value);
+  CHECK(Core.State==MtkPmicBrokerStatePending && Core.Generation==Foreign.Generation);
+  CHECK(DriveVersionToTerminal(MTK_PMIC_BROKER_VERSION,Foreign.Generation,&Reply)==MtkPmicBrokerResultSuccess);
+  CHECK(AckVersion(MTK_PMIC_BROKER_VERSION,Foreign.Generation)==MtkPmicBrokerResultSuccess);
+  const uint64_t Lease=AcquireConnLease();
+  CHECK(SendVersion(ConnVersion,MtkPmicBrokerBeginConnWrite,Lease,0x1E8CU,0xBC50U,1,&Reply)==MtkPmicBrokerResultBusy);
+  CHECK(!Reply.State && Reply.Generation==Lease && Reply.Address==0x1E8CU && Reply.Value==0xBC50U);
+  const unsigned Writes=Model.WriteCalls;
+  Model.NoInitDone=1;
+  CHECK(SendVersion(ConnVersion,MtkPmicBrokerBeginConnRead,Lease,0x1D2AU,0,0,&Reply)==MtkPmicBrokerResultBusy);
+  CHECK(!Reply.State && Reply.Generation==Lease && Reply.Address==0x1D2AU && !Reply.Value &&
+        Core.Generation==Lease && Model.WriteCalls==Writes);
+  Model.NoInitDone=0;
+  CHECK(SendVersion(ConnVersion,MtkPmicBrokerBeginConnRead,Lease,0x1D2AU,0,0,&Reply)==MtkPmicBrokerResultInProgress);
+  const uint64_t Job=Reply.Generation;
+  CHECK(StepVersion(ConnVersion,Job,1,&Reply)==MtkPmicBrokerResultBusy &&
+        !Reply.State && Reply.Generation==Job && !Reply.Address && !Reply.Value);
+  Model.NoInitDone=1;
+  CHECK(StepVersion(ConnVersion,Job,0,&Reply)==MtkPmicBrokerResultBusy &&
+        !Reply.State && Reply.Generation==Job && !Reply.Address && !Reply.Value);
+  CHECK(Core.State==MtkPmicBrokerStatePending && Core.Generation==Job && Model.WriteCalls==Writes);
+  Model.NoInitDone=0;
+  Model.Pmic[0x1D2AU]=0x4321U;
+  CHECK(DriveVersionToTerminal(ConnVersion,Job,&Reply)==MtkPmicBrokerResultSuccess);
+  CHECK(Reply.Value==0x4321U && Reply.Generation==Job);
+  CHECK(AckVersion(ConnVersion,Job)==MtkPmicBrokerResultSuccess);
+  CHECK(StepVersion(ConnVersion,Job+1U,1,&Reply)==MtkPmicBrokerResultStaleGeneration);
+  CHECK(SendVersion(ConnVersion,MtkPmicBrokerReleaseConnRails,Lease+1U,0,0,0,&Reply)==
+        MtkPmicBrokerResultStaleGeneration);
+  CHECK(Core.ConnLeaseToken==Lease);
+
+  CHECK(SendVersion(ConnVersion,MtkPmicBrokerBeginConnRead,Lease,0x1D2AU,0,0,&Reply)==
+        MtkPmicBrokerResultInProgress);
+  const uint64_t Timed=Reply.Generation;
+  const unsigned BeforeTimeout=Model.CommandEffects;
+  Model.NoInitDone=1;
+  Model.TimeUs+=1000000U;
+  CHECK(StepVersion(ConnVersion,Timed,0,&Reply)==MtkPmicBrokerResultTimeout &&
+        Reply.State==MtkPmicBrokerStateFault && Model.CommandEffects==BeforeTimeout);
+
+  ResetHarness();
+  const uint64_t Second=AcquireConnLease();
+  CHECK(SendVersion(ConnVersion,MtkPmicBrokerBeginConnRead,Second,0x1D2AU,0,0,&Reply)==
+        MtkPmicBrokerResultInProgress);
+  const uint64_t InFlight=Reply.Generation;
+  CHECK(StepVersion(ConnVersion,InFlight,0,&Reply)==MtkPmicBrokerResultInProgress);
+  const unsigned BeforeFault=Model.CommandEffects, BeforeClear=Model.ClearEffects;
+  Model.NoInitDone=1;
+  CHECK(StepVersion(ConnVersion,InFlight,0,&Reply)==MtkPmicBrokerResultIoError &&
+        Reply.State==MtkPmicBrokerStateFault);
+  Model.NoInitDone=0;
+  CHECK(StepVersion(ConnVersion,InFlight,0,&Reply)==MtkPmicBrokerResultIoError &&
+        Model.CommandEffects==BeforeFault && Model.ClearEffects==BeforeClear);
 }
 
 static void
@@ -1743,6 +1808,7 @@ TestGaugeLeaseAndRegisterScope(void)
         MtkPmicBrokerGaugeAddressAllowed(0x012EU) &&
         MtkPmicBrokerGaugeAddressAllowed(0x038AU) &&
         MtkPmicBrokerGaugeAddressAllowed(0x0D0AU) &&
+        MtkPmicBrokerGaugeAddressAllowed(0x0D9AU) &&
         !MtkPmicBrokerGaugeAddressAllowed(0x1508U));
   for (uint32_t Index=0;Index<sizeof(Adc)/sizeof(Adc[0]);++Index) {
     GaugeJob(MtkPmicBrokerBeginGaugeWrite,Lease,0x1108U,Adc[Index].Request,
@@ -2169,6 +2235,7 @@ main(void)
   TestHeadphoneFieldScope();
   TestAudioDuplexLeaseAndFieldScope();
   TestConnLease();
+  TestConnBusyContract();
   TestConnVs2VoteAndFault();
   TestConnVcn28();
   TestSdPowerLease();

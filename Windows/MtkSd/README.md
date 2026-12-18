@@ -90,8 +90,9 @@ and can change card power from an SDPORT bus operation at APC_LEVEL.
 Power-on waits for the acknowledged lease and the same 20 ms settle time
 used by `SdCardIdentification`. Stop the clock and retire commands and
 DMA before releasing power. The broker restores the inherited rail state.
-An uncertain accepted operation retains the module lock and blocks new
-slot commands until restart.
+An uncertain accepted operation blocks further rail requests; it does not
+permit replay. The operating system module pin is handled separately as
+described below.
 
 The kernel opens the PRM interface only after `IoInitSystem`, which waits
 for this host's START, so during boot every PRM call answers
@@ -153,11 +154,32 @@ its first command, SEND_CID. `python3 Windows/build.py --sd --test` runs
 `--sdbus-inf` with an inbox `sdbus.inf` to compare the tables with it.
 
 The `MtkSlot` record under the service key keeps the last 32 slot events.
+A CMD12/CMD13 transport success with R1 error bits is recorded here with
+the command index and full response. SDPORT still receives the original
+transport result and interprets the response. `MtkSdIo.Errors` counts only
+block-transfer failures, not stop/status commands or requests that failed
+before a block transfer started. Zero does not prove the entire storage
+stack returned success.
 A successful command is recorded with its index as the status and its full
 32-bit response (R1 status, R3 OCR with CCS, R6 RCA). A failure is recorded
 with its NTSTATUS. Successful block reads and writes, CMD12 and CMD13 only
 increment the counter in the record header (bytes 12 to 15), so card setup
 and failures are kept.
+
+Initialization keeps the last phase, detail, and full NTSTATUS in
+MtkSdInitStage, MtkSdInitDetail, and MtkSdInitStatus beside MtkSlot.
+Stage 1 validates resources (detail is the legacy rejection code), 2
+gets the ACPI PDO, 3 initializes PMIC state, 4 allocates DMA, and 5 reaches
+card detection (detail 1 means present). Stage 5 with detail 0 is not
+a failure. Debugger output at PASSIVE_LEVEL mirrors the result.
+
+Suspend/save and restore write bounded MtkSlot notes with value
+0x53500000 OR the context step: 1 saved, 2 bus operation busy, 3 DMA or
+request busy, 4 context rejected, 5 no host state needed, 6 restored, 7
+restore rejected, 8 no context needed, 9 requires reset. The note has the
+original decision status, boot-relative milliseconds, and existing
+host/power flags. DISPATCH_LEVEL uses the existing passive work item for
+storage; dump mode does not emit these events.
 
 `GetCardDetectState` reads active-high GPIO7 through `SDCD`. The host
 `SDC1` `_CRS` describes the MSDC1 interrupt and its two MMIO ranges; this
@@ -292,3 +314,27 @@ timeout, cancellation, card removal and subsequent requests. Set `CC=gcc`
 on builders with GCC's sanitizer runtime. The DMA source also compiles as
 an ARM64 Windows kernel object. The Windows driver and its callbacks have been
 built and tested with simulated SDPORT and MSDC1 services.
+
+## SD power PRM close policy (0.2.15.2)
+
+The Windows PRM module pin and the firmware SD power lease have distinct
+lifetimes. SD always attempts to return the former before reporting a successful
+transaction; a legitimate firmware rail lease can remain held. Only statuses
+that explicitly refuse execution permit retrying the unlock. Contention has
+the existing 50 ms budget plus an explicit attempt limit. Interface inaccessible
+gets at most one immediate retry and cannot delay boot waiting for PRM to open.
+
+After a refused unlock, the next live power call must close the recorded pin
+before it can start any other rail request. The passive slot Cleanup callback
+also attempts a close-only drain even when DMA or the SD clock blocks rail-off.
+A failed close is never reported as success. After an ambiguous unlock error
+the driver quarantines rail operations and does not try to unlock since Windows
+may already have granted the module to a sibling. Exhausted refusals are not
+proof of an unowned lock. No force-unlock, new waits in SDPORT Save/RestoreContext,
+nor PRM work in the crash-dump path.
+
+The existing offline MtkSd slot record includes a power close note with the
+unmodified Windows status: value `0x53504C01` means known pin retained,
+`0x53504C02` means ambiguous ownership. This is separate from PMIC response
+Busy, rail adoption/fallback, or any evidence about the holder of another
+driver's lock.

@@ -153,6 +153,13 @@ MtkSc8989xOtgAdopt(
   MTK_SC8989X_OTG_CORE *Core
   );
 
+/* A read-only takeover that requires the complete source vector from one
+ * fresh sample: OTG_CONFIG set, CHG_CONFIG clear and both control pins high. */
+MTK_SC8989X_OTG_STATUS
+MtkSc8989xOtgAdoptLiveSource(
+  MTK_SC8989X_OTG_CORE *Core
+  );
+
 /* Restore only bits and pins this core attempted to change, in reverse order.
  * This is allowed after detach so a source can be shut down. */
 MTK_SC8989X_OTG_STATUS

@@ -459,7 +459,9 @@ class Probe:
         filename=("\\EFI\\BOOT\\BOOTAA64.EFI\0").encode("utf-16le")
         dp+=struct.pack("<BBH",4,4,4+len(filename))+filename+b"\x7f\xff\x04\x00"
         self.write(s+0x2000,dp);self.write(s+0x6000,bytes(24))
-        parent=self.read64(self.address("UiApp","gImageHandle"))
+        parent_module="Shell" if report.get("production_bootshim") else "UiApp"
+        parent=self.read64(self.address(parent_module,"gImageHandle"))
+        assert parent, "Loaded EFI parent image handle is missing"
         rc=self.call("DxeCore","CoreLoadImage",0,parent,s+0x2000,0,0,s+0x6000)
         assert rc==0,("external CoreLoadImage",hex(rc))
         image_handle=self.read64(s+0x6000)
@@ -483,7 +485,7 @@ class Probe:
         report["external_EFI_boot"]=dict(path="\\EFI\\BOOT\\BOOTAA64.EFI",
             image_handle=hex(image_handle),image_base=hex(base),image_size=size,
             milestones=observations,framebuffer=self.framebuffer("external-shell"),
-            launch="real CoreLoadImage from USB device path + CoreStartImage; no source buffer",
+            launch="real CoreLoadImage from removable-media device path + CoreStartImage; no source buffer",
             kernel_booted=False)
 
 def select_device_check(p):

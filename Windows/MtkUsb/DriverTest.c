@@ -183,7 +183,15 @@ static MTK_USB_PHY_STATUS UsbTestMtkUsbPhyCoreSetUsbMode(
 
 #define MTK_USB_CONNECTOR_TEST 1
 #define MTK_USB_CONNECTOR_TEST 1
+static ULONG UsbTestDbgPrintEx(ULONG Component,ULONG Level,const char *Format,...) {
+  UNREFERENCED_PARAMETER(Component);
+  UNREFERENCED_PARAMETER(Level);
+  UNREFERENCED_PARAMETER(Format);
+  return 0;
+}
+#define DbgPrintEx UsbTestDbgPrintEx
 #include "Driver.c"
+#undef DbgPrintEx
 
 int UsbIsochronousTestMain(void);
 int UsbIsoSofTestMain(void);
@@ -4391,22 +4399,28 @@ static VOID UsbTestPortInterruptLifecycle(VOID) {
   USB_CONTROLLER *D=&UsbTestController;
   PULONG L1Status=(PULONG)(UsbTestRegisters+0xa0);
   PULONG L1Mask=(PULONG)(UsbTestRegisters+0xa4);
-  ULONG Enqueues,Reads;
+  ULONG Enqueues,Reads,Value;
 
   UsbTestInitController();UsbTestFillResources();
   UsbTestInterrupt.CreateStatus=STATUS_INSUFFICIENT_RESOURCES;
   CHECK(UsbPrepare(TEST_DEVICE,TEST_RAW_RESOURCES,TEST_TRANSLATED_RESOURCES)==STATUS_INSUFFICIENT_RESOURCES);
   CHECK(UsbTestInterrupt.Create==1 && !UsbTestInterrupt.Delete && !D->Interrupt &&
         !D->Prepared && !D->Registers && !D->Handoff && UsbTestUnmapCalls==2);
+  CHECK(UsbTestDiagValue(L"MtkUsbPrepareStage",&Value) && Value==UsbPrepareInterruptCreate);
+  CHECK(UsbTestDiagValue(L"MtkUsbPrepareStatus",&Value) && Value==(ULONG)STATUS_INSUFFICIENT_RESOURCES);
 
   UsbTestInitController();UsbTestFillResources();
   UsbTestTranslated[2].Flags=CM_RESOURCE_INTERRUPT_LATCHED;
   CHECK(UsbPrepare(TEST_DEVICE,TEST_RAW_RESOURCES,TEST_TRANSLATED_RESOURCES)==STATUS_DEVICE_CONFIGURATION_ERROR);
   CHECK(!UsbTestInterrupt.Create && !UsbTestMapCalls);
+  CHECK(UsbTestDiagValue(L"MtkUsbPrepareStage",&Value) && Value==UsbPrepareInterrupt);
+  CHECK(UsbTestDiagValue(L"MtkUsbPrepareDetail",&Value) && Value==2);
   UsbTestTranslated[2].Flags=CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE;
   UsbTestTranslated[2].u.Interrupt.Vector=0x90;
   CHECK(UsbPrepare(TEST_DEVICE,TEST_RAW_RESOURCES,TEST_TRANSLATED_RESOURCES)==STATUS_SUCCESS);
   CHECK(UsbTestInterrupt.Create==1 && D->Interrupt==TEST_INTERRUPT && !UsbTestMmioWrites);
+  CHECK(UsbTestDiagValue(L"MtkUsbPrepareStage",&Value) && Value==UsbPrepareReady);
+  CHECK(UsbTestDiagValue(L"MtkUsbPrepareStatus",&Value) && Value==(ULONG)STATUS_SUCCESS);
   D->Phy=(PUCHAR)UsbTestPhy;D->PhyBytes=MTK_MUSB_PLATFORM_PHY_BYTES;
   UsbTestPhy[MTK_MUSB_PLATFORM_PHY_ACR1/4]=0x009c4400;
   UsbTestPhy[MTK_MUSB_PLATFORM_PHY_ACR6/4]=0x50100475;
@@ -4804,6 +4818,9 @@ static VOID UsbTestRootPortSleep(BOOLEAN RemoteWake) {
   CHECK(UsbD0Exit(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
   CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_NOT_SUPPORTED);
   CHECK(!D->Online&&D->Stopping);
+  ULONG ResumeDiag;
+  CHECK(UsbTestDiagValue(L"MtkUsbResumeStage",&ResumeDiag) && ResumeDiag==UsbResumeNoContext);
+  CHECK(UsbTestDiagValue(L"MtkUsbResumeStatus",&ResumeDiag) && ResumeDiag==(ULONG)STATUS_NOT_SUPPORTED);
 }
 
 static VOID UsbTestRetainedGateRecovery(VOID) {
@@ -7360,6 +7377,8 @@ static VOID UsbTestDiagRecords(VOID) {
   CHECK(UsbTestDiagValue(L"Starts",&Value) && Value==2 && !UsbTestDiagValue(L"OlderStage",&Value));
   UsbTestHostFirstFinish();
   CHECK(UsbTestDiskValue(L"Stage",&Value) && Value==((ULONG)UsbStageReleased<<24));
+  CHECK(UsbTestDiskValue(L"MtkUsbReleaseStage",&Value) && Value==UsbReleaseDone);
+  CHECK(UsbTestDiskValue(L"MtkUsbReleaseStatus",&Value) && Value==(ULONG)STATUS_SUCCESS);
   UsbDiagBegin(D);
   CHECK(UsbTestDiagValue(L"PrevStage",&Value) && Value==((ULONG)UsbStageReleased<<24));
   CHECK(UsbTestDiagValue(L"OlderStage",&Value) && (Value>>24)==UsbStageRunning);
@@ -7666,11 +7685,84 @@ static VOID UsbTestConnectorPowerSwap(VOID) {
   ChgClose(&B->Pin[1]);ChgClose(&B->Pin[0]);ChgClose(&B->I2c);
 }
 
+static VOID UsbTestLateBoostOwnership(VOID) {
+  MTK_BATTERY_CHARGER *B=&UsbTestBat;
+  MTK_CHARGER_CLIENT Client={sizeof(Client),&UsbTestController.Tc,UsbTcEvidence,UsbTcConfirm,NULL};
+  MTK_BATTERY_CHARGER_STATE State;
+  USHORT SystemMv;
+  ULONGLONG Token;
+  ULONG Writes,Pins;
+
+  UsbTestInitController();
+  UsbTestBoardReset();
+  memset(B,0,sizeof(*B));
+  UsbTestTranslatedCount=UsbTestRawCount=0;
+  UsbTestTcAddConnections(2,2);
+  UsbTestTranslated[0].Type=CmResourceTypeNull;
+  B->Device=TEST_DEVICE;
+  MtkChargerCoreInitialize(&B->Core);
+  CHECK(BatteryChargerPrepare(B,TEST_TRANSLATED_RESOURCES)==STATUS_SUCCESS && B->OtgReady);
+
+  UsbTestBoard.Sc[0x03]=0x2a;
+  UsbTestBoard.Sc[0x0b]=0xe0;
+  UsbTestBoard.Pin48=UsbTestBoard.Pin86=1;
+  UsbTestBoard.FailMotp=1;
+  BatteryChargerStart(B);
+  CHECK(B->Otg.State==MtkSc8989xOtgStateIdle && !UsbTestBoard.FailMotp);
+  CHECK(ChgBind(B,&Client,&Token)==STATUS_SUCCESS && Token);
+  Writes=UsbTestBoard.ChargerWrites;
+  Pins=UsbTestBoard.PinWrites;
+
+  UsbTestBoard.FailMotp=1;
+  (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
+  CHECK(B->LastResult==MtkChargerCoreBoostUnowned && B->Otg.State==MtkSc8989xOtgStateIdle);
+  CHECK(State==MtkBatteryChargerUnknown && UsbTestBoard.ChargerWrites==Writes && UsbTestBoard.PinWrites==Pins);
+
+  MTK_CHARGER_INPUT Suspend={0};
+  Suspend.Size=sizeof(Suspend);
+  Suspend.Kind=MtkChargerInputNone;
+  Suspend.Flags=MTK_CHARGER_INPUT_SUSPEND_SINK;
+  CHECK(ChgReportInput(B,Token,&Suspend)==STATUS_DEVICE_NOT_READY);
+  CHECK(UsbTestBoard.ChargerWrites==Writes && !B->Core.SinkIsolationOwned);
+
+  UsbTestBoard.Sc[0x03]=0x0a;
+  CHECK(ChgSetVbusSource(B,Token,FALSE,0,NULL)==STATUS_DEVICE_NOT_READY);
+  UsbTestBoard.Sc[0x0b]=0;
+  CHECK(ChgSetVbusSource(B,Token,FALSE,0,NULL)==STATUS_DEVICE_NOT_READY);
+  CHECK(UsbTestBoard.ChargerWrites==Writes && UsbTestBoard.PinWrites==Pins);
+
+  UsbTestBoard.Sc[0x03]=0x2a;
+  UsbTestBoard.Sc[0x0b]=0xe0;
+  (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
+  CHECK(MtkSc8989xOtgIsOutputEnabled(&B->Otg) && B->VbusState==MtkChargerVbusAdopted);
+  CHECK(UsbTestBoard.ChargerWrites==Writes && UsbTestBoard.PinWrites==Pins);
+  (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
+  CHECK(State==MtkBatteryChargerOffline && B->Core.State==MtkChargerCoreBoosting);
+  CHECK(UsbTestBoard.ChargerWrites==Writes+1 && UsbTestBoard.PinWrites==Pins && B->Core.Kicks==1);
+
+  CHECK(ChgSetVbusSource(B,Token,FALSE,0,NULL)==STATUS_SUCCESS && B->VbusState==MtkChargerVbusOff);
+  CHECK(UsbTestBoard.Pin48==0 && UsbTestBoard.Pin86==0 && (UsbTestBoard.Sc[0x03]&0x30)==0x10);
+
+  /* A latch read during adoption must be handled before the next sample. */
+  UsbTestBoard.Sc[0x03]=0x2a;
+  UsbTestBoard.Sc[0x0b]=0xe0;
+  UsbTestBoard.Sc[0x0c]=CHG_REG0C_BOOST_FAULT;
+  UsbTestBoard.Pin48=UsbTestBoard.Pin86=1;
+  (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
+  CHECK(B->VbusState==MtkChargerVbusOff && B->VbusReason==MtkChargerVbusReasonBoostFault);
+  CHECK(!UsbTestBoard.Pin86 && !(UsbTestBoard.Sc[0x03]&0x20) && B->Core.Kicks==1);
+
+  CHECK(ChgUnbind(B,Token,0)==STATUS_SUCCESS);
+  CHECK(BatteryChargerStop(B)==STATUS_SUCCESS);
+  ChgClose(&B->Pin[1]);ChgClose(&B->Pin[0]);ChgClose(&B->I2c);
+}
+
 /* Link a separate entry for the cross-driver tests. Both PE harnesses run
  * with the normal instruction and time limits. */
 int TestChargerPair(void) {
   UsbTestFailure=UsbTestChecks=0;UsbTestInstallMocks();
   UsbTestChargerOwner();
+  UsbTestLateBoostOwnership();
   UsbTestBatteryAndUsb(FALSE,FALSE);
   UsbTestBatteryAndUsb(TRUE,FALSE);
   UsbTestBatteryAndUsb(FALSE,TRUE);

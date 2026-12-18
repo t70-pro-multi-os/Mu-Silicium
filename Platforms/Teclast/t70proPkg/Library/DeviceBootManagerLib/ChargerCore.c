@@ -169,8 +169,8 @@ T70ChargerStep (
     State->Run = TRUE;
   }
 
-  // Keep the animation on the last known state across failed reads.
-  if (Input->Supply != T70ChargerSupplyUnknown) {
+  // Keep the last known animation state until the charger can classify input.
+  if ((Input->Supply == T70ChargerSupplyOnline) || (Input->Supply == T70ChargerSupplyOffline)) {
     BOOLEAN Online = Input->Supply == T70ChargerSupplyOnline;
 
     BOOLEAN Charging = Online && Input->Charging;

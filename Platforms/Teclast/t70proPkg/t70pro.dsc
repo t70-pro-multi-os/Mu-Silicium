@@ -15,6 +15,9 @@
   DEFINE ENABLE_SECUREBOOT = 0
   DEFINE USE_PHYSICAL_TIMER = 1
   DEFINE USE_CUSTOM_DISPLAY_DRIVER = 1
+!ifndef T70_GPU_POWER_ON
+  DEFINE T70_GPU_POWER_ON = TRUE
+!endif
   DEFINE FD_BASE = 0x44000000
   DEFINE FD_SIZE = 0x00400000
   DEFINE FD_BLOCKS = 0x400
@@ -208,10 +211,10 @@
   MediaTekPkg/Drivers/FramebufferGopDxe/FramebufferGopDxe.inf
   MediaTekPkg/Drivers/MusbHostDxe/MusbHostDxe.inf
   t70proPkg/Drivers/MusbHandoffDxe/MusbHandoffDxe.inf
-  # Mali-G57 power record; T70_GPU_POWER_ON also powers the GPU at ReadyToBoot.
+  # Power on Mali-G57 at ReadyToBoot by default and publish the result.
   t70proPkg/Drivers/GpuPowerDxe/GpuPowerDxe.inf {
     <BuildOptions>
-!ifdef T70_GPU_POWER_ON
+!if $(T70_GPU_POWER_ON) == TRUE
       *_*_*_CC_FLAGS = -DT70_GPU_POWER_ON=1
 !endif
   }

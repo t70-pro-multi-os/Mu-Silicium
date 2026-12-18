@@ -34,7 +34,7 @@ def has_id(text, hardware_id):
     return "%Description%=Install,ACPI" + chr(92) + hardware_id in text
 
 for label, text, version in (("MtkUfs", ufs, "12/12/2026,0.3.4.4"),
-                             ("MtkUfsPower", power, "12/12/2026,0.2.6.2")):
+                             ("MtkUfsPower", power, "12/18/2026,0.2.6.4")):
     assert has_id(text, "HANA678B"), label
     service = section(text, "Service")
     assert service.get("servicetype") == "1", label
@@ -53,7 +53,7 @@ assert section(power, "Install.NT.Filters").get("addfilter") == "MtkUfsPower,,Uf
 assert section(power, "UfsPowerFilter").get("filterposition") == "Upper"
 
 assert has_id(sd, "HANA6792")
-assert section(sd, "Version").get("driverver") == "12/12/2026,0.2.15.1"
+assert section(sd, "Version").get("driverver") == "12/18/2026,0.2.15.3"
 sd_service = section(sd, "Service")
 assert sd_service.get("servicetype") == "1"
 assert sd_service.get("starttype") == "3"
@@ -93,7 +93,7 @@ assert connector_service.get("dependencies") == "UcmCx0101"
 assert "bootflags" not in connector_service
 
 assert has_id(i2c, "HANA6789")
-assert section(i2c, "Version").get("driverver") == "12/15/2026,0.1.4.4"
+assert section(i2c, "Version").get("driverver") == "12/18/2026,0.1.4.5"
 i2c_service = section(i2c, "Service")
 assert i2c_service.get("servicetype") == "1"
 assert i2c_service.get("starttype") == "3"

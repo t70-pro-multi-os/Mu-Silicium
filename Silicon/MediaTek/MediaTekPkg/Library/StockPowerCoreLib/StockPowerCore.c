@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <Library/StockPowerCore.h>
 
-#define SC8989X_DRIVER_PART_MASK 0x94U
+#define SC8989X_DRIVER_PART_MASK   0x94U
+#define SC89890H_POWER_PATH_PART_MASK 0x14U /* board stock driver codes 2 and 4 */
+#define SC89890H_SYSTEM_MIN_MASK   0x0EU
+#define SC89890H_POWER_PATH_MASK \
+  (SC89890H_SYSTEM_MIN_MASK | SP_SC89890H_CHARGE_ENABLE | SP_SC8989X_BOOST_ENABLE_MASK)
 #define HUSB311_EXPECTED_VENDOR_ID 0x2E99U
 #define HUSB311_EXPECTED_DEVICE_ID 0x0311U
 
@@ -115,16 +119,23 @@ SpReadSc8989xBoostState(
   return SpPowerOk;
 }
 
-SP_POWER_STATUS
-SpReadSc8989xChargeState(
+static SP_POWER_STATUS
+ReadSc8989xChargeState(
   SP_READ_REGS Read,
   void *Context,
-  SP_SC8989X_CHARGE_STATE *State
+  SP_SC8989X_CHARGE_STATE *State,
+  SP_SC89890H_POWER_PATH *PowerPath
   )
 {
+  static const SP_U16 SystemMinimumMillivolts[] = {
+    2600U, 2800U, 3000U, 3200U, 3400U, 3500U, 3600U, 3700U
+  };
   SP_SC8989X_IDENTITY Identity;
   SP_SC8989X_CHARGE_STATE Result;
   SP_POWER_STATUS ReadStatus;
+  SP_U8 Before;
+  SP_U8 After;
+  int HaveControl;
 
   if ((Read == 0) || (State == 0)) {
     return SpPowerInvalid;
@@ -137,9 +148,19 @@ SpReadSc8989xChargeState(
     return SpPowerUnsupported;
   }
 
+  HaveControl = (PowerPath != 0) &&
+    (((1U << Identity.PartCode) & SC89890H_POWER_PATH_PART_MASK) != 0U) &&
+    (ReadRegisters(Read, Context, SP_SC8989X_REG_BOOST_CONTROL, 1, &Before) == SpPowerOk);
   ReadStatus = ReadRegisters(Read, Context, SP_SC8989X_REG_STATUS_B, 1, &Result.StatusB);
   if (ReadStatus != SpPowerOk) {
     return ReadStatus;
+  }
+  if (HaveControl &&
+      (ReadRegisters(Read, Context, SP_SC8989X_REG_BOOST_CONTROL, 1, &After) == SpPowerOk) &&
+      (((Before ^ After) & SC89890H_POWER_PATH_MASK) == 0U)) {
+    PowerPath->Control3 = After;
+    PowerPath->SystemMinimumMillivolts =
+      SystemMinimumMillivolts[(After & SC89890H_SYSTEM_MIN_MASK) >> 1];
   }
   Result.PartCode = Identity.PartCode;
   Result.ChargeStateCode = (SP_U8)((Result.StatusB >> 3) & 3U);
@@ -148,6 +169,36 @@ SpReadSc8989xChargeState(
   Result.ChargeStatus = DecodeChargeStatus(Result.ChargeStateCode, Result.VbusStateCode);
   *State = Result;
   return SpPowerOk;
+}
+
+SP_POWER_STATUS
+SpReadSc8989xChargeState(
+  SP_READ_REGS Read,
+  void *Context,
+  SP_SC8989X_CHARGE_STATE *State
+  )
+{
+  return ReadSc8989xChargeState(Read, Context, State, 0);
+}
+
+SP_POWER_STATUS
+SpReadSc8989xChargeSnapshot(
+  SP_READ_REGS Read,
+  void *Context,
+  SP_SC8989X_CHARGE_SNAPSHOT *Snapshot
+  )
+{
+  SP_SC8989X_CHARGE_SNAPSHOT Result = {0};
+  SP_POWER_STATUS Status;
+
+  if (Snapshot == 0) {
+    return SpPowerInvalid;
+  }
+  Status = ReadSc8989xChargeState(Read, Context, &Result.Charge, &Result.PowerPath);
+  if (Status == SpPowerOk) {
+    *Snapshot = Result;
+  }
+  return Status;
 }
 
 SP_POWER_STATUS

@@ -15,6 +15,10 @@
 //
 #define WIN32_NO_STATUS
 #include <windows.h>
+#define T70_TRACE_DRIVER "MtkSensors"
+#define T70_TRACE_UMDF
+#include "../Tools/T70DriverTrace.h"
+#undef T70_TRACE_UMDF
 #undef WIN32_NO_STATUS
 #include <ntstatus.h>
 #include <wdf.h>
@@ -1183,29 +1187,12 @@ static NTSTATUS SnsReadList(SNS_DEVICE *D)
     return STATUS_SUCCESS;
 }
 
-/* READY handshake, shared memory, time base, list; caller holds the lock. */
-static NTSTATUS SnsBringUp(SNS_DEVICE *D)
+static NTSTATUS SnsRequestReady(SNS_DEVICE *D)
 {
-    NTSTATUS Status;
-    ULONGLONG Start;
-    D->Running = FALSE;
-    D->RestartPending = FALSE;
-    D->ReadySeen = FALSE;
-    MtkHubCancelPending(&D->Link);
-    /* Discard what an earlier driver instance left pending. */
-    Start = GetTickCount64();
-    while (SnsPoll(D)) {
-        if (GetTickCount64() - Start >= SNS_READY_MS) {
-            SnsStage(D, MtkSnsStageReady, STATUS_IO_TIMEOUT);
-            return STATUS_IO_TIMEOUT;
-        }
-    }
-    D->ReadySeen = FALSE;
-    Start = GetTickCount64();
-    /* One lost host notification used to strand the whole device. Keep
-     * the original five-second deadline across all sends. A busy outbound
-     * mailbox can still have a delayed reply on the inbound pin. */
-    Status = STATUS_DEVICE_NOT_READY;
+    NTSTATUS Status = STATUS_DEVICE_NOT_READY;
+    ULONGLONG Start = GetTickCount64();
+    /* Keep the original five-second deadline across all sends. A busy
+     * outbound mailbox can still have a delayed reply on the inbound pin. */
     for (unsigned Attempt = 0; Attempt < 3; ++Attempt) {
         const ULONG Until = Attempt == 0 ? 500U : Attempt == 1 ? 1500U : SNS_READY_MS;
         if (GetTickCount64() - Start >= SNS_READY_MS) break;
@@ -1219,6 +1206,30 @@ static NTSTATUS SnsBringUp(SNS_DEVICE *D)
         if (NT_SUCCESS(Status)) Status = STATUS_DEVICE_NOT_READY;
     }
     D->Diag.ReadyWaitMs = (uint32_t)(GetTickCount64() - Start);
+    return Status;
+}
+
+/* READY handshake, shared memory, time base, list; caller holds the lock. */
+static NTSTATUS SnsBringUp(SNS_DEVICE *D, BOOLEAN Recovering)
+{
+    D->Running = FALSE;
+    D->RestartPending = FALSE;
+    D->ReadySeen = Recovering && D->ReadySeen;
+    D->Diag.ReadyWaitMs = 0;
+    MtkHubCancelPending(&D->Link);
+
+    /* Drain inbound pins. On a fresh mapping a buffered READY may belong
+     * to the previous owner. During D0 recovery keep the READY seen on
+     * this mapping, including one still pending on the inbound pin. */
+    ULONGLONG Start = GetTickCount64();
+    while (SnsPoll(D)) {
+        if (GetTickCount64() - Start >= SNS_READY_MS) {
+            SnsStage(D, MtkSnsStageReady, STATUS_IO_TIMEOUT);
+            return STATUS_IO_TIMEOUT;
+        }
+    }
+    if (!Recovering) D->ReadySeen = FALSE;
+    NTSTATUS Status = D->ReadySeen ? STATUS_SUCCESS : SnsRequestReady(D);
     SnsStage(D, MtkSnsStageReady, Status);
     if (!NT_SUCCESS(Status)) return Status;
 
@@ -1429,7 +1440,11 @@ static NTSTATUS SnsCreateSensors(SNS_DEVICE *D)
         SENSOR_CONFIG_INIT(&Config);
         Config.pEnumerationList = &S->Enumeration.List;
         Status = SensorsCxSensorInitialize(Object, &Config);
-        if (!NT_SUCCESS(Status)) break;
+        if (!NT_SUCCESS(Status)) {
+            S->Object = NULL;
+            WdfObjectDelete(Object);
+            break;
+        }
         S->Created = TRUE;
         D->Diag.CreatedMask |= SnsBit(S->Kind);
     }
@@ -1840,10 +1855,10 @@ static NTSTATUS SnsConnectInterrupt(SNS_DEVICE *D, PCM_PARTIAL_RESOURCE_DESCRIPT
 
 /* Missing SCP replies can recover in D0. Resource, protocol and
  * SensorsCx errors still fail start at the point that detected them. */
-static NTSTATUS SnsInitializeHub(SNS_DEVICE *D)
+static NTSTATUS SnsInitializeHub(SNS_DEVICE *D, BOOLEAN Recovering)
 {
     D->StartupPending = FALSE;
-    NTSTATUS Status = SnsBringUp(D);
+    NTSTATUS Status = SnsBringUp(D, Recovering);
     /* READY seen inside this attempt is consumed, even if a later step fails. */
     D->ReadySeen = FALSE;
     if (!NT_SUCCESS(Status)) {
@@ -1862,7 +1877,7 @@ static NTSTATUS SnsInitializeHub(SNS_DEVICE *D)
 
 static NTSTATUS SnsContinueStartup(SNS_DEVICE *D)
 {
-    NTSTATUS Status = SnsInitializeHub(D);
+    NTSTATUS Status = SnsInitializeHub(D, TRUE);
     if (!NT_SUCCESS(Status)) return Status;
     D->RetryStep = 0;
     Status = SnsResume(D);
@@ -1872,6 +1887,7 @@ static NTSTATUS SnsContinueStartup(SNS_DEVICE *D)
 
 NTSTATUS SnsPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
     SNS_DEVICE *D = SnsDeviceContext(Device);
     NTSTATUS Status = STATUS_SUCCESS;
     ULONG Memory = 0, Interrupts = 0, Count = WdfCmResourceListGetCount(Translated);
@@ -1905,12 +1921,12 @@ NTSTATUS SnsPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tra
 
     if (NT_SUCCESS(Status)) {
         SnsLoadCalibration(D);
-        Status = SnsInitializeHub(D);
+        Status = SnsInitializeHub(D, FALSE);
         if (D->StartupPending) Status = STATUS_SUCCESS;
     }
     WdfWaitLockRelease(D->Lock);
     if (!NT_SUCCESS(Status)) SnsUnmap(D);
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 /* A sensor absent at boot has no SensorsCx object and cannot be started
@@ -2078,6 +2094,7 @@ VOID SnsWakeTriggered(WDFDEVICE Device)
 
 NTSTATUS SnsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
     SNS_DEVICE *D = SnsDeviceContext(Device);
     unsigned References = 0;
     UNREFERENCED_PARAMETER(Translated);
@@ -2105,11 +2122,12 @@ NTSTATUS SnsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     for (unsigned Index = 0; Index < References; ++Index)
         WdfDeviceResumeIdle(Device);
     SnsUnmap(D);
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS SnsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
 {
+    T70_TRACE_POWER(Previous);
     SNS_DEVICE *D = SnsDeviceContext(Device);
     NTSTATUS Status = STATUS_SUCCESS;
     UNREFERENCED_PARAMETER(Previous);
@@ -2140,11 +2158,12 @@ NTSTATUS SnsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
         SnsStage(D, MtkSnsStageD0, Status);
     }
     WdfWaitLockRelease(D->Lock);
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS SnsD0Ready(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
 {
+    T70_TRACE_POWER(Previous);
     SNS_DEVICE *D = SnsDeviceContext(Device);
     UNREFERENCED_PARAMETER(Previous);
     WdfWaitLockAcquire(D->Lock, NULL);
@@ -2158,11 +2177,12 @@ NTSTATUS SnsD0Ready(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
         SnsQueueService(D);
     }
     WdfWaitLockRelease(D->Lock);
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS SnsD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
+    T70_TRACE_POWER(Target);
     SNS_DEVICE *D = SnsDeviceContext(Device);
     NTSTATUS Status = STATUS_SUCCESS;
     SnsStopRecovery(D);
@@ -2181,11 +2201,12 @@ NTSTATUS SnsD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     }
     SnsStage(D, MtkSnsStageDx, Status);
     WdfWaitLockRelease(D->Lock);
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS SnsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 {
+    T70_TRACE_ENTRY();
     WDF_PNPPOWER_EVENT_CALLBACKS Callbacks;
     WDF_POWER_POLICY_EVENT_CALLBACKS Policy;
     WDF_OBJECT_ATTRIBUTES Attributes;
@@ -2209,23 +2230,23 @@ NTSTATUS SnsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WdfDeviceInitSetPowerPolicyEventCallbacks(Init, &Policy);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, SNS_DEVICE);
     Status = SensorsCxDeviceInitConfig(Init, &Attributes, 0);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
     Status = WdfDeviceCreate(&Init, &Attributes, &Device);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
     D = SnsDeviceContext(Device);
     SnsZero(D, sizeof(*D));
     D->Device = Device;
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = Device;
     Status = WdfWaitLockCreate(&Attributes, &D->Lock);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
     WDF_TIMER_CONFIG Timer;
     WDF_TIMER_CONFIG_INIT(&Timer, SnsRetry);
     Timer.AutomaticSerialization = FALSE;
     Attributes.ExecutionLevel = WdfExecutionLevelPassive;
     Status = WdfTimerCreate(&Timer, &Attributes, &D->RetryTimer);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
     WDF_WORKITEM_CONFIG Work;
     WDF_WORKITEM_CONFIG_INIT(&Work, SnsServiceWork);
@@ -2233,7 +2254,7 @@ NTSTATUS SnsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = Device;
     Status = WdfWorkItemCreate(&Work, &Attributes, &D->ServiceWork);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
     SENSOR_CONTROLLER_CONFIG_INIT(&Config);
     Config.DriverIsPowerPolicyOwner = WdfTrue;
@@ -2250,14 +2271,15 @@ NTSTATUS SnsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Config.EvtSensorSetDataThresholds = SnsSetThresholds;
     Config.EvtSensorGetProperties = SnsGetProperties;
     Config.EvtSensorDeviceIoControl = SnsIoControl;
-    return SensorsCxDeviceInitialize(Device, &Config);
+    return (NTSTATUS)T70_TRACE_RESULT(SensorsCxDeviceInitialize(Device, &Config));
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Path)
 {
+    T70_TRACE_ENTRY();
     WDF_DRIVER_CONFIG Config;
     WDF_DRIVER_CONFIG_INIT(&Config, SnsDeviceAdd);
-    return WdfDriverCreate(Driver, Path, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
+    return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(Driver, Path, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE));
 }
 
 void __cdecl __security_init_cookie(void);
@@ -2267,3 +2289,5 @@ BOOL WINAPI SnsDllMain(HINSTANCE Instance, DWORD Reason, LPVOID Reserved)
     if (Reason == DLL_PROCESS_ATTACH) __security_init_cookie();
     return TRUE;
 }
+
+#undef T70_TRACE_DRIVER

@@ -10,4 +10,10 @@ T70ChargerMode (
   VOID
   );
 
+// Called only after the board logo was drawn successfully.
+VOID
+T70BootLogoDrawn (
+  VOID
+  );
+
 #endif

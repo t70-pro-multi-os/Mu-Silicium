@@ -39,7 +39,7 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def test_cooling(path):
+def test_arm64(path, source_name, label):
     import pefile
     from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
     from unicorn.arm64_const import UC_ARM64_REG_LR, UC_ARM64_REG_PC, UC_ARM64_REG_SP, UC_ARM64_REG_X0
@@ -60,8 +60,8 @@ def test_cooling(path):
                      timeout=10000000, count=50000000)
     assert runner.reg_read(UC_ARM64_REG_PC) == stop
     line = runner.reg_read(UC_ARM64_REG_X0)
-    assert line == 0, f"MdmCoolingTest.c:{line}"
-    print("ARM64 modem cooling callback and CCIF queue tests passed")
+    assert line == 0, f"{source_name}:{line}"
+    print(f"ARM64 {label} tests passed")
 
 
 def main():
@@ -87,6 +87,8 @@ def main():
         parser.error("unexpected driver binding in MtkMdm.inf")
     sources = [PORT / f"{name}.c" for name in SOURCES]
     inputs = [*sources, *sorted(PORT.glob("*.h")), WINDOWS / "MtkSpm/MdPowerInterface.h",
+              WINDOWS / "Tools/T70DriverTrace.h", PORT / "Tests/MdmDataIoTest.c",
+              PORT / "Tests/MdSmemFailureTest.c",
               *[PLATFORM / "Library" / f"Mtk{name}.h" for name in
                 ("MdPrm", "CcciMemoryHandoff", "CcciRuntimeHandoff")], inf, Path(__file__).resolve(), *libs]
     if args.test_cooling:
@@ -124,7 +126,27 @@ def main():
                 test_objects.append(obj)
             run("lld-link", "/nologo", "/machine:arm64", "/subsystem:native", "/nodefaultlib",
                 "/entry:TestMain", "/opt:ref", "/out:" + str(test), *test_objects, KM/"libcntpr.lib")
-            test_cooling(test)
+            test_arm64(test, "MdmCoolingTest.c", "modem cooling callback and CCIF queue")
+
+        data_test = work / "MdmDataIoTest.exe"
+        data_objects = []
+        for path in [PORT / "Tests/MdmDataIoTest.c", PORT / "DpmaifHwCore.c"]:
+            obj = work / ("data-test-" + path.stem + ".obj")
+            run(*flags, "/GS-", "/Gw", "/Tc" + str(path), "/Fo" + str(obj))
+            data_objects.append(obj)
+        run("lld-link", "/nologo", "/machine:arm64", "/subsystem:native", "/nodefaultlib",
+            "/entry:TestMain", "/opt:ref", "/out:" + str(data_test), *data_objects, KM/"libcntpr.lib")
+        test_arm64(data_test, "MdmDataIoTest.c", "MtkMdm DPMAIF I/O and power lease contracts")
+
+        smem_test = work / "MdSmemFailureTest.exe"
+        smem_objects = []
+        for path in [PORT / "Tests/MdSmemFailureTest.c", PORT / "MdSmem.c", PORT / "LkCcciTags.c"]:
+            obj = work / ("smem-test-" + path.stem + ".obj")
+            run(*flags, "/GS-", "/Gw", "/Tc" + str(path), "/Fo" + str(obj))
+            smem_objects.append(obj)
+        run("lld-link", "/nologo", "/machine:arm64", "/subsystem:native", "/nodefaultlib",
+            "/entry:TestMain", "/opt:ref", "/out:" + str(smem_test), *smem_objects, KM/"libcntpr.lib")
+        test_arm64(smem_test, "MdSmemFailureTest.c", "MtkMdm shared-memory clear-plan diagnostics")
 
         package = work / "package"
         package.mkdir()
@@ -136,7 +158,7 @@ def main():
             "/map:" + str(linkmap), *objects, *libs)
         info = subprocess.check_output(["llvm-readobj", "--file-headers", "--coff-imports", image], text=True)
         required = ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_NATIVE", "WdfVersionBind",
-                    "WdfVersionBindClass", "ExGetPrmInterface", "IoGetDeviceInterfaces", "IoGetDeviceDirectory", "IoGetDmaAdapter")
+                    "WdfVersionBindClass", "ExGetPrmInterface", "IoGetDeviceInterfaces", "IoGetDeviceDirectory", "IoGetDmaAdapter", "IoOpenDeviceRegistryKey", "ZwSetValueKey", "ZwFlushKey")
         missing = [symbol for symbol in required if symbol not in info]
         if missing:
             raise ValueError("Missing PE fields or imports " + ", ".join(missing))
@@ -151,6 +173,10 @@ def main():
         version = {"hardware_id": r"ACPI\HANA67B8", "signed": False,
                    "frameworks": {"KMDF": "1.33", "MBBCx": MBBCX, "NetAdapterCx": NETCX},
                    "inputs": hashes, "output": {path.name: sha(path) for path in package.iterdir()}}
+        version["dpmaif_io_test"] = {"status": "pass", "scope": "ARM64 queue plan, doorbell, TX consumers and power lease failure with simulated providers",
+                                      "sha256": sha(data_test)}
+        version["smem_failure_test"] = {"status": "pass", "scope": "ARM64 clear-plan failure diagnostics",
+                                        "sha256": sha(smem_test)}
         if args.test_cooling:
             version["thermal_test"] = {"status": "pass", "scope": "ARM64 callbacks, simulated CCIF",
                                        "sha256": sha(test)}

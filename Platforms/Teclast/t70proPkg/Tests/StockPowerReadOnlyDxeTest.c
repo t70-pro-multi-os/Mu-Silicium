@@ -137,6 +137,7 @@ main(void)
 {
   SP_SC8989X_STATUS ScStatus;
   SP_SC8989X_CHARGE_STATE Charge;
+  SP_SC8989X_CHARGE_SNAPSHOT Snapshot, SnapshotBefore;
   SP_SC8989X_IDENTITY ScIdentity;
   SP_SC8989X_BOOST_STATE ScBoostState, ScBoostBefore;
   SP_HUSB311_IDENTITY HUsbIdentity;
@@ -164,6 +165,7 @@ main(void)
   CHECK(Installs == 1U);
   CHECK(mReadOnlyProtocol.Revision == STOCK_POWER_READ_ONLY_PROTOCOL_REVISION);
   CHECK(mReadOnlyProtocol.GetSc8989xBoostState != NULL);
+  CHECK(mReadOnlyProtocol.GetSc8989xChargeSnapshot != NULL);
 
   ResetBus();
   mBus.ScRegisters[SP_SC8989X_REG_PART_ID] = (SP_U8)(2U << 3);
@@ -196,6 +198,35 @@ main(void)
   mBus.FailRegister = SP_SC8989X_REG_STATUS_B;
   CHECK(mReadOnlyProtocol.GetSc8989xChargeState(&mReadOnlyProtocol, &Charge) == EFI_DEVICE_ERROR);
   CHECK(Charge.ChargeStatus == SpPowerSupplyCharging && Charge.PowerGood && Charge.VbusStateCode == 3U);
+
+  ResetBus();
+  memset(&Snapshot, 0xA5, sizeof(Snapshot));
+  mBus.ScRegisters[SP_SC8989X_REG_PART_ID] = (SP_U8)(2U << 3);
+  mBus.ScRegisters[SP_SC8989X_REG_BOOST_CONTROL] = 0x1AU;
+  mBus.ScRegisters[SP_SC8989X_REG_STATUS_B] = 0x74U;
+  CHECK(mReadOnlyProtocol.GetSc8989xChargeSnapshot(&mReadOnlyProtocol, &Snapshot) == EFI_SUCCESS);
+  CHECK(Snapshot.Charge.PartCode == 2U && Snapshot.Charge.PowerGood == 1U &&
+        Snapshot.Charge.ChargeStateCode == 2U && Snapshot.PowerPath.SystemMinimumMillivolts == 3500U &&
+        Snapshot.PowerPath.Control3 == 0x1AU);
+  CHECK(mBus.TraceCount == 4U);
+  ExpectTransfer(0, STOCK_POWER_SC8989X_ADDRESS, SP_SC8989X_REG_PART_ID, 1);
+  ExpectTransfer(1, STOCK_POWER_SC8989X_ADDRESS, SP_SC8989X_REG_BOOST_CONTROL, 1);
+  ExpectTransfer(2, STOCK_POWER_SC8989X_ADDRESS, SP_SC8989X_REG_STATUS_B, 1);
+  ExpectTransfer(3, STOCK_POWER_SC8989X_ADDRESS, SP_SC8989X_REG_BOOST_CONTROL, 1);
+  ResetBus();
+  mBus.ScRegisters[SP_SC8989X_REG_PART_ID] = (SP_U8)(4U << 3);
+  mBus.ScRegisters[SP_SC8989X_REG_BOOST_CONTROL] = 0x1AU;
+  mBus.ScRegisters[SP_SC8989X_REG_STATUS_B] = 0x74U;
+  CHECK(mReadOnlyProtocol.GetSc8989xChargeSnapshot(&mReadOnlyProtocol, &Snapshot) == EFI_SUCCESS);
+  CHECK(Snapshot.Charge.PartCode == 4U && Snapshot.PowerPath.SystemMinimumMillivolts == 3500U);
+  CHECK(mBus.TraceCount == 4U);
+
+  CHECK(mReadOnlyProtocol.GetSc8989xChargeSnapshot(&mReadOnlyProtocol, NULL) == EFI_INVALID_PARAMETER);
+  SnapshotBefore = Snapshot;
+  mBus.FailEnabled = 1U;
+  mBus.FailRegister = SP_SC8989X_REG_STATUS_B;
+  CHECK(mReadOnlyProtocol.GetSc8989xChargeSnapshot(&mReadOnlyProtocol, &Snapshot) == EFI_DEVICE_ERROR);
+  CHECK(memcmp(&Snapshot, &SnapshotBefore, sizeof(Snapshot)) == 0);
 
   ResetBus();
   memset(&ScBoostState, 0xA5, sizeof(ScBoostState));
@@ -260,6 +291,7 @@ main(void)
   ResetBus();
   mBoardReady.Flags = 0;
   CHECK(mReadOnlyProtocol.GetSc8989xChargeState(&mReadOnlyProtocol, &Charge) == EFI_ACCESS_DENIED);
+  CHECK(mReadOnlyProtocol.GetSc8989xChargeSnapshot(&mReadOnlyProtocol, &Snapshot) == EFI_ACCESS_DENIED);
   CHECK(mReadOnlyProtocol.GetSc8989xIdentity(&mReadOnlyProtocol, &ScIdentity) == EFI_ACCESS_DENIED);
   CHECK(mReadOnlyProtocol.GetSc8989xBoostState(&mReadOnlyProtocol, &ScBoostState) == EFI_ACCESS_DENIED);
   CHECK(mBus.TraceCount == 0U);

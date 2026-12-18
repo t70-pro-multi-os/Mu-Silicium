@@ -31,6 +31,12 @@ bool t70_msdc_inserted(DeviceState *dev);
 typedef struct {
     MemoryRegion mmio;
     MemoryRegion ufs_window;
+    MemoryRegion conn_window, conn_stim;
+    qemu_irq radio_irq[6];
+    uint8_t *conn_regs;
+    uint32_t wlan_mask, wlan_pending, btif_tx_count, btif_tx_last;
+    uint8_t btif_rx;
+    bool sco_pending, bgf_pending, btif_rx_valid, conn_board;
     DeviceState *msdc;
     DeviceState *ufs;
     qemu_irq usb_vbus;
@@ -58,11 +64,15 @@ typedef struct {
 } T70Test;
 
 #include "t70-usb-board.inc"
+#include "t70-conn-board.inc"
 
 static uint64_t t70_read(void *opaque, hwaddr off, unsigned size)
 {
     T70Test *s = opaque;
     uint64_t value = 0;
+    if (s->conn_board && t70_conn_peripheral_read(s, off, size, &value)) {
+        return value;
+    }
     if (s->usb_board && t70_usb_board_read(s, off, size, &value)) {
         return value;
     }
@@ -85,7 +95,7 @@ static uint64_t t70_read(void *opaque, hwaddr off, unsigned size)
         return value;
     }
     if (off == 0x268a8) {
-        return s->pwrap_fsm << 1;
+        return (1u << 15) | (s->pwrap_fsm << 1); /* AP SWINF2 init done */
     }
     if (off == 0x26894) {
         return s->pwrap_data;
@@ -97,6 +107,9 @@ static uint64_t t70_read(void *opaque, hwaddr off, unsigned size)
 static void t70_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
 {
     T70Test *s = opaque;
+    if (s->conn_board && t70_conn_peripheral_write(s, off, value, size)) {
+        return;
+    }
     if (t70_gpio_write(s, off, value, size)) {
         return;
     }
@@ -157,11 +170,22 @@ static const MemoryRegionOps t70_ops = {
 typedef struct {
     MachineState parent_obj;
     bool ufs;
+    bool conn_board;
     bool usb_board;
     bool usb_board_active;
     bool usb_board_cold_attach;
     T70Test *board;
 } T70MachineState;
+
+static bool t70_get_conn_board(Object *obj, Error **errp)
+{
+    return ((T70MachineState *)obj)->conn_board;
+}
+
+static void t70_set_conn_board(Object *obj, bool value, Error **errp)
+{
+    ((T70MachineState *)obj)->conn_board = value;
+}
 
 static bool t70_get_ufs(Object *obj, Error **errp)
 {
@@ -234,6 +258,9 @@ static void t70_reset(MachineState *machine, ResetType type)
     if (s != NULL && s->usb_board && type != RESET_TYPE_SNAPSHOT_LOAD) {
         t70_usb_board_reset(s);
     }
+    if (s && s->conn_board && type != RESET_TYPE_SNAPSHOT_LOAD) {
+        t70_conn_reset_fixture(s);
+    }
     if (s == NULL || s->ufs == NULL || type == RESET_TYPE_SNAPSHOT_LOAD) {
         return;
     }
@@ -281,6 +308,7 @@ static void t70_init(MachineState *machine)
     T70Test *s = g_new0(T70Test, 1);
     const int timer_irqs[] = {30, 27, 26, 29, 28, 20, 19};
     ((T70MachineState *)machine)->board = s;
+    s->conn_board = ((T70MachineState *)machine)->conn_board;
     s->usb_board = ((T70MachineState *)machine)->usb_board;
     s->usb_board_cold_attach = ((T70MachineState *)machine)->usb_board_cold_attach;
     object_property_set_bool(OBJECT(cpu), "has_el3", false, &error_fatal);
@@ -317,7 +345,7 @@ static void t70_init(MachineState *machine)
     s->ram = machine->ram;
     memory_region_set_log(s->ram, true, DIRTY_MEMORY_VGA);
     s->registers = g_malloc0(0x05000000);
-    s->registers[0x26000] = 1; /* available PWRAP fixture */
+    s->registers[0x26000] = 0; /* not the SWINF2 channel-ready register */
     s->pmic[0x28] = 0xa;     /* PMIC presence fixture */
     /* Valid 3.3-V selectors, rails initially disabled. The actual PMIC
      * driver still reads, configures and enables these modeled registers. */
@@ -327,6 +355,9 @@ static void t70_init(MachineState *machine)
     memory_region_init_io(&s->mmio, OBJECT(machine), &t70_ops, s,
                           "t70.explicit-supplier-fixtures", 0x05000000);
     memory_region_add_subregion(sysmem, 0x10000000, &s->mmio);
+    if (s->conn_board) {
+        t70_conn_init_fixture(s, machine, gic);
+    }
     if (((T70MachineState *)machine)->ufs) {
         t70_ufs_init(machine, s, gic);
     }
@@ -364,6 +395,8 @@ static void t70_machine_init(MachineClass *mc)
     object_class_property_add_bool(OBJECT_CLASS(mc), "usb-board-cold-attach",
                                    t70_get_usb_board_cold_attach,
                                    t70_set_usb_board_cold_attach);
+    object_class_property_add_bool(OBJECT_CLASS(mc), "conn-board",
+                                   t70_get_conn_board, t70_set_conn_board);
     object_class_property_add_bool(OBJECT_CLASS(mc), "ufs",
                                    t70_get_ufs, t70_set_ufs);
 }

@@ -221,6 +221,28 @@ GetSc8989xChargeState(
 
 STATIC EFI_STATUS
 EFIAPI
+GetSc8989xChargeSnapshot(
+  STOCK_POWER_READ_ONLY_PROTOCOL *This,
+  SP_SC8989X_CHARGE_SNAPSHOT *Snapshot
+  )
+{
+  STOCK_POWER_READ_CONTEXT Context;
+  SP_POWER_STATUS Status;
+  EFI_STATUS EfiStatus;
+
+  if ((This != &mReadOnlyProtocol) || (Snapshot == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  EfiStatus = GetReadContext(STOCK_POWER_SC8989X_ADDRESS, &Context);
+  if (EFI_ERROR(EfiStatus)) {
+    return EfiStatus;
+  }
+  Status = SpReadSc8989xChargeSnapshot(ReadRegisters, &Context, Snapshot);
+  return MapCoreStatus(Status, &Context);
+}
+
+STATIC EFI_STATUS
+EFIAPI
 GetSc8989xBoostState(
   STOCK_POWER_READ_ONLY_PROTOCOL *This,
   SP_SC8989X_BOOST_STATE *State
@@ -394,7 +416,8 @@ STATIC STOCK_POWER_READ_ONLY_PROTOCOL mReadOnlyProtocol = {
   GetHusb311Alerts,
   GetHusb311FaultStatus,
   GetSc8989xBoostState,
-  GetSc8989xChargeState
+  GetSc8989xChargeState,
+  GetSc8989xChargeSnapshot
 };
 
 EFI_STATUS

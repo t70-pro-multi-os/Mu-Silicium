@@ -10,6 +10,7 @@
 #define WACS_READ_DATA 0x894U
 #define WACS_VALID_CLEAR 0x8A4U
 #define WACS_STATUS 0x8A8U
+#define WACS_INIT_DONE (1U<<15)
 #define PMIC_KEY_SUMMARY 0x19EU
 #define PMIC_KEY_STATUS 0x91CU
 #define PMIC_TOP_STATUS 0x28U
@@ -42,7 +43,7 @@ enum {
   PhaseWriteData, PhaseWriteCommand, PhaseWriteWait, PhaseVerifyStart,
   PhaseVerifyWait, PhaseVerifyClear, PhaseVerifyDrain,
   PhaseKeyAckWriteData, PhaseKeyAckWriteCommand, PhaseKeyAckWriteWait,
-  PhaseSdPowerDelay
+  PhaseSdPowerDelay, PhaseInitialConnRead
 };
 enum { KeyLeaseNone=0, KeyLeaseAcquiring, KeyLeaseActive };
 enum { KeyAckNone=0, KeyAckReading, KeyAckSiblingPending, KeyAckWriting, KeyAckCompleted };
@@ -194,7 +195,8 @@ static int GaugeReadable(uint32_t Address)
 {
   return Address==PMIC_GAUGE_CTRL || Address==PMIC_GAUGE_CURRENT ||
          Address==PMIC_AUXADC_REQUEST || Address==PMIC_AUXADC_BAT_VOLTAGE ||
-         Address==PMIC_AUXADC_BUCK_REQUEST || Address==0x10D4U ||
+         Address==PMIC_AUXADC_BUCK_REQUEST || Address==0x0D9AU ||
+         Address==0x10D4U ||
          Address==0x10D6U || Address==0x10D8U ||
          Address==PMIC_AUXADC_BAT_TEMP || Address==PMIC_AUXADC_CHIP_TEMP ||
          Address==PMIC_AUXADC_BIF_VOLTAGE || Address==PMIC_AUXADC_BIF_CONTROL ||
@@ -508,9 +510,19 @@ static MTK_PMIC_BROKER_RESULT Finish(
   }
   return Result;
 }
+/* Wire Idle means this request did not run; it does not describe the
+ * active journal. Echo the input tuple, never another job's metadata. */
+static MTK_PMIC_BROKER_RESULT UnexecutedBusy(MTK_PMIC_BROKER_REQUEST *Request)
+{
+  Request->State=MtkPmicBrokerStateIdle;
+  Request->Result=MtkPmicBrokerResultBusy;
+  return MtkPmicBrokerResultBusy;
+}
+
 static MTK_PMIC_BROKER_RESULT Fault(MTK_PMIC_BROKER *Core,MTK_PMIC_BROKER_RESULT Result)
 {
   /* Never discard a possibly accepted command, data write or response clear. */
+  if (Core->State!=MtkPmicBrokerStateFault) Core->FaultCause=(uint32_t)Result;
   Core->State=MtkPmicBrokerStateFault;
   Core->FinalResult=(uint32_t)Result;
   return Result;
@@ -767,6 +779,8 @@ static MTK_PMIC_BROKER_RESULT Step(
   uint32_t Raw,Fsm;
   uint64_t Now=Io->NowUs(Io->Context);
   int Expired;
+  const int Conn=Core->Operation==MtkPmicBrokerBeginConnRead ||
+                 Core->Operation==MtkPmicBrokerBeginConnWrite;
   MTK_PMIC_BROKER_RESULT Result;
   if (Core->Phase==PhaseSdPowerDelay) {
     if (Now<Core->StartedUs) {
@@ -783,20 +797,33 @@ static MTK_PMIC_BROKER_RESULT Step(
   Expired=Now<Core->StartedUs || Now-Core->StartedUs>PMIC_TIMEOUT_US ||
           Core->PollCount>PMIC_MAX_POLLS;
 
-  if (Core->Phase==PhaseReadStart || Core->Phase==PhaseVerifyStart) {
+  if (Core->Phase==PhaseInitialConnRead || Core->Phase==PhaseReadStart ||
+      Core->Phase==PhaseVerifyStart) {
+    const int Initial=Core->Phase==PhaseInitialConnRead;
     uint32_t ReadAddress=ReadCommandAddress(Core);
     if (ReadAddress==UINT32_MAX)
       return Fault(Core,MtkPmicBrokerResultIoError);
-    Result=Read(Core,Io,0U,&Raw);
-    if (Result!=MtkPmicBrokerResultSuccess) return Result;
-    if (Raw!=1U) return Fault(Core,MtkPmicBrokerResultIoError);
-    Result=Read(Core,Io,WACS_STATUS,&Raw);
-    if (Result!=MtkPmicBrokerResultSuccess) return Result;
-    if (Raw==UINT32_MAX) return Fault(Core,MtkPmicBrokerResultIoError);
+    if (Initial) {
+      /* No WACS command yet. Give a transient SWINF2 readiness loss
+       * the existing bounded budget; do not clear a foreign response. */
+      if (Io->Read32(Io->Context,WACS_STATUS,&Raw)!=MtkPmicBrokerIoOk ||
+          Raw==UINT32_MAX || !(Raw&WACS_INIT_DONE))
+        return Expired?Fault(Core,MtkPmicBrokerResultTimeout):MtkPmicBrokerResultBusy;
+    } else {
+      if (!Conn) {
+        Result=Read(Core,Io,0U,&Raw);
+        if (Result!=MtkPmicBrokerResultSuccess) return Result;
+        if (Raw!=1U) return Fault(Core,MtkPmicBrokerResultIoError);
+      }
+      Result=Read(Core,Io,WACS_STATUS,&Raw);
+      if (Result!=MtkPmicBrokerResultSuccess) return Result;
+      if (Raw==UINT32_MAX || (Conn && !(Raw&WACS_INIT_DONE)))
+        return Fault(Core,MtkPmicBrokerResultIoError);
+    }
     /* An unread response belongs to an unknown client. Never clear it. */
     if (((Raw>>1)&7U)!=0U)
       return Expired?Fault(Core,MtkPmicBrokerResultTimeout):MtkPmicBrokerResultBusy;
-    Core->Phase=Core->Phase==PhaseReadStart?PhaseReadWait:PhaseVerifyWait;
+    Core->Phase=Core->Phase==PhaseVerifyStart?PhaseVerifyWait:PhaseReadWait;
     return Write(Core,Io,WACS_COMMAND,ReadAddress);
   }
   if (Core->Phase==PhaseWriteData) {
@@ -827,7 +854,8 @@ static MTK_PMIC_BROKER_RESULT Step(
   }
   Result=Read(Core,Io,WACS_STATUS,&Raw);
   if (Result!=MtkPmicBrokerResultSuccess) return Result;
-  if (Raw==UINT32_MAX) return Fault(Core,MtkPmicBrokerResultIoError);
+  if (Raw==UINT32_MAX || (Conn && !(Raw&WACS_INIT_DONE)))
+    return Fault(Core,MtkPmicBrokerResultIoError);
   Fsm=(Raw>>1)&7U;
   if (Core->Phase==PhaseReadWait || Core->Phase==PhaseVerifyWait) {
     if (Fsm==0U) return Fault(Core,MtkPmicBrokerResultIoError);
@@ -1009,6 +1037,9 @@ int MtkPmicBrokerBlocksUfs(const MTK_PMIC_BROKER *Core)
 
 static int WireOperationSupported(uint32_t Version,uint32_t Operation)
 {
+  if (Operation==MtkPmicBrokerResume)
+    return Version>=MTK_PMIC_BROKER_VERSION &&
+           Version<=MTK_PMIC_BROKER_VERSION_AUDIO_DUPLEX;
   switch (Version) {
     case MTK_PMIC_BROKER_VERSION: return Operation<=MtkPmicBrokerBeginKeySnapshot;
     case MTK_PMIC_BROKER_VERSION_KEY_IRQ: return Operation<=MtkPmicBrokerAckKeySnapshot;
@@ -1097,6 +1128,34 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       ((Core->State==MtkPmicBrokerStateIdle || Core->State==MtkPmicBrokerStateDone) &&
        Core->Phase!=PhaseIdle))
     return Finish(Core,Request,Fault(Core,MtkPmicBrokerResultIoError));
+  if (Operation==MtkPmicBrokerResume) {
+    /* Re-arm the deadline of the caller's own job after a timeout. The
+     * journal is kept: nothing is cleared, forgotten or replayed, and the
+     * next Step continues from the recorded phase. Any other fault stays
+     * final, and the grants per job are bounded. */
+    if (!InputGeneration || Request->Address || Request->Value)
+      return Finish(Core,Request,MtkPmicBrokerResultInvalid);
+    if (InputGeneration!=Core->Generation)
+      return Finish(Core,Request,MtkPmicBrokerResultStaleGeneration);
+    if (Version!=Core->ProtocolVersion ||
+        (Core->State!=MtkPmicBrokerStatePending &&
+         (Core->State!=MtkPmicBrokerStateFault ||
+          Core->FaultCause!=(uint32_t)MtkPmicBrokerResultTimeout)) ||
+        Core->Phase==PhaseIdle || Core->Phase==PhaseSdPowerDelay ||
+        SdPowerOperation(Core->Operation) || Core->WriteCallbackActive!=0U)
+      return Finish(Core,Request,MtkPmicBrokerResultWrongState);
+    if (OtherOwned)
+      return Finish(Core,Request,MtkPmicBrokerResultBusy);
+    if (Core->ResumeCount>=MTK_PMIC_BROKER_MAX_RESUMES)
+      return Finish(Core,Request,MtkPmicBrokerResultExhausted);
+    ++Core->ResumeCount;
+    Core->FaultCause=0U;
+    Core->PollCount=0U;
+    Core->StartedUs=Io->NowUs(Io->Context);
+    Core->FinalResult=(uint32_t)MtkPmicBrokerResultInProgress;
+    Core->State=MtkPmicBrokerStatePending;
+    return Finish(Core,Request,MtkPmicBrokerResultInProgress);
+  }
   if (Operation==MtkPmicBrokerQuery) {
     if (InputGeneration || Request->Address || Request->Value)
       return Finish(Core,Request,MtkPmicBrokerResultInvalid);
@@ -1178,8 +1237,8 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
   if (Operation==MtkPmicBrokerReleaseConnRails) {
     if (!InputGeneration || Request->Address || Request->Value)
       return Finish(Core,Request,MtkPmicBrokerResultInvalid);
-    if (Core->State!=MtkPmicBrokerStateIdle)
-      return Finish(Core,Request,MtkPmicBrokerResultBusy);
+    if (Core->State!=MtkPmicBrokerStateIdle || OtherOwned)
+      return UnexecutedBusy(Request);
     if (!Core->ConnLeaseToken && InputGeneration==Core->ConnReleasedToken)
       return MtkPmicBrokerResultSuccess;
     if (InputGeneration!=Core->ConnLeaseToken)
@@ -1204,6 +1263,8 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       SdPowerOperation(Operation)) {
     uint32_t Address=0U,Value=0U,Mask=0U;
     int StartsHardware=1;
+    const int ConnIo=Operation==MtkPmicBrokerBeginConnRead || Operation==MtkPmicBrokerBeginConnWrite;
+    const int ConnBegin=ConnIo || Operation==MtkPmicBrokerAcquireConnRails;
     if (Request->Address || Request->Value) {
       if (Operation!=MtkPmicBrokerBeginRead && Operation!=MtkPmicBrokerBeginWrite &&
           Operation!=MtkPmicBrokerBeginConnRead && Operation!=MtkPmicBrokerBeginConnWrite &&
@@ -1212,7 +1273,7 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
         return Finish(Core,Request,MtkPmicBrokerResultInvalid);
     }
     if (Core->State!=MtkPmicBrokerStateIdle)
-      return Finish(Core,Request,MtkPmicBrokerResultBusy);
+      return ConnBegin?UnexecutedBusy(Request):Finish(Core,Request,MtkPmicBrokerResultBusy);
     if (SdPowerOperation(Operation)) {
       if (Core->SdPowerFault) return Finish(Core,Request,MtkPmicBrokerResultWrongState);
       if (Operation==MtkPmicBrokerAcquireSdPower) {
@@ -1232,7 +1293,7 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Address=SdRegisters[0].Address;
     } else if (Operation==MtkPmicBrokerAcquireConnRails) {
       if (InputGeneration) return Finish(Core,Request,MtkPmicBrokerResultInvalid);
-      if (Core->ConnLeaseToken) return Finish(Core,Request,MtkPmicBrokerResultBusy);
+      if (Core->ConnLeaseToken) return UnexecutedBusy(Request);
       StartsHardware=0;
     } else if (Operation==MtkPmicBrokerBeginConnRead || Operation==MtkPmicBrokerBeginConnWrite) {
       if (!Core->ConnLeaseToken) return Finish(Core,Request,MtkPmicBrokerResultWrongState);
@@ -1344,7 +1405,6 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
         Mask=Request->Value>>16;
         if (!AudioWriteAllowed(Version,Address,Mask,Request->Value&0xFFFFU))
           return Finish(Core,Request,MtkPmicBrokerResultInvalid);
-        Core->AudioWriteData=Request->Value&0xFFFFU;
         Value=Request->Value;
       }
     } else if (Operation==MtkPmicBrokerBeginRead || Operation==MtkPmicBrokerBeginWrite) {
@@ -1429,6 +1489,7 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Value=Core->Value;
     }
     if (OtherOwned) {
+      if (ConnBegin) return UnexecutedBusy(Request);
       if (Operation==MtkPmicBrokerAcquireGaugeLease ||
           Operation==MtkPmicBrokerBeginGaugeRead ||
           Operation==MtkPmicBrokerBeginGaugeWrite || AudioOperation(Operation)) {
@@ -1439,8 +1500,17 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       }
       return Finish(Core,Request,MtkPmicBrokerResultBusy);
     }
+    /* Refuse hardware jobs before allocating a generation or modifying its payload.
+     * No command has been issued; keep the same lease and allow retry. */
+    if (ConnIo || Operation==MtkPmicBrokerBeginAudioRead || Operation==MtkPmicBrokerBeginAudioWrite) {
+      uint32_t ChannelStatus;
+      if (Io->Read32(Io->Context,WACS_STATUS,&ChannelStatus)!=MtkPmicBrokerIoOk ||
+          ChannelStatus==UINT32_MAX || !(ChannelStatus&WACS_INIT_DONE))
+        return UnexecutedBusy(Request);
+    }
     if (!NextGeneration(Core,Operation,&NewGeneration))
       return Finish(Core,Request,MtkPmicBrokerResultExhausted);
+    if (Operation==MtkPmicBrokerBeginAudioWrite) Core->AudioWriteData=Value&0xFFFFU;
     Core->ProtocolVersion=Version;
     Core->Operation=Operation;
     Core->Address=Address;
@@ -1449,6 +1519,8 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     Core->Mask=Mask;
     Core->ReadValue=0U;
     Core->PollCount=0U;
+    Core->FaultCause=0U;
+    Core->ResumeCount=0U;
     Core->SdStage=0U;
     Core->SnapshotStage=0U;
     Core->SnapshotGroupStatus=0U;
@@ -1487,7 +1559,7 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     if (Operation==MtkPmicBrokerAckKeySnapshot)
       Core->Value=Core->KeySnapshotStatus<<16 | Core->KeySnapshotTopStatus;
     if (StartsHardware) {
-      Core->Phase=PhaseReadStart;
+      Core->Phase=ConnIo?PhaseInitialConnRead:PhaseReadStart;
       Core->State=MtkPmicBrokerStatePending;
       return Finish(Core,Request,MtkPmicBrokerResultInProgress);
     }
@@ -1537,8 +1609,16 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     return Finish(Core,Request,(MTK_PMIC_BROKER_RESULT)Core->FinalResult);
   if (Core->State!=MtkPmicBrokerStatePending)
     return Finish(Core,Request,MtkPmicBrokerResultWrongState);
-  if (OtherOwned) return Finish(Core,Request,MtkPmicBrokerResultBusy);
-  return Finish(Core,Request,Step(Core,Io));
+  /* Step has already validated the live job's version/token. A clean
+   * Busy stalls this step only; the journal stays owned. Side-effecting
+   * writes return Fault on ambiguity and never take this retry path. */
+  const int ConnJob=Core->Operation==MtkPmicBrokerBeginConnRead ||
+                    Core->Operation==MtkPmicBrokerBeginConnWrite;
+  if (OtherOwned)
+    return ConnJob?UnexecutedBusy(Request):Finish(Core,Request,MtkPmicBrokerResultBusy);
+  Result=Step(Core,Io);
+  return ConnJob && Result==MtkPmicBrokerResultBusy?
+    UnexecutedBusy(Request):Finish(Core,Request,Result);
 }
 
 static int ConnWriteAllowed(const MTK_PMIC_BROKER *Core)

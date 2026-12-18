@@ -14,17 +14,13 @@ static VOID EFIAPI TrackFreePool(VOID *Ptr)
   Frees++;
   free(Ptr);
 }
-// Charger mode has its own test (ChargerCoreTest); here it only must run
-// first in BeforeConsole, before any board device is connected.
-static UINTN ChargerModeCalls, DvfsrcCalls;
-static BOOLEAN ChargerModeFirstConnecting = TRUE;
-VOID T70ChargerMode(VOID);
+// Normal BDS must work with no charger service or battery provider.
+static UINTN DvfsrcCalls;
 #define FreePool TrackFreePool
 #include "../Library/DeviceBootManagerLib/DeviceBootManager.c"
 #undef FreePool
-VOID T70ChargerMode(VOID) { if (ChargerModeCalls++ == 0) ChargerModeFirstConnecting = mConnecting; }
 VOID T70PrepareDvfsrc(VOID) {
-  if (DvfsrcCalls++ == 0) CHECK(ChargerModeCalls == 1 && !mConnecting);
+  ++DvfsrcCalls;
 }
 
 EFI_GUID gEfiSimpleTextOutProtocolGuid = {1};
@@ -37,6 +33,7 @@ EFI_GUID gEfiGraphicsOutputProtocolGuid = {7};
 EFI_GUID gEfiEventExitBootServicesGuid = {8};
 EFI_GUID gEfiLoadedImageProtocolGuid = {9};
 EFI_GUID gT70UsbBootReadyProtocolGuid = {10};
+EFI_GUID gMediaTekGpioProtocolGuid = {11};
 EFI_HANDLE gImageHandle = (EFI_HANDLE)0x1122;
 static EFI_SYSTEM_TABLE TestSystemTable;
 static EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL TraceConsole;
@@ -44,6 +41,36 @@ EFI_SYSTEM_TABLE *gST = &TestSystemTable;
 static UINTN LogoCalls;
 static EFI_STATUS LogoStatus;
 EFI_STATUS EFIAPI BootLogoEnableLogo(VOID) { LogoCalls++;return LogoStatus; }
+static BOOLEAN GpioPresent, BacklightOn;
+static UINT32 RailLow, PinInput, PinReadFail, PinAlt;
+static UINTN PanelWrites, PanelLookups;
+static EFI_STATUS PanelWriteStatus;
+static EFI_STATUS EFIAPI GetPanelDir(UINT32 Pin,BOOLEAN *IsOut) {
+  *IsOut=Pin!=PinInput;
+  return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI GetPanelState(UINT32 Pin,BOOLEAN *High) {
+  if(Pin==PinReadFail)return EFI_DEVICE_ERROR;
+  *High=Pin==MTK_PANEL_GPIO_BACKLIGHT?BacklightOn:
+        Pin!=MTK_PANEL_GPIO_EDP_RESET && Pin!=RailLow;
+  return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI SetPanelState(UINT32 Pin,BOOLEAN High) {
+  CHECK(Pin==MTK_PANEL_GPIO_BACKLIGHT && High && LogoCalls==1);
+  ++PanelWrites;
+  if(!EFI_ERROR(PanelWriteStatus))BacklightOn=High;
+  return PanelWriteStatus;
+}
+static MTK_GPIO_PROTOCOL PanelGpio = {
+  .GetDir=GetPanelDir,.GetState=GetPanelState,.SetState=SetPanelState
+};
+static EFI_STATUS EFIAPI LocatePanelGpio(EFI_GUID *Guid,VOID *Registration,VOID **Interface) {
+  CHECK(Guid==&gMediaTekGpioProtocolGuid && Registration==NULL);
+  PanelLookups++;
+  if(!GpioPresent)return EFI_NOT_FOUND;
+  *Interface=&PanelGpio;
+  return EFI_SUCCESS;
+}
 static BOOLEAN TraceEnabled, TraceBadGop, TraceHugeCounts, TraceLookupError;
 static UINT8 BdsRecord[72], BdsHistory[32][72];
 static UINTN BdsFlushes, DiagnosticLookups;
@@ -145,6 +172,8 @@ UINT64 EFIAPI MmioRead64(UINTN Address) {
   CHECK(Address==0x43F7F070);return TraceBadGop?EFI_DEVICE_ERROR:EFI_SUCCESS;
 }
 UINT32 EFIAPI MmioRead32(UINTN Address) {
+  if(GpioPresent && Address>=0x10005300U && Address<0x10005500U)
+    return Address==0x10005300U+(PinAlt/8U)*0x10U? 1U<<((PinAlt%8U)*4U):0;
   if(Address==T70_WDT_BASE)return TrialBad==2?0x135:0x134;
   if(Address==T70_WDT_BASE+4)return TrialBad==3?0xF800:0xF000;
   if(Address==0x43F7F810){UINT32 Stage;memcpy(&Stage,BdsRecord+16,4);return Stage;}
@@ -396,7 +425,7 @@ static EFI_STATUS EFIAPI PublishUsbAdmission(EFI_HANDLE *Handle,EFI_GUID *Guid,
   CHECK(Handle && *Handle==NULL && Guid==&gT70UsbBootReadyProtocolGuid &&
         Type==EFI_NATIVE_INTERFACE && Interface &&
         *(CONST UINT32 *)Interface==T70_USB_BOOT_READY_REVISION);
-  CHECK(mBootPowerAdmitted && !mConnecting);
+  CHECK(mBootDevicesReady && !mConnecting);
   ++UsbAdmissionPublishes;
   if(EFI_ERROR(UsbAdmissionStatus))return UsbAdmissionStatus;
   *Handle=(EFI_HANDLE)0x7777;
@@ -414,7 +443,7 @@ static VOID Reset(VOID)
   Services.LocateHandleBuffer=LocateHandles;
   Services.InstallProtocolInterface=PublishUsbAdmission;
   UsbAdmissionPublishes=0;UsbAdmissionStatus=EFI_SUCCESS;
-  mBootPowerAdmitted=FALSE;mUsbBootReadyHandle=NULL;
+  mBootDevicesReady=FALSE;mUsbBootReadyHandle=NULL;
   Services.CreateEventEx=TestInputExitCreate;Services.RegisterProtocolNotify=TestInputRegister;
   Services.ConnectController=TestInputConnect;
   InputCreates=InputExitCreates=InputRegisters=InputConnections=InputCloses=0;
@@ -443,7 +472,10 @@ static VOID Reset(VOID)
   Services.LoadImage=SetupLoad;Services.StartImage=SetupStart;Services.UnloadImage=SetupUnload;
   Connects=Refreshes=Lookups=Registrations=0;
   ConOutCount=ErrOutCount=ConInCount=0; UpdateStatus=EFI_SUCCESS;
-  LogoCalls=0;LogoStatus=EFI_SUCCESS;
+  LogoCalls=0;LogoStatus=EFI_SUCCESS;DvfsrcCalls=0;
+  Services.LocateProtocol=LocatePanelGpio;
+  GpioPresent=BacklightOn=FALSE;PanelWrites=PanelLookups=0;PanelWriteStatus=EFI_SUCCESS;
+  RailLow=PinInput=PinReadFail=PinAlt=MAX_UINT32;
 }
 static CHAR16 DiagnosticLine[1024];
 static UINTN DiagnosticPrints, DiagnosticLength, DiagnosticColumns, DiagnosticLimit;
@@ -758,9 +790,21 @@ static void TestBootLogoDisplay(void)
   Reset();Ready=TRUE;
   CHECK(DeviceBootManagerAfterConsole()==NULL);
   CHECK(LogoCalls==1U && Connects==1U && Refreshes==1U);
-  Reset();Ready=TRUE;LogoStatus=EFI_NOT_FOUND;
+  Reset();Ready=TRUE;GpioPresent=TRUE;LogoStatus=EFI_NOT_FOUND;
   CHECK(DeviceBootManagerAfterConsole()==NULL);
-  CHECK(LogoCalls==1U && Connects==1U && Refreshes==1U);
+  CHECK(LogoCalls==1U && Connects==1U && Refreshes==1U && PanelLookups==0 && PanelWrites==0);
+  for(UINTN Case=0;Case<7;++Case) {
+    Reset();Ready=TRUE;GpioPresent=TRUE;
+    if(Case==1)BacklightOn=TRUE;
+    if(Case==2)RailLow=MTK_PANEL_GPIO_AVEE;
+    if(Case==3)PinInput=MTK_PANEL_GPIO_BACKLIGHT;
+    if(Case==4)PinReadFail=MTK_PANEL_GPIO_EDP_RESET;
+    if(Case==5)PinAlt=MTK_PANEL_GPIO_BACKLIGHT;
+    if(Case==6)PanelWriteStatus=EFI_ACCESS_DENIED;
+    CHECK(DeviceBootManagerAfterConsole()==NULL);
+    CHECK(LogoCalls==1 && PanelLookups==1 && Connects==1 && Refreshes==1);
+    CHECK(PanelWrites==(Case==0 || Case==6) && BacklightOn==(Case<=1));
+  }
 }
 
 int main(void)
@@ -769,8 +813,7 @@ int main(void)
   BDS_CONSOLE_CONNECT_ENTRY *Consoles=(VOID *)1;
   Reset(); Reenter=TRUE;
   CHECK(DeviceBootManagerBeforeConsole(&Device,&Consoles) == NULL);
-  CHECK(ChargerModeCalls >= 1 && DvfsrcCalls==ChargerModeCalls &&
-        !ChargerModeFirstConnecting && UsbAdmissionPublishes==1);
+  CHECK(DvfsrcCalls>=1 && mBootDevicesReady && UsbAdmissionPublishes==1);
   CHECK(Device == NULL && Consoles == NULL && Connects == 1 && Lookups == 4);
   CHECK(Registrations == 5 && ConOutCount == 1 && ErrOutCount == 1 && ConInCount == 3);
   CHECK(DeviceBootManagerAfterConsole() == NULL && Connects == 2 && Refreshes == 1);

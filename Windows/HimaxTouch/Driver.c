@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <ntddk.h>
+#define T70_TRACE_DRIVER "HimaxTouch"
+#include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <reshub.h>
 #include <spb.h>
@@ -18,11 +20,14 @@
 #define HM_RESUME_SEQUENCE_MASK 0x00ffffffUL
 #define HM_FW_STYLUS_ENABLE 0x1000059cU
 #define HM_FW_STYLUS_FORMAT 0x100005fcU
+#define HM_PEN_RETRY_INTERVAL_100NS 10000000ULL
+#define HM_PEN_RETRY_BUDGET_100NS 200000ULL
 
 typedef enum {
   HmPenModeUnverified,
   HmPenModeTouchOnly,
-  HmPenModeFormat2
+  HmPenModeFormat2,
+  HmPenModeRetry
 } HM_PEN_MODE;
 
 DRIVER_INITIALIZE DriverEntry;
@@ -118,6 +123,7 @@ typedef struct {
   ULONG ConnectionIdLow,ConnectionIdHigh,Speed;
   HM_ORIENTATION Orientation;
   HM_PEN_MODE PenMode;
+  ULONGLONG PenModeRetryAfter;
   USHORT Address;
   BOOLEAN InitialEntryCompleted;
   ULONG D0Sequence;
@@ -515,14 +521,15 @@ static NTSTATUS HmResources(WDFCMRESLIST Raw,WDFCMRESLIST Translated,
 }
 
 NTSTATUS HmPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resources) {
+    T70_TRACE_ENTRY();
   DEVICE_CONTEXT *D=DeviceContext(Device);
   PCM_PARTIAL_RESOURCE_DESCRIPTOR RawInterrupt=NULL,TranslatedInterrupt=NULL;
   ULONG Low,High; NTSTATUS S;
-  if (D->Spb || D->Interrupt) return STATUS_INVALID_DEVICE_STATE;
+  if (D->Spb || D->Interrupt) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
   S=HmResources(Raw,Resources,&Low,&High,&RawInterrupt,&TranslatedInterrupt);
-  if (!NT_SUCCESS(S)) return S;
+  if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   D->ConnectionIdLow=Low; D->ConnectionIdHigh=High;
-  S=HmOpenSpb(D); if (!NT_SUCCESS(S)) return S;
+  S=HmOpenSpb(D); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   {
     WDF_INTERRUPT_CONFIG Config;
     WDF_INTERRUPT_CONFIG_INIT(&Config,HmInterruptIsr,NULL);
@@ -535,23 +542,23 @@ NTSTATUS HmPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resources) {
      * not use. WDF deletes the interrupt after HmRelease. */
     S=WdfInterruptCreate(Device,&Config,WDF_NO_OBJECT_ATTRIBUTES,&D->Interrupt);
   }
-  if (!NT_SUCCESS(S)) { HmCloseSpb(D); return S; }
-  return STATUS_SUCCESS;
+  if (!NT_SUCCESS(S)) { HmCloseSpb(D); return (NTSTATUS)T70_TRACE_RESULT(S); }
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS HmRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
+    T70_TRACE_ENTRY();
   DEVICE_CONTEXT *D=DeviceContext(Device); UNREFERENCED_PARAMETER(Resources);
   InterlockedExchange(&D->Active,0); InterlockedExchange(&D->ReadyValidated,0);
   WdfWorkItemFlush(D->Work);
   /* WDF deletes this PrepareHardware interrupt after release returns. */
   D->Interrupt=NULL;
-  HmCloseSpb(D); D->Address=0; D->Speed=0; return STATUS_SUCCESS;
+  HmCloseSpb(D); D->Address=0; D->Speed=0; return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
-static HM_STATUS HmSpbTransfer(void *Context,const unsigned char *WriteData,
-                               unsigned WriteLength,unsigned char *ReadData,
-                               unsigned ReadLength) {
-  DEVICE_CONTEXT *D=(DEVICE_CONTEXT *)Context;
+static HM_STATUS HmSpbTransferTimed(DEVICE_CONTEXT *D,const unsigned char *WriteData,
+                                    unsigned WriteLength,unsigned char *ReadData,
+                                    unsigned ReadLength,LONGLONG Timeout) {
   SPB_TRANSFER_LIST_AND_ENTRIES(2) List={0};
   WDF_MEMORY_DESCRIPTOR Input; WDF_REQUEST_SEND_OPTIONS Options;
   ULONG_PTR Bytes=0; ULONG Count=ReadLength?2:1; NTSTATUS S;
@@ -566,12 +573,19 @@ static HM_STATUS HmSpbTransfer(void *Context,const unsigned char *WriteData,
     SpbTransferDirectionFromDevice,0,ReadData,ReadLength);
   WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Input,&List,sizeof(List));
   WDF_REQUEST_SEND_OPTIONS_INIT(&Options,WDF_REQUEST_SEND_OPTION_TIMEOUT);
-  WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options,WDF_REL_TIMEOUT_IN_MS(50));
+  WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options,Timeout);
   S=WdfIoTargetSendIoctlSynchronously(D->Spb,NULL,IOCTL_SPB_EXECUTE_SEQUENCE,
                                        &Input,NULL,&Options,&Bytes);
   if (!NT_SUCCESS(S) || Bytes!=(ULONG_PTR)(WriteLength+ReadLength))
     return HmIoError;
   return HmOk;
+}
+
+static HM_STATUS HmSpbTransfer(void *Context,const unsigned char *WriteData,
+                               unsigned WriteLength,unsigned char *ReadData,
+                               unsigned ReadLength) {
+  return HmSpbTransferTimed(Context,WriteData,WriteLength,ReadData,ReadLength,
+                            WDF_REL_TIMEOUT_IN_MS(50));
 }
 
 static void HmTransportDelay(void *Context,unsigned MinimumUs,unsigned MaximumUs) {
@@ -581,25 +595,74 @@ static void HmTransportDelay(void *Context,unsigned MinimumUs,unsigned MaximumUs
 }
 
 /* The stock himax_mcu_tp_info_check reads these live fields separately
- * from the AP's DT selector. Sample them before input is enabled in D0. */
-static HM_PEN_MODE HmReadPenMode(DEVICE_CONTEXT *D) {
+ * from the AP's DT selector. */
+static HM_PEN_MODE HmReadPenMode(const HM_IO *Io) {
   UCHAR Value[4];
-  if (HmRegisterRead(&D->HimaxIo,HM_FW_STYLUS_ENABLE,Value,sizeof(Value))!=HmOk)
-    return HmPenModeUnverified;
-  if (!Value[3]) return HmPenModeTouchOnly;
-  if (Value[3]!=1 || HmRegisterRead(&D->HimaxIo,HM_FW_STYLUS_FORMAT,Value,sizeof(Value))!=HmOk ||
-      Value[2]!=1 || Value[3]!=HM_PEN_RATIO)
-    return HmPenModeUnverified;
-  return HmPenModeFormat2;
+  HM_STATUS Status=HmRegisterRead(Io,HM_FW_STYLUS_ENABLE,Value,sizeof(Value));
+  if (Status==HmOk && !Value[3]) return HmPenModeTouchOnly;
+  if (Status==HmOk && Value[3]==1) {
+    Status=HmRegisterRead(Io,HM_FW_STYLUS_FORMAT,Value,sizeof(Value));
+    if (Status==HmOk && Value[2]==1 && Value[3]==HM_PEN_RATIO) return HmPenModeFormat2;
+  }
+  return (Status==HmIoError || Status==HmTimeout)?HmPenModeRetry:HmPenModeUnverified;
+}
+
+static void HmProbePenMode(DEVICE_CONTEXT *D,const HM_IO *Io) {
+  D->PenMode=HmReadPenMode(Io);
+  if (D->PenMode==HmPenModeRetry) {
+    ULONGLONG Qpc;
+    D->PenModeRetryAfter=KeQueryInterruptTimePrecise(&Qpc)+HM_PEN_RETRY_INTERVAL_100NS;
+  }
+}
+
+typedef struct {
+  DEVICE_CONTEXT *Device;
+  ULONGLONG Deadline;
+} HM_PEN_PROBE;
+
+static HM_STATUS HmPenProbeTransfer(void *Context,const unsigned char *WriteData,
+                                    unsigned WriteLength,unsigned char *ReadData,
+                                    unsigned ReadLength) {
+  HM_PEN_PROBE *Probe=(HM_PEN_PROBE *)Context;
+  ULONGLONG Qpc,Now=KeQueryInterruptTimePrecise(&Qpc);
+  HM_STATUS Status;
+  if (Now>=Probe->Deadline) return HmTimeout;
+  Status=HmSpbTransferTimed(Probe->Device,WriteData,WriteLength,ReadData,ReadLength,
+                            -(LONGLONG)(Probe->Deadline-Now));
+  if (Status!=HmOk) Probe->Deadline=0;
+  return Status;
+}
+
+static void HmPenProbeDelay(void *Context,unsigned MinimumUs,unsigned MaximumUs) {
+  UNREFERENCED_PARAMETER(Context);
+  UNREFERENCED_PARAMETER(MinimumUs);
+  UNREFERENCED_PARAMETER(MaximumUs);
+}
+
+/* A probe performed in an interrupt shares a short request-time budget.
+ * Its adapter stops physical transfers on the first error. The next
+ * event after the retry interval can start a new probe. */
+static void HmRetryPenMode(DEVICE_CONTEXT *D) {
+  ULONGLONG Qpc,Now=KeQueryInterruptTimePrecise(&Qpc);
+  if (Now>=D->PenModeRetryAfter) {
+    HM_PEN_PROBE Probe={D,Now+HM_PEN_RETRY_BUDGET_100NS};
+    const HM_IO Io={&Probe,HmPenProbeTransfer,HmPenProbeDelay};
+    HmProbePenMode(D,&Io);
+  }
 }
 
 /* The finger status is returned separately from the pen status. Firmware
  * with stylus disabled uses the short report. For an unverified format,
  * read the existing full frame so touch can still use either checksum. */
 static HM_STATUS HmReadEvent(DEVICE_CONTEXT *D,HM_FRAME *Frame,HM_PEN *Pen,HM_STATUS *PenStatus) {
-  UCHAR Raw[EVENT_BYTES]; ULONG I,Sum=0;
-  ULONG Length=D->PenMode==HmPenModeTouchOnly?HM_REPORT_BYTES:EVENT_BYTES;
-  HM_STATUS S=HmBusRead(&D->HimaxIo,HM_EVENT_COMMAND,Raw,Length);
+  UCHAR Raw[EVENT_BYTES]; ULONG I,Sum=0,Length;
+  HM_STATUS S;
+
+  /* D0 takes its snapshot before interrupts are enabled. The passive
+   * interrupt callbacks serialize subsequent register and event reads. */
+  if (D->PenMode==HmPenModeRetry) HmRetryPenMode(D);
+  Length=D->PenMode==HmPenModeTouchOnly?HM_REPORT_BYTES:EVENT_BYTES;
+  S=HmBusRead(&D->HimaxIo,HM_EVENT_COMMAND,Raw,Length);
   *PenStatus=HmIoError;
   if (S!=HmOk) return S;
   if (Length==HM_REPORT_BYTES) {
@@ -853,42 +916,43 @@ static HM_STATUS HmEnterRecorded(DEVICE_CONTEXT *D,HM_ENTRY_REASON Reason) {
 }
 
 NTSTATUS HmD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
+    T70_TRACE_POWER(Previous);
   DEVICE_CONTEXT *D=DeviceContext(Device); KIRQL OldIrql; NTSTATUS S;
   HM_STATUS HimaxStatus,PenStatus; HM_FRAME Frame={0}; HM_PEN Pen={0};
   UNREFERENCED_PARAMETER(Previous);
   InterlockedIncrement(&D->Diag.D0Entries);
   InterlockedExchange(&D->Diag.LastEnterStatus,-1);
   if (!D->Spb || !D->Interrupt || D->Address!=0x48 || D->Speed!=400000)
-    return HmD0EntryDone(D,HM_D0_STEP_RESOURCES,STATUS_DEVICE_NOT_READY,STATUS_DEVICE_NOT_READY);
+    return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_RESOURCES,STATUS_DEVICE_NOT_READY,STATUS_DEVICE_NOT_READY));
   if (HmIsActive(D))
-    return HmD0EntryDone(D,HM_D0_STEP_ACTIVE,STATUS_INVALID_DEVICE_STATE,STATUS_INVALID_DEVICE_STATE);
+    return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_ACTIVE,STATUS_INVALID_DEVICE_STATE,STATUS_INVALID_DEVICE_STATE));
   D->PenMode=HmPenModeUnverified;
   if (!D->InitialEntryCompleted) {
     /* HMXR is sampled for every failed initial attempt; it is never reused as
      * evidence after a successful D0 entry. */
     S=HmFirmwareReady(D);
-    if (!NT_SUCCESS(S)) return HmD0EntryDone(D,HM_D0_STEP_FIRMWARE_READY,S,STATUS_DEVICE_NOT_READY);
+    if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_FIRMWARE_READY,S,STATUS_DEVICE_NOT_READY));
     HimaxStatus=HmEnterRecorded(D,HmEntryInitialHandoff);
   } else {
     /* Check the pads, then verify the chip ID and running firmware over SPB.
      * The KMDF interrupt remains disabled until D0 entry succeeds. */
     S=HmResumeReady(D);
-    if (!NT_SUCCESS(S)) return HmD0EntryDone(D,HM_D0_STEP_RESUME_READY,S,STATUS_DEVICE_NOT_READY);
+    if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_RESUME_READY,S,STATUS_DEVICE_NOT_READY));
     HimaxStatus=HmEnterRecorded(D,HmEntryRetainedResume);
     if (HimaxStatus!=HmOk) {
       /* Retry the stock no-reset SenseOn path. Its successful writes
        * do not attest that the firmware resumed. Verify the running
        * state again before enabling the snapshot or IRQ. */
       S=HmFirmwareReady(D);
-      if (!NT_SUCCESS(S)) return HmD0EntryDone(D,HM_D0_STEP_FIRMWARE_READY,S,STATUS_DEVICE_NOT_READY);
+      if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_FIRMWARE_READY,S,STATUS_DEVICE_NOT_READY));
       HimaxStatus=HmEnterRecorded(D,HmEntryInitialHandoff);
     }
   }
   if (HimaxStatus!=HmOk) {
     S=HimaxStatus==HmInvalid?STATUS_DEVICE_CONFIGURATION_ERROR:STATUS_DEVICE_NOT_READY;
-    return HmD0EntryDone(D,HM_D0_STEP_ENTER,S,S);
+    return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_ENTER,S,S));
   }
-  D->PenMode=HmReadPenMode(D);
+  HmProbePenMode(D,&D->HimaxIo);
   KeAcquireSpinLock(&D->FrameLock,&OldIrql);
   D->FrameHead=0; D->FrameCount=0;
   KeReleaseSpinLock(&D->FrameLock,OldIrql);
@@ -909,10 +973,11 @@ NTSTATUS HmD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   InterlockedExchange(&D->ReadyValidated,1); InterlockedExchange(&D->Active,1);
   D->InitialEntryCompleted=TRUE;
   if (InterlockedCompareExchange(&D->VhfReady,0,0)) HmQueueWork(D);
-  return HmD0EntryDone(D,HM_D0_STEP_DONE,STATUS_SUCCESS,STATUS_SUCCESS);
+  return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_DONE,STATUS_SUCCESS,STATUS_SUCCESS));
 }
 
 NTSTATUS HmD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
+    T70_TRACE_POWER(Target);
   DEVICE_CONTEXT *D=DeviceContext(Device); KIRQL OldIrql; NTSTATUS S;
   HM_FRAME Empty={0}; HM_HID_REPORT Candidate; HM_HID_STATE NextState; LONG Epoch;
   HM_HID_PEN_REPORT PenCandidate; HM_PEN_STATE PenNext;
@@ -938,7 +1003,7 @@ NTSTATUS HmD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
       HmSubmitPenReport(D,&PenCandidate,&PenNext)==STATUS_SUCCESS)
     InterlockedExchange(&D->PenLeavePending,0);
   HmDiagWrite(D);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 /* May run at DISPATCH_LEVEL: count only, never write the record here. */
@@ -986,6 +1051,7 @@ static HM_ORIENTATION HmReadOrientation(DEVICE_CONTEXT *D) {
 }
 
 NTSTATUS HmDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
+    T70_TRACE_ENTRY();
   WDF_PNPPOWER_EVENT_CALLBACKS Pnp; WDF_OBJECT_ATTRIBUTES A; WDFDEVICE Device;
   DEVICE_CONTEXT *D; WDF_WORKITEM_CONFIG WorkConfig;
   VHF_CONFIG VhfConfig; NTSTATUS S;
@@ -996,13 +1062,13 @@ NTSTATUS HmDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WdfDeviceInitSetPnpPowerEventCallbacks(Init,&Pnp);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,DEVICE_CONTEXT);
   A.EvtCleanupCallback=HmCleanup; A.ExecutionLevel=WdfExecutionLevelPassive;
-  S=WdfDeviceCreate(&Init,&A,&Device); if (!NT_SUCCESS(S)) return S;
+  S=WdfDeviceCreate(&Init,&A,&Device); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   D=DeviceContext(Device); D->Device=Device; KeInitializeSpinLock(&D->FrameLock);
   D->HimaxIo.Context=D; D->HimaxIo.Transfer=HmSpbTransfer;
   D->HimaxIo.Delay=HmTransportDelay;
   WDF_WORKITEM_CONFIG_INIT(&WorkConfig,HmReadWork);
   WDF_OBJECT_ATTRIBUTES_INIT(&A); A.ParentObject=Device;
-  S=WdfWorkItemCreate(&WorkConfig,&A,&D->Work); if (!NT_SUCCESS(S)) return S;
+  S=WdfWorkItemCreate(&WorkConfig,&A,&D->Work); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   {
     const UCHAR *Descriptor; USHORT DescriptorLength;
     D->Orientation=HmReadOrientation(D);
@@ -1013,12 +1079,15 @@ NTSTATUS HmDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   VhfConfig.VendorID=0x484d; VhfConfig.ProductID=0x8313; VhfConfig.VersionNumber=0x0001;
   VhfConfig.VhfClientContext=D; VhfConfig.EvtVhfReadyForNextReadReport=HmVhfReady;
   VhfConfig.EvtVhfAsyncOperationGetFeature=HmGetFeature;
-  S=VhfCreate(&VhfConfig,&D->Vhf); if (!NT_SUCCESS(S)) return S;
-  return VhfStart(D->Vhf);
+  S=VhfCreate(&VhfConfig,&D->Vhf); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
+  return (NTSTATUS)T70_TRACE_RESULT(VhfStart(D->Vhf));
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,PUNICODE_STRING RegistryPath) {
+    T70_TRACE_ENTRY();
   WDF_DRIVER_CONFIG Config; WDF_OBJECT_ATTRIBUTES Attributes;
   WDF_DRIVER_CONFIG_INIT(&Config,HmDeviceAdd); WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
-  return WdfDriverCreate(DriverObject,RegistryPath,&Attributes,&Config,WDF_NO_HANDLE);
+  return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(DriverObject,RegistryPath,&Attributes,&Config,WDF_NO_HANDLE));
 }
+
+#undef T70_TRACE_DRIVER

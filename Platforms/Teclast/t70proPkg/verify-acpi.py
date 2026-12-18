@@ -375,6 +375,14 @@ def main():
                          r"Return\s*\((?:\\_SB_?\.)?DVIF\)\s*\}")
                 remaining, count = re.subn(guard, "", body)
                 assert count == 2 and "DVIF" not in remaining, "unguarded devinfo access"
+            if stem == "WirelessReady" and "WRDY" in externals:
+                # Stand-alone iASL disassembly may infer an additional
+                # unqualified external for a shortened AML NameSeg.
+                # Resolve it only with the explicit WCN0.WRDY declaration;
+                # the runtime test below still checks both latch paths.
+                assert "_SB.WCN0.WRDY" in externals
+                externals = ["_SB.WCN0.WRDY" if name == "WRDY" else name
+                             for name in externals]
             missing = [name for name in externals if name not in defined | dynamic]
             assert not missing, ("forward reference to a later table", stem, missing)
             defined |= local
@@ -1202,7 +1210,7 @@ def main():
                                 "gpio_event_resource":resource.hex()})
 
         # Compare the installed enumeration resources with the stock DT in
-        # order. The firmware advertises these devices as present, not ready.
+        # order. WLAN/BTIF become present only after the CONN readiness latch.
         for table, name, hid, node, compatible in (
             ("T70BTIF", "BTI0", "HANA6795", "/soc/btif@1100c000", b"mediatek,btif"),
             ("T70WCON", "WCN0", "HANA6796", "/soc/wifi@18000000", b"mediatek,wifi"),
@@ -1245,7 +1253,8 @@ def main():
             prefix = r"evaluate \_SB." + name
             out = acpi(";".join(prefix + "." + field for field in ("_HID", "_UID", "_STA", "_CRS")))
             assert re.findall(r'\[String\].* = "([^"]+)"', out) == [hid], out
-            assert integer_results(out) == [0, 15], out
+            initial_sta = 0 if name == "BTI0" and "T70WCON" in ssdts else 15
+            assert integer_results(out) == [0, initial_sta], out
             memory = b"".join(b"\x86\x09\x00\x01" + struct.pack("<II", *window)
                               for window in windows)
             handoff = b""
@@ -1261,7 +1270,7 @@ def main():
             irq_descriptors = b"".join(b"\x89\x06\x00\x01\x01" + struct.pack("<I", vector)
                                        for vector in vectors)
             assert resource_bytes(out) == memory + irq_descriptors + handoff + b"\x79\x00", out
-            connectivity_acpi[name] = {"hid": hid, "sta": 15, "registers": windows, "gsiv": vectors}
+            connectivity_acpi[name] = {"hid": hid, "sta": initial_sta, "registers": windows, "gsiv": vectors}
 
         if "T70MDM" in ssdts:
             assert "T70CELL" not in ssdts
@@ -1329,12 +1338,30 @@ def main():
             out = acpi(";".join(r"evaluate \_SB.WLN0." + field
                                 for field in ("_HID", "_UID", "_STA", "_CCA", "_DEP")))
             assert re.findall(r'\[String\].* = "([^"]+)"', out) == ["HANA67B0"], out
-            assert integer_results(out) == [0, 15, 0], out
+            assert integer_results(out) == [0, 0, 0], out
             assert re.findall(r"Name (\w+) Device", out) == ["WCN0"], out
             for forbidden in (b"_CRS", b"_PRS", b"_SRS", b"_PS0", b"_PS3"):
                 assert forbidden not in tables["T70WLAN"], forbidden
-            connectivity_acpi["WLN0"] = {"hid": "HANA67B0", "sta": 15, "cca": 0,
+            connectivity_acpi["WLN0"] = {"hid": "HANA67B0", "sta": 0, "ready_sta": 15, "cca": 0,
                                          "dependencies": ["WCN0"], "resources": []}
+
+        if {"T70WCON", "T70WLAN", "T70BTIF"}.issubset(ssdts):
+            assert "T70WRDY" in ssdts
+            latch = r"evaluate \_SB.WCN0.WLRD "
+            sta = r"evaluate \_SB.WLN0._STA;evaluate \_SB.BTI0._STA"
+            invalid = (1 << 64) - 1
+            for first, second, after_first in ((1, 2, [15, 0]), (2, 1, [0, 15])):
+                commands = [sta, latch + "4", sta, latch + str(first), sta,
+                            latch + str(first), sta, latch + str(second), sta,
+                            latch + "0", sta, latch + "3", sta]
+                ready = acpi(";".join(commands))
+                assert integer_results(ready) == (
+                    [0, 0, invalid, 0, 0, first] + after_first + [first] +
+                    after_first + [3, 15, 15, 3, 15, 15, 3, 15, 15]), ready
+                for radio in ("WLN0", "BTI0"):
+                    assert len(re.findall(rf"Received a (?:System|Device) Notify on \[{radio}\].*Value 0x01", ready)) == 1, ready
+            connectivity_acpi["WLRD"] = {"cold": 0, "wlan_mask": 1, "btif_mask": 2,
+                                           "boot_latched": True, "ready_sta": 15}
 
         if "T70AUDIO" in paths:
             assert tables["T70AUDIO"].count(b"HANA67AD\0") == 1
@@ -2234,6 +2261,11 @@ def main():
     # larger of the two views of it.
     venc_regs=cells("/soc/venc@17000000","reg")
     assert venc_regs==[0,0x17020000,0,0x2000,0,0x17820000,0,0x20000],venc_regs
+    venc_clock_node="/syscon@17000000"
+    venc_clock=cells(venc_clock_node,"reg")
+    assert venc_clock==[0,0x17000000,0,0x1000],venc_clock
+    assert raw_property(venc_clock_node,"compatible").split(b"\0")[0]==b"mediatek,mt6789-vencsys"
+    assert cells("/soc/venc@17000000","clocks")==cells(venc_clock_node,"phandle")+[1]
     larb_regs={n:cells("/soc/smi-larb%d@%x"%(n,b),"reg") for n,b in ((7,0x17010000),(0,0x14003000),(1,0x14004000))}
     assert all(r==[0,b,0,0x1000] for r,b in zip(larb_regs.values(),(0x17010000,0x14003000,0x14004000))),larb_regs
     smi_regs=cells("/soc/smi-disp-comm@14002000","reg")
@@ -2248,7 +2280,7 @@ def main():
     vcu_ranges=[vdec_window,(fmt_regs[1],fmt_regs[3]+fmt_regs[7]),(0x17010000,0x1000),
                 (vcu_regs[5],vcu_regs[7]),(venc_regs[5],venc_regs[7]),(smi_regs[1],smi_regs[3]),
                 (0x14016000,0x1000*len(iommu_nodes)),(gce_regs[1],gce_regs[3]),
-                (0x14003000,0x1000),(0x14004000,0x1000)]
+                (0x14003000,0x1000),(0x14004000,0x1000),(venc_clock[1],venc_clock[3])]
     # Level, active high (irq checks the flags); the bank interrupts are not
     # assigned until a driver handles bank faults.
     vcu_gsiv=[irq(n) for n in ("/soc/vdec@16000000","/soc/venc@17000000",gce_node,iommu_nodes[0])]
@@ -2789,7 +2821,7 @@ def main():
                            "dependents":["\\_SB.GPU0","\\_SB.VCU0","\\_SB.WCN0"]},
         "video_codec_acpi":{"device":"\\_SB.VCU0","hid":"HANA67C8","DEP":"\\_SB.SPM0","CCA":0,
             "memory_ranges":[[hex(b),hex(n)] for b,n in vcu_ranges],"gsiv":vcu_gsiv,"bank_gsiv_unassigned":bank_gsiv,
-            "stock_nodes":["/soc/vcu@16000000","/soc/vdec@16000000","/soc/vdec-fmt@16080000","/soc/venc@17000000",
+            "stock_nodes":["/soc/vcu@16000000","/soc/vdec@16000000","/soc/vdec-fmt@16080000","/soc/venc@17000000",venc_clock_node,
                            *["/soc/smi-larb%d@%x"%(n,r[1]) for n,r in larb_regs.items()],"/soc/smi-disp-comm@14002000",
                            *iommu_nodes,gce_node],
             "ranges_overlap_other_devices":False,"gsiv_other_users":False,"resource_bytes":vcu_resource.hex(),

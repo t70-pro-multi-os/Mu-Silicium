@@ -41,7 +41,8 @@ typedef enum {
 typedef enum {
   T70ChargerSupplyUnknown = 0,
   T70ChargerSupplyOffline,
-  T70ChargerSupplyOnline
+  T70ChargerSupplyOnline,
+  T70ChargerSupplyPending  // Valid Type-C sink VBUS without charger qualification
 } T70_CHARGER_SUPPLY;
 
 typedef struct {

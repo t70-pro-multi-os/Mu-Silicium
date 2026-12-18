@@ -117,6 +117,7 @@ def usb_power_hold_stats(remote):
 
 
 CHARGE_INPUT_FIXTURE = 0x1101AF94
+CHARGE_CONTROL_FIXTURE = 0x1101AF98
 EXTERNAL_SINK_FIXTURE = 0x1101AF9C
 BDS_PROGRESS_STAGE = 0x43F7F810
 WEAK_INPUT_HOLD_SECONDS = 12
@@ -160,9 +161,6 @@ def exercise_weak_input_hold(remote, evidence):
         raise AssertionError(("BDS did not enter the weak-input hold", start))
     verify_external_sink(start, role, 0)
     evidence["hold_start"] = start
-    if "unavailable_adc_sample" in evidence:
-        evidence["held_adc_sample"] = set_virtual_battery(remote, evidence["held_at_mv"])
-
     begin = time.monotonic()
     remote.resume_for(WEAK_INPUT_HOLD_SECONDS)
     held = weak_input_snapshot(remote)
@@ -174,6 +172,51 @@ def exercise_weak_input_hold(remote, evidence):
     assert held["tcpc_vbus_present_reads"] > start["tcpc_vbus_present_reads"], held
     verify_external_sink(held, role, 0)
     evidence["weak_input_bus"] = usb_power_hold_stats(remote)
+
+    if "unavailable_adc_sample" in evidence:
+        # SC89890H REG0B presents power good and DCP in all three states.
+        # With the PMIC ADC unavailable, none should admit boot.
+        evidence["adapter_only_hold"] = {}
+        for phase, status in (("idle", 0x64), ("trickle", 0x6c), ("fast_vsys_min", 0x75)):
+            set_charger_fixture(remote, CHARGE_INPUT_FIXTURE, status)
+            remote.resume_for(2)
+            sample = weak_input_snapshot(remote)
+            verify_external_sink(sample, role, status)
+            assert sample["bds_stage"] == 1 and (
+                sample["sc8989x_reg0b_reads"] >= held["sc8989x_reg0b_reads"] + 2
+            ), (phase, held, sample)
+            evidence["adapter_only_hold"][phase] = sample
+            held = sample
+        # Fast charge with PG and VSYS_STAT clear still cannot admit boot when
+        # REG03 sets SYS_MIN below 3.5 V, disables charging, or enables boost.
+        set_charger_fixture(remote, CHARGE_INPUT_FIXTURE, 0x74)
+        for phase, reg03 in (("low_sys_min", 0x18), ("charge_disabled", 0x0a), ("boost_enabled", 0x3a)):
+            set_charger_fixture(remote, CHARGE_CONTROL_FIXTURE, reg03)
+            remote.resume_for(2)
+            sample = weak_input_snapshot(remote)
+            assert (sample["sc8989x_reg0b"], sample["sc8989x_reg03"],
+                    sample["tcpc_power"], sample["tcpc_cc"],
+                    sample["tcpc_role"], sample["tcpc_vendor97"]) == (
+                0x74, reg03, 0x0c, 0x11, role, 0), (phase, sample)
+            assert not sample["sc8989x_boost_on_writes"], (phase, sample)
+            assert sample["bds_stage"] == 1 and (
+                sample["sc8989x_reg0b_reads"] >= held["sc8989x_reg0b_reads"] + 2
+            ), (phase, held, sample)
+            evidence["adapter_only_hold"][phase] = sample
+            held = sample
+        set_charger_fixture(remote, CHARGE_CONTROL_FIXTURE, 0x1a)
+        evidence["adapter_only_hold_bus"] = usb_power_hold_stats(remote)
+        set_charger_fixture(remote, CHARGE_INPUT_FIXTURE, 0)
+
+        # Observe a known-low sample before enabling the fast-charge fixture.
+        evidence["held_adc_sample"] = set_virtual_battery(remote, evidence["held_at_mv"])
+        remote.resume_for(1)
+        low = weak_input_snapshot(remote)
+        verify_external_sink(low, role, 0)
+        assert low["bds_stage"] == 1 and (
+            low["sc8989x_reg0b_reads"] > held["sc8989x_reg0b_reads"]), low
+        evidence["unqualified_low_battery"] = low
+        held = low
 
     # Qualifying VBUS alone cannot admit a low battery. Observe a new SC
     # sample while the PMIC still supplies the same low-voltage reading.
@@ -190,6 +233,7 @@ def exercise_weak_input_hold(remote, evidence):
 
 def main():
     ap=argparse.ArgumentParser();ap.add_argument("--output",type=Path,required=True);ap.add_argument("--seconds",type=int,default=12);ap.add_argument("--el",type=int,choices=[1,2],default=2)
+    ap.add_argument("--production",action="store_true",help="test the installed BootShim, not the RAM-trial menu")
     ap.add_argument("--build-dir",type=Path,help="firmware build directory containing T70Pro-UEFI-Trial.Image")
     ap.add_argument("--qemu",type=Path,help="use a separately built T70 test-board binary")
     ap.add_argument("--stock-dtb",type=Path,help="stock effective DTB used by the board fixtures")
@@ -200,6 +244,7 @@ def main():
     ap.add_argument("--usb-exit",choices=["ready","id-changed"],
                     help="exit Boot Services after USB boot and verify the OS handoff record")
     ap.add_argument("--sd",action="store_true")
+    ap.add_argument("--conn-board",action="store_true",help="expose the opt-in physical-address CONN/BTIF control fixture; does not emulate RF")
     ap.add_argument("--lk-boot-mode",type=int,choices=[0,2,8,9],help="add LK\'s /chosen atag,boot. Modes 8 and 9 hold BDS in power-off charging")
     ap.add_argument("--charging-input-fixture",action="store_true",
                     help="simulate an attached adapter with SC8989x power-good and fast-charge status")
@@ -207,7 +252,7 @@ def main():
                     help="test low-battery boot with unqualified SC8989x and live Type-C sink VBUS; "
                          "then qualify the charger and recover the battery")
     ap.add_argument("--initial-adc-unavailable", action="store_true",
-                    help="start the weak-input test with a zero ADC result before supplying the low voltage")
+                    help="keep the ADC unavailable throughout the weak-input hold before supplying the low voltage")
     ap.add_argument("--rtc-calendar",action="store_true",
                     help="exercise the RTC PRM, UEFI clock and wake alarm after USB ExitBootServices")
     ap.add_argument("--battery-trip",action="store_true",
@@ -221,6 +266,8 @@ def main():
     ap.add_argument("--devinfo-fixture",choices=["absent","valid","malformed"],default="absent",
                     help="test DevinfoAcpiDxe with a synthetic LK property or no property")
     args=ap.parse_args()
+    if args.production and (args.usb != "none" or args.ufs or args.ufs_no_lu or args.rtc_calendar):
+        ap.error("production verification currently supports the no-media and SD routes")
     weak_input = args.weak_charging_input is not None
     if args.initial_adc_unavailable and not weak_input:
         ap.error("--initial-adc-unavailable requires --weak-charging-input")
@@ -261,7 +308,7 @@ def main():
     if (out/"execution.json").exists():raise SystemExit("Use a new output directory; prior evidence is immutable.")
     out.mkdir(parents=True,exist_ok=True)
     qemu=args.qemu.resolve() if args.qemu else p/"tools/t70-qemu/build/qemu-system-aarch64"
-    image=b/"T70Pro-UEFI-Trial.Image"
+    image=b/("T70Pro-UEFI.Image" if args.production else "T70Pro-UEFI-Trial.Image")
     v=runpy.run_path(str(k/"verify-boot.py"))
     tree=v["runtime_fdt_fixture"](simple=True,console=True,ccci_base=0x4f000100)
     if ufs_host:
@@ -294,6 +341,7 @@ def main():
     socket_dir=tempfile.TemporaryDirectory(prefix="run-",dir=p/"tools/t70-qemu")
     gdb=Path(socket_dir.name)/"gdb.sock";qmp=Path(socket_dir.name)/"qmp.sock"
     machine="t70-test"
+    if args.conn_board:machine+=",conn-board=on"
     if ufs_host:machine+=",ufs=on"
     if board_usb:machine+=",usb-board=on,usb-board-active="+("on" if args.usb_board_active else "off")
     if cold_board:machine+=",usb-board-cold-attach=on"
@@ -343,6 +391,7 @@ def main():
     report=dict(status="running",engine="QEMU TCG full-system",cpu="cortex-a76",el=args.el,command=cmd,artifact=dict(path=str(image),sha256=hashlib.sha256(image.read_bytes()).hexdigest()),boundaries=["CPU, privileged instructions, MMU, GICv3 and timers are QEMU implementations","PWRAP/MMIO responses and runtime DTB are synthetic fixtures","No physical tablet, Android, modem or user storage accessed"],milestones=[],snapshots=[])
     report["devinfo_fixture"]=args.devinfo_fixture
     report["probe_mode"]=probe_mode(args)
+    report["production_bootshim"]=args.production
     report["usb_mode"]=args.usb
     report["validation_scope"]="firmware execution against explicit virtual hardware fixtures"
     report["boundaries"].append("QEMU PSCI handles SMCs. Platform-specific secure RNG calls are unsupported.")
@@ -471,7 +520,12 @@ def main():
             report["battery_boot_fixture"]["bds_recovery_stage"]=stage
         monitor.hmp(f'pmemsave 0x44400000 0xbc00000 "{out}/dxe-memory.raw"')
         assert report["idle_framebuffer"]["unchanged"],"idle framebuffer changed"
-        assert "UiApp" in report["loaded_modules"],"UI application did not load"
+        if args.production:
+            assert "Shell" in report["loaded_modules"] and report["framebuffer"]["nonzero_bytes"], "Production EFI shell did not render"
+            if args.sd:
+                assert report["external_EFI_boot"]["milestones"][-1]["name"]=="Shell.DoShellPrompt", "SD EFI application did not reach its prompt"
+        else:
+            assert "UiApp" in report["loaded_modules"],"Trial UI application did not load"
         sctlr=report["system_registers"].get(f"SCTLR_EL{args.el}", "0")
         assert int(sctlr,16)&0x1005==0x1005,("MMU/cache disabled",sctlr)
         assert len(report["timer_interrupts"]["hits"])==3

@@ -835,6 +835,29 @@ TestAdoptInheritedSource(void)
   return 1;
 }
 
+static int
+TestAdoptLiveSource(void)
+{
+  FAKE_HARDWARE Hardware;
+
+  for (unsigned Case = 0; Case < 5; ++Case) {
+    ResetHardware(&Hardware);
+    Hardware.Evidence.ScReg03 = 0x25U;
+    Hardware.Evidence.Gpio48.PhysicalValue = 1U;
+    Hardware.Evidence.Gpio86.PhysicalValue = 1U;
+    if (Case == 1) Hardware.Evidence.ScReg03 &= (uint8_t)~MTK_SC8989X_OTG_REG03_BOOST_MASK;
+    if (Case == 2) Hardware.Evidence.ScReg03 |= MTK_SC8989X_OTG_REG03_CLEAR_MASK;
+    if (Case == 3) Hardware.Evidence.Gpio48.PhysicalValue = 0U;
+    if (Case == 4) Hardware.Evidence.Gpio86.PhysicalValue = 0U;
+
+    CHECK(MtkSc8989xOtgAdoptLiveSource(&Hardware.Core) ==
+          (Case == 0 ? MtkSc8989xOtgSuccess : MtkSc8989xOtgNotReady));
+    CHECK(MtkSc8989xOtgIsOutputEnabled(&Hardware.Core) == (Case == 0));
+    CHECK(Hardware.WriteCalls == 0U);
+  }
+  return 1;
+}
+
 int
 main(void)
 {
@@ -845,7 +868,7 @@ main(void)
       !TestExternalChangeQuarantine() ||
       !TestCleanupRestoredVectorReassertion() ||
       !TestCleanupRetryAfterSideEffectFailure() ||
-      !TestAdoptInheritedSource()) {
+      !TestAdoptInheritedSource() || !TestAdoptLiveSource()) {
     return 1;
   }
   printf("SC8989x OTG core: %u checks passed (guarded writes, raw T70 limits, per-step source evidence, side-effect errors, reverse ownership cleanup, adopted source release and final-vector quarantine, VCONN source and debug accessory evidence)\n",

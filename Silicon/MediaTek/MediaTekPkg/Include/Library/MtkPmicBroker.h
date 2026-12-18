@@ -64,7 +64,9 @@ typedef enum {
   MtkPmicBrokerAcquireGaugeLease, MtkPmicBrokerReleaseGaugeLease,
   MtkPmicBrokerBeginGaugeRead, MtkPmicBrokerBeginGaugeWrite,
   MtkPmicBrokerAcquireAudioLease, MtkPmicBrokerReleaseAudioLease,
-  MtkPmicBrokerBeginAudioRead, MtkPmicBrokerBeginAudioWrite
+  MtkPmicBrokerBeginAudioRead, MtkPmicBrokerBeginAudioWrite,
+  /* Re-arms the deadline of the owner job after a timeout. */
+  MtkPmicBrokerResume
 } MTK_PMIC_BROKER_OPERATION;
 typedef enum {
   MtkPmicBrokerStateIdle=0, MtkPmicBrokerStatePending,
@@ -220,7 +222,11 @@ typedef struct {
   uint32_t AccdetCaptured,AccdetPhase;
   uint16_t AccdetBaseline[MtkAccdetRegisterCount];
   uint16_t ConnBaseline[MTK_PMIC_CONN_REG_COUNT];
+  /* First cause of the current fault, and deadline re-arms granted to
+   * the current job. A new job clears both. */
+  uint32_t FaultCause,ResumeCount;
 } MTK_PMIC_BROKER;
+#define MTK_PMIC_BROKER_MAX_RESUMES 8U
 
 void MtkPmicBrokerInitialize(MTK_PMIC_BROKER *);
 int MtkPmicBrokerBlocksUfs(const MTK_PMIC_BROKER *);

@@ -24,8 +24,10 @@ static LONGLONG PhysicalBase;
 static unsigned Maps, Unmaps, Allocs, Frees, MapFailure, FailAllocation;
 static unsigned WlanAdie;
 static BOOLEAN CorruptWlan;
+static BOOLEAN CorruptFirstRomReadback;
 static unsigned PinLease, PowerLease, PowerRefs, PinRefs, PmicActive;
-static unsigned FailPins, FailPmic, FailUnlock, FailPowerRelease, RaisedIrql;
+static unsigned PowerAcquireCalls, PinAcquireCalls;
+static unsigned FailPins, FailPmic, FailUnlock, FailPowerRelease, RaisedIrql, DrainPins;
 static BOOLEAN FailPowerAcquire;
 static BOOLEAN ResourcesRevoked;
 static ULONG BtifGate;
@@ -162,14 +164,44 @@ VOID KeMemoryBarrier(VOID)
     }
 }
 
+VOID WRITE_REGISTER_BUFFER_ULONG(volatile ULONG *Address, PULONG Buffer, ULONG Count)
+{
+    uintptr_t Offset = (uintptr_t)Address - (uintptr_t)Grant;
+    SIZE_T Bytes = (SIZE_T)Count * sizeof(ULONG);
+    CHECK(Grant && Bytes && !((uintptr_t)Address & 3U) && !((uintptr_t)Buffer & 3U) &&
+          Offset <= MTK_CONN_EMI_SIZE && Bytes <= MTK_CONN_EMI_SIZE - Offset);
+    if (!BootOn(&Board)) {
+        CHECK(PowerLease && PinLease && PmicActive && Offset >= 0x88000U && Offset + Bytes <= 0x150000U);
+        for (ULONG I = 0; I < Count; ++I)
+            assert(Buffer[I] == 0);
+    } else {
+        CHECK(BootReset(&Board) && !BootWriteEmi(&Board, EMI_BASE + Offset,
+                                                (const unsigned char *)Buffer, (unsigned)Bytes));
+    }
+    memcpy((void *)Address, Buffer, Bytes);
+}
+
+VOID READ_REGISTER_BUFFER_ULONG(volatile ULONG *Address, PULONG Buffer, ULONG Count)
+{
+    uintptr_t Offset = (uintptr_t)Address - (uintptr_t)Grant;
+    SIZE_T Bytes = (SIZE_T)Count * sizeof(ULONG);
+    CHECK(Grant && Bytes && !((uintptr_t)Address & 3U) && !((uintptr_t)Buffer & 3U) &&
+          Offset <= MTK_CONN_EMI_SIZE && Bytes <= MTK_CONN_EMI_SIZE - Offset &&
+          BootOn(&Board) && BootReset(&Board) && Board.Writes == Board.Fences);
+    memcpy(Buffer, (const void *)Address, Bytes);
+    if (CorruptFirstRomReadback && Board.Copies == 1) {
+        Buffer[0] ^= 1U;
+        CorruptFirstRomReadback = FALSE;
+    }
+}
+
 VOID RtlCopyMemory(PVOID To, const void *From, SIZE_T Bytes)
 {
     uintptr_t Destination = (uintptr_t)To, Source = (uintptr_t)From;
     if (Grant && Destination >= (uintptr_t)Grant && Destination < (uintptr_t)Grant + MTK_CONN_EMI_SIZE) {
-        CHECK(!BootWriteEmi(&Board, EMI_BASE + Destination - (uintptr_t)Grant, From, (unsigned)Bytes));
+        CHECK(0 && "ROM must use ordered register I/O");
     } else if (Grant && Source >= (uintptr_t)Grant && Source < (uintptr_t)Grant + MTK_CONN_EMI_SIZE) {
-        CHECK(BootOn(&Board) && BootReset(&Board) && Board.Writes == Board.Fences &&
-              Source - (uintptr_t)Grant + Bytes <= MTK_CONN_EMI_SIZE);
+        CHECK(0 && "ROM readback must use ordered register I/O");
     }
     memcpy(To, From, Bytes);
 }
@@ -232,7 +264,8 @@ static void DropReference(PVOID Context)
 
 static NTSTATUS AcquirePower(PVOID Context, ULONGLONG Base, PULONGLONG Token)
 {
-    CHECK(Context == &PowerRefs && PowerRefs == 2 && !PowerLease && Grant && Base == EMI_BASE);
+    ++PowerAcquireCalls;
+    CHECK(Context == &PowerRefs && PowerRefs == 2 && !PowerLease && Grant && Base == EMI_BASE && PmicActive);
     for (SIZE_T Index = 0; Index < MTK_CONN_EMI_SIZE; ++Index)
         assert(Grant[Index] == GUARD);
     if (FailPowerAcquire) return STATUS_DEVICE_BUSY;
@@ -335,9 +368,10 @@ static NTSTATUS PowerWrite(PVOID Context, ULONGLONG Token, MTK_CONN_REGION Regio
 
 static NTSTATUS AcquirePins(PVOID Context, PULONGLONG Token)
 {
-    CHECK(Context == &PinRefs && PinRefs == 2 && !PinLease && PowerLease);
+    ++PinAcquireCalls;
+    CHECK(Context == &PinRefs && PinRefs == 2 && !PinLease && PowerLease && PmicActive);
     for (SIZE_T Index = 0; Index < MTK_CONN_EMI_SIZE; ++Index)
-        assert(Grant[Index] == 0);
+        assert(Grant[Index] == GUARD);
     if (FailPins) {
         return STATUS_DEVICE_BUSY;
     }
@@ -401,14 +435,27 @@ static NTSTATUS PinsWrite(PVOID Context, ULONGLONG Token, MTK_CONN_PIN_SPACE Reg
     return Error ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
 }
 
-NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
+NTSTATUS MtkConnPmicTryAcquire(MTK_CONN_PMIC *Pmic)
 {
-    CHECK(PowerLease && PinLease && !PmicActive && !Pmic->Lease);
+    CHECK(Grant && !PowerLease && !PinLease && !PmicActive && !Pmic->Lease);
     if (FailPmic) {
-        return STATUS_PRM_INTERFACE_INACCESSIBLE;
+        Pmic->LastAcquireStep = FailPmic == 3 ? MtkConnPmicStepNone : FailPmic == 2 ? MtkConnPmicStepLockModule : MtkConnPmicStepAcquireRails;
+        Pmic->LastAcquireFailure = FailPmic == 1 ? STATUS_PRM_INTERFACE_INACCESSIBLE : STATUS_DEVICE_BUSY;
+        if (FailPmic == 2) Pmic->LastAcquireLockRaw = STATUS_PRM_CONCURRENT_OPERATION;
+        return Pmic->LastAcquireFailure;
     }
     PmicActive = Pmic->Lease = PMIC_TOKEN;
-    Pmic->ModuleLocked = TRUE;
+    CHECK(!Pmic->ModuleLocked); // PRM unlocks after the acquire call.
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS MtkConnPmicDrainModule(MTK_CONN_PMIC *Pmic)
+{
+    if (Pmic->Uncertain) return STATUS_DEVICE_NOT_READY;
+    if (Pmic->ModuleLocked) {
+        Pmic->ModuleLocked = FALSE;
+        ++DrainPins;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -419,7 +466,7 @@ NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic)
         return STATUS_DEVICE_BUSY;
     }
     if (PmicActive) {
-        CHECK(PinLease && PowerLease && Pmic->ModuleLocked && !Board.Rails &&
+        CHECK(!Pmic->ModuleLocked && !Board.Rails &&
               !(PMIC(&Board, 0x1c58) & 1));
         PmicActive = 0;
         Pmic->Lease = 0;
@@ -789,15 +836,20 @@ static void CheckProgress(ULONG Last, unsigned Probes, BOOLEAN Failed)
 {
     Device.Progress = NULL;
     Device.ProgressContext = NULL;
-    CHECK(ReportCount == Last - MtkConnStageEmi + 1 + (Failed ? 1U : 0U) && !Device.ProgressSet);
+    unsigned Extra = Last >= MtkConnStageMcuBoot ? MtkConnRomPartCount : 0;
+    CHECK(ReportCount == Last - MtkConnStageEmi + 2 + Extra + (Failed ? 1U : 0U) && !Device.ProgressSet);
+    CHECK(Reports[1].Stage == MtkConnStagePmicAdmission && Reports[1].Emi &&
+          !Reports[1].Power && !Reports[1].Pins && !Reports[1].Pmic);
     if (Failed) {
         const PROGRESS *R = &Reports[--ReportCount];
         CHECK(R->Stage == MtkConnStageStop && Device.ProgressStage == MtkConnStageStop);
         CHECK(R->Emi && (Last < MtkConnStagePinLease || R->Power));
     }
-    for (unsigned Index = 0; Index < ReportCount; ++Index) {
+    ULONG Expected = MtkConnStageEmi;
+    for (unsigned Index = 0; Index < ReportCount; ++Index, ++Expected) {
+        if (Index == 1) ++Index; // Admission has a stable non-ordinal persisted ID.
         const PROGRESS *R = &Reports[Index];
-        CHECK(R->Stage == MtkConnStageEmi + Index);
+        CHECK(R->Stage == Expected);
         switch (R->Stage) {
         case MtkConnStageEmi:
             CHECK(!R->Emi && !R->Power && !R->Pins);
@@ -806,7 +858,7 @@ static void CheckProgress(ULONG Last, unsigned Probes, BOOLEAN Failed)
             CHECK(R->Emi && !R->Power && !R->Pins);
             break;
         case MtkConnStagePinLease:
-            CHECK(R->Power && !R->Pins && !R->Pmic);
+            CHECK(R->Power && !R->Pins && R->Pmic);
             break;
         case MtkConnStageAdieProbe:
             CHECK(R->Pins && R->Pmic && !R->Probes && !R->On);
@@ -818,6 +870,10 @@ static void CheckProgress(ULONG Last, unsigned Probes, BOOLEAN Failed)
         case MtkConnStageRomWifi:
         case MtkConnStageRomMcu:
             CHECK(R->On && R->Held && R->Copies == R->Stage - MtkConnStageRomBluetooth && !R->Starts);
+            CHECK(Index + 1 < ReportCount);
+            const PROGRESS *Readback = &Reports[++Index];
+            CHECK(Readback->Stage == MtkConnStageReadbackBluetooth + R->Stage - MtkConnStageRomBluetooth);
+            CHECK(Readback->On && Readback->Held && Readback->Copies == R->Copies + 1 && !Readback->Starts);
             break;
         case MtkConnStageMcuBoot:
             CHECK(R->On && R->Held && R->Copies == 3 && !R->Starts);
@@ -1055,8 +1111,47 @@ static void TestBtifClock(const MTK_CONN_ROM_SET Images[2])
     CHECK(BtifGate == MTK_CONN_BTIF_GATE_MASK && !Device.BtifRestore && BtifRestoreCalls == 4);
 }
 
+static void TestRomReadbackFailure(const MTK_CONN_ROM_SET Images[2])
+{
+    for (unsigned Variant = 0; Variant < 2; ++Variant) {
+        const unsigned Chip = Variant ? 0x6635U : 0x6631U;
+        Fresh(Chip);
+        Prepare();
+        TrackProgress();
+        CorruptFirstRomReadback = TRUE;
+        CHECK(MtkConnStart(&Device, &Power, &Pins, Images) == STATUS_IO_DEVICE_ERROR);
+        CHECK(!CorruptFirstRomReadback && Board.Copies == 1 && Board.Starts == 0);
+        CHECK(ReportCount >= 2 &&
+              Reports[ReportCount - 2].Stage == MtkConnStageReadbackBluetooth &&
+              Reports[ReportCount - 1].Stage == MtkConnStageStop);
+        CHECK(!Device.Adie && !Grant && !BootOn(&Board) && !PowerLease && !PinLease && !PmicActive);
+        CHECK(MtkConnCheck(&Device) == STATUS_DEVICE_NOT_READY);
+        Device.Progress = NULL;
+        Device.ProgressContext = NULL;
+        Closed();
+    }
+    puts("Both A-dies: first-ROM readback corruption was rejected with MCU held and leases released");
+}
+
+static void TestStopPinDrain(void)
+{
+    MTK_CONN_BOOTSTRAP Owner = {0};
+    UCHAR Dummy;
+    Owner.Emi = &Dummy;
+    Owner.Pmic.Lease = PMIC_TOKEN;
+    Owner.Pmic.ModuleLocked = TRUE;
+    DrainPins = 0;
+    CHECK(MtkConnStop(&Owner) == STATUS_DEVICE_NOT_READY && DrainPins == 1 &&
+          !Owner.Pmic.ModuleLocked && Owner.Pmic.Lease == PMIC_TOKEN && Owner.Emi == &Dummy);
+    Owner.Pmic.Uncertain = TRUE;
+    Owner.Pmic.ModuleLocked = TRUE;
+    CHECK(MtkConnStop(&Owner) == STATUS_DEVICE_NOT_READY && DrainPins == 1 &&
+          Owner.Pmic.ModuleLocked && Owner.Pmic.Lease == PMIC_TOKEN);
+}
+
 int main(int Argc, char **Argv)
 {
+    TestStopPinDrain();
     CHECK(Argc == 2);
     CheckFirmwareFailures(Argv[1]);
     CheckWlanStaging(Argv[1]);
@@ -1067,6 +1162,7 @@ int main(int Argc, char **Argv)
     CHECK(RomIo.OpenFiles == 6 && RomIo.ClosedFiles == 6 && RomIo.ClosedDirectories == 1 && RomIo.Pools == 6);
     CHECK(MtkConnLoadFirmware(&TestDriver, &Firmware) == STATUS_INVALID_DEVICE_STATE);
     MTK_CONN_ROM_SET *Set = Firmware.Images;
+    TestRomReadbackFailure(Set);
     TestRadioHardware(Set);
     for (unsigned Variant = 0; Variant < 2; ++Variant) {
         unsigned Chip = Variant == 0 ? 0x6631U : 0x6635U;
@@ -1077,6 +1173,11 @@ int main(int Argc, char **Argv)
         CheckProgress(MtkConnStageCheck, Variant + 1, FALSE);
         CHECK(Device.StartAdie == Chip);
         CHECK(Device.Adie == Chip && MtkConnCheck(&Device) == STATUS_SUCCESS);
+        /* The stock coredump clear is exactly [0x88000, 0x150000). */
+        CHECK(Grant[0x87fffU] == GUARD && Grant[0x150000U] == GUARD);
+        CHECK(Grant[0x400000U] == GUARD && Grant[MTK_CONN_EMI_SIZE - 1U] == GUARD);
+        for (SIZE_T I = 0x88000U; I < 0x150000U; ++I)
+            assert(Grant[I] == 0);
         unsigned Value;
         CHECK(Device.Boot.Io.Rom.Read32(&Device, MtkConnRomTop, 3, &Value) == STATUS_INVALID_PARAMETER);
         CHECK(Device.Boot.Io.Rom.Read32(&Device, MtkConnRomRgu, 0x24, &Value) == STATUS_INVALID_PARAMETER);
@@ -1126,8 +1227,30 @@ int main(int Argc, char **Argv)
     FailPins = 0;
     FailPmic = 1;
     CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_PRM_INTERFACE_INACCESSIBLE);
+    CHECK(Device.StartPmicFailed && Device.StartPmicUnwound && !Device.Emi &&
+          !Device.PowerToken && !Device.PinsToken && !Device.Pmic.ModuleLocked && !Device.Pmic.Uncertain);
+    CHECK(Device.StartPmicStep == MtkConnPmicStepAcquireRails &&
+          Device.StartPmicStatus == STATUS_PRM_INTERFACE_INACCESSIBLE &&
+          Device.StartPmicUnlockStatus == STATUS_SUCCESS && Device.Pmic.LastAcquireStep == MtkConnPmicStepNone);
+    FailPmic = 2;
+    unsigned PowerBefore = PowerAcquireCalls, PinsBefore = PinAcquireCalls;
+    TrackProgress();
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_BUSY);
+    CHECK(Device.StartPmicUnwound && Device.StartPmicBusyNotRun && !Device.Emi &&
+          Device.StartPmicStep == MtkConnPmicStepLockModule &&
+          Device.StartPmicLockRawStatus == STATUS_PRM_CONCURRENT_OPERATION &&
+          Device.StartPmicStatus == STATUS_DEVICE_BUSY);
+    CHECK(PowerAcquireCalls == PowerBefore && PinAcquireCalls == PinsBefore &&
+          !Device.PowerToken && !Device.PinsToken && !Device.ScoIrqMaskCaptured && !Board.Writes);
+    CHECK(ReportCount == 3 && Reports[0].Stage == MtkConnStageEmi &&
+          Reports[1].Stage == MtkConnStagePmicAdmission && Reports[2].Stage == MtkConnStageStop);
+    Device.Progress = NULL;
+    Device.ProgressContext = NULL;
+    FailPmic = 3;
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_BUSY);
+    CHECK(Device.StartPmicUnwound && !Device.StartPmicBusyNotRun && !Device.Emi);
     FailPmic = 0;
-    CHECK(!Grant && !Board.Writes && Allocs == 3 && Frees == 3);
+    CHECK(!Grant && !Board.Writes && Allocs == 5 && Frees == 5);
     Closed();
 
     Fresh(0x6635U);

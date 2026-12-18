@@ -13,11 +13,15 @@ static const GUID GUID_DEVINTERFACE_MTK_VCODEC_POWER =
 static const GUID GUID_MTK_VCODEC_POWER_INTERFACE_V1 =
     {0xdf484ee7,0x8ae1,0x467b,{0x88,0x19,0x1c,0x26,0x12,0xeb,0xb9,0xd3}};
 #define MTK_VCODEC_POWER_INTERFACE_VERSION 1U
+/* Version 2 adds a read-only MAINPLL snapshot and allows the codec mux
+ * selector to change only while its own gate is closed. The layout is V1. */
+#define MTK_VCODEC_POWER_CLOCK_VERSION 2U
+#define MTK_VCODEC_POWER_GCE_VERSION 3U
 typedef enum {
     MtkVcodecPowerSpm=0,       /* 0x10006000 */
     MtkVcodecPowerInfra=1,     /* 0x10001000 */
     MtkVcodecPowerTopckgen=2,  /* 0x10000000 */
-    MtkVcodecPowerApmixed=3    /* 0x1000c000, no access */
+    MtkVcodecPowerApmixed=3    /* 0x1000c000, read-only MAINPLL in V2 */
 } MTK_VCODEC_POWER_REGION;
 #define MTK_VCODEC_POWER_REGIONS 4U
 typedef struct {
@@ -32,4 +36,8 @@ typedef struct {
     VOID (NTAPI *Leave)(PVOID Context,ULONGLONG Token,BOOLEAN Quarantine);
     NTSTATUS (NTAPI *Release)(PVOID Context,ULONGLONG Token);
 } MTK_VCODEC_POWER_INTERFACE;
+typedef struct {
+    MTK_VCODEC_POWER_INTERFACE Codec; /* V1/V2 base, at offset zero */
+    NTSTATUS (NTAPI *SetGceClocks)(PVOID Context,ULONGLONG Token,BOOLEAN Enable);
+} MTK_VCODEC_POWER_GCE_INTERFACE;
 #endif

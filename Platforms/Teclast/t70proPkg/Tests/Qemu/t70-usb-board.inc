@@ -274,6 +274,11 @@ static bool t70_usb_board_write(T70Test *s, hwaddr off, uint64_t value,
         s->sc[0x0b] = value;
         return true;
     }
+    if (off == T70_CHARGE_INPUT_FIXTURE + 4 && size == 4 && value <= UINT8_MAX) {
+        /* Set SC8989x REG03 power-path control without counting a guest write. */
+        s->sc[0x03] = value;
+        return true;
+    }
     if (off >= T70_I2C && off < T70_I2C + 0x100) {
         if (off == T70_I2C && size == 1) {
             if (s->fifo_n < sizeof(s->i2c_fifo)) {

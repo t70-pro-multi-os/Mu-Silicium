@@ -51,6 +51,16 @@ typedef struct {
 } SP_SC8989X_CHARGE_STATE;
 
 typedef struct {
+  SP_U16 SystemMinimumMillivolts;
+  SP_U8  Control3;
+} SP_SC89890H_POWER_PATH;
+
+typedef struct {
+  SP_SC8989X_CHARGE_STATE Charge;
+  SP_SC89890H_POWER_PATH PowerPath;
+} SP_SC8989X_CHARGE_SNAPSHOT;
+
+typedef struct {
   SP_U8 PartCode;
   SP_U8 StatusB;
   SP_U8 StatusC;
@@ -106,6 +116,8 @@ typedef struct {
 #define SP_SC8989X_BOOST_ENABLE_MASK  0x20U
 #define SP_SC8989X_REG_STATUS_B       0x0BU
 #define SP_SC8989X_REG_STATUS_C       0x0CU
+#define SP_SC89890H_CHARGE_ENABLE     0x10U
+#define SP_SC89890H_STATUS_VSYS_MIN   0x01U
 #define SP_HUSB311_REG_VENDOR_ID       0x00U
 #define SP_HUSB311_REG_DEVICE_ID      0x02U
 #define SP_HUSB311_REG_ALERT          0x10U
@@ -140,6 +152,16 @@ SpReadSc8989xChargeState(
   SP_READ_REGS Read,
   void *Context,
   SP_SC8989X_CHARGE_STATE *State
+  );
+
+/* Only SC89890H provides a power-path sample. Zero millivolts means an
+ * unknown part, unavailable control register or controls changed across the
+ * status read. The charge state remains usable in all three cases. */
+SP_POWER_STATUS
+SpReadSc8989xChargeSnapshot(
+  SP_READ_REGS Read,
+  void *Context,
+  SP_SC8989X_CHARGE_SNAPSHOT *Snapshot
   );
 
 SP_POWER_STATUS

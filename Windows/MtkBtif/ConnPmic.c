@@ -2,6 +2,10 @@
 #include "ConnPmic.h"
 #include <Library/MtkPmicBroker.h>
 
+#ifndef STATUS_PRM_MODULE_ALREADY_LOCKED
+#define STATUS_PRM_MODULE_ALREADY_LOCKED ((NTSTATUS)0xC0EE0204L)
+#endif
+
 #define CONN_PMIC_POLL_US 10U
 #define CONN_PMIC_JOB_100NS 400000ULL
 #define CONN_PMIC_MAX_CALLS 4096U
@@ -15,6 +19,7 @@ static const GUID PmicHandler = MTK_PMIC_PRM_HANDLER_GUID;
 typedef struct {
     ULONGLONG Start;
     ULONG Calls;
+    BOOLEAN YieldOnBusy;
 } CONN_PMIC_POLL;
 
 static ULONGLONG PmicNow(VOID)
@@ -27,7 +32,7 @@ static ULONGLONG PmicNow(VOID)
    return immediately when PRM is closed. Contention on a session call is
    retried for up to 50 ms, then reported as busy. Invocation contention
    uses the broker poll budget. A refused unlock leaves ModuleLocked for
-   Release to finish. All entry points run at PASSIVE_LEVEL. */
+   cleanup to finish. All entry points run at PASSIVE_LEVEL. */
 static NTSTATUS PmicSessionStatus(NTSTATUS Status)
 {
     return Status == STATUS_PRM_CONCURRENT_OPERATION ? STATUS_DEVICE_BUSY : Status;
@@ -71,6 +76,7 @@ static NTSTATUS PmicCall(MTK_CONN_PMIC *Pmic, CONN_PMIC_POLL *Poll,
             return Status;
         }
         if (Status == STATUS_PRM_CONCURRENT_OPERATION) {
+            if (Poll->YieldOnBusy) return STATUS_DEVICE_BUSY;
             KeStallExecutionProcessor(CONN_PMIC_POLL_US);
             continue;
         }
@@ -91,6 +97,7 @@ static NTSTATUS PmicCall(MTK_CONN_PMIC *Pmic, CONN_PMIC_POLL *Poll,
             Reply->Address != Address || Reply->Value != Value) {
             return STATUS_DEVICE_DATA_ERROR;
         }
+        if (Poll->YieldOnBusy) return STATUS_DEVICE_BUSY;
         KeStallExecutionProcessor(CONN_PMIC_POLL_US);
     }
     return STATUS_DEVICE_BUSY;
@@ -119,10 +126,10 @@ static BOOLEAN BeginRejected(const MTK_PMIC_BROKER_REQUEST *Reply)
 }
 
 static NTSTATUS PmicJob(MTK_CONN_PMIC *Pmic, USHORT Operation, ULONG Address,
-                       ULONG Value, PULONG ReadValue)
+                       ULONG Value, PULONG ReadValue, BOOLEAN DeferredAdmission)
 {
     BOOLEAN Acquire = Operation == MtkPmicBrokerAcquireConnRails;
-    CONN_PMIC_POLL Poll = {PmicNow(), 0};
+    CONN_PMIC_POLL Poll = {PmicNow(), 0, DeferredAdmission};
     MTK_PMIC_BROKER_REQUEST Reply;
     NTSTATUS Status = PmicCall(Pmic, &Poll, Operation, Pmic->Lease, Address, Value, &Reply);
     if (Status == STATUS_DEVICE_BUSY || Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
@@ -142,6 +149,8 @@ static NTSTATUS PmicJob(MTK_CONN_PMIC *Pmic, USHORT Operation, ULONG Address,
         Status = STATUS_DEVICE_DATA_ERROR;
         goto Uncertain;
     }
+    /* A job was accepted. Never yield its PRM pin before Step/Ack finishes. */
+    Poll.YieldOnBusy = FALSE;
     while (Reply.State == MtkPmicBrokerStatePending) {
         KeStallExecutionProcessor(CONN_PMIC_POLL_US);
         Status = PmicCall(Pmic, &Poll, MtkPmicBrokerStep, Job, 0, 0, &Reply);
@@ -196,61 +205,141 @@ Uncertain:
     return Status == STATUS_DEVICE_BUSY ? STATUS_IO_TIMEOUT : Status;
 }
 
-static NTSTATUS PmicUnlock(MTK_CONN_PMIC *Pmic)
+static NTSTATUS PmicUnlock(MTK_CONN_PMIC *Pmic, BOOLEAN Wait)
 {
     GUID Guid = PmicHandler;
     ULONGLONG Since = MAXULONGLONG;
     NTSTATUS Status;
     do {
         Status = Pmic->Interface.UnlockModule(&Guid);
-    } while (PmicContended(Status, &Since));
-    Status = PmicSessionStatus(Status);
+    } while (Wait && PmicContended(Status, &Since));
     if (Status == STATUS_SUCCESS) {
         Pmic->ModuleLocked = FALSE;
+    } else if (Status != STATUS_PRM_CONCURRENT_OPERATION &&
+               Status != STATUS_PRM_INTERFACE_INACCESSIBLE) {
+        /* An ambiguous unlock must never be retried against a later owner. */
+        Pmic->Uncertain = TRUE;
     }
+    Status = PmicSessionStatus(Status);
     return NT_SUCCESS(Status) && Status != STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : Status;
 }
 
-NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
+NTSTATUS MtkConnPmicDrainModule(MTK_CONN_PMIC *Pmic)
+{
+    if (!Pmic || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+    if (Pmic->Uncertain) return STATUS_DEVICE_NOT_READY;
+    if (!Pmic->ModuleLocked) return STATUS_SUCCESS;
+    return PmicUnlock(Pmic, FALSE);
+}
+
+static NTSTATUS PmicLock(MTK_CONN_PMIC *Pmic, BOOLEAN Wait, NTSTATUS *Raw)
+{
+    if (Pmic->Uncertain) return STATUS_DEVICE_NOT_READY;
+    if (Pmic->ModuleLocked) {
+        // Only a definitely unexecuted unlock can leave a reusable lock.
+        NTSTATUS Status = PmicUnlock(Pmic, TRUE);
+        if (Status != STATUS_SUCCESS) return Status;
+    }
+    GUID Guid = PmicHandler;
+    ULONGLONG Since = MAXULONGLONG;
+    NTSTATUS Status;
+    do {
+        Status = Pmic->Interface.LockModule(&Guid);
+        if (Raw) *Raw = Status;
+        if (Status == STATUS_PRM_MODULE_ALREADY_LOCKED)
+            Status = STATUS_PRM_CONCURRENT_OPERATION;
+    } while (Wait && PmicContended(Status, &Since));
+    Status = PmicSessionStatus(Status);
+    if (Status == STATUS_SUCCESS) Pmic->ModuleLocked = TRUE;
+    return NT_SUCCESS(Status) && Status != STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : Status;
+}
+
+static NTSTATUS PmicEndWindow(MTK_CONN_PMIC *Pmic, NTSTATUS Status)
+{
+    if (Pmic->ModuleLocked && !Pmic->Uncertain) {
+        NTSTATUS Unlock = PmicUnlock(Pmic, TRUE);
+        if (Unlock != STATUS_SUCCESS) return Unlock;
+    }
+    return Status;
+}
+
+static NTSTATUS PmicScopedJob(MTK_CONN_PMIC *Pmic, USHORT Op, ULONG Address,
+                              ULONG Value, PULONG ReadValue)
+{
+    NTSTATUS Status = PmicLock(Pmic, TRUE, NULL);
+    if (Status != STATUS_SUCCESS) return Status;
+    /* Pin across Begin/Step/Ack only. Firmware keeps the rail lease
+       and its snapshots, while BAT0 and UFS can acquire the OS pin
+       between complete jobs. A module replacement without that lease
+       returns stale/wrong-state; never silently reacquire or replay. */
+    return PmicEndWindow(Pmic, PmicJob(Pmic, Op, Address, Value, ReadValue, FALSE));
+}
+
+NTSTATUS MtkConnPmicProbeReady(VOID)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+    PRM_INTERFACE Interface = {0};
+    /* No module lock, firmware invocation or hardware access. Do not turn
+       on CONN's power/pins merely to discover Windows PRM is still closed. */
+    NTSTATUS Status = ExGetPrmInterface(PRM_INTERFACE_V1, &Interface);
+    if (Status != STATUS_SUCCESS) return NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
+    return Interface.Version == PRM_INTERFACE_V1 && Interface.LockModule &&
+           Interface.UnlockModule && Interface.QueryHandler && Interface.InvokeHandler ?
+           STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS PmicAcquire(MTK_CONN_PMIC *Pmic, BOOLEAN WaitForLock)
 {
     if (!Pmic || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
     }
+    Pmic->LastAcquireStep = MtkConnPmicStepNone;
+    Pmic->LastAcquireFailure = STATUS_SUCCESS;
+    Pmic->LastAcquireUnlock = STATUS_SUCCESS;
+    Pmic->LastAcquireLockRaw = STATUS_SUCCESS;
     if (Pmic->Uncertain) {
         return STATUS_DEVICE_NOT_READY;
     }
-    if (Pmic->ModuleLocked) {
+    if (Pmic->Lease) {
         return STATUS_DEVICE_BUSY;
     }
+    if (Pmic->ModuleLocked) {
+        /* Release the old module pin through the interface that acquired it,
+           before fetching a new interface or calling the firmware broker. */
+        Pmic->LastAcquireStep = MtkConnPmicStepDrainModule;
+        Pmic->LastAcquireUnlock = PmicUnlock(Pmic, WaitForLock);
+        if (Pmic->LastAcquireUnlock != STATUS_SUCCESS) {
+            return Pmic->LastAcquireFailure = Pmic->LastAcquireUnlock;
+        }
+    }
+    Pmic->LastAcquireStep = MtkConnPmicStepGetInterface;
     PRM_INTERFACE Interface = {0};
     NTSTATUS Status = PmicSessionStatus(ExGetPrmInterface(PRM_INTERFACE_V1, &Interface));
     if (Status != STATUS_SUCCESS) {
-        return NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
+        return Pmic->LastAcquireFailure = NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
     }
     if (Interface.Version != PRM_INTERFACE_V1 || !Interface.LockModule || !Interface.UnlockModule ||
         !Interface.QueryHandler || !Interface.InvokeHandler) {
-        return STATUS_NOT_SUPPORTED;
+        return Pmic->LastAcquireFailure = STATUS_NOT_SUPPORTED;
     }
+    Pmic->LastAcquireStep = MtkConnPmicStepLockModule;
+    Pmic->Interface = Interface;
+    Status = PmicLock(Pmic, WaitForLock, &Pmic->LastAcquireLockRaw);
+    if (Status != STATUS_SUCCESS) {
+        return Pmic->LastAcquireFailure = Status;
+    }
+
+    Pmic->LastAcquireStep = MtkConnPmicStepQueryHandler;
+    BOOLEAN Present = FALSE;
     GUID Guid = PmicHandler;
     ULONGLONG Since = MAXULONGLONG;
     do {
-        Status = Interface.LockModule(&Guid);
-    } while (PmicContended(Status, &Since));
-    Status = PmicSessionStatus(Status);
-    if (Status != STATUS_SUCCESS) {
-        return NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
-    }
-    Pmic->Interface = Interface;
-    Pmic->ModuleLocked = TRUE;
-
-    BOOLEAN Present = FALSE;
-    Since = MAXULONGLONG;
-    do {
         Status = Interface.QueryHandler(&Guid, &Present);
-    } while (PmicContended(Status, &Since));
+    } while (WaitForLock && PmicContended(Status, &Since));
     Status = PmicSessionStatus(Status);
     if (Status == STATUS_SUCCESS && Present == TRUE) {
-        CONN_PMIC_POLL Poll = {PmicNow(), 0};
+        Pmic->LastAcquireStep = MtkConnPmicStepQueryBroker;
+        CONN_PMIC_POLL Poll = {PmicNow(), 0, !WaitForLock};
         MTK_PMIC_BROKER_REQUEST Reply;
         Status = PmicCall(Pmic, &Poll, MtkPmicBrokerQuery, 0, 0, 0, &Reply);
         if (Status == STATUS_SUCCESS) {
@@ -262,19 +351,34 @@ NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
                        Reply.Generation || Reply.Address || Reply.Value) {
                 Status = STATUS_DEVICE_DATA_ERROR;
             } else {
-                Status = PmicJob(Pmic, MtkPmicBrokerAcquireConnRails, 0, 0, NULL);
+                Pmic->LastAcquireStep = MtkConnPmicStepAcquireRails;
+                Status = PmicJob(Pmic, MtkPmicBrokerAcquireConnRails, 0, 0, NULL, !WaitForLock);
             }
         }
     } else if (NT_SUCCESS(Status)) {
         Status = Status == STATUS_SUCCESS ? STATUS_NOT_SUPPORTED : STATUS_UNSUCCESSFUL;
     }
-    if (Status != STATUS_SUCCESS && !Pmic->Uncertain) {
-        NTSTATUS Unlock = PmicUnlock(Pmic);
-        if (Unlock != STATUS_SUCCESS) {
-            return Unlock;
-        }
+    Pmic->LastAcquireFailure = Status;
+    if (!Pmic->Uncertain) {
+        Pmic->LastAcquireUnlock = PmicUnlock(Pmic, TRUE);
+        if (Pmic->LastAcquireUnlock != STATUS_SUCCESS) return Pmic->LastAcquireUnlock;
     }
+    if (Status == STATUS_SUCCESS) Pmic->LastAcquireStep = MtkConnPmicStepNone;
     return Status;
+}
+
+NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
+{
+    return PmicAcquire(Pmic, TRUE);
+}
+
+NTSTATUS MtkConnPmicTryAcquire(MTK_CONN_PMIC *Pmic)
+{
+    /* The start timer waits without holding the CONN owner lock. Only the
+       admission calls do not poll while holding the shared module pin.
+       A proven nonexecution is returned to the timer after unlock; an
+       accepted broker job still drains before handing the pin back. */
+    return PmicAcquire(Pmic, FALSE);
 }
 
 NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic)
@@ -285,23 +389,26 @@ NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic)
     if (Pmic->Uncertain) {
         return STATUS_DEVICE_NOT_READY;
     }
-    if (Pmic->Lease) {
-        CONN_PMIC_POLL Poll = {PmicNow(), 0};
-        MTK_PMIC_BROKER_REQUEST Reply;
-        NTSTATUS Status = PmicCall(Pmic, &Poll, MtkPmicBrokerReleaseConnRails, Pmic->Lease, 0, 0, &Reply);
-        if (Status != STATUS_SUCCESS) {
-            return Status;
-        }
+    if (!Pmic->Lease) return PmicEndWindow(Pmic, STATUS_SUCCESS);
+
+    NTSTATUS Status = PmicLock(Pmic, TRUE, NULL);
+    if (Status != STATUS_SUCCESS) return Status;
+    CONN_PMIC_POLL Poll = {PmicNow(), 0, FALSE};
+    MTK_PMIC_BROKER_REQUEST Reply;
+    Status = PmicCall(Pmic, &Poll, MtkPmicBrokerReleaseConnRails, Pmic->Lease, 0, 0, &Reply);
+    if (Status == STATUS_SUCCESS) {
         if (BeginRejected(&Reply)) {
-            return PmicResult(Reply.Result);
+            Status = PmicResult(Reply.Result);
+        } else if (Reply.State != MtkPmicBrokerStateIdle || Reply.Result != MtkPmicBrokerResultSuccess ||
+                   Reply.Generation != Pmic->Lease || Reply.Address || Reply.Value) {
+            Status = STATUS_DEVICE_DATA_ERROR;
+        } else {
+            Pmic->Lease = 0;
         }
-        if (Reply.State != MtkPmicBrokerStateIdle || Reply.Result != MtkPmicBrokerResultSuccess ||
-            Reply.Generation != Pmic->Lease || Reply.Address || Reply.Value) {
-            return STATUS_DEVICE_DATA_ERROR;
-        }
-        Pmic->Lease = 0;
     }
-    return Pmic->ModuleLocked ? PmicUnlock(Pmic) : STATUS_SUCCESS;
+    // Release is a metadata operation, idempotent for the old token.
+    // It cannot leave a WACS command pending, even with a lost reply.
+    return PmicEndWindow(Pmic, Status);
 }
 
 int MtkConnPmicRead(void *Context, unsigned Address, unsigned *Value)
@@ -314,7 +421,7 @@ int MtkConnPmicRead(void *Context, unsigned Address, unsigned *Value)
     if (!Pmic->Lease || Pmic->Uncertain) {
         return STATUS_DEVICE_NOT_READY;
     }
-    NTSTATUS Status = PmicJob(Pmic, MtkPmicBrokerBeginConnRead, Address, 0, &Result);
+    NTSTATUS Status = PmicScopedJob(Pmic, MtkPmicBrokerBeginConnRead, Address, 0, &Result);
     if (Status == STATUS_SUCCESS) {
         *Value = Result;
     }
@@ -330,5 +437,5 @@ int MtkConnPmicWrite(void *Context, unsigned Address, unsigned Value)
     if (!Pmic->Lease || Pmic->Uncertain) {
         return STATUS_DEVICE_NOT_READY;
     }
-    return PmicJob(Pmic, MtkPmicBrokerBeginConnWrite, Address, Value, NULL);
+    return PmicScopedJob(Pmic, MtkPmicBrokerBeginConnWrite, Address, Value, NULL);
 }

@@ -103,8 +103,13 @@ if [[ ${T70_WINDOWS_URS:-} == 1 && ${T70_WINDOWS_URS_AUTO:-} == 1 ]]; then
 fi
 [[ ${T70_WINDOWS_URS:-} != 1 ]] || host_args+=(-D T70_WINDOWS_URS=TRUE)
 [[ ${T70_WINDOWS_URS_AUTO:-} != 1 ]] || host_args+=(-D T70_WINDOWS_URS_AUTO=TRUE)
-# T70_GPU_POWER_ON=1 builds GpuPowerDxe that powers the Mali at ReadyToBoot.
-[ "${T70_GPU_POWER_ON:-}" = 1 ] && host_args+=(-D T70_GPU_POWER_ON=TRUE)
+# The platform defaults to Mali power-on at ReadyToBoot. Explicit opt-out
+# is reserved for diagnostics; it does not change OS power management.
+case "${T70_GPU_POWER_ON:-1}" in
+  0) host_args+=(-D T70_GPU_POWER_ON=FALSE) ;;
+  1) ;;
+  *) echo "Use T70_GPU_POWER_ON=0 or 1" >&2; exit 2 ;;
+esac
 build -p "Platforms/Teclast/t70proPkg/$platform" -a AARCH64 -t CLANGPDB -b "$mode" -n 6 ${host_args[@]+"${host_args[@]}"} ${xnu_args[@]+"${xnu_args[@]}"} ${module_args[@]+"${module_args[@]}"} ${output_args[@]+"${output_args[@]}"} "${BUILD_ACTION:-all}"
 if [[ $target == xnuboot || $target == xnuboot-macos || $target == xnuqemu ]]; then
   build -p "Platforms/Teclast/t70proPkg/$platform" -a AARCH64 -t CLANGPDB -b "$mode" -n 6 ${host_args[@]+"${host_args[@]}"} ${xnu_args[@]+"${xnu_args[@]}"} -m DarwinBootPkg/Driver/DarwinBoot.inf "${BUILD_ACTION:-all}"

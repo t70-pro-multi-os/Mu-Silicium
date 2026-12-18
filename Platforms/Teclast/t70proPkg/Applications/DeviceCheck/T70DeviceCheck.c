@@ -521,6 +521,8 @@ STATIC VOID PowerStatus (VOID) {
   };
   STOCK_POWER_READ_ONLY_PROTOCOL *Power;
   SP_SC8989X_CHARGE_STATE Charge;
+  SP_SC8989X_CHARGE_SNAPSHOT Snapshot = {0};
+  BOOLEAN HavePowerPath = FALSE;
   SP_SC8989X_BOOST_STATE Boost;
   SP_HUSB311_POWER_STATUS Typec;
   EFI_STATUS Status;
@@ -537,7 +539,16 @@ STATIC VOID PowerStatus (VOID) {
     return;
   }
 
-  Status = Power->GetSc8989xChargeState (Power, &Charge);
+  if ((Power->Revision >= STOCK_POWER_READ_ONLY_CHARGE_SNAPSHOT_REVISION) &&
+      (Power->GetSc8989xChargeSnapshot != NULL)) {
+    Status = Power->GetSc8989xChargeSnapshot (Power, &Snapshot);
+    if (!EFI_ERROR (Status)) {
+      Charge = Snapshot.Charge;
+      HavePowerPath = Snapshot.PowerPath.SystemMinimumMillivolts != 0U;
+    }
+  } else {
+    Status = Power->GetSc8989xChargeState (Power, &Charge);
+  }
   if (EFI_ERROR (Status)) {
     Line (L"Charger state unavailable (%r)", Status);
   } else {
@@ -547,11 +558,21 @@ STATIC VOID PowerStatus (VOID) {
           Charge.PowerGood ? L"yes" : L"no", Charge.VbusStateCode);
   }
 
-  Status = Power->GetSc8989xBoostState (Power, &Boost);
-  if (EFI_ERROR (Status)) {
-    Line (L"USB boost control unavailable (%r)", Status);
+  // REG03 is valid only when the power-path fields were stable around REG0B.
+  // The snapshot never reads the clear-on-read fault latch or controls charge.
+  if (HavePowerPath) {
+    UINT8 Control = Snapshot.PowerPath.Control3;
+    Line (L"SC8989x REG03=%02x: CHG_CFG=%u OTG=%u", Control,
+          (Control & SP_SC89890H_CHARGE_ENABLE) != 0U,
+          (Control & SP_SC8989X_BOOST_ENABLE_MASK) != 0U);
   } else {
-    Line (L"USB boost control %s", Boost.BoostEnabled ? L"enabled" : L"disabled");
+    Line (L"SC8989x CHG_CFG unknown (no stable power-path sample)");
+    Status = Power->GetSc8989xBoostState (Power, &Boost);
+    if (EFI_ERROR (Status)) {
+      Line (L"USB boost control unavailable (%r)", Status);
+    } else {
+      Line (L"USB boost control %s", Boost.BoostEnabled ? L"enabled" : L"disabled");
+    }
   }
 
   Status = Power->GetHusb311PowerStatus (Power, &Typec);

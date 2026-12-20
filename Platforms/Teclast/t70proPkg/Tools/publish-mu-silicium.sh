@@ -43,6 +43,10 @@ git ls-tree -r "$tree" | awk '$2 == "commit" {print $3, $4}' | while read -r sha
     git -C "$path" merge-base --is-ancestor "$sha" "$head" 2>/dev/null && { found=1; break; }
   done
   [ -n "$found" ] || { echo "$path $sha is not on $url yet" >&2; exit 1; }
+  # Those forks are pushed as they are, so nothing rewrites the name there.
+  if git -C "$path" grep -q -a -e "$user" "$sha" -- .; then
+    echo "$path $sha names the home folder" >&2; exit 1
+  fi
 done
 if [ "$tree" = "$(git rev-parse "$parent^{tree}")" ]; then echo "Nothing new to publish"; exit 0; fi
 commit=$(printf '%s\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n' "$message" | git commit-tree "$tree" -p "$parent")

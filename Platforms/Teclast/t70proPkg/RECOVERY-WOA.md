@@ -7,13 +7,17 @@
 
 | 저장소 | 원격 | 내용 |
 |---|---|---|
-| Mu-Silicium | `https://github.com/t70-pro-multi-os/Mu-Silicium` 갈래 `t70pro` | UEFI 펌웨어, ACPI(하위 모듈 Silicium-ACPI), Windows 드라이버, 설치 키트, 서명·시험 스크립트, 이 안내 |
+| Mu-Silicium | `https://github.com/t70-pro-multi-os/Mu-Silicium` 갈래 `t70pro` | UEFI 펌웨어, ACPI(하위 모듈 Silicium-ACPI), Windows 드라이버(하위 모듈 `Windows/`), 이 안내 |
+| windows-t70pro | `https://github.com/t70-pro-multi-os/windows-t70pro` 갈래 `main` | Windows 드라이버, 설치 키트, 서명·시험 스크립트 (Mu-Silicium 하위 모듈 `Windows/`, 2026-12-20에 이력째로 분리) |
 | Silicium-ACPI | `https://github.com/t70-pro-multi-os/Silicium-ACPI` | T70 DSDT 등 (Mu-Silicium 하위 모듈) |
 | t70pro-boot-switch | `git@git.hanast.dev:lexia/t70pro-boot-switch.git` (비공개) | 부팅 선택·ESP·GPT·DSDT 오프라인 검사 도구 |
 
 Mu-Silicium은 `git push` 하지 않는다. 로컬에서 커밋한 뒤
 `Platforms/Teclast/t70proPkg/Tools/publish-mu-silicium.sh --push`가 맥 홈 폴더 이름을
 지운 커밋 하나로 공개 갈래에 올린다(로컬 이력은 맥 밖으로 나가지 않음).
+Windows 드라이버는 `Windows/`(windows-t70pro)에 커밋해 맥에서 그 저장소의 `main`에 바로
+`git push`한 뒤, Mu-Silicium에서 `Windows`가 가리키는 커밋을 커밋하고 위 스크립트로 올린다.
+스크립트는 그 커밋이 원격에 있는지, 그 트리에 맥 홈 폴더 이름이 없는지 확인한다.
 
 ## 1. builder 가상머신
 

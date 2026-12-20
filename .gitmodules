@@ -20,3 +20,7 @@
 	path = Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl
 	url = https://github.com/openssl/openssl.git
 	branch = 67b5686b4419b4cb8caa502711c41815f5279751
+[submodule "Windows"]
+	path = Windows
+	url = https://github.com/t70-pro-multi-os/windows-t70pro.git
+	branch = main

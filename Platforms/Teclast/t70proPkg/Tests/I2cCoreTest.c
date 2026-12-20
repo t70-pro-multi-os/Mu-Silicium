@@ -126,17 +126,23 @@ int main(void) {
     if (S==MiOk) {
       unsigned Div=(T.ClockDiv&255)+1, Sample=(T.Timing>>8)+1;
       unsigned H=T.Timing&63,L=T.LowTiming&63;
-      MI_U64 Den=(MI_U64)Div*Sample*(H+L+2);
-      CHECK((MI_U64)Clocks[I]<=(MI_U64)Rates[J]*Den);
-      CHECK(T.ActualHz==Clocks[I]/Den&&T.ActualHz<=Rates[J]);
+      int Adjustment = Div == 1 && Sample > 1 ? -1 :
+        Div > 2 || (Div == 2 && Sample == 1) ? 1 : 0;
+      MI_U64 Den = (MI_U64)Div * ((int)(Sample * (H + L + 2)) - 2 * Adjustment);
+      CHECK(Div <= 32 && (MI_U64)Clocks[I] <= (MI_U64)Rates[J] * Den);
+      CHECK(T.ActualHz == Clocks[I] / Den && T.ActualHz <= Rates[J]);
       CHECK(((T.LowTiming>>6)&7)==Sample-1);
       CHECK(T.Ext&1); CHECK(T.ClockDiv>>8==(T.ClockDiv&255));
       CHECK((MI_U64)(L+1)*Div*Sample*1000000000ULL>=
-            (MI_U64)(Rates[J]<=100000?5200:1450)*Clocks[I]);
+            (MI_U64)(Rates[J]<=100000?5033:1400)*Clocks[I]);
       CHECK((MI_U64)(T.Ext>>8)*Div*1000000000ULL>=
-            (MI_U64)(Rates[J]<=100000?5200:750)*Clocks[I]);
+            (MI_U64)(Rates[J]<=100000?5033:700)*Clocks[I]);
     }
   }
+  /* Stock mtk_i2c_set_speed, MT6983, 136 MHz parent and DT fast mode. */
+  CHECK(MiCalculateTiming(136000000,400000,&T)==MiOk);
+  CHECK(T.ClockDiv == 0 && T.Timing == 0x041b && T.LowTiming == 0x0127 &&
+        T.Ext == 0x6401 && T.Sda == 0x100b && T.ActualHz == 397660);
   CHECK(MiCalculateTiming(0,400000,&T)==MiUnsupported);
   CHECK(MiCalculateTiming(26000000,1000000,&T)==MiUnsupported);
   CHECK(MiCalculateTiming(26000000,400000,0)==MiUnsupported);
@@ -193,6 +199,10 @@ int main(void) {
   CHECK(MiTransfer(&C,0x48,Tx,32,0x1000,0,0,0)==MiDmaStuck);
   CHECK(!C.Ready&&!C.DmaSafe); W=M.Writes;
   CHECK(MiTransfer(&C,0x48,Tx,1,0,0,0,0)==MiInvalid); CHECK(W==M.Writes);
+  /* A later request may recover the controller before reusing the buffer. */
+  M.Stuck=0;
+  CHECK(MiInitialize(&C,&C.Io,C.SourceHz,400000)==MiOk);
+  CHECK(MiTransfer(&C,0x48,Tx,32,0x1000,0,0,0)==MiOk && C.DmaSafe);
   Init(&M,&C); W=M.Writes; I=123;
   CHECK(MiSetFrequency(&C,1000000,&I)==MiUnsupported); CHECK(W==M.Writes&&I==123);
   CHECK(MiSetFrequency(&C,100000,&I)==MiOk); CHECK(I<=100000&&I>0);

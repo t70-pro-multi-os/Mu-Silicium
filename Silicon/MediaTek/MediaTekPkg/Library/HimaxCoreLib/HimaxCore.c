@@ -49,7 +49,7 @@ HM_STATUS HmDecode(const unsigned char *D,unsigned Length,unsigned Slots,
 HM_STATUS HmDecodeEvent(const unsigned char *D,unsigned Length,unsigned Slots,
                         unsigned XMax,unsigned YMax,HM_FRAME *Frame,
                         HM_PEN *Pen,HM_STATUS *PenStatus) {
-  unsigned I,Info,Sum=0,PenSum=0,Nonzero=0,PenNonzero=0;
+  unsigned I,Info,Sum=0,Nonzero=0,PenNonzero=0;
   const unsigned char *T;
   HM_STATUS S;
   if (!PenStatus) return HmInvalid;
@@ -60,10 +60,14 @@ HM_STATUS HmDecodeEvent(const unsigned char *D,unsigned Length,unsigned Slots,
   Info=HmReportBytes(Slots);
   if (Length!=Info+HM_PEN_BYTES) { *PenStatus=HmUnsupported; return HmUnsupported; }
   T=D+Info;
+  /* himax_checksum_cal uses touch_info_size, which includes the entire
+   * stylus block when it is present. A checksum over the touch prefix
+   * alone does not validate this report format. */
   for (I=0;I<Info;I++) { Sum+=D[I]; Nonzero|=D[I]; }
-  for (I=0;I<HM_PEN_BYTES;I++) { PenSum+=T[I]; PenNonzero|=T[I]; }
+  for (I=0;I<HM_PEN_BYTES;I++) { Sum+=T[I]; PenNonzero|=T[I]; }
+  if (!(Nonzero|PenNonzero)) { *PenStatus=HmEmpty; return HmEmpty; }
+  if (Sum&255U) { *PenStatus=HmChecksum; return HmChecksum; }
   if (!PenNonzero) *PenStatus=HmEmpty;
-  else if ((Sum+PenSum)&255) *PenStatus=HmChecksum;
   else {
     HM_PEN P;
     P.X=(unsigned short)((T[0]<<8)|T[1]);
@@ -80,10 +84,7 @@ HM_STATUS HmDecodeEvent(const unsigned char *D,unsigned Length,unsigned Slots,
                               P.Y<=(YMax+1)*HM_PEN_RATIO-1);
     *Pen=P; *PenStatus=HmOk;
   }
-  /* Stock rejects only an all-zero event. A zero finger report inside a pen
-   * event that passes the 68-byte sum is a report without fingers. */
-  if (!Nonzero && (!PenNonzero || ((Sum+PenSum)&255))) return HmEmpty;
-  if ((Sum&255) && ((Sum+PenSum)&255)) return HmChecksum;
+  /* A valid pen-only event contains a zero finger count. */
   S=HmDecodeFields(D,Slots,XMax,YMax,Frame);
   return S;
 }

@@ -6,10 +6,14 @@
 
 #define MTK_WMT_MODE_SETTLE_MS 10U
 #define MTK_WMT_MODE_TIMEOUT_MS 2000U
+/* wmt_ic_soc.c calls wmt_core_init_script_retry(..., 1, 0). */
+#define MTK_WMT_ADIE_ATTEMPTS 2U
 
 typedef enum {
-  MtkWmtModeQueryMandatory, MtkWmtModeSetFull, MtkWmtModeQueryFull,
-  MtkWmtModeReady
+  MtkWmtModeReadChipId, MtkWmtModeReadHardwareVersion,
+  MtkWmtModeReadFirmwareVersion, MtkWmtModeQueryMandatory,
+  MtkWmtModeSetFull, MtkWmtModeQueryFull, MtkWmtModeSetChipId,
+  MtkWmtModeQueryAdie, MtkWmtModeReady
 } MTK_WMT_MODE_STAGE;
 
 typedef struct {
@@ -19,13 +23,21 @@ typedef struct {
   MTK_STP_WRITE WriteMandatory;
   uint64_t SinceMs;
   MTK_WMT_MODE_STAGE Stage;
-  MTK_WMT_STATUS Failure;
-  unsigned Sent, ReplyBytes;
+  MTK_WMT_STATUS Failure;          /* fatal transport or mode failure */
+  MTK_WMT_STATUS ChipSetupStatus;  /* nonfatal set-chip-ID result */
+  MTK_WMT_STATUS AdieReplyStatus;
+  unsigned Sent, ReplyBytes, AdieAttempts;
+  uint32_t ChipId, HardwareVersion, FirmwareVersion;
+  unsigned char RegisterReply[16];
 } MTK_WMT_MODE;
 
-/* Start on a newly booted MCU in mandatory mode. The owner serializes RX,
- * timer and writes and drains the FIFO after Service. A failure is terminal for
- * this MCU session, including a missing response to the set-mode command.
+/* On a newly booted MCU, read GEN_HCR, GEN_HVR and GEN_FVR in mandatory
+ * mode, switch to full mode, send the MT6789 SoC ID and query A-die as in
+ * the stock mtk_wcn_soc_sw_init. The owner serializes RX,
+ * timer and writes and drains the FIFO after Service. A mode-switch or link
+ * failure is terminal. A set-chip-ID response error is recorded in
+ * ChipSetupStatus and is nonfatal; A-die must reply after at most two tries.
+ * These are startup steps, not the complete stock RF initialization.
  * Do not run other WMT transactions in parallel. */
 MTK_WMT_STATUS MtkWmtModeInit(MTK_WMT_MODE *Mode, void *Context,
   MTK_STP_WRITE WriteMandatory, MTK_STP_WRITE WriteFull, uint64_t NowMs);

@@ -29,14 +29,20 @@ case "$target" in
   xnuqemu) platform=t70pro.dsc; mode=RELEASE; xnu_args=(-D T70_XNU_BOOT=TRUE -D T70_XNU_QEMU_TEST=TRUE); module_args=(-m t70proPkg/Tests/QemuXnu/QemuXnu.inf) ;;
   *) echo "Usage: $0 [acpi [DEBUG|RELEASE]|firmware|firmware-trial|devicecheck|linuxboot|xnuboot|xnuboot-macos|xnuqemu|module MediaTekPkg/Drivers/name/name.inf]" >&2; exit 2 ;;
 esac
-# Keep the normal tree by default; isolated firmware verification may select a
-# separate build-output leaf without cloning sources or overwriting old FVs.
+# Use one output root for both EDK2 and post-processing.
 build_output=${T70_BUILD_OUTPUT:-Build/t70proPkg}
 output_args=()
 if [[ -n ${T70_BUILD_OUTPUT:-} ]]; then
-  [[ $target == firmware || $target == firmware-trial ]] || { echo "T70_BUILD_OUTPUT is supported only for firmware targets" >&2; exit 2; }
-  [[ $build_output =~ ^Build/[A-Za-z0-9][A-Za-z0-9._-]*$ && ! -L $repo/$build_output ]] || { echo "Use a non-symlink Build/name output directory" >&2; exit 2; }
+  if [[ $build_output != /* ]]; then
+    [[ $build_output =~ ^Build/[A-Za-z0-9][A-Za-z0-9._-]*$ && ! -L $repo/$build_output ]] || {
+      echo "Use an absolute output path or a non-symlink Build/name directory" >&2
+      exit 2
+    }
+  fi
   output_args=(-D "T70_BUILD_OUTPUT_DIRECTORY=$build_output")
+fi
+if [[ $build_output != /* ]]; then
+  build_output="$repo/$build_output"
 fi
 if [[ $target == xnuboot-macos ]]; then
   xnu_os_args=(--os macos)
@@ -114,7 +120,7 @@ build -p "Platforms/Teclast/t70proPkg/$platform" -a AARCH64 -t CLANGPDB -b "$mod
 if [[ $target == xnuboot || $target == xnuboot-macos || $target == xnuqemu ]]; then
   build -p "Platforms/Teclast/t70proPkg/$platform" -a AARCH64 -t CLANGPDB -b "$mode" -n 6 ${host_args[@]+"${host_args[@]}"} ${xnu_args[@]+"${xnu_args[@]}"} -m DarwinBootPkg/Driver/DarwinBoot.inf "${BUILD_ACTION:-all}"
   [[ ${BUILD_ACTION:-all} == all && $target != xnuqemu ]] || exit 0
-  output="$repo/$build_output/${mode}_CLANGPDB"
+  output="$build_output/${mode}_CLANGPDB"
   stage="$output/$xnu_stage/EFI/Teclast"
   mkdir -p "$stage"
   cp "$output/AARCH64/T70XnuBoot.efi" "$stage/T70XnuBoot.efi"
@@ -132,7 +138,7 @@ fi
 
 # GenFw emits the C data section, including a trailing reference pointer.
 # Publish precisely Header.Length bytes and finalize the ACPI checksum.
-"$PYTHON_COMMAND" - "$repo/$build_output/${mode}_CLANGPDB" \
+"$PYTHON_COMMAND" - "$build_output/${mode}_CLANGPDB" \
   "$repo/Silicium-ACPI/Platforms/Teclast/t70pro/AcpiTables.inf" <<'FINALIZE'
 from pathlib import Path
 import struct
@@ -156,7 +162,7 @@ for p in files:
 FINALIZE
 
 if [[ $target == firmware || $target == firmware-trial ]]; then
-  output="$repo/$build_output/RELEASE_CLANGPDB"
+  output="$build_output/RELEASE_CLANGPDB"
   fd="$output/FV/SILICIUM_UEFI.fd"
   [[ $("$PYTHON_COMMAND" -c 'import os,sys;print(os.stat(sys.argv[1]).st_size)' "$fd") == 4194304 ]] || { echo "Unexpected FD size" >&2; exit 1; }
   "$PYTHON_COMMAND" "$repo/Platforms/Teclast/t70proPkg/EmuTpmPkg/Tests/check-firmware-build.py" "$output"

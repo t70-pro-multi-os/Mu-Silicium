@@ -134,7 +134,8 @@ int main(void) {
   CHECK(TimeNs<100000000ULL&&Resets==2U);
   Fault=0;CHECK(Read(0x1c,&Live,1)==EFI_SUCCESS&&Live==1U);
   Init(1U);Registers[0x0c/4]=0x201U;
-  CHECK(Write(0x1c,0)==EFI_SUCCESS&&AppliedWrites==1U&&TimeNs>=110000U);
+  UINT64 Started=TimeNs;
+  CHECK(Write(0x1c,0)==EFI_SUCCESS&&AppliedWrites==1U&&TimeNs-Started>=100000U);
   CHECK(Registers[0x0c/4]==0U);
   Init(1U);UINT32 Actual=0;Registers[0x90/4]=0x1234U;
   CHECK(MiSetFrequency(&C.Core,400000,&Actual)==MiOk&&Actual<=400000U);

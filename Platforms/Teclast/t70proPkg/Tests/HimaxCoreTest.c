@@ -568,7 +568,7 @@ static void TestPen(void) {
    * whose own 56-byte sum holds, still decodes. */
   for (I=56;I<68;I++) {
     PenEvent(E,7000,11200,0,0,0,1,0,0); E[I]^=0x10; memset(&P,0x5a,sizeof(P)); PB=P;
-    CHECK(HmDecodeEvent(E,68,10,1400,2240,&F,&P,&PS)==HmOk && PS==HmChecksum && !memcmp(&P,&PB,sizeof(P)));
+    CHECK(HmDecodeEvent(E,68,10,1400,2240,&F,&P,&PS)==HmChecksum && PS==HmChecksum && !memcmp(&P,&PB,sizeof(P)));
   }
   /* One checksum over all 68 bytes: both parts decode. */
   PenEvent(E,7000,11200,0,0,0,1,0,0);
@@ -587,7 +587,7 @@ static void TestPen(void) {
   CHECK(HmDecodeEvent(E,68,10,1400,2240,&F,&P,&PS)==HmOk && PS==HmOk && P.Present);
   CHECK(F.Count==0 && F.DeclaredCount==0);
   E[60]^=4; FB=F;
-  CHECK(HmDecodeEvent(E,68,10,1400,2240,&F,&P,&PS)==HmEmpty && PS==HmChecksum && !memcmp(&F,&FB,sizeof(F)));
+  CHECK(HmDecodeEvent(E,68,10,1400,2240,&F,&P,&PS)==HmChecksum && PS==HmChecksum && !memcmp(&F,&FB,sizeof(F)));
   memset(E,0,68); CHECK(HmDecodeEvent(E,68,10,1400,2240,&F,&P,&PS)==HmEmpty && PS==HmEmpty);
   /* Length and arguments. */
   PenEvent(E,7000,11200,0,0,0,1,0,0);

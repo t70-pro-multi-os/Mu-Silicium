@@ -19,8 +19,8 @@
  *    the charge-enable (GPIO48) and boost (GPIO86) pins. It runs the shared
  *    MtkSc8989xOtgCore (EnableCold, Adopt, Disable, RetryCleanup) with the
  *    stock profile (REG0A 0xC3) and its ordering and read-back. Charging is
- *    off for the whole time the core is not idle: the charging loop makes
- *    no charger write other than the watchdog kick then.
+ *    off while the core is sourcing VBUS. The SC89890H watchdog is
+ *    disabled by the stock DT setting.
  *  - The HUSB311 stays MtkUsb's. While SetVbusSource runs, the owner calls
  *    back the client's ReadTcpc for every evidence sample the core takes,
  *    and ConfirmVbusOn once immediately before it sets OTG_CONFIG (REG03

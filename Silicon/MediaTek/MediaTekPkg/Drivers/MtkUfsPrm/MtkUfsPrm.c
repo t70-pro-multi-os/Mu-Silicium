@@ -129,51 +129,73 @@ STATIC BOOLEAN BuildRuntimeContext(
   return TRUE;
 }
 
-// WACS2 transactions from UEFI time services share mPowerLock with PRM.
-typedef enum { RtcWacsIdle, RtcWacsRead, RtcWacsWrite, RtcWacsDrain } RTC_WACS_STATE;
-STATIC RTC_WACS_STATE mRtcWacs;
+/* MT6789 PWRAP_CAP_ARB, pwrap_read16/pwrap_write16 and
+ * pwrap_wait_for_state in the stock mtk-pmic-wrap.c. All accesses here hold
+ * mPowerLock, shared with the existing PMIC and UFS handlers. */
+#define WACS2_CMD                0x880U
+#define WACS2_WDATA              0x884U
+#define WACS2_RDATA              0x894U
+#define WACS2_VLDCLR             0x8A4U
+#define WACS2_STA                0x8A8U
+#define WACS2_WRITE              (1U << 29)
+#define WACS2_FSM_IDLE           0U
+#define WACS2_FSM_WFVLDCLR       6U
+#define WACS2_TIMEOUT_NS         50000000ULL
+
+/* Only needed while the other handlers still drive WACS2 across calls.
+ * The hardware FSM determines when they may issue their next command. */
+STATIC BOOLEAN mRtcWacsPending;
 STATIC BOOLEAN mRuntimeRtcWriteFault;
 
 STATIC UINT32 RtcWacsState(UINTN Base)
 {
-  UINT32 Status=MmioRead32(Base+0x8A8U);
-  return Status==MAX_UINT32 ? MAX_UINT32 : (Status>>1)&7U;
+  return (MmioRead32(Base + WACS2_STA) >> 1) & 7U;
 }
 
-STATIC EFI_STATUS RtcWacsWait(UINTN Base,UINT32 Expected)
+STATIC VOID RtcWacsWrite32(UINTN Base, UINTN Offset, UINT32 Value)
 {
-  UINT32 Count,State;
-  for (Count=0;Count<1000U;Count++) {
-    State=RtcWacsState(Base);
-    if (State==Expected) return EFI_SUCCESS;
-    if (State==MAX_UINT32) return EFI_DEVICE_ERROR;
-    MicroSecondDelay(10U);
-  }
-  return EFI_TIMEOUT;
-}
-
-STATIC VOID RtcWacsWrite32(UINTN Base,UINTN Offset,UINT32 Value)
-{
-  MmioWrite32(Base+Offset,Value);
+  MmioWrite32(Base + Offset, Value);
   MemoryFence();
 }
 
-// A timed-out read can leave an owned response in WACS2. Retire it
-// before either PRM handler or another RTC call starts a request.
+STATIC EFI_STATUS RtcWacsWait(UINTN Base, UINT32 Expected)
+{
+  UINT64 Start = GetPerformanceCounter();
+
+  while (RtcWacsState(Base) != Expected) {
+    if (GetTimeInNanoSecond(GetPerformanceCounter() - Start) >= WACS2_TIMEOUT_NS) {
+      return EFI_TIMEOUT;
+    }
+    MicroSecondDelay(1);
+  }
+  return EFI_SUCCESS;
+}
+
+/* A stale read can leave WFVLDCLR after the original caller timed out. */
+STATIC EFI_STATUS RtcWacsWaitIdle(UINTN Base)
+{
+  EFI_STATUS Status = RtcWacsWait(Base, WACS2_FSM_IDLE);
+  if (EFI_ERROR(Status) && RtcWacsState(Base) == WACS2_FSM_WFVLDCLR) {
+    // pwrap_leave_fsm_vldclr recovers the channel for the next request.
+    RtcWacsWrite32(Base, WACS2_VLDCLR, 1);
+  }
+  return Status;
+}
+
 STATIC BOOLEAN RtcWacsRetire(UINTN Base)
 {
   UINT32 State;
-  if (mRtcWacs==RtcWacsIdle) return TRUE;
-  State=RtcWacsState(Base);
-  if (mRtcWacs==RtcWacsRead) {
-    if (State!=6U) return FALSE;
-    mRtcWacs=RtcWacsDrain;
-    RtcWacsWrite32(Base,0x8A4U,1U);
-    State=RtcWacsState(Base);
+
+  if (!mRtcWacsPending) {
+    return TRUE;
   }
-  if (State!=0U) return FALSE;
-  mRtcWacs=RtcWacsIdle;
-  return TRUE;
+  State = RtcWacsState(Base);
+  if (State == WACS2_FSM_WFVLDCLR) {
+    RtcWacsWrite32(Base, WACS2_VLDCLR, 1);
+    State = RtcWacsState(Base);
+  }
+  mRtcWacsPending = State != WACS2_FSM_IDLE;
+  return !mRtcWacsPending;
 }
 
 STATIC BOOLEAN RtcCalendarRegister(UINT16 Address)
@@ -195,37 +217,37 @@ STATIC BOOLEAN RtcAlarmDataRegister(UINT16 Address)
          Address==MTK_RTC_POWERON_SECONDS || Address==MTK_RTC_POWERON_DAY_TIME;
 }
 
-STATIC EFI_STATUS ReadEventRegister(VOID *Context,UINT16 Address,UINT16 *Value)
+STATIC EFI_STATUS ReadEventRegister(VOID *Context, UINT16 Address, UINT16 *Value)
 {
-  UINTN Base=*(UINTN *)Context;
-  EFI_STATUS Status;
-  UINT16 Sample;
-  if (RtcWacsState(Base)!=0U) return EFI_NOT_READY;
-  mRtcWacs=RtcWacsRead;
-  RtcWacsWrite32(Base,0x880U,Address);
-  Status=RtcWacsWait(Base,6U);
-  if (EFI_ERROR(Status)) return Status;
-  Sample=(UINT16)MmioRead32(Base+0x894U);
-  mRtcWacs=RtcWacsDrain;
-  RtcWacsWrite32(Base,0x8A4U,1U);
-  Status=RtcWacsWait(Base,0);
-  if (EFI_ERROR(Status)) return Status;
-  mRtcWacs=RtcWacsIdle;
-  *Value=Sample;
+  UINTN Base = *(UINTN *)Context;
+  EFI_STATUS Status = RtcWacsWaitIdle(Base);
+
+  if (EFI_ERROR(Status)) {
+    return Status;
+  }
+  mRtcWacsPending = TRUE;
+  RtcWacsWrite32(Base, WACS2_CMD, Address);
+  Status = RtcWacsWait(Base, WACS2_FSM_WFVLDCLR);
+  if (EFI_ERROR(Status)) {
+    return Status;
+  }
+  *Value = (UINT16)MmioRead32(Base + WACS2_RDATA);
+  RtcWacsWrite32(Base, WACS2_VLDCLR, 1);
   return EFI_SUCCESS;
 }
 
-STATIC EFI_STATUS WriteEventRegister(VOID *Context,UINT16 Address,UINT16 Value)
+STATIC EFI_STATUS WriteEventRegister(VOID *Context, UINT16 Address, UINT16 Value)
 {
-  UINTN Base=*(UINTN *)Context;
-  EFI_STATUS Status;
-  if (RtcWacsState(Base)!=0U) return EFI_NOT_READY;
-  mRtcWacs=RtcWacsWrite;
-  RtcWacsWrite32(Base,0x884U,Value);
-  RtcWacsWrite32(Base,0x880U,0x20000000U|Address);
-  Status=RtcWacsWait(Base,0);
-  if (!EFI_ERROR(Status)) mRtcWacs=RtcWacsIdle;
-  return Status;
+  UINTN Base = *(UINTN *)Context;
+  EFI_STATUS Status = RtcWacsWaitIdle(Base);
+
+  if (EFI_ERROR(Status)) {
+    return Status;
+  }
+  mRtcWacsPending = TRUE;
+  RtcWacsWrite32(Base, WACS2_WDATA, Value);
+  RtcWacsWrite32(Base, WACS2_CMD, WACS2_WRITE | Address);
+  return EFI_SUCCESS;
 }
 
 STATIC EFI_STATUS RtcReadRegister(VOID *Context,UINT16 Address,UINT16 *Value)
@@ -274,7 +296,7 @@ STATIC EFI_STATUS AcquirePmicEventRuntime(UINTN Base)
 
   if (!PointerSpanValid(Base,0x1000U) || (Base&0xFFFU)) return EFI_INVALID_PARAMETER;
   if (InterlockedCompareExchange32(&mPowerLock,0U,1U)!=0U) return EFI_NOT_READY;
-  if (mPowerCore.WacsStage || BrokerHoldsWacs(Base) || !RtcWacsRetire(Base)) {
+  if (mPowerCore.WacsStage || BrokerHoldsWacs(Base)) {
     Status=EFI_NOT_READY;
   } else {
     Initial=MmioRead32(Base);

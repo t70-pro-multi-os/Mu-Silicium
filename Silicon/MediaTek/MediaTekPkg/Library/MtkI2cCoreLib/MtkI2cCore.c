@@ -16,46 +16,96 @@
 #define IRQ_RESULT (COMPLETE|ACKERR|NACK|ARBLOST)
 #define BASE_CONTROL 0x28U
 static MI_U32 Ceil(MI_U64 N, MI_U32 D) { return (MI_U32)((N+D-1)/D); }
-MI_STATUS MiCalculateTiming(MI_U32 SourceHz, MI_U32 BusHz, MI_TIMING *T) {
-  MI_U32 Div, Sample, Step, Best=0;
-  MI_TIMING Candidate={0};
-  if (!T || SourceHz<1000000U || SourceHz>1000000000U || BusHz<10000U || BusHz>400000U)
+/*
+ * Stock selects mt6983_compat with timing_adjust and ltiming_adjust.
+ * The first usable clock divider, sample/step search and AC limits follow
+ * i2c-mt65xx.c: mtk_i2c_set_speed, mtk_i2c_calculate_speed,
+ * mtk_i2c_get_clk_div_restri and mtk_i2c_check_ac_timing.
+ */
+MI_STATUS MiCalculateTiming(MI_U32 SourceHz, MI_U32 BusHz, MI_TIMING *T)
+{
+  if (!T || SourceHz < 1000000U || SourceHz > 1000000000U ||
+      BusHz < 10000U || BusHz > 400000U) {
     return MiUnsupported;
-  /* Search representable periods. Encoded high/low count zero means one cycle.
-   * Deliberately conservative MTK AC limits include controller internal delays.
-   * Do not round a requested frequency upwards. */
-  for (Div=1;Div<=256;Div++) {
-    MI_U32 ClockNs=(MI_U32)(1000000000ULL*Div/SourceHz);
-    MI_U32 Start=Ceil(BusHz<=100000U?5200U:750U,ClockNs);
-    if (Start>255U) continue;
-    for (Sample=1;Sample<=8;Sample++) {
-      MI_U32 Ns=(MI_U32)(1000000000ULL*Div*Sample/SourceHz);
-      MI_U32 LowMin=Ceil(BusHz<=100000U?5200U:1450U,Ns);
-      MI_U32 Hold=(BusHz<=100000U?2950U:750U)/Ns;
-      MI_U32 Setup=Ceil(BusHz<=100000U?750U:250U,Ns);
-      for (Step=2;Step<=64;Step++) {
-        MI_U32 Low=LowMin>Step-1?LowMin:Step-1;
-        MI_U32 High, SdaMin, SdaMax, Hz;
-        MI_U64 Den=(MI_U64)Div*2*Sample*Step;
-        if ((MI_U64)SourceHz>(MI_U64)BusHz*Den || Low>=64 || Low>=2*(Step-1)) continue;
-        High=2*(Step-1)-Low;
-        if (High>=64) continue;
-        SdaMin=Setup<Low?0:Setup; SdaMax=Hold>Low?0:Hold;
-        if (SdaMin>SdaMax || (SdaMin+SdaMax)/2>63) continue;
-        Hz=(MI_U32)(SourceHz/Den);
-        if (Hz<=Best) continue;
-        Best=Hz;
-        Candidate.Timing=(MI_U16)(((Sample-1)<<8)|High);
-        Candidate.LowTiming=(MI_U16)(((Sample-1)<<6)|Low);
-        Candidate.Ext=(MI_U16)((Start<<8)|1);
-        Candidate.Sda=(MI_U16)(0x1000|((SdaMin+SdaMax)/2));
-        Candidate.ClockDiv=(MI_U16)(((Div-1)<<8)|(Div-1));
-        Candidate.ActualHz=Hz;
+  }
+
+  const int Standard = BusHz <= 100000U;
+  const MI_U32 MinLowNs = Standard ? 5033U : 1400U;
+  const MI_U32 MinStartNs = Standard ? 5033U : 700U;
+  const MI_U32 MaxHoldNs = Standard ? 3117U : 800U;
+  const MI_U32 MinSetupNs = Standard ? 583U : 200U;
+
+  /* MT6983 uses MAX_CLOCK_DIV_5BITS for LTIMING. */
+  for (MI_U32 Div = 1; Div <= 32; ++Div) {
+    const MI_U32 Clock = SourceHz / Div;
+    const MI_U32 Start = Ceil(MinStartNs, 1000000000U / Clock);
+    const MI_U32 Minimum = Ceil(Clock / 2U, BusHz);
+    MI_U32 Best = 8U * 64U;
+    MI_TIMING Timing = {0};
+
+    if (Start > 0xffU) {
+      continue;
+    }
+
+    for (MI_U32 Sample = 1; Sample <= 8; ++Sample) {
+      int Adjustment = 0;
+      if (Div == 1 && Sample > 1) {
+        Adjustment = -1;
+      } else if (Div > 2 || (Div == 2 && Sample == 1)) {
+        Adjustment = 1;
+      }
+
+      const MI_U32 Step = Ceil((int)Minimum + Adjustment, Sample);
+      const MI_U32 Product = Sample * Step;
+      if (Step < 2 || Step > 64 || Product >= Best) {
+        continue;
+      }
+
+      const MI_U32 SampleNs = (MI_U32)(1000000000ULL * Sample / Clock);
+      MI_U32 Low = Ceil(MinLowNs, SampleNs);
+      const MI_U32 EncodedStep = Step - 1;
+      if (Low >= 64 || Low >= 2U * EncodedStep) {
+        continue;
+      }
+      if (Low < EncodedStep) {
+        Low = EncodedStep;
+      }
+      const MI_U32 High = 2U * EncodedStep - Low;
+      MI_U32 MaxHold = MaxHoldNs / SampleNs;
+      MI_U32 MinSetup = Ceil(MinSetupNs, SampleNs);
+      if (MaxHold > Low) {
+        MaxHold = 0;
+      }
+      if (MinSetup < Low) {
+        MinSetup = 0;
+      }
+      if (MinSetup > MaxHold) {
+        continue;
+      }
+
+      const MI_U64 Period = 2ULL * Div * ((int)Product - Adjustment);
+      if (SourceHz > Period * BusHz) {
+        continue;
+      }
+
+      Best = Product;
+      Timing.Timing = (MI_U16)(((Sample - 1) << 8) | High);
+      Timing.LowTiming = (MI_U16)(((Sample - 1) << 6) | Low);
+      Timing.Ext = (MI_U16)((Start << 8) | 1);
+      Timing.Sda = (MI_U16)(0x1000U | ((MaxHold + MinSetup) / 2));
+      Timing.ClockDiv = (MI_U16)(((Div - 1) << 8) | (Div - 1));
+      Timing.ActualHz = (MI_U32)(SourceHz / Period);
+      if (Product == (MI_U32)((int)Minimum + Adjustment)) {
+        break;
       }
     }
+
+    if (Timing.ActualHz) {
+      *T = Timing;
+      return MiOk;
+    }
   }
-  if (!Best) return MiUnsupported;
-  *T=Candidate; return MiOk;
+  return MiUnsupported;
 }
 static int ValidIo(const MI_IO *I) {
   return I && I->Read && I->Write && I->NowUs && I->DelayUs && I->Fence;
@@ -67,10 +117,22 @@ static MI_STATUS StopWithBudget(MI_CONTROLLER *C, MI_U32 TimeoutUs) {
   MI_U64 Start; unsigned Poll;
   if (!C || !ValidIo(&C->Io)) return MiInvalid;
   C->Ready=0; C->DmaSafe=0; C->SequenceHeld=0;
-  W(C,0x08,0); W(C,0x24,0);
-  DW(C,0x04,0); DW(C,0x0c,6); W(C,0x50,0x21);
-  C->Io.Fence(C->Io.Context); C->Io.DelayUs(C->Io.Context,10);
-  DW(C,0x0c,0); W(C,0x50,0);
+  /* i2c-mt65xx.c: mtk_i2c_init_hw, MT6983 APDMA sync and DMA HW v1. */
+  W(C,0x08,0);
+  W(C,0x24,0);
+  W(C,0x0c,R(C,0x0c));
+  DW(C,0x04,0);
+  DW(C,0x0c,1);
+  C->Io.DelayUs(C->Io.Context,2);
+  DW(C,0x0c,0);
+  C->Io.DelayUs(C->Io.Context,2);
+  DW(C,0x0c,6);
+  W(C,0x50,0x21);
+  C->Io.DelayUs(C->Io.Context,2);
+  DW(C,0x0c,0);
+  W(C,0x50,0);
+  C->Io.Fence(C->Io.Context);
+  DW(C,0x18,4);
   Start=C->Io.NowUs(C->Io.Context);
   /* Iteration cap also terminates if a broken timer stops advancing. */
   for (Poll=0;Poll<=TimeoutUs/10;Poll++) {

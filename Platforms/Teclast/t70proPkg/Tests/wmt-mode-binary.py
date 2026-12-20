@@ -103,6 +103,40 @@ def verify(root, out, stock, sha, module, isolate, arm64_test):
 
     before = hashes()
     evidence = stock_sequence(stock, sha, module, isolate)
+    # The SoC initializer sends these data symbols after the mode exchange.
+    # MT6789's platform header supplies 0x6789 to the two ID bytes.
+    _, _, symbols, _, section_data = module(stock)
+    def symbol_bytes(name):
+        _, section, offset, size = symbols[name]
+        return section_data(section)[offset:offset + size]
+    command = bytearray(symbol_bytes("WMT_SET_CHIP_ID_CMD"))
+    reply = symbol_bytes("WMT_SET_CHIP_ID_EVT")
+    assert command == bytes.fromhex("010205001100000000")
+    assert reply == bytes.fromhex("0202010000")
+    platform = root.parent / "kernel-reference/mindone/modules/wmt_drv/common_main/platform/include/mt6789.h"
+    assert "#define PLATFORM_SOC_CHIP 0x6789" in platform.read_text()
+    command[5:7] = (0x6789).to_bytes(2, "little")
+    assert command == bytes.fromhex("010205001189670000")
+    evidence["soc_chip_id"] = {"command": command.hex(), "reply": reply.hex(),
+                               "platform_header": str(platform.relative_to(root.parent))}
+    adie_command = symbol_bytes("WMT_QUERY_A_DIE_CMD")
+    adie_reply = symbol_bytes("WMT_QUERY_A_DIE_EVT")
+    assert adie_command == bytes.fromhex("0102010012")
+    assert adie_reply == bytes.fromhex("0202050000")
+    # The shipped MT6789 consys_get_options body must enable OPT_QUERY_ADIE.
+    _, _, _, ranges, bases, uc, stub, _, _, _ = isolate(stock, ("consys_get_options",))
+    section, low, high = ranges[0]
+    start, end = bases[section] + low, bases[section] + high
+    stop, stack = stub + 0xf000, 0x40000000
+    uc.mem_map(stack, 0x10000)
+    uc.reg_write(UC_ARM64_REG_SP, stack + 0xfff0)
+    uc.reg_write(UC_ARM64_REG_LR, stop)
+    uc.emu_start(start, stop, count=100)
+    assert uc.reg_read(UC_ARM64_REG_PC) == stop
+    options = uc.reg_read(UC_ARM64_REG_X0)
+    assert options & (1 << 3)  # OPT_QUERY_ADIE, mtk_wcn_consys_hw.h
+    evidence["adie_query"] = {"command": adie_command.hex(), "reply": adie_reply.hex(),
+                              "platform_options": hex(options), "function_bytes": end - start}
     flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", include]
     with tempfile.TemporaryDirectory(prefix="t70-wmt-mode-") as directory:
         stage = Path(directory)

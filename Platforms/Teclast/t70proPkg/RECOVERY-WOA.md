@@ -37,8 +37,8 @@ python3 -m venv ~/teclast-t70pro/.venv
 
 ```sh
 cd ~/teclast-t70pro/Mu-Silicium
-T70_BUILD_OUTPUT=Build/<이름> bash Platforms/Teclast/t70proPkg/build.sh firmware
-T70_BUILD_OUTPUT=Build/<이름> bash Platforms/Teclast/t70proPkg/build.sh firmware-trial   # QEMU 시험판
+T70_BUILD_OUTPUT="$HOME/out/t70pro-firmware" bash Platforms/Teclast/t70proPkg/build.sh firmware
+T70_BUILD_OUTPUT="$HOME/out/t70pro-firmware" bash Platforms/Teclast/t70proPkg/build.sh firmware-trial   # QEMU 시험판
 ~/teclast-t70pro/.venv/bin/python Platforms/Teclast/t70proPkg/verify-mediatek.py            # 펌웨어 단위 시험
 ~/teclast-t70pro/.venv/bin/python Platforms/Teclast/t70proPkg/Tests/Qemu/verify-qemu.py --output O --build-dir B --ufs
 ```

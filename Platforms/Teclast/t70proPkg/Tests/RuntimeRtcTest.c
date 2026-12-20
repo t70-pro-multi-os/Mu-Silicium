@@ -367,7 +367,7 @@ static VOID Boot(VOID *Fdt, UINT32 Supported) {
   mRtcRuntimeAccess=NULL;
   mRtcRuntimeWakeAccess=NULL;
   mRtcRuntimeBase=0;
-  mRtcWacs=RtcWacsIdle;
+  mRtcWacsPending=FALSE;
   ExitNotify=ReadyNotify=BeforeExitNotify=VirtualNotify=FdtNotify=NULL;
   RtcContext=NULL;
   Provider=NULL;
@@ -977,21 +977,34 @@ int main(int argc, char **argv) {
   CHECK(LibGetTime(&Time,NULL)==EFI_NOT_READY && !Commands && !mPowerLock);
   mPowerCore.WacsStage=0;
   Machine=6;
-  CHECK(LibGetTime(&Time,NULL)==EFI_NOT_READY && !Clears && !Commands);
-  Machine=0;
+  UINT64 Started = TimeNs;
+  CHECK(LibGetTime(&Time,NULL)==EFI_TIMEOUT && Clears==1 && !Commands && !Machine);
+  CHECK(TimeNs-Started==50000000ULL);
+  Clears=0;
   InitDone=MAX_UINT32;
   CHECK(LibGetTime(&Time,NULL)==EFI_NOT_READY && !Commands);
   InitDone=1;
 
   StallRead=1;
-  CHECK(LibGetTime(&Time,NULL)==EFI_TIMEOUT && Commands==1 && !Clears && TimeNs==10000000);
+  Started = TimeNs;
+  CHECK(LibGetTime(&Time,NULL)==EFI_TIMEOUT && Commands==1 && !Clears);
+  CHECK(TimeNs-Started==50000000ULL);
   CheckPeers(TRUE);
-  CHECK(!Clears && Commands==1 && mRtcWacs==RtcWacsRead);
+  CHECK(!Clears && Commands==1 && mRtcWacsPending);
   Machine=6;
   CheckPeers(FALSE);
-  CHECK(Clears==1 && Commands==1 && mRtcWacs==RtcWacsIdle);
+  CHECK(Clears==1 && Commands==1 && !mRtcWacsPending);
   ReadCalendar();
   CHECK(Clears==9 && Commands==9);
+
+  /* A timed-out read can be lost by the controller and go straight to
+   * idle. Absent WFVLDCLR must not keep the other handlers blocked. */
+  StallRead=Commands+1;
+  CHECK(LibGetTime(&Time,NULL)==EFI_TIMEOUT && mRtcWacsPending);
+  Machine=0;
+  CheckPeers(FALSE);
+  CHECK(!mRtcWacsPending);
+  ReadCalendar();
 
   Boot(Fdt,ALL_SERVICES);
   EnterRuntime(TRUE);
@@ -1013,7 +1026,7 @@ int main(int argc, char **argv) {
   EnterRuntime(TRUE);
   BusyAfterTrigger=200000;
   CHECK(LibSetTime(&Time)==EFI_TIMEOUT && TimeNs==1000000000ULL && TriggerCount==1);
-  CHECK(mRuntimeRtcWriteFault && mRtcWacs==RtcWacsIdle);
+  CHECK(mRuntimeRtcWriteFault && !Machine);
   CheckPeers(FALSE);
 
   /* A boot write that failed is handed to the runtime owner at exit: time

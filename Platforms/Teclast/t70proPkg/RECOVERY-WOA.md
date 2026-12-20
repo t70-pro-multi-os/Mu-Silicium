@@ -138,6 +138,20 @@ problems" 부분)을 출력 폴더의 report.txt 하나로 모은다. 이벤트 
   같은 RAR에서 원본 모듈 목록 전체를 다시 검사한다. 두 경로 모두 기존 검증 규칙과
   해시 고정을 그대로 유지한다.
 - 문서: `Platforms/Teclast/t70proPkg/Docs/` (드라이버 감사 driver-audit-20261129.md 등).
+- mtkclient: 프리로더/DA를 쓰는 도구(`preloader-ram-probe.py`, `preloader-stock-return.py`,
+  `run-lk-ram-boot.py`, `fastboot-ram-boot.py`)는 bkerler/mtkclient
+  `118a000a83ea31c4f427fe5225abfe964546e05e`에 `Tools/mtkclient-118a000-portconfig.patch`를
+  얹어 쓴다. 이 커밋의 `Mtk.setup()`은 `default_ids`를 목록처럼 돌지만 실제로는
+  `{vid:{pid:iface}}` 사전이라, vid/pid(0x0e8d/0x2000)를 지정하면 TypeError가 난다.
+  ```sh
+  git clone https://github.com/bkerler/mtkclient && cd mtkclient
+  git checkout 118a000a83ea31c4f427fe5225abfe964546e05e
+  git apply <Mu-Silicium>/Platforms/Teclast/t70proPkg/Tools/mtkclient-118a000-portconfig.patch
+  ```
+  도구에는 `--vendor` 또는 `T70_MTKCLIENT_VENDOR`로 이 폴더를 넘긴다.
+- 기기 원본 덤프는 소유자가 저장소 밖에 보관한다. README, `GkiHandoff/prepare.py`,
+  `Linux/platform-modules.py`, `FastbootRamBootTest.py`는 아직 옛 경로
+  `~/.tmp/teclast-t70pro/device-backup/`을 기본값으로 쓰므로, 덤프 경로를 인자로 넘긴다.
 
 ### Weston 빌드 기록과 초기 사용자 공간 복구
 

@@ -6,6 +6,11 @@
 #include "../ScoCvsd.h"
 
 static void EncodeDuringDriverTest(MTK_HFP_CVSD_ENCODER *, const int16_t *, uint8_t *, size_t);
+/* Whether the SYSTEM hive is attached to its file; the hivelist query itself
+ * is T70SystemHiveOnDisk, shared with MtkCpu. */
+static int HiveOnDisk = 1;
+static unsigned HiveChecks;
+#define CONN_HIVE_READY() (++HiveChecks, (BOOLEAN)HiveOnDisk)
 #define MtkHfpCvsdEncode EncodeDuringDriverTest
 #include "../Driver.c"
 #undef MtkHfpCvsdEncode
@@ -70,6 +75,13 @@ static unsigned ScoSramReads16, ScoSramReads32, ScoSramWrites16, ScoSramWrites32
 static unsigned WlanInterruptCreates, WlanMmioReads, WlanMmioWrites;
 static BOOLEAN FailWlanInterruptCreate, WlanConnected;
 #define WLAN_STATUS ((volatile ULONG *)(Aperture + CONN_WLAN_INT_STATUS_OFFSET / sizeof(ULONG)))
+#define WLAN_MASK ((volatile ULONG *)(Aperture + CONN_WLAN_INT_MASK_OFFSET / sizeof(ULONG)))
+#define BGF_WAKE_ACK ((volatile ULONG *)(Aperture + CONN_BGF_WAKE_ACK_OFFSET / sizeof(ULONG)))
+// WPDMA_INT_STA bits a write-1-to-clear leaves set: bit 29 follows
+// MCU2HOST_SW_INT_STA, which only the WLAN client clears.
+static ULONG WlanStickyStatus;
+// The interrupt-time view of every BGF wake write: CONN must be up.
+static BOOLEAN WakeConnUp;
 
 static RESOURCE_LIST Raw = {6, {
     {.Type = CmResourceTypeMemory, .u.Memory = {{0x18000000}, 0x100000}},
@@ -96,6 +108,7 @@ typedef struct {
     BOOLEAN Recorded;
     ULONG Record[3], PmicRecord[4], FailureRecord[4], WlanEmiStatus;
     ULONG LeaseRecord[6];
+    ULONG ResetRecord[2];
     unsigned Writes, Flushes;
 } KEY_STATE;
 static KEY_STATE Keys[2];
@@ -188,7 +201,7 @@ VOID WRITE_REGISTER_USHORT(volatile USHORT *Address, USHORT Value)
 
 ULONG READ_REGISTER_ULONG(volatile ULONG *Address)
 {
-    if (Address == WLAN_STATUS) {
+    if (Address == WLAN_STATUS || Address == WLAN_MASK) {
         assert(WlanConnected && RaisedIrql > DISPATCH_LEVEL);
         WlanMmioReads++;
         return *Address;
@@ -214,7 +227,14 @@ VOID WRITE_REGISTER_ULONG(volatile ULONG *Address, ULONG Value)
     if (Address == WLAN_STATUS) {
         assert(WlanConnected && RaisedIrql > DISPATCH_LEVEL);
         WlanMmioWrites++;
-        *Address &= ~Value; // write-1-to-clear
+        *Address &= ~(Value & ~WlanStickyStatus); // write-1-to-clear; level bits stay
+        return;
+    }
+    if (Address == WLAN_MASK) {
+        // The ISR only ever masks; the client re-arms through its own lease.
+        assert(WlanConnected && RaisedIrql > DISPATCH_LEVEL && !Value);
+        WlanMmioWrites++;
+        *Address = Value;
         return;
     }
     if (Address == &InfraScoMask) {
@@ -223,8 +243,10 @@ VOID WRITE_REGISTER_ULONG(volatile ULONG *Address, ULONG Value)
         if (!InfraWriteIgnored) *Address = Value;
         return;
     }
-    if (Address == (volatile ULONG *)(Aperture + CONN_BGF_WAKE_ACK_OFFSET / sizeof(ULONG))) {
+    if (Address == BGF_WAKE_ACK) {
         assert(RaisedIrql > DISPATCH_LEVEL && Value == 1);
+        // Only a started, not yet stopped CONN is written.
+        assert(WakeConnUp && DriverState.Hardware.Emi && DriverState.Hardware.Window == (PUCHAR)Aperture);
         WakeMmioWrites++;
         *Address = Value;
         return;
@@ -521,7 +543,19 @@ NTSTATUS MtkConnAcpiPublishReady(WDFDEVICE Device, ULONG Mask)
     if (AcpiPublishStatus == STATUS_SUCCESS) AcpiReadyMask |= Mask;
     return AcpiPublishStatus;
 }
-NTSTATUS MtkConnPmicProbeReady(VOID) { assert(!Lock); return ProbePrm; }
+NTSTATUS MtkPmicLeaseProbeReady(VOID) { assert(!Lock); return ProbePrm; }
+/* An idle reset waits between start tries; ResetProbeClears ends the PRM
+ * contention there. */
+static unsigned ResetDelays;
+static BOOLEAN ResetProbeClears;
+NTSTATUS KeDelayExecutionThread(int Mode, BOOLEAN Alertable, const LARGE_INTEGER *Interval)
+{
+    assert(Mode == KernelMode && !Alertable && Interval->QuadPart == -10000LL * CONN_PRM_RETRY_MS &&
+           !Lock && WlanStopLock);
+    ++ResetDelays;
+    if (ResetProbeClears) ProbePrm = STATUS_SUCCESS;
+    return STATUS_SUCCESS;
+}
 
 NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE Device, const GUID *Guid, const UNICODE_STRING *Name)
 {
@@ -875,6 +909,14 @@ NTSTATUS ZwSetValueKey(HANDLE Handle, UNICODE_STRING *Name, ULONG TitleIndex, UL
             return STATUS_SUCCESS;
         }
     }
+    static const wchar_t *const ResetNames[] = {L"MtkConnResetStatus", L"MtkConnResets"};
+    for (unsigned Index = 0; Index < RTL_NUMBER_OF(ResetNames); ++Index) {
+        if (NameIs(Name, ResetNames[Index])) {
+            assert(Lock == 0 && !WlanStopLock);
+            memcpy(&Key->ResetRecord[Index], Data, sizeof(ULONG));
+            return STATUS_SUCCESS;
+        }
+    }
     static const wchar_t *const FailureNames[] = {L"MtkConnGuardDeleteStatus",
         L"MtkConnGuardFlushStatus", L"MtkConnStartOriginalStatus", L"MtkConnStartCleanupStatus"};
     for (unsigned Index = 0; Index < RTL_NUMBER_OF(FailureNames); ++Index) {
@@ -1027,7 +1069,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Hardware, const MTK_CONN_POWER_INTERFA
     if (TestPmicAcquireFailure) {
         assert(StartLast == MtkConnStagePinLease && StartStatus != STATUS_SUCCESS);
         Hardware->StartPmicFailed = TRUE;
-        Hardware->StartPmicStep = MtkConnPmicStepAcquireRails;
+        Hardware->StartPmicStep = MtkPmicLeaseStepAcquire;
         Hardware->StartPmicStatus = StartStatus;
         Hardware->StartPmicBusyNotRun = TestPmicBusyNotRun;
         Hardware->StartPmicUnlockStatus = STATUS_SUCCESS;
@@ -1037,7 +1079,10 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Hardware, const MTK_CONN_POWER_INTERFA
     }
     if (StartStatus == STATUS_SUCCESS) {
         Hardware->Adie = Hardware->StartAdie;
+        WakeConnUp = TRUE;
     }
+    // The GSIV 442 ISR may write CONN only after the start returned.
+    assert(!DeviceState[0].WakeAckReady);
     return StartStatus;
 }
 
@@ -1066,12 +1111,15 @@ NTSTATUS MtkConnRestoreBtifClock(MTK_CONN_BOOTSTRAP *Hardware)
 NTSTATUS MtkConnStop(MTK_CONN_BOOTSTRAP *Hardware)
 {
     assert(Lock == 1 && !DriverState.BtifToken);
+    // Fenced first: no GSIV 442 ISR writes CONN while it goes down.
+    assert(!DeviceState[0].WakeAckReady && !ScoInterruptLockDepth);
     Observe();
     ++Stops;
     Hardware->Adie = 0;
     if (!Hardware->Emi) {
         return STATUS_SUCCESS;
     }
+    WakeConnUp = FALSE;
     assert(Hardware->Window == (PUCHAR)Aperture && Hardware->Reset == &Reset);
     if (FailStop) {
         return STATUS_IO_TIMEOUT;
@@ -1114,6 +1162,7 @@ NTSTATUS MtkConnReleaseRadioFunction(MTK_CONN_BOOTSTRAP *Hardware, ULONG Functio
 NTSTATUS MtkConnReleaseHardware(MTK_CONN_BOOTSTRAP *Hardware)
 {
     assert(Hardware == &DriverState.Hardware && Lock == 1 && !DriverState.BtifToken);
+    assert(!DeviceState[0].WakeAckReady);
     ++Releases;
     Hardware->Window = NULL;
     Hardware->Reset = NULL;
@@ -1165,6 +1214,15 @@ static VOID RadioWake(PVOID Context)
 {
     assert(Context == &DeviceState[0] && (Lock || WakeSpinDepth));
     ++WakeCalls;
+}
+
+static BOOLEAN WakeIsr(VOID)
+{
+    assert(!RaisedIrql && WakeInterruptHandle);
+    RaisedIrql = DISPATCH_LEVEL + 1;
+    BOOLEAN Claimed = WakeInterruptConfig.EvtInterruptIsr(WakeInterruptHandle, 0);
+    RaisedIrql = PASSIVE_LEVEL;
+    return Claimed;
 }
 
 static VOID CheckScoInterrupt(VOID)
@@ -1315,7 +1373,11 @@ static void TestBtifLifetime(void)
     assert(BtifInterface.Acquire(Context, &Token) == STATUS_DEVICE_NOT_READY && !Token && !BtifEnables);
     assert(Keys[0].LeaseRecord[0] == ConnLeaseNotReady &&
            Keys[0].LeaseRecord[1] == (ULONG)STATUS_DEVICE_NOT_READY && Keys[0].LeaseRecord[2] == 1234);
+    // CONN is down before the start: GSIV 442 leaves CONN alone.
+    unsigned WakeWrites = WakeMmioWrites;
+    assert(!DeviceState[0].WakeAckReady && !WakeIsr() && WakeMmioWrites == WakeWrites);
     assert(Enter() == STATUS_SUCCESS);
+    assert(DeviceState[0].WakeAckReady && DeviceState[0].WakeInterruptReady);
     FailBtifEnable = TRUE;
     assert(BtifInterface.Acquire(Context, &Token) == STATUS_DEVICE_NOT_READY && !Token);
     assert(Keys[0].LeaseRecord[0] == ConnLeaseBtClock);
@@ -1359,9 +1421,7 @@ static void TestBtifLifetime(void)
             (1UL << MTK_RADIO_FUNCTION_GPS_L5)) &&
            !Radio.Context->NeedsReset);
     unsigned WakeBefore = WakeMmioWrites;
-    RaisedIrql = DISPATCH_LEVEL + 1;
-    assert(WakeInterruptConfig.EvtInterruptIsr(WakeInterruptHandle, 0));
-    RaisedIrql = PASSIVE_LEVEL;
+    assert(WakeIsr());
     assert(WakeMmioWrites == WakeBefore + 1 && DeviceState[0].RadioWakeDpc.Queued);
     RunWakeDpc();
     assert(WakeCalls == 1 && !WakeSpinDepth);
@@ -1393,11 +1453,20 @@ static void TestBtifLifetime(void)
     assert(BtifInterface.Acquire(Context, &Other) == STATUS_SUCCESS && Other > Token);
     assert(BtifInterface.Access(Context, Token, VisitBtif, &BtifVisits) == STATUS_INVALID_PARAMETER);
     assert(BtifInterface.Release(Context, Other, FALSE) == STATUS_SUCCESS && BtifRestores == 2);
-    assert(BtifInterface.Acquire(Context, &Token) == STATUS_DEVICE_NOT_READY && !Token);
     assert(BtifInterface.Access(Context, Other, VisitBtif, &BtifVisits) == STATUS_DEVICE_NOT_READY);
+    // An unquiesced BTIF release leaves CONN up until it stops (the next
+    // Acquire or D0Exit). A BGF wake is still deasserted and claimed there;
+    // no radio is told.
+    assert(!DeviceState[0].Ready && !DeviceState[0].WakeInterruptReady && DeviceState[0].WakeAckReady &&
+           DeviceState[0].ResetPending);
+    WakeWrites = WakeMmioWrites;
+    unsigned WakeCallsBefore = WakeCalls;
+    assert(WakeIsr() && WakeMmioWrites == WakeWrites + 1 && !DeviceState[0].RadioWakeDpc.Queued);
+    assert(WakeIsr() && WakeMmioWrites == WakeWrites + 2 && WakeCalls == WakeCallsBefore);
     // CONN started, then lost readiness: its D0Exit stop is no unwinding stop.
     unsigned MarkerWrites = Keys[0].Writes;
     assert(Exit() == STATUS_SUCCESS && BtifRestores == 3 && Keys[0].Writes == MarkerWrites);
+    assert(!DeviceState[0].WakeAckReady && !WakeIsr() && WakeMmioWrites == WakeWrites + 2);
     assert(Enter() == STATUS_SUCCESS);
     assert(BtifInterface.Acquire(Context, &Token) == STATUS_SUCCESS && Token > Other);
 
@@ -1407,7 +1476,11 @@ static void TestBtifLifetime(void)
     assert(BtifInterface.Release(Context, Token, FALSE) == STATUS_DEVICE_NOT_READY && BtifRestores == 3);
     assert(Exit() == STATUS_SUCCESS && BtifRestores == 4);
     assert(Enter() == STATUS_SUCCESS && BtifInterface.Acquire(Context, &Other) == STATUS_SUCCESS);
+    assert(DeviceState[0].WakeAckReady);
     Targets[ConnSoc].Callbacks.EvtIoTargetRemoveComplete(&Targets[ConnSoc]);
+    // The power provider is gone: CONN may be off, so never write it.
+    WakeWrites = WakeMmioWrites;
+    assert(!DeviceState[0].WakeAckReady && !WakeIsr() && WakeMmioWrites == WakeWrites);
     assert(BtifInterface.Access(Context, Other, VisitBtif, &BtifVisits) == STATUS_DEVICE_REMOVED);
     assert(BtifInterface.Release(Context, Other, TRUE) == STATUS_DEVICE_REMOVED && BtifRestores == 4);
     assert(BtifVisits == 1 && Exit() == STATUS_SUCCESS);
@@ -1418,7 +1491,9 @@ static void TestBtifLifetime(void)
     assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && BtifRestores == 5);
     Header->InterfaceReference(Context);
     assert(BtifInterface.Acquire(Context, &Token) == STATUS_SUCCESS && Token > Other);
+    assert(DeviceState[0].WakeAckReady);
     PowerCallbacks.EvtDeviceSurpriseRemoval(&DeviceState[0]);
+    assert(!DeviceState[0].WakeAckReady && !WakeIsr() && WakeMmioWrites == WakeWrites);
     Release(STATUS_DEVICE_BUSY);
     assert(BtifInterface.Access(Context, Token, VisitBtif, &BtifVisits) == STATUS_DEVICE_REMOVED);
     assert(BtifInterface.Release(Context, Token, TRUE) == STATUS_DEVICE_REMOVED && BtifRestores == 5);
@@ -1445,6 +1520,41 @@ static void TestBtifLifetime(void)
     assert(BtifInterface.Acquire(Context, &Token) == STATUS_SUCCESS && Token > Other);
     assert(BtifInterface.ClaimSession(Context, Token, &Session, &Fresh) == STATUS_SUCCESS &&
            Fresh && Session == Token);
+    assert(BtifInterface.Release(Context, Token, TRUE) == STATUS_SUCCESS);
+    // A lease that ended mid-frame (not quiesced) used to refuse BT and WLAN
+    // until the next boot: a client restart (driver update) never cycles
+    // WCN0. The next Acquire stops CONN and starts it in place instead.
+    unsigned ResetStops = Stops, ResetStarts = Starts, ResetWrites = Keys[0].Writes;
+    assert(BtifInterface.Acquire(Context, &Other) == STATUS_SUCCESS && Other > Token);
+    assert(BtifInterface.Release(Context, Other, FALSE) == STATUS_SUCCESS);
+    assert(!DeviceState[0].Ready && DeviceState[0].ResetPending && Stops == ResetStops);
+    assert(BtifInterface.Acquire(Context, &Token) == STATUS_SUCCESS && Token > Other);
+    assert(Stops == ResetStops + 1 && Starts == ResetStarts + 1 && DeviceState[0].Ready &&
+           !DeviceState[0].ResetPending && DeviceState[0].WakeAckReady &&
+           DeviceState[0].WakeInterruptReady && DeviceState[0].Resets == 1);
+    assert(Keys[0].ResetRecord[0] == STATUS_SUCCESS && Keys[0].ResetRecord[1] == 1 &&
+           Keys[0].Writes > ResetWrites && !Keys[0].Present);
+    assert(Keys[0].Record[0] == MtkConnStageStarted && Keys[0].Record[1] == STATUS_SUCCESS);
+    // The restarted CONN runs a fresh BT session.
+    assert(BtifInterface.ClaimSession(Context, Token, &Session, &Fresh) == STATUS_SUCCESS &&
+           Fresh && Session == Token);
+    // A start that fails leaves the reset pending for the next Acquire.
+    assert(BtifInterface.Release(Context, Token, FALSE) == STATUS_SUCCESS);
+    StartStatus = STATUS_IO_TIMEOUT;
+    assert(BtifInterface.Acquire(Context, &Other) == STATUS_DEVICE_NOT_READY && !Other);
+    assert(!DeviceState[0].Ready && DeviceState[0].ResetPending && DeviceState[0].Resets == 2 &&
+           Keys[0].ResetRecord[0] == (ULONG)STATUS_IO_TIMEOUT && Keys[0].ResetRecord[1] == 2);
+    StartStatus = STATUS_SUCCESS;
+    assert(BtifInterface.Acquire(Context, &Other) == STATUS_SUCCESS && Other > Token &&
+           DeviceState[0].Ready && !DeviceState[0].ResetPending && DeviceState[0].Resets == 3);
+    // PMIC contention (another PRM client holds the module) delays the start.
+    assert(BtifInterface.Release(Context, Other, FALSE) == STATUS_SUCCESS);
+    ProbePrm = STATUS_PRM_CONCURRENT_OPERATION;
+    ResetProbeClears = TRUE;
+    unsigned Delays = ResetDelays;
+    assert(BtifInterface.Acquire(Context, &Token) == STATUS_SUCCESS && Token > Other &&
+           ResetDelays == Delays + 1 && DeviceState[0].Ready && DeviceState[0].Resets == 4);
+    ResetProbeClears = FALSE;
     assert(BtifInterface.Release(Context, Token, TRUE) == STATUS_SUCCESS);
     Header->InterfaceDereference(Context);
     assert(Exit() == STATUS_SUCCESS);
@@ -1508,14 +1618,24 @@ static ULONGLONG TestAcquireWlan(VOID)
     return Token;
 }
 
-static BOOLEAN WlanIsr(ULONG Sample)
+/* WPDMA_INT_MSK as MtkWlan arms it: RX 0/1, TX 0/1/3/15 done, MCU2HOST_SW. */
+#define TEST_WLAN_ARMED 0x200800b3U
+
+static BOOLEAN WlanIsr(ULONG Sample, ULONG Mask)
 {
     assert(WlanConnected && !RaisedIrql);
     *WLAN_STATUS = Sample;
+    *WLAN_MASK = Mask;
     RaisedIrql = 5;
     BOOLEAN Handled = ConnWlanInterrupt(&WlanInterruptObject, &DeviceState[0]);
     RaisedIrql = PASSIVE_LEVEL;
     return Handled;
+}
+
+/* GSIV 441 as the GIC sees it after the ISR returned. */
+static BOOLEAN WlanLineAsserted(VOID)
+{
+    return (*WLAN_STATUS & *WLAN_MASK) != 0;
 }
 
 static VOID TestWlanInterrupt(VOID)
@@ -1570,38 +1690,74 @@ static VOID TestWlanInterrupt(VOID)
     assert(WlanInterface.SetInterrupt(Context, Token, TRUE) == STATUS_SUCCESS && WlanInterruptCreates == Creates + 2);
     assert(WlanInterface.SetInterrupt(Context, Token + 1, FALSE) == STATUS_INVALID_PARAMETER && WlanConnected);
     unsigned Reads = WlanMmioReads, Writes = WlanMmioWrites;
-    assert(!WlanIsr(0) && !DeviceState[0].WlanDpc.Queued);
-    assert(WlanIsr(0x1000U) && !*WLAN_STATUS);
-    assert(WlanIsr(0x2000U) && !*WLAN_STATUS);
-    assert(!WlanIsr(MAXULONG) && *WLAN_STATUS == MAXULONG);
-    assert(!WlanIsr(CONN_WLAN_DEAD_SAMPLE) && *WLAN_STATUS == CONN_WLAN_DEAD_SAMPLE);
-    assert(WlanMmioReads == Reads + 5 && WlanMmioWrites == Writes + 2 &&
+    // Nothing latched and nothing armed: the only FALSE with a live bus.
+    assert(!WlanIsr(0, 0) && !DeviceState[0].WlanDpc.Queued);
+    assert(WlanMmioReads == Reads + 2 && WlanMmioWrites == Writes);
+    // A completion: masked at WFDMA, acked, read back, claimed.
+    assert(WlanIsr(0x1000U, TEST_WLAN_ARMED) && !*WLAN_STATUS && !*WLAN_MASK && !WlanLineAsserted());
+    assert(WlanMmioReads == Reads + 5 && WlanMmioWrites == Writes + 2 && DeviceState[0].WlanDpc.Queued);
+    // MCU2HOST_SW_INT_STA holds bit 29 through the ack: acking alone leaves
+    // the line up, the mask drops it.
+    WlanStickyStatus = 1U << 29;
+    assert(WlanIsr(1U << 29, TEST_WLAN_ARMED) && *WLAN_STATUS == 1U << 29 && !*WLAN_MASK &&
+           !WlanLineAsserted());
+    // A re-delivery before the client re-armed still acks what latched.
+    assert(WlanIsr((1U << 29) | 0x2000U, 0) && *WLAN_STATUS == 1U << 29 && !*WLAN_MASK);
+    WlanStickyStatus = 0;
+    // Armed with nothing latched (a source outside WPDMA_INT_STA): mask, claim,
+    // and still tell the client, which re-arms.
+    Writes = WlanMmioWrites;
+    assert(WlanIsr(0, TEST_WLAN_ARMED) && !*WLAN_MASK && WlanMmioWrites == Writes + 1);
+    // A dead bus cannot be masked here; the client's stop masked and
+    // disconnected the line before CONN went down.
+    Reads = WlanMmioReads;
+    Writes = WlanMmioWrites;
+    assert(!WlanIsr(MAXULONG, TEST_WLAN_ARMED) && *WLAN_STATUS == MAXULONG && *WLAN_MASK == TEST_WLAN_ARMED);
+    assert(!WlanIsr(CONN_WLAN_DEAD_SAMPLE, TEST_WLAN_ARMED) && *WLAN_STATUS == CONN_WLAN_DEAD_SAMPLE);
+    assert(!WlanIsr(0x1000U, MAXULONG) && *WLAN_STATUS == 0x1000U);
+    assert(!WlanIsr(0x1000U, CONN_WLAN_DEAD_SAMPLE) && *WLAN_STATUS == 0x1000U);
+    assert(WlanMmioReads == Reads + 6 && WlanMmioWrites == Writes &&
            !WlanCallbacks && DeviceState[0].WlanDpc.Queued);
+    *WLAN_STATUS = 0;
+    *WLAN_MASK = 0;
 
     // Release drains pending delivery before it drops the client reference.
     assert(WlanInterface.Release(Context, Token, TRUE) == STATUS_SUCCESS &&
-           !WlanConnected && !WlanRefs && WlanCallbacks == 1 && WlanStatus == 0x3000U);
+           !WlanConnected && !WlanRefs && WlanCallbacks == 1 && WlanStatus == 0x20003000U);
     assert(WlanInterface.SetInterrupt(Context, Token, TRUE) == STATUS_INVALID_PARAMETER);
     assert(TestAcquireWlan() != Token);
     assert(WlanInterface.SetInterrupt(Context, WlanTestToken, TRUE) == STATUS_SUCCESS);
+    // The DPC reports a claim that latched no status too: only the client
+    // can re-arm WPDMA_INT_MSK.
+    assert(WlanIsr(0, TEST_WLAN_ARMED) && !*WLAN_MASK);
+    RunWlanDpc();
+    assert(WlanCallbacks == 2 && !WlanStatus && !DeviceState[0].WlanPending);
     ReleaseInRevoke = TRUE;
     assert(Exit() == STATUS_SUCCESS && WlanRevokes == 1 && WlanAccessible &&
            !WlanConnected && !WlanRefs && !DriverState.Hardware.Emi);
     ReleaseInRevoke = FALSE;
 
-    // A client with an unresolved DMA stop cannot open another lease in D0.
+    // A client with an unresolved DMA stop cannot open another lease while
+    // CONN runs: BT holds it here. Once no lease is left, the next Acquire
+    // stops CONN (which stops WFDMA) and starts it again.
     assert(Enter() == STATUS_SUCCESS);
+    ULONGLONG Bt;
+    assert(BtifInterface.Acquire(BtifInterface.Header.Context, &Bt) == STATUS_SUCCESS);
     Token = TestAcquireWlan();
     assert(WlanInterface.Release(Context, Token, FALSE) == STATUS_SUCCESS);
+    unsigned DmaStops = Stops, DmaStarts = Starts;
     Lease.Size = sizeof(Lease);
     assert(WlanInterface.Acquire(Context, &TestClient, &Rejected, &Lease) == STATUS_DEVICE_NOT_READY &&
-           !Rejected && !WlanRefs);
-    assert(Keys[0].LeaseRecord[3] == ConnLeaseWlanDmaUnsafe);
-    assert(Exit() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS);
+           !Rejected && !WlanRefs && Stops == DmaStops);
+    assert(Keys[0].LeaseRecord[3] == ConnLeaseWlanDmaUnsafe && DeviceState[0].ResetPending);
+    assert(BtifInterface.Release(BtifInterface.Header.Context, Bt, TRUE) == STATUS_SUCCESS);
     Token = TestAcquireWlan();
-    assert(WlanInterface.SetInterrupt(Context, Token, TRUE) == STATUS_SUCCESS && WlanIsr(1));
+    assert(Stops == DmaStops + 1 && Starts == DmaStarts + 1 && !DeviceState[0].WlanUnsafe &&
+           !DeviceState[0].ResetPending);
+    assert(WlanInterface.SetInterrupt(Context, Token, TRUE) == STATUS_SUCCESS &&
+           WlanIsr(1, TEST_WLAN_ARMED) && !*WLAN_MASK);
     Targets[ConnSoc].Callbacks.EvtIoTargetRemoveComplete(&Targets[ConnSoc]);
-    assert(WlanRevokes == 2 && !WlanAccessible && WlanCallbacks == 2 &&
+    assert(WlanRevokes == 2 && !WlanAccessible && WlanCallbacks == 3 && WlanStatus == 1 &&
            !WlanConnected && !WlanRefs);
     assert(Exit() == STATUS_SUCCESS);
     Release(STATUS_DEVICE_BUSY);
@@ -1675,7 +1831,7 @@ static void TestStartAttempt(void)
     SeenCount = 0;
     assert(Prepare() == STATUS_SUCCESS);
     NoMarker();
-    assert(Keys[0].Flushes == Flushes + 4 + 1 + 1);
+    assert(Keys[0].Flushes == Flushes + 4 + 1);
     assert(Enter() == STATUS_SUCCESS);
     Track = FALSE;
     NoMarker();
@@ -1948,7 +2104,7 @@ static void TestStartAttempt(void)
     ConnAttemptStage(&Pdos[0], MtkConnStageEmi);
     ConnAttemptEnd(&Pdos[0]);
     ConnRecordStart(&Pdos[0], MtkConnStageEmi, STATUS_IO_TIMEOUT, 0);
-    assert(ConnAttemptBegin(&Pdos[0], &Previous) == STATUS_DEVICE_NOT_READY && !Previous);
+    assert(ConnAttemptBegin(&Pdos[0], TRUE, &Previous) == STATUS_DEVICE_NOT_READY && !Previous);
     RaisedIrql = 0;
     assert(KeyOpens == Opens);
     StartStop();
@@ -2302,6 +2458,109 @@ static VOID CheckScoPcmV2(VOID)
     Release(STATUS_SUCCESS);
 }
 
+/* A PnP start during boot runs before the SYSTEM hive reaches its file, when
+ * no flush can make a marker durable. No CONN register and no marker until
+ * the hive is on disk; then the start timer runs the Entry stop and the start
+ * under durable markers, exactly as a D0Entry would. */
+static void TestHiveWait(void)
+{
+    const unsigned Prep = 7; // FullStart steps of PrepareHardware
+    ProbePrm = STATUS_SUCCESS;
+    unsigned Flushes = Keys[0].Flushes, StopsBefore = Stops, StartsBefore = Starts;
+    HiveOnDisk = 0;
+    Track = TRUE;
+    SeenCount = 0;
+    assert(Prepare() == STATUS_SUCCESS && DeviceState[0].HiveWait && DeviceState[0].OwnsHardware);
+    assert(Enter() == STATUS_SUCCESS && !DeviceState[0].Ready && ReadyTimerArmed && !ReadyLink);
+    assert(SeenCount == Prep && Stops == StopsBefore && Starts == StartsBefore);
+    for (unsigned Index = 0; Index < Prep; ++Index) assert(Seen[Index] == 0);
+    Recorded(MtkConnStageHiveWait, STATUS_PENDING, 0);
+    assert(Keys[0].Flushes == Flushes);
+    NoMarker();
+    ReadyTimerArmed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(ReadyTimerArmed && LastTimerDue == WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS) &&
+           DeviceState[0].HivePolls == 1U && SeenCount == Prep && Keys[0].Flushes == Flushes);
+    HiveOnDisk = 1;
+    SeenCount = 0;
+    ReadyTimerArmed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    Track = FALSE;
+    assert(!DeviceState[0].HiveWait && DeviceState[0].Ready && ReadyLink &&
+           Stops == StopsBefore + 1 && Starts == StartsBefore + 1);
+    assert(SeenCount == RTL_NUMBER_OF(FullStart) - Prep &&
+           !memcmp(Seen, FullStart + Prep, sizeof(FullStart) - Prep * sizeof(ULONG)));
+    Recorded(MtkConnStageStarted, STATUS_SUCCESS, START_ADIE);
+    NoMarker();
+    assert(Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+
+    // Power-down while waiting: CONN was never touched, so nothing is stopped.
+    HiveOnDisk = 0;
+    StopsBefore = Stops;
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && ReadyTimerArmed);
+    assert(Exit() == STATUS_SUCCESS && !ReadyTimerArmed && !DeviceState[0].PrmPending &&
+           Stops == StopsBefore);
+    Release(STATUS_SUCCESS);
+    NoMarker();
+
+    // The hive never arrives: give up once, without touching CONN.
+    StartsBefore = Starts;
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && ReadyTimerArmed);
+    DeviceState[0].HivePolls = CONN_HIVE_RETRY_POLLS - 1;
+    ReadyTimerArmed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(!ReadyTimerArmed && !DeviceState[0].PrmPending && !ReadyLink &&
+           Stops == StopsBefore && Starts == StartsBefore);
+    Recorded(MtkConnStageHiveWait, STATUS_IO_TIMEOUT, CONN_HIVE_RETRY_POLLS);
+    assert(Exit() == STATUS_SUCCESS && Stops == StopsBefore);
+    Release(STATUS_SUCCESS);
+    NoMarker();
+
+    // The hive reaches its file between PrepareHardware and D0Entry: an
+    // ordinary power-up follows.
+    assert(Prepare() == STATUS_SUCCESS && DeviceState[0].HiveWait);
+    HiveOnDisk = 1;
+    assert(Enter() == STATUS_SUCCESS && !DeviceState[0].HiveWait && DeviceState[0].Ready &&
+           Stops == StopsBefore + 1 && Starts == StartsBefore + 1);
+    Recorded(MtkConnStageStarted, STATUS_SUCCESS, START_ADIE);
+    NoMarker();
+    assert(Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+
+    // A marker of this package still refuses at once: reading needs no flush.
+    HiveOnDisk = 0;
+    Keys[0].Present = Keys[0].DurablePresent = TRUE;
+    Keys[0].Type = REG_DWORD;
+    Keys[0].Length = sizeof(ULONG);
+    Keys[0].Marker = Keys[0].DurableMarker = 0x109U;
+    Keys[0].VersionPresent = Keys[0].DurableVersionPresent = TRUE;
+    Keys[0].Version = Keys[0].DurableVersion = MTK_CONN_ATTEMPT_VERSION;
+    Refused(0x109U);
+    DeleteMarker();
+
+    // An older package's marker stays as it is until the hive is on disk,
+    // then gets its one rearmed retry before the Entry stop touches CONN.
+    Keys[0].Present = Keys[0].DurablePresent = TRUE;
+    Keys[0].Marker = Keys[0].DurableMarker = 0x10eU;
+    Keys[0].Version = Keys[0].DurableVersion = MTK_CONN_ATTEMPT_VERSION - 1;
+    Flushes = Keys[0].Flushes;
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && ReadyTimerArmed);
+    assert(Keys[0].Flushes == Flushes && Keys[0].Present && Keys[0].Marker == 0x10eU &&
+           Keys[0].Version == MTK_CONN_ATTEMPT_VERSION - 1);
+    HiveOnDisk = 1;
+    ExpectRecoveryArm = TRUE;
+    RecoveryArmFlushed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    ExpectRecoveryArm = FALSE;
+    assert(RecoveryArmFlushed && DeviceState[0].Ready && Keys[0].Version == MTK_CONN_ATTEMPT_VERSION);
+    Recorded(MtkConnStageStarted, STATUS_SUCCESS, START_ADIE);
+    NoMarker();
+    assert(Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+    assert(HiveChecks);
+}
+
 int main(void)
 {
     UNICODE_STRING Path;
@@ -2546,7 +2805,7 @@ int main(void)
     assert(Enter() == STATUS_SUCCESS && Starts == BeforePrmStart + 1 &&
            ReadyTimerArmed && !ReadyLink && !DriverState.Hardware.Emi);
     Recorded(MtkConnStagePinLease, STATUS_PRM_INTERFACE_INACCESSIBLE, 0);
-    assert(Keys[0].PmicRecord[0] == MtkConnPmicStepAcquireRails &&
+    assert(Keys[0].PmicRecord[0] == MtkPmicLeaseStepAcquire &&
            Keys[0].PmicRecord[1] == (ULONG)STATUS_PRM_INTERFACE_INACCESSIBLE &&
            Keys[0].PmicRecord[2] == (ULONG)STATUS_SUCCESS);
     NoMarker();
@@ -2623,6 +2882,38 @@ int main(void)
     ConnPrmReadyTimer(DeviceState[0].PrmTimer);
     assert(Starts == BeforePrmStart + 6 && ReadyLink && DeviceState[0].Ready);
     assert(Exit() == STATUS_SUCCESS);
+
+    /* A later start of the same hardware (D0 again after a successful
+       start) gets the same retry, under a fresh copy of the same budget. */
+    BeforePrmStart = Starts;
+    StartLast = MtkConnStagePinLease;
+    StartStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    TestPmicAcquireFailure = TRUE;
+    assert(Enter() == STATUS_SUCCESS && Starts == BeforePrmStart + 1 && ReadyTimerArmed &&
+           !ReadyLink && !DriverState.Hardware.Emi && !DeviceState[0].PrmPolls &&
+           !DeviceState[0].AcquireRetries);
+    ReadyTimerArmed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(ReadyTimerArmed && DeviceState[0].PrmPolls == 1U && Starts == BeforePrmStart + 2);
+    TestPmicAcquireFailure = FALSE;
+    StartStatus = STATUS_SUCCESS;
+    StartLast = MtkConnStageCheck;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(Starts == BeforePrmStart + 3 && ReadyLink && DeviceState[0].Ready);
+    assert(Exit() == STATUS_SUCCESS);
+    StartLast = MtkConnStagePinLease;
+    StartStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    TestPmicAcquireFailure = TRUE;
+    assert(Enter() == STATUS_SUCCESS && ReadyTimerArmed && !DeviceState[0].PrmPolls);
+    DeviceState[0].PrmPolls = CONN_PRM_RETRY_POLLS - 1;
+    ReadyTimerArmed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(!ReadyTimerArmed && !DeviceState[0].PrmPending && !ReadyLink && !DeviceState[0].Ready &&
+           Starts == BeforePrmStart + 5);
+    TestPmicAcquireFailure = FALSE;
+    StartStatus = STATUS_SUCCESS;
+    StartLast = MtkConnStageCheck;
+    assert(Exit() == STATUS_SUCCESS);
     Release(STATUS_SUCCESS);
 
     assert(Prepare() == STATUS_SUCCESS);
@@ -2687,6 +2978,8 @@ int main(void)
     assert(Exit() == STATUS_SUCCESS);
     Release(STATUS_SUCCESS);
     AcpiPublishStatus = STATUS_SUCCESS;
+
+    TestHiveWait();
 
     // New drivers can start on the preceding five-resource firmware before
     // GSIV 442 is installed. The SCO and WLAN interrupts are still required.

@@ -250,10 +250,19 @@ static void TestVoltageTrim(void) {
   CHECK(mBatteryAdc.Read(MtkPmicBatteryAdcCalibratedVoltage,&V)==EFI_SUCCESS && V==4211);
   CHECK(EfuseClock==BIT7 && EfusePdn==BIT6 && EfuseWrites==12);
 
+  // The boot chain hands RG_OTP_RD_SW over as 1: read the trims and leave 0
+  // like the stock mt635x-efuse driver.
   ResetTrim();
   EfuseEnable=1; V=0xa5a5;
+  CHECK(mBatteryAdc.Read(MtkPmicBatteryAdcCalibratedVoltage,&V)==EFI_SUCCESS && V==4211);
+  CHECK(FuseWordsRead==4 && EfuseEnable==0 && EfuseClock==(BIT4|BIT7) && EfusePdn==(BIT2|BIT6));
+  CHECK(mBatteryVoltageTrimValid && !mBatteryTrimRestoreFailed && !mWacsBusy);
+
+  // Bits outside RD_SW are unexplained: no OTP access, register untouched.
+  ResetTrim();
+  EfuseEnable=2; V=0xa5a5;
   CHECK(mBatteryAdc.Read(MtkPmicBatteryAdcCalibratedVoltage,&V)==EFI_NOT_READY && V==0xa5a5);
-  CHECK(FuseWordsRead==0 && EfuseEnable==1 && EfuseClock==(BIT4|BIT7) && EfusePdn==(BIT2|BIT6));
+  CHECK(FuseWordsRead==0 && EfuseEnable==2 && EfuseClock==(BIT4|BIT7) && EfusePdn==(BIT2|BIT6));
 
   ResetTrim();
   FuseStuckBusy=1; V=0xa5a5;

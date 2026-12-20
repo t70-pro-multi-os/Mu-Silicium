@@ -15,8 +15,9 @@ value's bytes as hex, or read an offline SYSTEM hive:
                                                (hex:..), or PowerShell's
                                                decimal byte list
     decode-battery-diag.py --hive SYSTEM       every ControlSet, every
-                                               ACPI\\HANA67AE instance
-                                               (needs regipy)
+                                               ACPI\\HANA67AE instance,
+                                               with SYSTEM.LOG1/LOG2
+                                               beside it replayed
 
 On the device:
     reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\HANA67AE\\0\\Device Parameters" /v MtkBatteryDiag > battery.txt
@@ -24,7 +25,9 @@ On the device:
 --json prints the decoded fields as JSON instead of the report.
 """
 import argparse
+import importlib.util
 import json
+from pathlib import Path
 import re
 import struct
 import sys
@@ -293,36 +296,42 @@ def parse_text(text):
 
 
 def from_hive(path):
-    """(label, bytes, other values) for each MtkBatteryDiag in an offline SYSTEM hive."""
-    try:
-        from regipy.registry import RegistryHive
-    except ImportError:
-        sys.exit("--hive needs regipy (pip install regipy)")
-    hive = RegistryHive(path)
+    """(label, bytes, other values) for each MtkBatteryDiag in an offline SYSTEM hive.
+
+    The hive is read with decode-usb-diag.py's reader, which needs no package
+    and replays SYSTEM.LOG1/LOG2: a boot that ended in a crash leaves its last
+    records there."""
+    spec = importlib.util.spec_from_file_location(
+        "usb_diag", Path(__file__).resolve().with_name("decode-usb-diag.py"))
+    usb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(usb)
+    with open(path, "rb") as f:
+        primary = f.read()
+    logs = []
+    for log in usb.find_logs(path):
+        with open(log, "rb") as f:
+            logs.append(f.read())
+    hive = usb.Hive(usb.replay_logs(primary, logs)[0] if logs else primary)
     found = []
-    for cs in hive.root.iter_subkeys():
-        if not cs.name.lower().startswith("controlset"):
+    for cs in hive.subkeys(hive.root()):
+        cs_name = hive.key_name(cs)
+        if not cs_name.lower().startswith("controlset"):
             continue
         # Keep earlier diagnostic records separate from the new BAT0 owner.
         for hid in (HID, "HANA679B"):
-            base = f"\\{cs.name}\\Enum\\ACPI\\{hid}"
-            try:
-                device = hive.get_key(base)
-            except Exception:
+            base = f"\\{cs_name}\\Enum\\ACPI\\{hid}"
+            device = hive.path(cs_name, "Enum", "ACPI", hid)
+            if device is None:
                 continue
-            for instance in device.iter_subkeys():
-                try:
-                    key = hive.get_key(f"{base}\\{instance.name}\\Device Parameters")
-                except Exception:
-                    found.append((f"{base}\\{instance.name}", None, {}))
+            for instance in hive.subkeys(device):
+                label = f"{base}\\{hive.key_name(instance)}"
+                key = hive.child(instance, "Device Parameters")
+                if key is None:
+                    found.append((label, None, {}))
                     continue
-                values = {v.name: v.value for v in key.iter_values(trim_values=False)}
+                values = hive.values(key)
                 raw = values.pop(VALUE, None)
-                if isinstance(raw, str):
-                    raw = bytes.fromhex(raw)
-                elif isinstance(raw, list):
-                    raw = bytes(raw)
-                found.append((f"{base}\\{instance.name}", None if raw is None else bytes(raw), values))
+                found.append((label, None if raw is None or isinstance(raw, int) else bytes(raw), values))
     return found
 
 

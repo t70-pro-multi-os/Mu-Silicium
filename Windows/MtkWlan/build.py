@@ -25,7 +25,7 @@ KMDF_LIB = WDK / "Lib/wdf/kmdf/ARM64/1.33"
 # Windows 11 24H2 (26100) ships KMDF 1.33, NetAdapterCx 2.5 and WiFiCx 1.2.
 NETCX = "2.5"
 WIFICX = "1.2"
-DEFAULT_FIRMWARE = Path("/home/builder/src/wt/woa-int/analysis/stock-binaries/vendor_a_firmware")
+DEFAULT_FIRMWARE = ROOT.parent / "analysis/stock-binaries/vendor_a_firmware"
 FIRMWARE = ("WIFI_RAM_CODE_soc2_2_1d_1.bin", "WIFI_RAM_CODE_soc2_2_1e_1.bin")
 FRONT = ["Driver.c", "Datapath.c", "Front.c", "Station.c", "WdiTlv.c", "WdiAlloc.cpp", "DataFrame.c", "Diag.c"]
 STUB_CORE = PORT / "Tests/Frontend/StubCore.c"
@@ -57,7 +57,7 @@ def check_inf():
     install = inf["Install.NT"]
     expected = {
         "Class": inf["Version"]["Class"] == "Net",
-        "DriverVer": inf["Version"]["DriverVer"] == "12/18/2026,0.1.0.5",
+        "DriverVer": inf["Version"]["DriverVer"] == "12/19/2026,0.1.0.6",
         "PnpLockdown": inf["Version"]["PnpLockdown"] == "1",
         "Models": inf["Models.NTarm64.10.0...26100"]["%Description%"] == r"Install,ACPI\HANA67B0",
         "SourceDisksFiles": set(inf["SourceDisksFiles"]) == files,

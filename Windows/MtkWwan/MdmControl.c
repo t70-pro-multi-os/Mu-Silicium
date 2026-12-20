@@ -17,10 +17,15 @@
 
 static GUID PrmHandler = MTK_MD_PRM_HANDLER_GUID;
 
+/* LK tags and modem shared memory are DRAM. Stock ccci_util_lib_fo.c maps
+ * them with ioremap_wc (or vmap with pgprot_writecombine): Normal
+ * non-cacheable memory. PAGE_NOCACHE would make them Device memory, where the
+ * unaligned tail of a generic memcpy/memset (the HS1 feature-record reply,
+ * the CCISM and ring clears) raises an alignment fault. */
 static void *Map(uint64_t Address, uint32_t Bytes, ULONG Access)
 {
     PHYSICAL_ADDRESS Physical = {.QuadPart = (LONGLONG)Address};
-    return MmMapIoSpaceEx(Physical, Bytes, Access | PAGE_NOCACHE);
+    return MmMapIoSpaceEx(Physical, Bytes, Access | PAGE_WRITECOMBINE);
 }
 
 static int ReadCcif(void *Context, uint32_t Offset, uint32_t *Value)
@@ -409,8 +414,11 @@ static void RecordSmemRingFailure(MDM_CONTROL *C, MDM_DIAG_SMEM_REASON Reason, u
 static int StartPower(void *Context, int FirstBoot)
 {
     MDM_CONTROL *C = Context;
-    MTK_MD_SMEM_RANGE Ranges[MTK_MD_SMEM_NC_REGIONS + MTK_MD_SMEM_C_REGIONS];
-    uint32_t Count = 0, NormalBytes = 0, ExceptionBytes = 0;
+    uint32_t NormalBytes = 0, ExceptionBytes = 0;
+    /* No SMEM clear: the stock 6.12 md_cd_start does none, and nothing in
+     * the stock modules calls ccci_md_clear_smem. LK marks RAW_DFD
+     * SMEM_ATTR_NO_MAP, so a clear would also write through no mapping. */
+    (void)FirstBoot;
     C->Diag.Substep = MdmDiagSubPowerSmemPlan;
     void *Normal = Region(C, MTK_SMEM_USER_CCISM_MCU, &NormalBytes);
     void *Exception = Region(C, MTK_SMEM_USER_CCISM_MCU_EXP, &ExceptionBytes);
@@ -421,29 +429,6 @@ static int StartPower(void *Context, int FirstBoot)
                               !Normal ? MTK_SMEM_USER_CCISM_MCU : MTK_SMEM_USER_CCISM_MCU_EXP);
         return -1;
     }
-    MTK_MD_SMEM_RANGE Failure;
-    MTK_MD_SMEM_STATUS Plan = MtkMdSmemClearPlanWithFailure(&C->Layout, FirstBoot, Ranges,
-        RTL_NUMBER_OF(Ranges), &Count, &Failure);
-    C->Diag.SmemPlanResult = (uint32_t)Plan;
-    if (Plan != MtkMdSmemOk) {
-        C->Diag.SmemReason = MdmDiagSmemPlan;
-        C->Diag.SmemRegion = Failure.Id;
-        C->Diag.SmemBase = Failure.ApPhys;
-        C->Diag.SmemBytes = Failure.Bytes;
-        return -1;
-    }
-    for (uint32_t Index = 0; Index < Count; ++Index) {
-        if (!SharedAddress(C, Ranges[Index].ApPhys, Ranges[Index].Bytes)) {
-            C->Diag.SmemReason = MdmDiagSmemSpan;
-            C->Diag.SmemIndex = Index;
-            C->Diag.SmemRegion = Ranges[Index].Id;
-            C->Diag.SmemBase = Ranges[Index].ApPhys;
-            C->Diag.SmemBytes = Ranges[Index].Bytes;
-            return -1;
-        }
-    }
-    for (uint32_t Index = 0; Index < Count; ++Index)
-        RtlZeroMemory(SharedAddress(C, Ranges[Index].ApPhys, Ranges[Index].Bytes), Ranges[Index].Bytes);
     C->Diag.Substep = MdmDiagSubPowerCcifInit;
     if (MtkCcifHifInitialize(&C->Hif, Normal, NormalBytes, Exception, ExceptionBytes) != MtkCcifHifOk)
         return -1;
@@ -466,6 +451,7 @@ static int StartPower(void *Context, int FirstBoot)
     C->Diag.Substep = MdmDiagSubPowerOn;
     MTK_MD_POWER_STATUS Status = MtkMdPowerOn(&C->Ops, &C->Trace);
     if (Status == MtkMdPowerOk) {
+        RtlZeroMemory(C->CcifLines, sizeof(C->CcifLines));
         KeMemoryBarrier();
         InterlockedExchange(&C->Interrupts, 1);
         C->Diag.Substep = MdmDiagSubPowerLetGo;
@@ -483,22 +469,39 @@ static int StartPower(void *Context, int FirstBoot)
     return 0;
 }
 
+/* GSIV 258/259 are exclusive level lines driven by RCHNUM & IRQn_MASK: an
+ * unclaimed return is re-delivered at once and pins the CPU at DIRQL. While
+ * CCIF is routed, every pending bit is acked as stock md_cd_ccif_isr does,
+ * the other line's channels included (an MD exception sets channel 16 on
+ * both lines), and a run of empty interrupts masks the route at the device.
+ * Servicing does not depend on the adapter being active: the stop path
+ * masks the routes before it clears Interrupts. GSIV 142 (MD WDT) is edge. */
 BOOLEAN MdmControlInterrupt(MDM_CONTROL *C, unsigned Line)
 {
-    if (!InterlockedCompareExchange(&C->Interrupts, 0, 0))
-        return FALSE;
+    const BOOLEAN Routed = InterlockedCompareExchange(&C->Interrupts, 0, 0) != 0;
     if (Line == 3) {
-        InterlockedExchange(&C->Watchdog, 1);
+        if (Routed)
+            InterlockedExchange(&C->Watchdog, 1);
         return TRUE;
     }
-    MTK_CCCI_CCIF_RX Rx;
-    if (MtkCcciCcifReadAndAcknowledge(&C->Ap, Line ? MtkCcciCcifExceptionInterrupt :
-                                                   MtkCcciCcifDataInterrupt, &Rx) != MtkCcciCcifSuccess)
+    if (!Routed || Line > 1)
         return FALSE;
-    if (!Rx.AckMask)
+    MTK_CCCI_CCIF_LINE_RESULT Rx;
+    if (MtkCcciCcifServiceLine(&C->Ap, Line ? MtkCcciCcifExceptionInterrupt : MtkCcciCcifDataInterrupt,
+                               &C->CcifLines[Line], &Rx) != MtkCcciCcifSuccess)
         return FALSE;
-    InterlockedOr(&C->Pending, (LONG)Rx.AckMask);
-    return TRUE;
+    if (Rx.Claimed && Rx.ReceivedChannels)
+        InterlockedOr(&C->Pending, (LONG)(Rx.AckMask & Rx.ReceivedChannels));
+    return Rx.Claimed || Rx.Masked;
+}
+
+void MdmControlQuiesceInterrupts(MDM_CONTROL *C)
+{
+    if (!InterlockedCompareExchange(&C->Interrupts, 0, 0))
+        return;
+    (void)MtkCcciCcifQuiesce(&C->Ap);
+    KeMemoryBarrier();
+    InterlockedExchange(&C->Interrupts, 0);
 }
 
 static bool RpcRandom(uint32_t *Value)
@@ -695,7 +698,7 @@ NTSTATUS MdmControlResetData(MDM_CONTROL *C)
 
 NTSTATUS MdmControlStop(MDM_CONTROL *C)
 {
-    InterlockedExchange(&C->Interrupts, 0);
+    MdmControlQuiesceInterrupts(C);
     C->CcifReady = FALSE;
     MdmFsCloseFiles(&C->Files);
     MdmFsReset(&C->Fs);

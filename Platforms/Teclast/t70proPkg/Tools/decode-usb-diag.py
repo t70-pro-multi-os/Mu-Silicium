@@ -385,6 +385,28 @@ def svids(value):
     return f"{value:#010x} " + (", ".join(out) if out else "none")
 
 
+MUSB_STATUS = ["ok", "invalid", "unsupported", "not ready", "busy", "timeout", "stall",
+               "protocol error", "buffer overflow", "disconnected", "I/O error", "cancelled"]
+EP_TYPE = ["control", "isochronous", "bulk", "interrupt"]
+PIPE_FAULT_SITE = {1: "closing a pipe", 2: "retiring an isochronous pipe", 3: "a pipe receive",
+                   4: "opening a pipe", 5: "a fault with no URB waiting"}
+
+
+def ep_id(value):
+    """Driver.c UsbEpId: status << 24 | device << 16 | endpoint << 8 | type."""
+    ep = value >> 8 & 0xff
+    return (f"device {value >> 16 & 0xff}, EP{ep & 0xf} {'IN' if ep & 0x80 else 'OUT'} "
+            f"{EP_TYPE[value & 3] if value & 0xff < 4 else value & 0xff}, "
+            f"{name(MUSB_STATUS, value >> 24 & 0xf)}")
+
+
+def pd_hard_reset(value):
+    if not value:
+        return "0 (none)"
+    return (f"{value:#010x} {'received' if value >> 16 & 1 else 'sent'} in "
+            f"{name(PD_STATE, value >> 24)}, Hard Reset count {value & 0xff}")
+
+
 def l1_groups(value):
     names = [f"{L1_GROUPS.get(b, 'bit%d' % b)}" for b in range(32) if value >> b & 1]
     return f"{value:#010x} {','.join(names) or 'none'}"
@@ -432,6 +454,18 @@ DRIVER_FIELDS = {
                             if v else "0 (none)"),
     "TcPdCableVdo": lambda v: f"{v:#010x}" if v else "0 (none)",
     "TcPdSvids": svids, "TcPdSvids2": svids,
+    "TcPdHrAt": pd_hard_reset,
+    "TcPdHrError": lambda v: pd_error(v) + " (before the Hard Reset)" if v else "0 (none)",
+    "TcStepPeakUs": lambda v: f"{v} us longest USB-C step since start (PD answers within 24-30 ms)",
+    "TcQueryPeakUs": lambda v: f"{v} us longest charger VBUS query since start",
+    "TcOwnerDefers": lambda v: f"{v} steps answered PD as a sink without calling BAT0",
+    "TcOwnerBusy": lambda v: f"{v} steps went on while a BAT0 charger poll held the owner",
+    "MaxXferUs": lambda v: f"{v} us longest single PIO transfer in the window",
+    "PeakMaxXferUs": lambda v: f"{v} us longest single PIO transfer since start",
+    "MaxXferEp": lambda v: f"{v:#010x} {ep_id(v)}" if v else "0 (none)",
+    "PeakXferEp": lambda v: f"{v:#010x} {ep_id(v)}" if v else "0 (none)",
+    "LastPipeFault": lambda v: (f"{v:#010x} {PIPE_FAULT_SITE.get(v >> 28, v >> 28)}, " +
+                                (ep_id(v) if v >> 28 != 2 else "no endpoint")) if v else "0 (none)",
     "D0Failed": ntstatus, "PrevD0Failed": ntstatus, "D0ExitFailed": ntstatus,
     "UcxFailedAt": lambda v: f"{v:#010x} from {'D0' if v >> 24 == 1 else 'controller reset' if v >> 24 == 2 else v >> 24}, "
                              f"in {name(DRIVER_STAGE, v & 0xff)}",
@@ -451,6 +485,7 @@ DRIVER_FIELDS = {
 }
 for _index in range(8):
     DRIVER_FIELDS[f"TcPdLog{_index}"] = pd_log
+    DRIVER_FIELDS[f"TcPdHrLog{_index}"] = pd_log
 for _name in ("PrevVbusWait", "PrevVbusLostAt", "PrevRouteHalt", "PrevRestoreFailed",
               "PrevIsrLastStatus", "PrevIsrLastMask", "PrevUcxFailedAt"):
     DRIVER_FIELDS[_name] = DRIVER_FIELDS[_name[4:]]
@@ -535,11 +570,14 @@ class Hive:
             return [x for i in range(n) for x in self._list(self._u32(o + 4 + 4 * i), depth + 1)]
         raise ValueError(f"cell {offset:#x} is not a subkey list")
 
-    def child(self, o, wanted):
+    def subkeys(self, o):
+        """The subkeys of key o (cell offsets), in the hive's order."""
         if not self._u32(o + 20):
-            return None
-        for offset in self._list(self._u32(o + 28)):
-            key = self._key(offset)
+            return []
+        return [self._key(offset) for offset in self._list(self._u32(o + 28))]
+
+    def child(self, o, wanted):
+        for key in self.subkeys(o):
             if self.key_name(key).lower() == wanted.lower():
                 return key
         return None

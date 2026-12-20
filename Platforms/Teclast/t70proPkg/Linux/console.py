@@ -9,6 +9,9 @@ PROJECT=REPO.parent
 SOURCE=PROJECT/'kmscon'
 BUILD=REPO/'Build/t70proPkg/LinuxConsole'
 COMMIT='9ce1dc0dc639e54e243a21d93e13f502a746f0a8'
+# The local changes (see 'local_changes' below) on top of COMMIT, as
+# `git diff --no-color --no-ext-diff --full-index --src-prefix=a/ --dst-prefix=b/ HEAD` prints them.
+PATCH=PKG/'Linux/kmscon-t70.patch'
 OPTIONS=[
     '--prefix=/usr','--libdir=lib','--libexecdir=libexec','--sysconfdir=/etc',
     '-Dbuildtype=release','-Dearly_userspace=true','-Dmulti_seat=disabled',
@@ -125,9 +128,21 @@ def verify_software():
     (PROJECT/'analysis/linux-console-tests.json').write_text(json.dumps(report,indent=2)+'\n')
     return report
 
-def prepare():
-    if subprocess.check_output(['git','-C',str(SOURCE),'rev-parse','HEAD'],text=True).strip()!=COMMIT:
+def checkout():
+    """Hold the kmscon checkout at COMMIT plus PATCH: patch a clean checkout, accept one
+    that has exactly PATCH applied, refuse any other state."""
+    git=['git','-C',str(SOURCE)]
+    if subprocess.check_output(git+['rev-parse','HEAD'],text=True).strip()!=COMMIT:
         raise ValueError('kmscon checkout differs from the pinned console version')
+    diff=subprocess.check_output(git+['diff','--no-color','--no-ext-diff','--full-index',
+        '--src-prefix=a/','--dst-prefix=b/','HEAD'],text=True)
+    if not diff:
+        subprocess.run(git+['apply',str(PATCH)],check=True)
+    elif diff!=PATCH.read_text():
+        raise ValueError('kmscon checkout has changes other than '+PATCH.name)
+
+def prepare():
+    checkout()
     before=source_hashes()
     command=['meson','setup']
     if (BUILD/'build.ninja').exists():command.append('--reconfigure')
@@ -159,6 +174,7 @@ def package(before,software,build,sysroot=Path('/')):
             entries.append(('usr/share/licenses/teclast-console/'+package,0o100644,path.read_bytes()))
     report={'status':'built; no tablet execution','upstream':'https://github.com/kmscon/kmscon',
         'version':'9.3.2','commit':COMMIT,'source_sha256':before,'options':OPTIONS,
+        'local_patch':{'path':str(PATCH.relative_to(REPO)),'sha256':digest(PATCH.read_bytes())},
         'local_changes':['opt-in raw kernel uevents for mdev','matching device-node readiness before add',
             'one-second rescan after delayed node creation'],
         'runtime':runtime,'configuration_sha256':digest(CONFIG),
@@ -177,10 +193,10 @@ def prepare_cross(sysroot):
     """Package the existing cross build only while every recorded input matches."""
     proof=json.loads((PROJECT/'analysis/linux-console-build.json').read_text())
     cross=proof['cross_build']
+    checkout()
     before=source_hashes()
     if (cross.get('target')!='aarch64-linux-gnu' or cross.get('options')!=OPTIONS or
             cross.get('pinned_checkout_verified')!=COMMIT or
-            subprocess.check_output(['git','-C',str(SOURCE),'rev-parse','HEAD'],text=True).strip()!=COMMIT or
             cross['source_sha256']!=before):
         raise ValueError('Cross console build source/version/options proof is stale')
     for name,sha in cross['configuration'].items():

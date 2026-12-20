@@ -437,6 +437,8 @@ DT의 cam2 자원은 PDN GPIO21, RST GPIO22, MCLK GPIO129(CMMCLK3), AVDD GPIO150
 
 ### H. 플랫폼
 
+- H13 확인 기준: maliwddm은 GPU 초기화에 실패하면 화면 출력 전용(GpuUp=0)으로 내려가 계속 동작한다(adapter.c). 그래서 WoaSetup의 COMPLETE와 화면 표시만으로는 가속을 증명하지 못한다. GpuUp=1, GPU 메모리 되읽기, 픽셀 시험, D3→D0 복귀를 함께 확인한다.
+
 #### H1 내장 UFS ●
 - 순정: `ufshci@11270000` (DT:5444), `ufs_mediatek_mod`·`phy_mtk_ufs` (VB).
 - ACPI: UFS0 `HANA678B` (`DSDT.asl:758`).

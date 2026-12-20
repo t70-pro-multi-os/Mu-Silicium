@@ -188,12 +188,21 @@ both edges on GPIO7. `_EVT` reports the observed absence or presence to
 `SDC1` as ACPI notification `0x80` or `0x81`.
 
 Version 0.2.15.1 subscribes through the standard ACPI device interface.
-A removal notification immediately latches the loss and queues the slot DPC.
-A passive worker re-reads the input and preserves the removal, so rapid
-reinsertion still retires old command or DMA work with no media.
-A reset must identify the replacement
-before the miniport accepts further I/O. The miniport interrupt callback
-handles MSDC1 (GSIV 167). The slot arms
+A notification only queues a passive worker that reads `SDCD`. The card is
+the boot disk, so a read that finds it gone is believed only when the next
+reads agree: three reads 100 ms apart, the 200 ms window of the mmc core's
+default card-detect debounce. A read that finds the card, or gets no
+answer, ends the removal and is noted (`0x534380NN`). GPIO7 bouncing as a
+card seats, or a glitch on it, therefore no longer takes the boot disk
+away. A confirmed removal fails the request in flight with no media, and a
+reset must identify the card before the miniport accepts further I/O.
+`GetCardDetectState` and the reset path debounce the same way. A card
+swapped inside the debounce window is not seen as removed; the new card
+does not answer the old address, so I/O to it fails and recovery gives up.
+
+The miniport interrupt callback handles MSDC1 (GSIV 167). Initialize opens
+the bus clock (`SCOP(0)`) and masks and clears any source firmware left
+enabled before the port connects the level-triggered line. The slot arms
 `MSDC_INTEN` only with the status bits the current phase consumes (Linux
 `mtk-sd` command and data masks): CMDRDY, CMDTMO and RSPCRCERR while it waits
 for a response; XFER_COMPL, DATTMO, DATCRCERR and the DMA checksum and protect
@@ -207,6 +216,40 @@ interrupt (R1b and write busy on DAT0, DMA stop) poll every millisecond on a
 high-resolution timer; an interrupt-driven phase keeps a 10 ms poll in case an
 interrupt is lost. `MtkSdIo` version 2 counts the interrupts and poll expiries.
 The callback touches MSDC1 only while `SCOP(0)` holds the bus clock open.
+Whatever the slot's state (not ready, busy, suspended, removing) an enabled
+source is masked and the interrupt claimed; the callback declines only while
+`MSDC_INTEN` reads zero, or before the bus clock is open. When `MSDC_INTEN`
+reads all ones the callback still writes it to zero and claims the
+interrupt: after a read that failed once the mask ends the level, and a dead
+MSDC1 ignores it. The slot DPC notes the claims so far (value `0x53490001`).
+
+A failed block transfer is recovered as mainline `mmc_blk_mq_rw_recovery`
+does. After a command CRC or timeout, a data CRC or timeout, or an unreadable
+status on CMD17, CMD18, CMD24 or CMD25 (single block, or multi-block with
+auto CMD12), the slot DPC stops the DMA engine, resets MSDC1 and its FIFO
+(`msdc_reset_hw`), and asks the card where it is with CMD13. A card still in
+DATA or RCV is stopped with CMD12; CMD13 is asked again until the card is in
+TRAN and ready for data. Two CMD13 failures in a row get one CMD12 without an
+answer (`mmc_blk_fix_state`), four end recovery. The block command is then
+sent again with the same arguments, at most twice (`MMC_DATA_RETRIES`); a
+write is sent again over the payload already in place. A transfer that hits
+the slot's own 5 s deadline only has the card put back in TRAN, so SDPORT's
+request timer is not outrun. The request fails with its first error when
+recovery ends without a good transfer. Recovery runs in the slot DPC under
+the slot lock, MMIO only; a host reset or power-off from SDPORT ends it. It
+needs the card's address, which the slot follows from CMD3 and CMD7; it does
+not run in dump mode or for the FIFO path. MtkSlot notes it with value
+`0x5352CCTS` (CC the block command, T the re-sends so far, S the step).
+
+Any other command or data error resets MSDC1 the same way before the request
+completes (`msdc_cmd_done`, `msdc_request_done`), and a command that finds
+data left in the FIFO resets it first (`msdc_start_command`). No error
+latches the slot any more: `Faulted` is set only when MSDC1 does not come out
+of reset, by a failed bus operation, or when dumpsdport gives up on a
+request, and a host reset or card power-on clears it. A transfer whose
+DMA STOP does not finish fails and MSDC1 is reset. A bounce-buffer transfer
+then completes; a scatter/gather transfer waits until the engine stops,
+because SDPORT unmaps the caller's pages when the request completes.
 
 An otherwise valid request that encounters `CMDBUSY`, or `SDCBUSY` for a
 data or R1b command, keeps its pending SDPORT request while the DPC polls
@@ -237,7 +280,12 @@ Run `python3 Windows/build.py --sd --test` for the ARM64 callback tests.
 They cover ACPI input and reply validation, power/clock order, commands,
 64 KiB reads and writes, write direction and payload, DAT0 and CMD12 ordering,
 write-protect and transfer errors, card replacement before DMA, cancellation,
-and SDPORT save and restore with retained and lost controller state.
+and SDPORT save and restore with retained and lost controller state. They
+also cover recovery of read, write and command CRC errors, recovery that
+runs out of re-sends or gets no CMD13 answer, recovery ended by a host reset
+or a removal, card-detect glitches that do not remove the card, a
+scatter/gather read held until its DMA stops, and the interrupt callback in
+every slot state.
 With a DMA engine that cannot be stopped, the driver reports the timeout
 and retains its buffer until the hardware becomes idle. On removal in
 this state it retains the allocation to avoid writes into released memory.

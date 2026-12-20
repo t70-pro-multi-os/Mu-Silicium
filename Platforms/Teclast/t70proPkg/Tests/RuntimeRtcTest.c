@@ -584,8 +584,12 @@ static VOID RuntimeWakeAlarm(VOID *Fdt) {
   StallWrite=Writes+2;
   CHECK(LibSetWakeupTime(TRUE,&Target)==EFI_TIMEOUT && mRuntimeRtcWriteFault && TriggerCount==3);
   Machine=0;
-  CHECK(LibSetTime(&Target)==EFI_DEVICE_ERROR && LibSetWakeupTime(TRUE,&Target)==EFI_DEVICE_ERROR);
-  CHECK(TriggerCount==3 && ALARM_WORD(MTK_RTC_IRQ_ENABLE)==0);
+  /* Reads need no repair. The next write first commits the live registers
+   * over whatever the failed one staged, then its own values. */
+  CHECK(LibGetWakeupTime(&Enabled,&Pending,&Time)==EFI_SUCCESS && !Enabled && TriggerCount==3);
+  CHECK(LibSetTime(&Target)==EFI_SUCCESS && !mRuntimeRtcWriteFault && TriggerCount==5);
+  CHECK(ALARM_WORD(MTK_RTC_IRQ_ENABLE)==0 && !memcmp(AlarmRegisters,AlarmShadow,sizeof(AlarmRegisters)));
+  CHECK(LibGetWakeupTime(&Enabled,&Pending,&Time)==EFI_SUCCESS && !Enabled);
 
   Boot(Fdt,ALL_SERVICES);
   EnterRuntime(TRUE);
@@ -933,7 +937,7 @@ int main(int argc, char **argv) {
   BusyAtEntry=FALSE;
   BusyAfterTrigger=2;
   CHECK(LibSetTime(&Time)==EFI_SUCCESS && Writes==8 && TriggerCount==1 && !mRuntimeRtcWriteFault);
-  CHECK(TimeNs==2000000 && Commands==29 && Clears==21);
+  CHECK(TimeNs==2U*MTK_RTC_STOCK_POLL_US*1000U && Commands==29 && Clears==21);
   CHECK(LibGetTime(&Time,NULL)==EFI_SUCCESS);
   CHECK(Time.Year==Date.Year && Time.Month==Date.Month && Time.Day==Date.Day &&
         Time.Hour==Date.Hour && Time.Minute==Date.Minute && Time.Second==Date.Second);
@@ -997,15 +1001,32 @@ int main(int argc, char **argv) {
   CheckPeers(TRUE);
   Machine=0;
   CheckPeers(FALSE);
-  CHECK(LibGetTime(&Time,NULL)==EFI_DEVICE_ERROR && LibSetTime(&Time)==EFI_DEVICE_ERROR);
   CHECK(Commands==3 && Clears==1 && Writes==2 && !TriggerCount);
+  /* The failed write is not a latch: reads go on, and the next write
+   * restages the live calendar before its own commit. */
+  CHECK(LibGetTime(&Time,NULL)==EFI_SUCCESS && mRuntimeRtcWriteFault && !TriggerCount);
+  Time=Date;
+  CHECK(LibSetTime(&Time)==EFI_SUCCESS && TriggerCount==2 && !mRuntimeRtcWriteFault);
+  CHECK(!memcmp(Calendar,Shadow,sizeof(Calendar)));
 
   Boot(Fdt,ALL_SERVICES);
   EnterRuntime(TRUE);
-  BusyAfterTrigger=2000;
+  BusyAfterTrigger=200000;
   CHECK(LibSetTime(&Time)==EFI_TIMEOUT && TimeNs==1000000000ULL && TriggerCount==1);
   CHECK(mRuntimeRtcWriteFault && mRtcWacs==RtcWacsIdle);
   CheckPeers(FALSE);
+
+  /* A boot write that failed is handed to the runtime owner at exit: time
+   * services are still published, and the first runtime write restages. */
+  Boot(Fdt,ALL_SERVICES);
+  mRtcWriteFault=TRUE;
+  EnterRuntime(TRUE);
+  CHECK(!mRtcWriteFault && mRuntimeRtcWriteFault && mRtcRuntimeAccess && mRtcRuntimeWakeAccess);
+  CHECK((Published->RuntimeServicesSupported&TIME_SERVICES)==TIME_SERVICES);
+  CHECK(LibGetTime(&Time,NULL)==EFI_SUCCESS && !TriggerCount && mRuntimeRtcWriteFault);
+  Time=Date;
+  CHECK(LibSetTime(&Time)==EFI_SUCCESS && TriggerCount==2 && !mRuntimeRtcWriteFault);
+  CHECK(!memcmp(Calendar,Shadow,sizeof(Calendar)));
   free(Fdt);
   printf("Runtime RTC: %u checks passed (EFI events, mapped time, clock and alarm commits, WACS2 ownership)\n",Checks);
   return 0;

@@ -420,13 +420,17 @@ static void ResetCoredumpEmi(MTK_CONN_BOOTSTRAP *Owner)
 static int ReadRail(void *Context, unsigned Address, unsigned *Value)
 {
     MTK_CONN_BOOTSTRAP *Owner = Context;
-    return MtkConnPmicRead(&Owner->Pmic, Address, Value);
+    ULONG Read = 0;
+    NTSTATUS Status = Value ? MtkPmicLeaseRead(&Owner->Pmic, Address, &Read) : STATUS_INVALID_PARAMETER;
+    if (Status == STATUS_SUCCESS) *Value = Read;
+    return Status;
 }
 
 static int WriteRail(void *Context, unsigned Address, unsigned Value)
 {
     MTK_CONN_BOOTSTRAP *Owner = Context;
-    return MtkConnPmicWrite(&Owner->Pmic, Address, Value);
+    /* The broker owns the CONN field rules; the rail lease writes whole registers. */
+    return MtkPmicLeaseWrite(&Owner->Pmic, Address, 0xFFFFU, Value);
 }
 
 static int ReadRailPin(void *Context, unsigned Offset, unsigned *Value)
@@ -439,11 +443,14 @@ static int WriteRailPin(void *Context, unsigned Offset, unsigned Value)
     return WritePin(Context, MtkConnPinsGpio, Offset, Value);
 }
 
+/* Ownership only. A rail write whose outcome is not known yet is settled by
+ * the lease's next call, before that call's own job, and the rail cores mark
+ * a rail on only after its read-back, so an uncertain write is never taken as
+ * done and the release or stop that follows can recover it. */
 static int RailAuthorized(void *Context, MTK_CONN_RAIL Rail)
 {
     MTK_CONN_BOOTSTRAP *Owner = Context;
-    return (unsigned)Rail <= MtkConnRuntimeVcn33 && Owner->PinsToken && Owner->Pmic.Lease &&
-           !Owner->Pmic.Uncertain;
+    return (unsigned)Rail <= MtkConnRuntimeVcn33 && Owner->PinsToken && Owner->Pmic.Lease;
 }
 
 static BOOLEAN ValidInterface(const INTERFACE *Header, USHORT Size, USHORT Version)
@@ -467,10 +474,11 @@ static MTK_VCN28_STATUS_CODE Vcn28Delay(void *Context, unsigned Microseconds)
     return WaitUs(Context, Microseconds) == STATUS_SUCCESS ? MtkVcn28Ok : MtkVcn28IoError;
 }
 
+/* As RailAuthorized: the VCN28 core verifies each write (WriteChecked). */
 static unsigned Vcn28Authorized(void *Context)
 {
     MTK_CONN_BOOTSTRAP *Owner = Context;
-    return Owner->Pmic.Lease && !Owner->Pmic.Uncertain;
+    return Owner->Pmic.Lease != 0;
 }
 
 static const ULONG GpsFunctions = (1UL << MTK_CONN_RADIO_GPS) | (1UL << MTK_CONN_RADIO_GPS_L5);
@@ -644,7 +652,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     }
     Owner->StartAdie = 0;
     Owner->StartPmicFailed = Owner->StartPmicUnwound = Owner->StartPmicBusyNotRun = FALSE;
-    Owner->StartPmicStep = MtkConnPmicStepNone;
+    Owner->StartPmicStep = MtkPmicLeaseStepNone;
     Owner->StartPmicStatus = Owner->StartPmicUnlockStatus = Owner->StartPmicLockRawStatus = STATUS_SUCCESS;
     Owner->ProgressSet = NULL;
     Progress(Owner, MtkConnStageEmi);
@@ -661,7 +669,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
      * In particular a refused LockModule now leaves just the mapping and
      * interface references to unwind, not a partially started island. */
     Progress(Owner, MtkConnStagePmicAdmission);
-    Status = MtkConnPmicTryAcquire(&Owner->Pmic);
+    Status = MtkPmicLeaseAcquire(&Owner->Pmic, MtkPmicLeaseConnRails, MTK_PMIC_LEASE_TRY);
     if (Status != STATUS_SUCCESS) {
         Owner->StartPmicFailed = TRUE;
         Owner->StartPmicStep = Owner->Pmic.LastAcquireStep;
@@ -674,8 +682,8 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
          * that guarantee from the returned status or cleaned state alone. */
         Owner->StartPmicBusyNotRun = Status == STATUS_DEVICE_BUSY &&
             Owner->Pmic.LastAcquireFailure == STATUS_DEVICE_BUSY &&
-            Owner->StartPmicStep >= MtkConnPmicStepGetInterface &&
-            Owner->StartPmicStep <= MtkConnPmicStepDrainModule &&
+            Owner->StartPmicStep >= MtkPmicLeaseStepGetInterface &&
+            Owner->StartPmicStep <= MtkPmicLeaseStepDrainModule &&
             !Owner->Pmic.Lease && !Owner->Pmic.Uncertain;
         goto Fail;
     }
@@ -809,20 +817,20 @@ NTSTATUS MtkConnStop(MTK_CONN_BOOTSTRAP *Owner)
         return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     }
     if (!Owner->Emi) {
-        (void)MtkConnPmicDrainModule(&Owner->Pmic);
+        (void)MtkPmicLeaseDrainModule(&Owner->Pmic);
         return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
     }
     /* Early stop failure must not strand a safely releasable OS pin.
        Releasing that pin does not release the firmware rail lease. */
     if (!Owner->Window || !Owner->Reset) {
-        (void)MtkConnPmicDrainModule(&Owner->Pmic);
+        (void)MtkPmicLeaseDrainModule(&Owner->Pmic);
         return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
     }
     Owner->Adie = 0;
     if (Owner->Boot.Io.Write32) {
         NTSTATUS Status = ConnStatus(MtkConnBootStop(&Owner->Boot));
         if (Status != STATUS_SUCCESS) {
-            (void)MtkConnPmicDrainModule(&Owner->Pmic);
+            (void)MtkPmicLeaseDrainModule(&Owner->Pmic);
             return (NTSTATUS)T70_TRACE_RESULT(Status);
         }
         RtlZeroMemory(&Owner->Boot, sizeof(Owner->Boot));
@@ -832,22 +840,22 @@ NTSTATUS MtkConnStop(MTK_CONN_BOOTSTRAP *Owner)
     // after CONN stops; retain the lease if the write/readback is uncertain.
     NTSTATUS Status = RestoreScoIrqMask(Owner);
     if (Status != STATUS_SUCCESS) {
-        (void)MtkConnPmicDrainModule(&Owner->Pmic);
+        (void)MtkPmicLeaseDrainModule(&Owner->Pmic);
         return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     // A lost BTIF client may have left the peer active. Isolate CONN before
     // restoring the peripheral gate when the client could not prove idle.
     Status = MtkConnRestoreBtifClock(Owner);
     if (Status != STATUS_SUCCESS) {
-        (void)MtkConnPmicDrainModule(&Owner->Pmic);
+        (void)MtkPmicLeaseDrainModule(&Owner->Pmic);
         return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     Status = StopRadioHardware(Owner);
     if (Status != STATUS_SUCCESS) {
-        (void)MtkConnPmicDrainModule(&Owner->Pmic);
+        (void)MtkPmicLeaseDrainModule(&Owner->Pmic);
         return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
-    Status = MtkConnPmicRelease(&Owner->Pmic);
+    Status = MtkPmicLeaseRelease(&Owner->Pmic);
     if (Status != STATUS_SUCCESS) {
         return (NTSTATUS)T70_TRACE_RESULT(ExactSuccess(Status));
     }

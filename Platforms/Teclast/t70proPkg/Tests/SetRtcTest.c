@@ -20,14 +20,16 @@ EFI_STATUS EFIAPI EfiSetVariable(CHAR16 *N,EFI_GUID *G,UINT32 A,UINTN S,VOID *D)
 static EFI_TIME Input={2024,2,29,23,58,59,0,0,EFI_UNSPECIFIED_TIMEZONE,0,0};
 static unsigned Writes,Reads,FailWrite,FailRead,ExitWrite,ExitRead,BusyPolls,ReenterWrite;
 static BOOLEAN PreBusy;
-static UINT16 Addresses[8],Values[8],Calendar[7];
+static UINT16 Addresses[32],Values[32],Calendar[7],Regs[0x40];
 static EFI_TPL EFIAPI Raise(EFI_TPL N) { EFI_TPL Old=Tpl;CHECK(N>=Old);Tpl=N;return Old; }
 static VOID EFIAPI Restore(EFI_TPL N) { Tpl=N; }
 static EFI_STATUS EFIAPI Read(UINT16 Addr,UINT16 *V) {
   CHECK(Tpl==TPL_APPLICATION);
   // Calendar reads serve the last committed calendar (round-trip cases).
   if(Addr>=0x592&&Addr<=0x59e&&!(Addr&1)){*V=Calendar[(Addr-0x592)/2];return EFI_SUCCESS;}
-  CHECK(Addr==0x588);Reads++;TimeNs+=50000;
+  // Other RTC registers are read only to repair a failed write.
+  if(Addr!=0x588){CHECK(mRtcWriteFault&&Addr>=0x580&&Addr<0x600&&!(Addr&1));*V=Regs[(Addr-0x580)/2];return EFI_SUCCESS;}
+  Reads++;TimeNs+=50000;
   if(ExitRead==Reads)StockRtcExit(NULL,NULL);
   if(FailRead==Reads)return EFI_DEVICE_ERROR;
   *V=(Writes==0?PreBusy:BusyPolls>0)?0x40:0;
@@ -35,7 +37,7 @@ static EFI_STATUS EFIAPI Read(UINT16 Addr,UINT16 *V) {
   return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI Write(UINT16 Addr,UINT16 V) {
-  EFI_TIME T=Input;CHECK(Tpl==TPL_APPLICATION);CHECK(Writes<8);
+  EFI_TIME T=Input;CHECK(Tpl==TPL_APPLICATION);CHECK(Writes<32);
   Addresses[Writes]=Addr;Values[Writes++]=V;
   if(ReenterWrite==Writes) {
     EFI_TPL OldTpl;
@@ -57,11 +59,27 @@ static VOID Fresh(void) {
   mRtcBoot=&Bs;mRtcFdtValid=TRUE;mRtcEnded=mRtcReading=mRtcWriteFault=FALSE;Tpl=TPL_APPLICATION;
   Writes=Reads=FailWrite=FailRead=ExitWrite=ExitRead=BusyPolls=ReenterWrite=0;PreBusy=FALSE;TimeNs=0;
 }
-static VOID Quarantined(void) {
-  EFI_TIME T=Input;unsigned Before=Reads+Writes;
+// A failed write is not a latch: reads go on, and the next write first
+// commits the live calendar, alarm and wake registers over whatever the failed
+// one staged, then its own values.
+static VOID Recovers(void) {
+  static const UINT16 Live[7]={59,58,23,29,5,2,56};
+  EFI_TIME T=Input;unsigned I;
   CHECK(mRtcWriteFault);CHECK(!mRtcReading);CHECK(Tpl==TPL_APPLICATION);
-  CHECK(LibSetTime(&Input)==EFI_DEVICE_ERROR);CHECK(LibGetTime(&T,NULL)==EFI_DEVICE_ERROR);
-  CHECK(Reads+Writes==Before);
+  memcpy(Calendar,Live,sizeof(Calendar));
+  for(I=0;I<0x40;I++)Regs[I]=(UINT16)(0x1100+I);
+  Writes=Reads=FailWrite=FailRead=ExitWrite=ExitRead=BusyPolls=ReenterWrite=0;PreBusy=FALSE;
+  CHECK(LibGetTime(&T,NULL)==EFI_SUCCESS&&!Writes&&mRtcWriteFault);
+  CHECK(T.Year==2024&&T.Month==2&&T.Day==29&&T.Second==59);
+  CHECK(LibSetTime(&Input)==EFI_SUCCESS&&!mRtcWriteFault&&Writes==29);
+  for(I=0;I<7;I++)CHECK(Addresses[I]==0x5a0+2*I&&Values[I]==Regs[(0x5a0-0x580)/2+I]);
+  for(I=0;I<6;I++)CHECK(Addresses[7+I]==mMtkRtcStagedRegisters[I]&&
+                        Values[7+I]==Regs[(mMtkRtcStagedRegisters[I]-0x580)/2]);
+  for(I=0;I<7;I++)CHECK(Addresses[13+I]==0x592+2*I&&Values[13+I]==Live[I]);
+  CHECK(Addresses[20]==0x5c2&&Values[20]==1);
+  for(I=0;I<7;I++)CHECK(Addresses[21+I]==0x592+2*I);
+  CHECK(Addresses[28]==0x5c2&&Values[28]==1);
+  memset(Calendar,0,sizeof(Calendar));
 }
 int main(void) {
   unsigned I,Y,M,D,ExpectedDow=2;EFI_TIME T,Before;
@@ -108,9 +126,9 @@ int main(void) {
   Fresh();CHECK(LibSetTime(NULL)==EFI_INVALID_PARAMETER&&!Writes&&!Reads);
   PreBusy=TRUE;CHECK(LibSetTime(&Input)==EFI_NOT_READY&&!Writes&&!mRtcWriteFault);
   Fresh();FailRead=1;CHECK(LibSetTime(&Input)==EFI_DEVICE_ERROR&&!Writes&&!mRtcWriteFault);
-  for(I=1;I<=8;I++){Fresh();FailWrite=I;CHECK(LibSetTime(&Input)==EFI_DEVICE_ERROR&&Writes==I);Quarantined();}
-  Fresh();FailRead=2;CHECK(LibSetTime(&Input)==EFI_DEVICE_ERROR&&Writes==8);Quarantined();
-  Fresh();BusyPolls=100000;CHECK(LibSetTime(&Input)==EFI_TIMEOUT&&Writes==8&&Reads<=1002);CHECK(TimeNs>=1000000000);Quarantined();
+  for(I=1;I<=8;I++){Fresh();FailWrite=I;CHECK(LibSetTime(&Input)==EFI_DEVICE_ERROR&&Writes==I);Recovers();}
+  Fresh();FailRead=2;CHECK(LibSetTime(&Input)==EFI_DEVICE_ERROR&&Writes==8);Recovers();
+  Fresh();BusyPolls=100000;CHECK(LibSetTime(&Input)==EFI_TIMEOUT&&Writes==8&&Reads<=1002);CHECK(TimeNs>=1000000000);Recovers();
   for(I=1;I<=8;I++){Fresh();ExitWrite=I;CHECK(LibSetTime(&Input)==EFI_UNSUPPORTED&&Writes==I);CHECK(LibSetTime(&Input)==EFI_UNSUPPORTED&&Writes==I);}
   Fresh();ExitRead=1;CHECK(LibSetTime(&Input)==EFI_UNSUPPORTED&&!Writes&&Reads==1);
   Fresh();ExitRead=2;CHECK(LibSetTime(&Input)==EFI_UNSUPPORTED&&Writes==8&&Reads==2);
@@ -182,6 +200,6 @@ int main(void) {
       MtkRtcShiftMinutes(&Shifted,-Shift[I]);CHECK(!memcmp(&Shifted,&T,sizeof(T)));
     }
   }
-  printf("Set RTC: %u checks passed (calendar/one commit/quarantine/UTC zones, fake transport only)\n",Checks);
+  printf("Set RTC: %u checks passed (calendar/one commit/repair after a failed write/UTC zones, fake transport only)\n",Checks);
   return 0;
 }

@@ -9,8 +9,12 @@
 static EFI_BOOT_SERVICES *mRtcBoot;
 static EFI_EVENT mRtcExitEvent;
 static BOOLEAN mRtcEnded, mRtcReading, mRtcWriteFault, mRtcFdtValid, mRtcFdtEventRoute;
+// The runtime owner's hand-over for a boot write that failed (see below).
+static MTK_PMIC_RTC_MARK_WRITE_FAULT mRtcHandFault;
 static VOID EFIAPI StockRtcExit(EFI_EVENT Event, VOID *Context) {
   (VOID)Event; (VOID)Context; mRtcEnded=TRUE; mRtcBoot=NULL; mRtcFdtValid=FALSE; mRtcFdtEventRoute=FALSE;
+  // The runtime owner restages before its first commit, as boot would have.
+  if (mRtcWriteFault && mRtcHandFault) { mRtcHandFault(); mRtcWriteFault=FALSE; }
 }
 static BOOLEAN RtcString(const VOID *Fdt, INT32 Node, const CHAR8 *Key,
                          const CHAR8 *Value, UINTN Size) {
@@ -127,7 +131,6 @@ static EFI_STATUS StockRtcAccess(EFI_TIME *Time,BOOLEAN Write,const UINT16 *Valu
   if (Old>TPL_CALLBACK || (Write && Old!=TPL_APPLICATION)) return EFI_NOT_READY;
   Old=Bs->RaiseTPL(TPL_NOTIFY);
   if (mRtcEnded || mRtcReading) { Bs->RestoreTPL(Old); return EFI_NOT_READY; }
-  if (mRtcWriteFault) { Bs->RestoreTPL(Old); return EFI_DEVICE_ERROR; }
   mRtcReading=TRUE;
   Bs->RestoreTPL(Old);
   Status=Bs->LocateProtocol(&gMediaTekPmicWrapperProtocolGuid,NULL,(VOID **)&P);
@@ -135,7 +138,12 @@ static EFI_STATUS StockRtcAccess(EFI_TIME *Time,BOOLEAN Write,const UINT16 *Valu
   else if (EFI_ERROR(Status) || !P || !P->Read || (Write && !P->Write)) Status=EFI_NOT_READY;
   else {
     Io=(MTK_RTC_IO){P,StockRtcReadRegister,StockRtcWriteRegister};
-    if (Alarm) {
+    // A failed write is not a latch: reads go on, and the next write first
+    // commits the live registers over whatever the failed one staged.
+    Status=Write?MtkRtcRestage(&Io,&mRtcWriteFault):EFI_SUCCESS;
+    if (EFI_ERROR(Status)) {
+      // The repair itself failed; the fault stays for the next write.
+    } else if (Alarm) {
       Status=Write?MtkRtcSetWakeAlarm(&Io,Alarm->Enabled,&Alarm->Time,&mRtcWriteFault):
                    MtkRtcReadWakeAlarm(&Io,Alarm);
     } else {

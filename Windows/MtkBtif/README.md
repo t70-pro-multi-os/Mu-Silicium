@@ -40,6 +40,16 @@ moves the `MtkBtifCore` queue into the VFF as `hal_dma_send_data` does
 frame has entered the VFF. RX backpressure masks both channel IERs and skips
 TX until a completed read resumes and drains the VFF.
 
+All three lines are exclusive and level-triggered, so an ISR that returns
+FALSE while its line is raised is delivered again at once. A line that fires
+while the owner is faulted, removed or not started masks the BTIF IER and
+both channel IERs and acknowledges both channels' flags (as the stock
+completion paths do), and is claimed when its source was enabled or flagged.
+A paused pass acknowledges nothing, since the resume needs the flags; a source
+found enabled behind the pause fails the device and is masked and claimed.
+FALSE is returned only when the line's source shows nothing enabled or
+flagged, or when the lease is not held.
+
 D0 exit stops cleanly only after `btif_is_tx_complete`/`btif_is_rx_complete`
 (TX drain waited at most 5 ms), then `DMA_CTRL_DISABLE` for both channels
 (STOP polled at most 10 ms each) and BTIF PIO mode before `MtkBtifCore`
@@ -168,21 +178,22 @@ cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 
 ## CONN PMIC access from Windows
 
-`ConnPmic.c` implements the PMIC callbacks for `MtkConnRails` through the
-firmware PRM broker at `PASSIVE_LEVEL`. Windows 11 24H2 or later provides the
-PRM interface. The firmware accepts the CONN rail fields used by the stock
-MT6631 and MT6635 sequences and shares WACS arbitration with UFS, SD and keys.
-The lease stays held until the broker has observed each changed field restored.
-A lost response during a register operation keeps the module locked because
-the outcome of the accepted operation can be unknown.
+MtkConn reaches the CONN PMIC rails through the shared lease client in
+`Windows/MtkSpm/PmicLease.c` (the same client MtkAudio uses for its codec
+leases), at `PASSIVE_LEVEL` through the firmware PRM broker. Windows 11 24H2
+or later provides the PRM interface. The firmware accepts the CONN rail fields
+used by the stock MT6631 and MT6635 sequences and shares WACS arbitration with
+UFS, SD and keys. The lease stays held until the broker has observed each
+changed field restored. A lost response during a register operation keeps the
+module locked because the outcome of the accepted operation can be unknown.
 
 The board owner still needs to supply GPIO callbacks, coordinate CONN clock
 and firmware memory ownership, and attach the power sequence to the KMDF D0
-lifecycle. Run the ARM64 Windows adapter with the firmware broker and simulated
-PMIC registers on the builder.
+lifecycle. Run the ARM64 client with the firmware broker, the CONN rail
+sequencer and simulated PMIC registers on the builder:
 
 ```sh
-../.venv/bin/python Windows/MtkBtif/test-pmic.py
+../.venv/bin/python Windows/build.py --pmic-prm-test
 ```
 
 ## Connectivity temperature

@@ -102,6 +102,29 @@ static void MdmRecordDiag(PDEVICE_OBJECT Pdo, const MDM_DIAG *Diag)
     ZwClose(Key);
 }
 
+/* After a failed shared-memory step, the parsed LK tables as
+ * MtkMdSmemDescribe lays them out: the tag values a fix has to follow.
+ * Addresses and sizes of the modem shared memory only. */
+#define MDM_SMEM_LAYOUT_DIAG_BYTES 4096U
+static void MdmRecordSmemLayout(PDEVICE_OBJECT Pdo, const MDM_CONTROL *Control)
+{
+    if (!Pdo || Control->Diag.SmemReason == MdmDiagSmemNone)
+        return;
+    uint8_t *Blob = ExAllocatePool2(POOL_FLAG_PAGED, MDM_SMEM_LAYOUT_DIAG_BYTES, 'lSkM');
+    if (!Blob)
+        return;
+    uint32_t Bytes = MtkMdSmemDescribe(&Control->Layout, Blob, MDM_SMEM_LAYOUT_DIAG_BYTES);
+    HANDLE Key = NULL;
+    if (Bytes && NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key))) {
+        UNICODE_STRING Name;
+        RtlInitUnicodeString(&Name, L"MtkMdmSmemLayoutDiag");
+        (void)ZwSetValueKey(Key, &Name, 0, REG_BINARY, Blob, Bytes);
+        (void)ZwFlushKey(Key);
+        ZwClose(Key);
+    }
+    ExFreePoolWithTag(Blob, 'lSkM');
+}
+
 /* The only callers are the boot work item and the D0 exit callback;
  * no registry access in MMIO callbacks, timers, or interrupt execution. */
 static void MdmRecordDpmaif(MDM_DEVICE *D, BOOLEAN Stop, uint64_t UptimeMs,
@@ -542,10 +565,10 @@ static BOOLEAN Interrupt(WDFINTERRUPT Object, ULONG Message)
     UNREFERENCED_PARAMETER(Message);
     MDM_DEVICE *D = ModemDevice(WdfInterruptGetDevice(Object));
     unsigned Line = ModemInterrupt(Object)->Line;
-    if (!D->Active)
-        return FALSE;
+    /* Service the source even while stopping: returning FALSE on a level
+     * line that is still asserted re-enters this ISR forever. */
     BOOLEAN Claimed = Line == 2 ? MdmDataInterrupt(&D->Data) : MdmControlInterrupt(&D->Control, Line);
-    if (Claimed && D->Ready)
+    if (Claimed && D->Active && D->Ready)
         WdfInterruptQueueDpcForIsr(Object);
     return Claimed;
 }
@@ -721,6 +744,7 @@ static VOID BootWork(WDFWORKITEM Item)
     MdmRecordDpmaif(D, FALSE, NowMs(), STATUS_PENDING, STATUS_PENDING,
                     STATUS_PENDING, STATUS_PENDING, STATUS_PENDING);
     MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(D->Device), &D->Control.Diag);
+    MdmRecordSmemLayout(WdfDeviceWdmGetPhysicalDevice(D->Device), &D->Control);
     WdfWaitLockAcquire(D->ControlLock, NULL);
     MbimCoreSetModemState(&D->Mbim, NT_SUCCESS(Status) ? MbimModemReady : MbimModemFailed, NowMs());
     InterlockedExchange(&D->Ready, NT_SUCCESS(Status));
@@ -812,6 +836,13 @@ static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     Publish(D);
     if (D->Removed)
         return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+    /* Boot work is flushed, so nothing can power the modem again. Mask the
+     * CCIF routes while the modem is still up and fence the ISRs before the
+     * data stop and power-off; the DPMAIF ISR masks itself outside Online. */
+    MdmControlQuiesceInterrupts(&D->Control);
+    for (unsigned I = 0; I < RTL_NUMBER_OF(D->Irqs); ++I)
+        if (D->Irqs[I])
+            WdfInterruptSynchronize(D->Irqs[I], FenceInterrupt, NULL);
     BOOLEAN Armed = D->Data.Armed;
     NTSTATUS Data = MdmDataStop(&D->Data);
     NTSTATUS OriginalData = Data, Reset = STATUS_PENDING, ResetRelease = STATUS_PENDING;

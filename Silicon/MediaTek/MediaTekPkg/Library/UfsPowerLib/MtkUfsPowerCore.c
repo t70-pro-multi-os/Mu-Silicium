@@ -244,12 +244,17 @@ static MTK_UFS_POWER_RESULT PmicReadStep(
   }
 
   if (Core->WacsStage == 0) {
+    /* Nothing is issued yet. Stock pwrap checks INIT_DONE2 once at probe and
+     * then only waits for an idle FSM. A wrapper that reads not ready or all
+     * ones here is refused like a channel another client owns (Busy), so the
+     * caller asks again within its own bound, as the PMIC broker does. It is
+     * never an I/O error by itself. */
     Result = Read32(Io, MtkUfsPowerBankPwrap, REG_PWRAP_INIT_DONE2, &Raw);
     if (Result != MtkUfsPowerSuccess) return Result;
-    if (Raw != 1U) return MtkUfsPowerIoError;
+    if (Raw == UINT32_MAX || (Raw & 1U) == 0U) return MtkUfsPowerBusy;
     Result = Read32(Io, MtkUfsPowerBankPwrap, REG_PWRAP_WACS2_RDATA, &Raw);
     if (Result != MtkUfsPowerSuccess) return Result;
-    if (Raw == UINT32_MAX) return MtkUfsPowerIoError;
+    if (Raw == UINT32_MAX) return MtkUfsPowerBusy;
     Fsm = (Raw >> 1) & 7U;
     if (Fsm != 0U) return MtkUfsPowerBusy;
     Core->WacsAddress = Address;

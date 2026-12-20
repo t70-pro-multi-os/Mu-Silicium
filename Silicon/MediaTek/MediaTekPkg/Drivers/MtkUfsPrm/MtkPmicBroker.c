@@ -5,6 +5,9 @@
 
 #define PMIC_TIMEOUT_US 10000U
 #define PMIC_MAX_POLLS 4096U
+/* A takeover drives the left job for at most this long per call. */
+#define PMIC_SERVICE_US 2000U
+#define PMIC_SERVICE_STEPS 256U
 #define WACS_COMMAND 0x880U
 #define WACS_WRITE_DATA 0x884U
 #define WACS_READ_DATA 0x894U
@@ -43,7 +46,9 @@ enum {
   PhaseWriteData, PhaseWriteCommand, PhaseWriteWait, PhaseVerifyStart,
   PhaseVerifyWait, PhaseVerifyClear, PhaseVerifyDrain,
   PhaseKeyAckWriteData, PhaseKeyAckWriteCommand, PhaseKeyAckWriteWait,
-  PhaseSdPowerDelay, PhaseInitialConnRead
+  PhaseSdPowerDelay, PhaseInitialConnRead,
+  /* Only while a faulted job's leftover response is being cleared. */
+  PhaseRecoverClear
 };
 enum { KeyLeaseNone=0, KeyLeaseAcquiring, KeyLeaseActive };
 enum { KeyAckNone=0, KeyAckReading, KeyAckSiblingPending, KeyAckWriting, KeyAckCompleted };
@@ -543,6 +548,7 @@ static MTK_PMIC_BROKER_RESULT Done(MTK_PMIC_BROKER *Core,MTK_PMIC_BROKER_RESULT 
       Core->Operation==MtkPmicBrokerAcquireKeyLease) {
     Core->KeyLeaseState=KeyLeaseActive;
     Core->KeyLeaseToken=Core->Generation;
+    Core->KeyLeaseResidualMask=0U;
     Core->LastReleasedLeaseToken=0;
     Core->LastReleasedJobGeneration=0;
   } else if (Result==MtkPmicBrokerResultSuccess &&
@@ -724,6 +730,8 @@ static MTK_PMIC_BROKER_RESULT NextSdPowerStage(
         Core->SdReleasedToken=Core->SdPowerToken;
         Core->SdReleaseGeneration=Core->Generation;
         Core->SdPowerToken=0U;
+        Core->SdBaselineHeld=0U;
+        Core->SdTokenOrphaned=0U;
       }
       Core->Address=0U;
       return Done(Core,MtkPmicBrokerResultSuccess);
@@ -744,7 +752,9 @@ static MTK_PMIC_BROKER_RESULT ReadSdPower(
   if (Index<SdRegisterCount) {
     uint32_t Bits=Core->ReadValue&SdRegisters[Index].Mask;
     if (Acquire) {
-      Core->SdBaseline[Index]=Bits;
+      /* After an acquire that stopped part way, the rails may already be
+       * ours: keep the state found before the first one. */
+      if (!Core->SdBaselineHeld) Core->SdBaseline[Index]=Bits;
       if (Index==SdVmcEnable) {
         uint32_t *Saved=Core->SdBaseline;
         /* Linux regulator_set_voltage takes any inherited voltage; only an
@@ -762,6 +772,7 @@ static MTK_PMIC_BROKER_RESULT ReadSdPower(
   const SD_POWER_STEP *Step=SdPowerStep(Core);
   if (Step==NULL) return Fault(Core,MtkPmicBrokerResultIoError);
   Core->Mask=Step->Mask;
+  if (Acquire) Core->SdBaselineHeld=1U;
   uint32_t Wanted=Acquire?SdRegisters[Step->Register].Enabled:Core->SdBaseline[Step->Register];
   Core->RequestedValue=(Core->ReadValue&~Core->Mask)|(Wanted&Core->Mask);
   /* A rail left on at another voltage is moved while on, as the MT6358
@@ -774,10 +785,11 @@ static MTK_PMIC_BROKER_RESULT ReadSdPower(
 }
 
 static MTK_PMIC_BROKER_RESULT Step(
-  MTK_PMIC_BROKER *Core,const MTK_PMIC_BROKER_IO *Io)
+  MTK_PMIC_BROKER *Core,const MTK_PMIC_BROKER_IO *Io,uint64_t *Sampled)
 {
   uint32_t Raw,Fsm;
   uint64_t Now=Io->NowUs(Io->Context);
+  if (Sampled!=NULL) *Sampled=Now;
   int Expired;
   const int Conn=Core->Operation==MtkPmicBrokerBeginConnRead ||
                  Core->Operation==MtkPmicBrokerBeginConnWrite;
@@ -803,9 +815,13 @@ static MTK_PMIC_BROKER_RESULT Step(
     uint32_t ReadAddress=ReadCommandAddress(Core);
     if (ReadAddress==UINT32_MAX)
       return Fault(Core,MtkPmicBrokerResultIoError);
+    /* No command of this phase is out yet. Stock pwrap checks INIT_DONE2
+     * (offset 0) and INIT_DONE1 (WACS2 status bit 15) once at probe and then
+     * only waits for an idle FSM before each command. A channel that reads
+     * not ready here is waited for like a busy FSM, within the phase budget,
+     * for every operation; nothing was issued, so it is never a fault by
+     * itself. The register each operation samples is unchanged. */
     if (Initial) {
-      /* No WACS command yet. Give a transient SWINF2 readiness loss
-       * the existing bounded budget; do not clear a foreign response. */
       if (Io->Read32(Io->Context,WACS_STATUS,&Raw)!=MtkPmicBrokerIoOk ||
           Raw==UINT32_MAX || !(Raw&WACS_INIT_DONE))
         return Expired?Fault(Core,MtkPmicBrokerResultTimeout):MtkPmicBrokerResultBusy;
@@ -813,12 +829,13 @@ static MTK_PMIC_BROKER_RESULT Step(
       if (!Conn) {
         Result=Read(Core,Io,0U,&Raw);
         if (Result!=MtkPmicBrokerResultSuccess) return Result;
-        if (Raw!=1U) return Fault(Core,MtkPmicBrokerResultIoError);
+        if (Raw==UINT32_MAX || !(Raw&1U))
+          return Expired?Fault(Core,MtkPmicBrokerResultTimeout):MtkPmicBrokerResultBusy;
       }
       Result=Read(Core,Io,WACS_STATUS,&Raw);
       if (Result!=MtkPmicBrokerResultSuccess) return Result;
       if (Raw==UINT32_MAX || (Conn && !(Raw&WACS_INIT_DONE)))
-        return Fault(Core,MtkPmicBrokerResultIoError);
+        return Expired?Fault(Core,MtkPmicBrokerResultTimeout):MtkPmicBrokerResultBusy;
     }
     /* An unread response belongs to an unknown client. Never clear it. */
     if (((Raw>>1)&7U)!=0U)
@@ -928,8 +945,10 @@ static MTK_PMIC_BROKER_RESULT Step(
       return Done(Core,MtkPmicBrokerResultSuccess);
     }
     if (Core->Operation==MtkPmicBrokerAcquireKeyLease) {
-      Core->KeyLeaseBaselineBits=Core->ReadValue&PMIC_KEY_IRQ_MASK;
-      Core->KeyLeaseOwnedMask=(~Core->ReadValue)&PMIC_KEY_IRQ_MASK;
+      /* Bits a failed earlier acquire may have set are ours to restore. */
+      uint32_t Residual=Core->KeyLeaseResidualMask&PMIC_KEY_IRQ_MASK;
+      Core->KeyLeaseBaselineBits=Core->ReadValue&PMIC_KEY_IRQ_MASK&~Residual;
+      Core->KeyLeaseOwnedMask=((~Core->ReadValue)&PMIC_KEY_IRQ_MASK)|Residual;
       Core->RequestedValue=Core->ReadValue|PMIC_KEY_IRQ_MASK;
       Core->Mask=PMIC_KEY_IRQ_MASK;
       if (Core->RequestedValue==Core->ReadValue)
@@ -1035,6 +1054,182 @@ int MtkPmicBrokerBlocksUfs(const MTK_PMIC_BROKER *Core)
          (Core->State!=MtkPmicBrokerStateIdle && Core->State!=MtkPmicBrokerStateDone);
 }
 
+/* Metadata Ack of a Done job: retire it and free the journal. */
+static void AckDone(MTK_PMIC_BROKER *Core)
+{
+  Core->LastAckGeneration=Core->Generation;
+  if (Core->Operation==MtkPmicBrokerAckKeySnapshot) {
+    if (Core->FinalResult==MtkPmicBrokerResultSuccess &&
+        Core->KeySnapshotAckState==KeyAckCompleted) {
+      Core->KeySnapshotValid=0U;
+      Core->KeySnapshotStatus=0U;
+      Core->KeySnapshotTopStatus=0U;
+      Core->KeySnapshotToken=0U;
+      Core->KeySnapshotLeaseToken=0U;
+      Core->KeySnapshotAckMask=0U;
+      Core->KeySnapshotSiblingStatus=0U;
+      Core->KeySnapshotAckState=KeyAckNone;
+    } else if (Core->FinalResult==MtkPmicBrokerResultSiblingPending) {
+      Core->KeySnapshotAckState=KeyAckNone;
+    }
+  }
+  Core->State=MtkPmicBrokerStateIdle;
+  Core->FinalResult=MtkPmicBrokerResultSuccess;
+  Core->TakenOver=0U;
+}
+
+/* A faulted job ends here once WACS2 is idle. Its failure stands; keep the
+ * lease state consistent and never let the next job replay its writes. */
+static void CloseFault(MTK_PMIC_BROKER *Core)
+{
+  if (Core->Operation==MtkPmicBrokerAcquireKeyLease &&
+      Core->KeyLeaseState==KeyLeaseAcquiring) {
+    /* The enable write may have landed: the next lease restores those bits. */
+    Core->KeyLeaseResidualMask|=Core->KeyLeaseOwnedMask&PMIC_KEY_IRQ_MASK;
+    Core->KeyLeaseState=KeyLeaseNone;
+    Core->KeyLeaseOwnedMask=0U;
+    Core->KeyLeaseBaselineBits=0U;
+  } else if (Core->Operation==MtkPmicBrokerAckKeySnapshot && Core->KeySnapshotValid) {
+    if (Core->KeyAckWriteMayHaveEffect) {
+      /* The captured W1C may have been sent; it is never sent twice. Count
+       * it as sent, so the owner's retry gets the cached acknowledgement. */
+      Core->KeySnapshotAckState=KeyAckCompleted;
+      Core->LastAckedSnapshotToken=Core->KeySnapshotToken;
+      Core->LastKeyAckJobGeneration=Core->Generation;
+      Core->LastKeyAckValue=Core->Value;
+      Core->FinalResult=MtkPmicBrokerResultSuccess;
+    } else {
+      Core->KeySnapshotAckState=KeyAckNone;
+    }
+  }
+  Core->Phase=PhaseIdle;
+  Core->FaultCause=0U;
+  Core->ResumeCount=0U;
+  AckDone(Core);
+}
+
+/* Put WACS2 back to idle after a fault without replaying anything. A valid
+ * response left on the channel belongs to no firmware owner here: the RTC
+ * path retires its own before the broker runs, and a UFS one is OtherOwned.
+ * Clear it as stock pwrap_leave_fsm_vldclr does. Returns 1 once the faulted
+ * job is closed, 0 while the channel is not idle yet. */
+static int Recover(MTK_PMIC_BROKER *Core,const MTK_PMIC_BROKER_IO *Io)
+{
+  uint32_t Raw,Phase=Core->Phase;
+  MTK_PMIC_BROKER_IO_STATUS Status;
+  if (Core->WriteCallbackActive!=0U ||
+      Io->Read32(Io->Context,WACS_STATUS,&Raw)!=MtkPmicBrokerIoOk || Raw==UINT32_MAX)
+    return 0;
+  if (((Raw>>1)&7U)==6U) {
+    Core->Phase=PhaseRecoverClear;
+    Core->WriteCallbackActive=1U;
+    Status=Io->Write32(Io->Context,WACS_VALID_CLEAR,1U);
+    Core->WriteCallbackActive=0U;
+    Core->Phase=Phase;
+    if (Status!=MtkPmicBrokerIoOk ||
+        Io->Read32(Io->Context,WACS_STATUS,&Raw)!=MtkPmicBrokerIoOk || Raw==UINT32_MAX)
+      return 0;
+  }
+  if (((Raw>>1)&7U)!=0U) return 0;
+  CloseFault(Core);
+  return 1;
+}
+
+static void KeepOrphan(MTK_PMIC_BROKER *Core,uint32_t Result)
+{
+  MTK_PMIC_BROKER_ORPHAN *Orphan=&Core->Orphan[Core->OrphanNext%MTK_PMIC_BROKER_ORPHANS];
+  Core->OrphanNext=(Core->OrphanNext+1U)%MTK_PMIC_BROKER_ORPHANS;
+  Orphan->Generation=Core->Generation;
+  Orphan->Version=Core->ProtocolVersion;
+  Orphan->Operation=Core->Operation;
+  Orphan->Result=Result;
+  Orphan->Address=Core->Address;
+  Orphan->Value=Core->Value;
+  Orphan->Reserved=0U;
+}
+
+static const MTK_PMIC_BROKER_ORPHAN *FindOrphan(const MTK_PMIC_BROKER *Core,uint64_t Generation)
+{
+  uint32_t Index;
+  for (Index=0U;Generation!=0U && Index<MTK_PMIC_BROKER_ORPHANS;++Index)
+    if (Core->Orphan[Index].Generation==Generation) return &Core->Orphan[Index];
+  return NULL;
+}
+
+static int ImmediateLease(uint32_t Operation)
+{
+  return Operation==MtkPmicBrokerAcquireGaugeLease ||
+         Operation==MtkPmicBrokerAcquireConnRails ||
+         Operation==MtkPmicBrokerAcquireAudioLease;
+}
+
+static int OwnerGone(const MTK_PMIC_BROKER *Core,uint64_t Now)
+{
+  return Now>=Core->OwnerUs && Now-Core->OwnerUs>MTK_PMIC_BROKER_STALE_US;
+}
+
+/* Take over a job whose owner stopped calling. Under the caller's WACS lock,
+ * never with a UFS response outstanding. A pending job runs on from its
+ * recorded phase with a fresh phase budget, as a Resume would give it, so
+ * an issued command is completed, never replayed. */
+static void ServiceStale(MTK_PMIC_BROKER *Core,const MTK_PMIC_BROKER_IO *Io,int OtherOwned)
+{
+  uint64_t Start=Io->NowUs(Io->Context),Now=Start;
+  uint32_t Steps;
+  if (OtherOwned || Core->State==MtkPmicBrokerStateIdle || Core->WriteCallbackActive!=0U)
+    return;
+  if (Now<Core->OwnerUs) Core->OwnerUs=Now;
+  if (!OwnerGone(Core,Now)) return;
+  if (Core->State==MtkPmicBrokerStatePending && !Core->TakenOver) {
+    Core->TakenOver=1U;
+    Core->StartedUs=Now;
+    Core->PollCount=0U;
+  }
+  for (Steps=0U;Core->State==MtkPmicBrokerStatePending && Steps<PMIC_SERVICE_STEPS &&
+       Now>=Start && Now-Start<PMIC_SERVICE_US;++Steps) {
+    (void)Step(Core,Io,&Now);
+  }
+  if (Core->State==MtkPmicBrokerStateFault) {
+    uint32_t Cause=Core->FaultCause?Core->FaultCause:Core->FinalResult;
+    const int KeyAckSent=Core->Operation==MtkPmicBrokerAckKeySnapshot &&
+                         Core->KeySnapshotValid && Core->KeyAckWriteMayHaveEffect;
+    if (Cause==MtkPmicBrokerResultSuccess || Cause==MtkPmicBrokerResultInProgress)
+      Cause=MtkPmicBrokerResultIoError;
+    if (!Recover(Core,Io)) return;
+    KeepOrphan(Core,KeyAckSent?MtkPmicBrokerResultSuccess:Cause);
+    return;
+  }
+  if (Core->State!=MtkPmicBrokerStateDone) return;
+  if (ImmediateLease(Core->Operation)) {
+    /* A grant nobody acknowledged touched no register: withdraw it. A late
+     * Ack then fails and the owner asks again. */
+    if (Core->Operation==MtkPmicBrokerAcquireGaugeLease) Core->GaugeLeaseToken=0U;
+    else if (Core->Operation==MtkPmicBrokerAcquireConnRails) Core->ConnLeaseToken=0U;
+    else Core->AudioLeaseToken=0U;
+    Core->State=MtkPmicBrokerStateIdle;
+    Core->FinalResult=MtkPmicBrokerResultSuccess;
+    Core->TakenOver=0U;
+    return;
+  }
+  /* The owner may never have learned the generation (a lost Begin reply):
+   * its next acquire is given the held SD rails. */
+  if (Core->Operation==MtkPmicBrokerAcquireSdPower && Core->SdPowerToken==Core->Generation)
+    Core->SdTokenOrphaned=1U;
+  KeepOrphan(Core,Core->FinalResult);
+  AckDone(Core);
+}
+
+int MtkPmicBrokerService(MTK_PMIC_BROKER *Core,const MTK_PMIC_BROKER_IO *Io,int OtherOwned)
+{
+  if (!Valid(Core) || Io==NULL || Io->Read32==NULL || Io->Write32==NULL || Io->NowUs==NULL)
+    return 1;
+  if (Core->State<=MtkPmicBrokerStateFault &&
+      !((Core->State==MtkPmicBrokerStateIdle || Core->State==MtkPmicBrokerStateDone) &&
+        Core->Phase!=PhaseIdle))
+    ServiceStale(Core,Io,OtherOwned);
+  return MtkPmicBrokerBlocksUfs(Core);
+}
+
 static int WireOperationSupported(uint32_t Version,uint32_t Operation)
 {
   if (Operation==MtkPmicBrokerResume)
@@ -1128,6 +1323,11 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       ((Core->State==MtkPmicBrokerStateIdle || Core->State==MtkPmicBrokerStateDone) &&
        Core->Phase!=PhaseIdle))
     return Finish(Core,Request,Fault(Core,MtkPmicBrokerResultIoError));
+  /* Any call that needs the journal, other than the owner's own Step, Ack
+   * and Resume, first takes over a job its owner left (ServiceStale). */
+  if (Operation!=MtkPmicBrokerQuery && Operation!=MtkPmicBrokerStep &&
+      Operation!=MtkPmicBrokerAck && Operation!=MtkPmicBrokerResume)
+    ServiceStale(Core,Io,OtherOwned);
   if (Operation==MtkPmicBrokerResume) {
     /* Re-arm the deadline of the caller's own job after a timeout. The
      * journal is kept: nothing is cleared, forgotten or replayed, and the
@@ -1152,6 +1352,7 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     Core->FaultCause=0U;
     Core->PollCount=0U;
     Core->StartedUs=Io->NowUs(Io->Context);
+    Core->OwnerUs=Core->StartedUs;
     Core->FinalResult=(uint32_t)MtkPmicBrokerResultInProgress;
     Core->State=MtkPmicBrokerStatePending;
     return Finish(Core,Request,MtkPmicBrokerResultInProgress);
@@ -1278,6 +1479,16 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       if (Core->SdPowerFault) return Finish(Core,Request,MtkPmicBrokerResultWrongState);
       if (Operation==MtkPmicBrokerAcquireSdPower) {
         if (InputGeneration) return Finish(Core,Request,MtkPmicBrokerResultInvalid);
+        if (Core->SdPowerToken && Core->SdTokenOrphaned) {
+          /* The rails stay on; the caller takes the token as its lease. */
+          Core->SdTokenOrphaned=0U;
+          Request->State=MtkPmicBrokerStateIdle;
+          Request->Generation=Core->SdPowerToken;
+          Request->Address=0U;
+          Request->Value=1U;
+          Request->Result=MtkPmicBrokerResultSuccess;
+          return MtkPmicBrokerResultSuccess;
+        }
         if (Core->SdPowerToken) return Finish(Core,Request,MtkPmicBrokerResultBusy);
       } else {
         if (InputGeneration && InputGeneration==Core->SdReleasedToken && !Core->SdPowerToken) {
@@ -1525,6 +1736,8 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     Core->SnapshotStage=0U;
     Core->SnapshotGroupStatus=0U;
     Core->StartedUs=Io->NowUs(Io->Context);
+    Core->OwnerUs=Core->StartedUs;
+    Core->TakenOver=0U;
     Core->FinalResult=MtkPmicBrokerResultInProgress;
     if (Operation==MtkPmicBrokerAcquireConnRails) {
       Core->ConnLeaseToken=NewGeneration;
@@ -1572,6 +1785,25 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     return Finish(Core,Request,MtkPmicBrokerResultInvalid);
   if (!InputGeneration)
     return Finish(Core,Request,MtkPmicBrokerResultStaleGeneration);
+  if (Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck) {
+    /* A job finished by takeover answers its owner's late Step and Ack as
+     * if the owner had stepped and acknowledged it itself. */
+    const MTK_PMIC_BROKER_ORPHAN *Orphan=FindOrphan(Core,InputGeneration);
+    if (Orphan!=NULL &&
+        (InputGeneration!=Core->Generation || Core->State==MtkPmicBrokerStateIdle)) {
+      if (Version!=Orphan->Version)
+        return Finish(Core,Request,MtkPmicBrokerResultWrongState);
+      if (Operation==MtkPmicBrokerAck && Orphan->Operation==MtkPmicBrokerAcquireSdPower &&
+          Core->SdPowerToken==InputGeneration)
+        Core->SdTokenOrphaned=0U;
+      Request->State=Operation==MtkPmicBrokerStep?MtkPmicBrokerStateDone:MtkPmicBrokerStateIdle;
+      Request->Generation=InputGeneration;
+      Request->Result=Operation==MtkPmicBrokerStep?Orphan->Result:MtkPmicBrokerResultSuccess;
+      Request->Address=Orphan->Address;
+      Request->Value=Orphan->Value;
+      return (MTK_PMIC_BROKER_RESULT)Request->Result;
+    }
+  }
   if (Version!=Core->ProtocolVersion)
     return Finish(Core,Request,MtkPmicBrokerResultWrongState);
   if (Operation==MtkPmicBrokerAck) {
@@ -1579,26 +1811,15 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       return Finish(Core,Request,MtkPmicBrokerResultSuccess);
     if (InputGeneration!=Core->Generation)
       return Finish(Core,Request,MtkPmicBrokerResultStaleGeneration);
+    if (Core->State==MtkPmicBrokerStateFault) {
+      /* The owner gives up its failed job. Close it once WACS2 is idle;
+       * until then the Ack did not run. */
+      if (OtherOwned || !Recover(Core,Io)) return UnexecutedBusy(Request);
+      return Finish(Core,Request,MtkPmicBrokerResultSuccess);
+    }
     if (Core->State!=MtkPmicBrokerStateDone)
       return Finish(Core,Request,MtkPmicBrokerResultWrongState);
-    Core->LastAckGeneration=InputGeneration;
-    if (Core->Operation==MtkPmicBrokerAckKeySnapshot) {
-      if (Core->FinalResult==MtkPmicBrokerResultSuccess &&
-          Core->KeySnapshotAckState==KeyAckCompleted) {
-        Core->KeySnapshotValid=0U;
-        Core->KeySnapshotStatus=0U;
-        Core->KeySnapshotTopStatus=0U;
-        Core->KeySnapshotToken=0U;
-        Core->KeySnapshotLeaseToken=0U;
-        Core->KeySnapshotAckMask=0U;
-        Core->KeySnapshotSiblingStatus=0U;
-        Core->KeySnapshotAckState=KeyAckNone;
-      } else if (Core->FinalResult==MtkPmicBrokerResultSiblingPending) {
-        Core->KeySnapshotAckState=KeyAckNone;
-      }
-    }
-    Core->State=MtkPmicBrokerStateIdle;
-    Core->FinalResult=MtkPmicBrokerResultSuccess;
+    AckDone(Core);
     return Finish(Core,Request,MtkPmicBrokerResultSuccess);
   }
   if (Operation!=MtkPmicBrokerStep)
@@ -1614,9 +1835,12 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
    * writes return Fault on ambiguity and never take this retry path. */
   const int ConnJob=Core->Operation==MtkPmicBrokerBeginConnRead ||
                     Core->Operation==MtkPmicBrokerBeginConnWrite;
-  if (OtherOwned)
+  if (OtherOwned) {
+    /* The owner is still calling; UFS holds WACS2 for now. */
+    Core->OwnerUs=Io->NowUs(Io->Context);
     return ConnJob?UnexecutedBusy(Request):Finish(Core,Request,MtkPmicBrokerResultBusy);
-  Result=Step(Core,Io);
+  }
+  Result=Step(Core,Io,&Core->OwnerUs);
   return ConnJob && Result==MtkPmicBrokerResultBusy?
     UnexecutedBusy(Request):Finish(Core,Request,Result);
 }
@@ -1640,7 +1864,8 @@ int MtkPmicBrokerWacsWriteAllowed(
   if (!Valid(Core) || Core->WriteCallbackActive!=1U) return 0;
   if (Offset==WACS_VALID_CLEAR)
     return Value==1U &&
-      (Core->Phase==PhaseReadDrain || Core->Phase==PhaseVerifyDrain);
+      (Core->Phase==PhaseReadDrain || Core->Phase==PhaseVerifyDrain ||
+       Core->Phase==PhaseRecoverClear);
   if (Offset==WACS_WRITE_DATA) {
     if (Core->Phase==PhaseWriteCommand &&
         Value==((Core->Operation==MtkPmicBrokerBeginGaugeWrite &&

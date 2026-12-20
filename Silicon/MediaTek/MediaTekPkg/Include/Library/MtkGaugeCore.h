@@ -8,7 +8,8 @@
  * externally serialize the ENTIRE MtkGaugeReadCurrent call, including reads
  * of Core before Acquire. Not reentrant. Keep Core, IO and Context paired and
  * alive while Owned/Quarantined; never swap callbacks to recover a lease.
- * Acquire returning false must mean no lease was acquired. */
+ * Acquire returning false must mean no lease was acquired. See below for
+ * returning a stopped Core to its initial state. */
 typedef enum { MtkGaugeOk, MtkGaugeInvalid, MtkGaugeBusy, MtkGaugeIoError,
                MtkGaugeTimeout, MtkGaugeQuarantined } MTK_GAUGE_RESULT;
 typedef struct {
@@ -19,9 +20,14 @@ typedef struct {
   int (*Write16)(void *, uint16_t, uint16_t);
 } MTK_GAUGE_IO;
 typedef struct { unsigned Owned, Quarantined; } MTK_GAUGE_CORE;
-/* Zero-initialize once, never reset a live/quarantined instance to retry.
- * A failed write may have taken effect; cleanup is mandatory. Cleanup failure
- * retains the exclusive lease and denies all later samples. No force reset. */
+/* Zero-initialize before first use. A failed write may have taken effect, so
+ * cleanup is mandatory: a cleanup failure retains the exclusive lease and the
+ * Core denies later samples. Its owner may zero a stopped (Owned/Quarantined)
+ * Core only after finishing that cleanup itself under the same lease, as the
+ * stock post_gauge_update() does: set FG_SW_CLEAR, clear FG_SW_READ_PRE, wait
+ * for FG_LATCHDATA_ST to drop, clear FG_SW_CLEAR (Windows PmicPrm.c,
+ * PmicBatteryRestoreWithLease). Zeroing without it is a force reset and is
+ * not allowed. */
 MTK_GAUGE_RESULT MtkGaugeReadCurrent(MTK_GAUGE_CORE *, const MTK_GAUGE_IO *, uint16_t *);
 /* Caller already owns the exclusive IO lease. It must release the lease after
  * every result except MtkGaugeQuarantined; that result retains it fail-closed.

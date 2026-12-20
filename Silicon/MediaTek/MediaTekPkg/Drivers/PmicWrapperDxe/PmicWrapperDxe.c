@@ -455,7 +455,12 @@ ReadBatteryFusesLocked (
   }
   if (!EFI_ERROR (Status)) {
     Status = WacsReadLocked (OTP_READ_ENABLE, &Value, PWRAP_GAUGE_TIMEOUT_US);
-    if (!EFI_ERROR (Status) && Value != 0) {
+    // RG_OTP_RD_SW (bit 0) selects software reads and is not an owner flag.
+    // The stock mt635x-efuse driver sets it unconditionally and clears it
+    // afterwards, and the boot chain hands it over as 1 on the T70 Pro. This
+    // driver holds the WACS lock and RD_BUSY is checked next, so 1 is the
+    // inherited state; the restore below leaves 0 as the stock driver does.
+    if (!EFI_ERROR (Status) && (Value & ~(UINT16)BIT0) != 0) {
       Status = EFI_NOT_READY;
     }
   }

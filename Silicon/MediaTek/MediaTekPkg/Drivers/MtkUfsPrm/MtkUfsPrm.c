@@ -247,17 +247,35 @@ STATIC EFI_STATUS RtcWriteRegister(VOID *Context,UINT16 Address,UINT16 Value)
   return WriteEventRegister(Context,Address,Value);
 }
 
-STATIC EFI_STATUS AcquirePmicEventRuntime(UINTN Base,BOOLEAN AccessRtc)
+STATIC MTK_PMIC_BROKER_IO_STATUS RuntimePmicRead32(void *Context, uint32_t Offset, uint32_t *Value);
+STATIC MTK_PMIC_BROKER_IO_STATUS RuntimePmicWrite32(void *Context, uint32_t Offset, uint32_t Value);
+STATIC uint64_t RuntimeNowUs(void *Context);
+
+/* With mPowerLock held: does a broker job own WACS2? A job whose Windows
+ * owner stopped calling is finished or closed first, so one lost client
+ * cannot keep UFS and the RTC off WACS2 for the rest of the boot. */
+STATIC BOOLEAN BrokerHoldsWacs(UINTN PwrapBase)
+{
+  UFS_RUNTIME_IO_CONTEXT Context;
+  MTK_PMIC_BROKER_IO Io;
+  ZeroMem(&Context,sizeof(Context));
+  Context.Base[MtkUfsPowerBankPwrap]=PwrapBase;
+  Io.Context=&Context;
+  Io.Read32=RuntimePmicRead32;
+  Io.Write32=RuntimePmicWrite32;
+  Io.NowUs=RuntimeNowUs;
+  return MtkPmicBrokerService(&mPmicBroker,&Io,mPowerCore.WacsStage!=0U)!=0;
+}
+
+STATIC EFI_STATUS AcquirePmicEventRuntime(UINTN Base)
 {
   EFI_STATUS Status=EFI_SUCCESS;
   UINT32 Initial;
 
   if (!PointerSpanValid(Base,0x1000U) || (Base&0xFFFU)) return EFI_INVALID_PARAMETER;
   if (InterlockedCompareExchange32(&mPowerLock,0U,1U)!=0U) return EFI_NOT_READY;
-  if (mPowerCore.WacsStage || MtkPmicBrokerBlocksUfs(&mPmicBroker) || !RtcWacsRetire(Base)) {
+  if (mPowerCore.WacsStage || BrokerHoldsWacs(Base) || !RtcWacsRetire(Base)) {
     Status=EFI_NOT_READY;
-  } else if (AccessRtc && mRuntimeRtcWriteFault) {
-    Status=EFI_DEVICE_ERROR;
   } else {
     Initial=MmioRead32(Base);
     if (Initial==MAX_UINT32 || !(Initial&1U)) Status=EFI_NOT_READY;
@@ -266,9 +284,28 @@ STATIC EFI_STATUS AcquirePmicEventRuntime(UINTN Base,BOOLEAN AccessRtc)
   return Status;
 }
 
-STATIC EFI_STATUS RtcAcquireRuntime(UINTN Base)
+/* A failed RTC write, here or at boot, is repaired by MtkRtcRestage before
+ * the next operation that commits, instead of refusing every later call. */
+STATIC EFI_STATUS RtcRestageRuntime(CONST MTK_RTC_IO *Io)
 {
-  return AcquirePmicEventRuntime(Base,TRUE);
+  return MtkRtcRestage(Io,&mRuntimeRtcWriteFault);
+}
+
+/* Boot services hand over a boot RTC write that failed, at ExitBootServices. */
+STATIC VOID EFIAPI RtcMarkWriteFault(VOID)
+{
+  mRuntimeRtcWriteFault=TRUE;
+}
+
+/* Commit is TRUE for an operation that may trigger an RTC write. */
+STATIC EFI_STATUS RtcAcquireRuntime(UINTN Base,BOOLEAN Commit)
+{
+  CONST MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister,MTK_RTC_STOCK_POLL_US};
+  EFI_STATUS Status=AcquirePmicEventRuntime(Base);
+  if (EFI_ERROR(Status) || !Commit) return Status;
+  Status=RtcRestageRuntime(&Io);
+  if (EFI_ERROR(Status)) (VOID)InterlockedCompareExchange32(&mPowerLock,1U,0U);
+  return Status;
 }
 
 /* Rebase a relative ACPI timer when either calendar interface moves the
@@ -322,7 +359,7 @@ STATIC EFI_STATUS WriteRuntimeCalendar(
 
 STATIC EFI_STATUS EFIAPI RuntimeRtcAccess(UINTN Base,BOOLEAN SetTime,EFI_TIME *Time)
 {
-  MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister};
+  MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister,MTK_RTC_STOCK_POLL_US};
   EFI_STATUS Status;
   UINT16 Values[MTK_RTC_FIELDS];
 
@@ -331,7 +368,7 @@ STATIC EFI_STATUS EFIAPI RuntimeRtcAccess(UINTN Base,BOOLEAN SetTime,EFI_TIME *T
     Status=MtkRtcEncodeCalendar(Time,Values);
     if (EFI_ERROR(Status)) return Status;
   }
-  Status=RtcAcquireRuntime(Base);
+  Status=RtcAcquireRuntime(Base,SetTime);
   if (EFI_ERROR(Status)) return Status;
   Status=SetTime?WriteRuntimeCalendar(&Io,Time,Values):MtkRtcReadCalendar(&Io,Time);
   (VOID)InterlockedCompareExchange32(&mPowerLock,1U,0U);
@@ -340,11 +377,11 @@ STATIC EFI_STATUS EFIAPI RuntimeRtcAccess(UINTN Base,BOOLEAN SetTime,EFI_TIME *T
 
 STATIC EFI_STATUS EFIAPI RuntimeRtcWakeAccess(UINTN Base,BOOLEAN SetAlarm,MTK_RTC_WAKE_ALARM *Alarm)
 {
-  MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister};
+  MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister,MTK_RTC_STOCK_POLL_US};
   EFI_STATUS Status;
 
   if (!Alarm) return EFI_INVALID_PARAMETER;
-  Status=RtcAcquireRuntime(Base);
+  Status=RtcAcquireRuntime(Base,SetAlarm);
   if (EFI_ERROR(Status)) return Status;
   if (SetAlarm) {
     Status=MtkRtcSetWakeAlarm(&Io,Alarm->Enabled,&Alarm->Time,&mRuntimeRtcWriteFault);
@@ -380,7 +417,8 @@ STATIC VOID EFIAPI PublishRtcAcpi(BOOLEAN PmicEventRoute)
   WriteBackDataCacheRange((VOID *)Base, sizeof(MTK_RTC_ACPI_HANDOFF));
 }
 
-STATIC MTK_PMIC_RTC_RUNTIME_PROTOCOL mRtcAccess={RuntimeRtcAccess, RuntimeRtcWakeAccess, PublishRtcAcpi};
+STATIC MTK_PMIC_RTC_RUNTIME_PROTOCOL mRtcAccess={RuntimeRtcAccess, RuntimeRtcWakeAccess, PublishRtcAcpi,
+                                                 RtcMarkWriteFault};
 
 STATIC EFI_STATUS ReadPmicEvents(CONST MTK_RTC_IO *Io, MTK_RTC_PMIC_EVENTS *Events)
 {
@@ -686,7 +724,7 @@ STATIC EFI_STATUS HandleRtcPrmRequest(VOID *ParameterBuffer, CONST UFS_RUNTIME_I
   case MtkRtcAcpiAcquireEventRoute:
   case MtkRtcAcpiReleaseEventRoute: {
     UINTN Base=Context->Base[MtkUfsPowerBankPwrap];
-    CONST MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister};
+    CONST MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister,MTK_RTC_STOCK_POLL_US};
     MTK_RTC_PMIC_EVENTS Events;
 
     if (!mRtcPmicEventRoute) return EFI_UNSUPPORTED;
@@ -697,7 +735,7 @@ STATIC EFI_STATUS HandleRtcPrmRequest(VOID *ParameterBuffer, CONST UFS_RUNTIME_I
       return EFI_INVALID_PARAMETER;
     }
 
-    Status=RtcAcquireRuntime(Base);
+    Status=RtcAcquireRuntime(Base,Request.Command==MtkRtcAcpiServiceRtcEvent);
     if (EFI_ERROR(Status)) return Status;
     Status=(Request.Command==MtkRtcAcpiAcquireEventRoute || Request.Command==MtkRtcAcpiReleaseEventRoute)?
       LeaseRtcEventRoute(&Io,Request.Command,&Events):ProcessPmicEvents(&Io,Request.Command,&Events);
@@ -717,7 +755,7 @@ STATIC EFI_STATUS HandleRtcPrmRequest(VOID *ParameterBuffer, CONST UFS_RUNTIME_I
   case MtkRtcTadMarkWake:
   case MtkRtcTadGetAbi: {
     UINTN Base=Context->Base[MtkUfsPowerBankPwrap];
-    CONST MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister};
+    CONST MTK_RTC_IO Io={&Base,RtcReadRegister,RtcWriteRegister,MTK_RTC_STOCK_POLL_US};
     MTK_RTC_TAD_PAYLOAD Timer;
 
     if (!mRtcPmicEventRoute) return EFI_UNSUPPORTED;
@@ -734,7 +772,8 @@ STATIC EFI_STATUS HandleRtcPrmRequest(VOID *ParameterBuffer, CONST UFS_RUNTIME_I
         // These requests only update state protected by the shared RTC lock.
         Status=InterlockedCompareExchange32(&mPowerLock,0U,1U)==0U?EFI_SUCCESS:EFI_NOT_READY;
       } else {
-        Status=RtcAcquireRuntime(Base);
+        Status=RtcAcquireRuntime(Base,Request.Command==MtkRtcTadSetTimer ||
+                                       Request.Command==MtkRtcTadClearWakeStatus);
       }
       if (EFI_ERROR(Status)) return Status;
       Status=ControlTad(&Io,Request.Command,&Timer.Value);
@@ -758,7 +797,7 @@ STATIC EFI_STATUS HandleRtcPrmRequest(VOID *ParameterBuffer, CONST UFS_RUNTIME_I
 
     if (!mRtcPmicEventRoute) return EFI_UNSUPPORTED;
     CopyMem(&Trip, &Request.Time, sizeof(Trip));
-    Status = AcquirePmicEventRuntime(Base, FALSE);
+    Status = AcquirePmicEventRuntime(Base);
     if (EFI_ERROR(Status)) return Status;
     if (mPmicBroker.GaugeLeaseToken &&
         (Request.Command == MtkPmicBatteryTripProgram || Request.Command == MtkPmicBatteryTripRelease)) {
@@ -783,9 +822,10 @@ STATIC int RuntimeTryLock(void *Context)
   UFS_RUNTIME_IO_CONTEXT *IoContext=Context;
   /* PRM LockModule prevents module replacement; it does not serialize calls. */
   if (InterlockedCompareExchange32(&mPowerLock, 0U, 1U) != 0U) return 0;
-  /* Keep the lease across PRM returns, including uncertain/faulted writes.
-   * A completed cached GPU response needs no hardware and does not hold UFS. */
-  if (MtkPmicBrokerBlocksUfs(&mPmicBroker) ||
+  /* An unfinished broker job owns WACS2 across PRM returns. One its owner
+   * left is finished or closed here first. A completed cached response needs
+   * no hardware and does not hold UFS. */
+  if (BrokerHoldsWacs(IoContext->Base[MtkUfsPowerBankPwrap]) ||
       !RtcWacsRetire(IoContext->Base[MtkUfsPowerBankPwrap])) {
     (VOID)InterlockedCompareExchange32(&mPowerLock, 1U, 0U);
     return 0;
@@ -814,10 +854,13 @@ STATIC MTK_UFS_POWER_IO_STATUS RuntimeWrite32(
   )
 {
   UFS_RUNTIME_IO_CONTEXT *IoContext = Context;
-  /* TOP_UFS is a retained shared parent. No runtime client may alter it. */
+  /* TOP_UFS is a retained shared parent. No runtime client may alter it.
+   * UFSHCI IE (0x24) belongs to the Windows UFS driver, which parks the host
+   * with IE=0 before PrepareStop/StopHost; PRM acks only its own IS bits. */
   if (IoContext == NULL || (UINT32)Bank >= RUNTIME_BANK_COUNT ||
       Bank == MtkUfsPowerBankTop || (Offset & 3U) != 0 ||
-      Offset > mAccessLengths[Bank] - sizeof(UINT32)) return MtkUfsPowerIoFailed;
+      Offset > mAccessLengths[Bank] - sizeof(UINT32) ||
+      (Bank == MtkUfsPowerBankHci && Offset == 0x24U)) return MtkUfsPowerIoFailed;
   if (Bank == MtkUfsPowerBankInfra) {
     UINT32 Allowed = 0;
     if (Offset == 0xA4U || Offset == 0xA8U) Allowed = 0x30003800U;

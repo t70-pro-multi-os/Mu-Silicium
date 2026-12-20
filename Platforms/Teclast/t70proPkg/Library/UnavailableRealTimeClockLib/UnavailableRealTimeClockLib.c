@@ -37,7 +37,7 @@ static MTK_PMIC_RTC_RUNTIME_PROTOCOL *StockRtcQualifyRuntime(VOID *Context) {
   mRtcRuntimeAccess=NULL;
   mRtcRuntimeWakeAccess=NULL;
   mProperties.RuntimeServicesSupported&=~TIME_SERVICES;
-  if (!mRtcFdtValid || mRtcWriteFault ||
+  if (!mRtcFdtValid ||
       EFI_ERROR(gDS->GetMemorySpaceDescriptor(RTC_PW_BASE,&Range)) ||
       (Range.GcdMemoryType!=EfiGcdMemoryTypeMemoryMappedIo &&
        Range.GcdMemoryType!=EfiGcdMemoryTypeReserved) ||
@@ -45,6 +45,10 @@ static MTK_PMIC_RTC_RUNTIME_PROTOCOL *StockRtcQualifyRuntime(VOID *Context) {
       Range.BaseAddress>RTC_PW_BASE || Range.Length<RTC_PW_BASE-Range.BaseAddress+RTC_PW_SIZE) return NULL;
   if (EFI_ERROR(mRtcBoot->LocateProtocol(&gMtkPmicRtcRuntimeProtocolGuid,NULL,(VOID **)&Provider)) ||
       !Provider) return NULL;
+  // A boot write that failed needs the runtime owner's restage; one that
+  // cannot take the hand-over gets no time services, as before.
+  mRtcHandFault=Provider->MarkWriteFault;
+  if (mRtcWriteFault && !mRtcHandFault) return NULL;
   mRtcRuntimeBase=RTC_PW_BASE;
   if (Provider->Access && (mRtcAllowed&CALENDAR_SERVICES)) {
     mRtcRuntimeAccess=Provider->Access;
@@ -153,7 +157,6 @@ EFI_STATUS EFIAPI LibGetTime (OUT EFI_TIME *Time, OUT EFI_TIME_CAPABILITIES *Cap
   } else {
     if (!mRtcRuntimeAccess || !(mRtcAllowed&EFI_RT_SUPPORTED_GET_TIME)) return EFI_UNSUPPORTED;
     if (!Time) return EFI_INVALID_PARAMETER;
-    if (mRtcWriteFault) return EFI_DEVICE_ERROR;
     Status=mRtcRuntimeAccess(mRtcRuntimeBase,FALSE,Time);
   }
   if (!EFI_ERROR(Status)) RtcReportZone(Time);
@@ -168,7 +171,6 @@ EFI_STATUS EFIAPI LibSetTime (IN EFI_TIME *Time) {
   EFI_TIME Utc;
   if (!mRtcEnded) return StockRtcSetTime(RtcUtcRequest(Time,&Utc));
   if (!mRtcRuntimeAccess || !(mRtcAllowed&EFI_RT_SUPPORTED_SET_TIME)) return EFI_UNSUPPORTED;
-  if (mRtcWriteFault) return EFI_DEVICE_ERROR;
   return mRtcRuntimeAccess(mRtcRuntimeBase,TRUE,RtcUtcRequest(Time,&Utc));
 }
 static EFI_STATUS RtcWakeAccess(MTK_RTC_WAKE_ALARM *Alarm,BOOLEAN Write,UINT32 Service) {
@@ -177,7 +179,6 @@ static EFI_STATUS RtcWakeAccess(MTK_RTC_WAKE_ALARM *Alarm,BOOLEAN Write,UINT32 S
     return StockRtcAccess(NULL,Write,NULL,Alarm);
   }
   if (!mRtcRuntimeWakeAccess || !(mRtcAllowed&Service)) return EFI_UNSUPPORTED;
-  if (mRtcWriteFault) return EFI_DEVICE_ERROR;
   return mRtcRuntimeWakeAccess(mRtcRuntimeBase,Write,Alarm);
 }
 

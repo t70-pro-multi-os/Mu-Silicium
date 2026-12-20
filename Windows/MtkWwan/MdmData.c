@@ -21,6 +21,10 @@
 
 static const ULONG RxStride[] = {MTK_DPMAIF_V1_PKT_BUFFER_BYTES, MTK_DPMAIF_V1_FRG_BUFFER_BYTES};
 
+/* The DPMAIF common buffers are uncached (_CCA 0): Device memory on Windows
+ * ARM64. Bulk fills and copies go through RtlZeroDeviceMemory and
+ * RtlCopyDeviceMemory (volatileaccessk.lib), never memset/memcpy, whose
+ * unaligned tails and DC ZVA fault there. Descriptors use byte accessors. */
 static NTSTATUS Allocate(MDM_DATA *D, ULONG Bytes, MTK_DPMAIF_COMMON_BUFFER *Buffer)
 {
     return MtkDpmaifWdmAllocateCommonBuffer(&D->Dma, Bytes, PAGE_SIZE, FALSE, Buffer);
@@ -90,7 +94,7 @@ int MdmDataStart(MDM_DATA *D)
     };
     MTK_DPMAIF_HW_OP Plan[MTK_DPMAIF_HW_MAX_PLAN_OPS];
     size_t Count;
-    RtlZeroMemory(D->Pit.VirtualAddress, D->Pit.Length);
+    RtlZeroDeviceMemory(D->Pit.VirtualAddress, D->Pit.Length);
     RtlZeroMemory(&D->Interrupt, sizeof(D->Interrupt));
     RtlZeroMemory(D->Credit, sizeof(D->Credit));
     D->TxRead = D->TxWrite = D->PitRead = D->AssembleBytes = 0;
@@ -113,7 +117,7 @@ int MdmDataStart(MDM_DATA *D)
         }
     }
     for (unsigned I = 0; I < MTK_DPMAIF_HW_TX_QUEUES; ++I) {
-        RtlZeroMemory(D->Drb[I].VirtualAddress, D->Drb[I].Length);
+        RtlZeroDeviceMemory(D->Drb[I].VirtualAddress, D->Drb[I].Length);
         Config.TxDrbAddress[I] = (uint64_t)D->Drb[I].LogicalAddress.QuadPart;
         Config.TxDrbEntries[I] = TX_ENTRIES;
     }
@@ -182,14 +186,20 @@ void MdmDataRelease(MDM_DATA *D)
     }
 }
 
+/* GSIV 273 is an exclusive level line. While the engine is armed its
+ * registers are live, so an interrupt outside Online (stop in progress, a
+ * failed start) masks every L2 source at the device and is claimed instead
+ * of being re-delivered forever. Disarmed means the stop plan masked it. */
 BOOLEAN MdmDataInterrupt(MDM_DATA *D)
 {
-    if (!InterlockedCompareExchange(&D->Online, 0, 0))
+    if (!D->Armed)
         return FALSE;
+    if (!InterlockedCompareExchange(&D->Online, 0, 0))
+        return MtkDpmaifV1MaskAll(&D->Io) == MtkDpmaifHwExecSuccess;
     MTK_DPMAIF_V1_ISR_RESULT Result;
     if (MtkDpmaifV1ServiceInterrupt(&D->Io, &D->Interrupt, &Result) != MtkDpmaifHwExecSuccess) {
         InterlockedExchange(&D->Failed, 1);
-        return FALSE;
+        return MtkDpmaifV1MaskAll(&D->Io) == MtkDpmaifHwExecSuccess;
     }
     InterlockedOr(&D->PendingUl, Result.TxDoneQueues);
     if (Result.RxDone)
@@ -197,7 +207,7 @@ BOOLEAN MdmDataInterrupt(MDM_DATA *D)
     if (Result.Masked || (Result.UlStatus & ~MTK_DPMAIF_V1_UL_QDONE_MASK) ||
         (Result.DlStatus & ~MTK_DPMAIF_V1_DL_QDONE_MASK))
         InterlockedExchange(&D->Failed, 1);
-    return Result.Claimed != 0;
+    return Result.Claimed || Result.Masked;
 }
 
 static void PublishCredits(MDM_DATA *D)
@@ -238,9 +248,9 @@ static BOOLEAN CollectPayload(MDM_DATA *D, const MTK_DPMAIF_DATA_PIT *Payload)
         Entry.BufferAddress < Base || Entry.BufferAddress - Base >= D->Rx[Kind].Length)
         return FALSE;
     if (!D->DropPacket && Payload->DataLength <= sizeof(D->Assemble) - D->AssembleBytes) {
-        RtlCopyMemory(D->Assemble + D->AssembleBytes,
-                      (const uint8_t *)D->Rx[Kind].VirtualAddress + (size_t)(Bus - Base),
-                      Payload->DataLength);
+        RtlCopyDeviceMemory(D->Assemble + D->AssembleBytes,
+                            (const volatile uint8_t *)D->Rx[Kind].VirtualAddress + (size_t)(Bus - Base),
+                            Payload->DataLength);
         D->AssembleBytes += Payload->DataLength;
     } else {
         D->DropPacket = TRUE;
@@ -372,7 +382,7 @@ BOOLEAN MdmDataSend(MDM_DATA *D, ULONG Session, const uint8_t *Packet, ULONG Byt
         ++D->TxDrops;
         goto Exit;
     }
-    RtlCopyMemory(BytesAt, Packet, Bytes);
+    RtlCopyDeviceMemory(BytesAt, Packet, Bytes);
     if (!Doorbell(D, PD_DRB_ADD, 4, 0)) {
         Finished = FALSE;
         goto Exit;

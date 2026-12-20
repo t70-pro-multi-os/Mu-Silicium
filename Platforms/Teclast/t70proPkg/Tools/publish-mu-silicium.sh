@@ -22,7 +22,8 @@ fi
 index=$(mktemp); trap 'rm -f "$index"' EXIT
 export GIT_INDEX_FILE=$index
 git read-tree HEAD
-git grep -l -a -z -e "$user" HEAD -- . | while IFS= read -r -d '' entry; do
+# git grep exits 1 when no file names the user: not an error under pipefail.
+{ git grep -l -a -z -e "$user" HEAD -- . || [ $? = 1 ]; } | while IFS= read -r -d '' entry; do
   path=${entry#HEAD:}
   mode=$(git ls-tree HEAD -- "$path" | awk '{print $1}')
   blob=$(git cat-file blob "HEAD:$path" | sed "s#/Users/$user#/Users/you#g; s#$user#you#g" | git hash-object -w --stdin)

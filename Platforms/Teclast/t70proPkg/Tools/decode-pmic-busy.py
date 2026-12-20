@@ -34,6 +34,17 @@ NT = {0: 'none', 0x80000011: 'STATUS_DEVICE_BUSY', 0xC00000A3: 'STATUS_DEVICE_NO
       0xC0EE020D: 'PRM interface inaccessible'}
 MALI = {0: 'Ok', 3: 'Busy', 4: 'Timeout'}
 SITE = {1: 'OTP read enable already set', 2: 'OTP busy bit set'}
+
+
+def site(detail):
+    number, value = detail >> 16, detail & 0xFFFF
+    if number == 1 and value == 1:
+        # RG_OTP_RD_SW handed over as 1 by the boot chain. Only drivers built
+        # before the 2026-12-18 RD_SW fix refused it; later ones read and clear it.
+        return 'OTP read enable left at 1 by the boot chain; refused only by drivers before the RD_SW fix'
+    if number == 1:
+        return 'OTP read enable has bits outside RD_SW'
+    return SITE.get(number, '?')
 FMT = '<IHHI8I8I4BI4BI14I4BI4BI'
 HOLDER = {1: 'this driver image (another PMIC call of MtkBattery.sys was in progress)',
           2: 'this driver image (MtkBattery.sys itself: a battery or gauge call in progress, or its own restore pending)'}
@@ -70,7 +81,7 @@ def event(fields, seen):
     elif source == 4:
         out += ' echo=' + ('changed' if detail else 'unchanged')
     elif source == 7:
-        out += ' site=%d (%s) value=0x%04X' % (detail >> 16, SITE.get(detail >> 16, '?'), detail & 0xFFFF)
+        out += ' site=%d (%s) value=0x%04X' % (detail >> 16, site(detail), detail & 0xFFFF)
     else:
         out += ' detail=0x%X' % detail
     return out

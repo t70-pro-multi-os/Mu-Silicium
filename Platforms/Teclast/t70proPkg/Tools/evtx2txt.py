@@ -21,11 +21,15 @@ def main():
     ap.add_argument("--since", default="")
     ap.add_argument("--provider", nargs="*", default=[])
     a = ap.parse_args()
+    skipped = 0
     with evtx.Evtx(a.file) as log:
         for rec in log.records():
+            # python-evtx raises on some substitution types (e.g. KeyError 132
+            # on a 26100 System.evtx). Skip that record, not the rest of the log.
             try:
                 root = ET.fromstring(rec.xml())
-            except ET.ParseError:
+            except Exception:
+                skipped += 1
                 continue
             sysn = root.find("e:System", NS)
             prov = sysn.find("e:Provider", NS).get("Name", "")
@@ -46,6 +50,8 @@ def main():
             if ud is not None:
                 parts.append(re.sub(r"\s+", " ", ET.tostring(ud, encoding="unicode"))[:300])
             print(t, prov, eid, " | ".join(parts)[:400])
+    if skipped:
+        print(f"evtx2txt: skipped {skipped} record(s) python-evtx could not render", file=sys.stderr)
 
 
 if __name__ == "__main__":

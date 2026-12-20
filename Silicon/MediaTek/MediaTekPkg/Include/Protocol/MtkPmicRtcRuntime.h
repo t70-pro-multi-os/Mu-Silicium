@@ -21,11 +21,16 @@ typedef EFI_STATUS (EFIAPI *MTK_PMIC_RTC_WAKE_ACCESS)(
 
 typedef VOID (EFIAPI *MTK_PMIC_RTC_PUBLISH_ACPI)(IN BOOLEAN PmicEventRoute);
 
+// Called once at ExitBootServices when a boot-time RTC write failed, so the
+// runtime's next committing call restages the RTC write buffer first.
+typedef VOID (EFIAPI *MTK_PMIC_RTC_MARK_WRITE_FAULT)(VOID);
+
 typedef struct {
   MTK_PMIC_RTC_ACCESS Access;
   MTK_PMIC_RTC_WAKE_ACCESS WakeAccess;
   // Publish the ACPI clock once the T70 DT and runtime mapping are qualified.
   MTK_PMIC_RTC_PUBLISH_ACPI PublishAcpi;
+  MTK_PMIC_RTC_MARK_WRITE_FAULT MarkWriteFault;
 } MTK_PMIC_RTC_RUNTIME_PROTOCOL;
 
 extern EFI_GUID gMtkPmicRtcRuntimeProtocolGuid;

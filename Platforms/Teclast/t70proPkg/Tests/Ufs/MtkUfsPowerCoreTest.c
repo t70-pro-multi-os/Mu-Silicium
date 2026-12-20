@@ -78,6 +78,7 @@ typedef struct {
   int RejectLock;
   int Locked;
   int WacsFsm;
+  int RdataAllOnes;
   int WacsDelayValid;
   int WacsAccepted;
   int HoldUic;
@@ -168,7 +169,7 @@ ModelRead32(void *Context, MTK_UFS_POWER_BANK Bank, uint32_t Offset, uint32_t *V
     return MtkUfsPowerIoBusy;
   }
   if (Bank == MtkUfsPowerBankPwrap && Offset == WACS_RDATA) {
-    V = ((uint32_t)M.WacsFsm & 7U) << 1;
+    V = M.RdataAllOnes ? UINT32_MAX : ((uint32_t)M.WacsFsm & 7U) << 1;
   } else if (Bank == MtkUfsPowerBankPwrap && Offset == WACS_SWINF_RDATA) {
     V = M.Pmic[M.ActivePmicAddress & 0x7FFFU];
   } else if (Bank == MtkUfsPowerBankHci && Offset == 0x22C8U) {
@@ -1555,6 +1556,28 @@ TestUicSetOutputDoesNotReplacePendingInput(void)
   }
 }
 
+/* Before a WACS command is out, a wrapper that reads not ready or all ones
+ * is a refusal (Busy): nothing was sent, no fault is latched, and the same
+ * request succeeds once the wrapper reads ready. */
+static void
+TestPwrapNotReadyBeforeCommandIsBusy(void)
+{
+  static const uint32_t InitDone[] = {0U, 2U, UINT32_MAX, 1U};
+  MTK_UFS_POWER_REQUEST Query;
+  unsigned I;
+  for (I = 0; I < 4U; I++) {
+    ResetModel();
+    M.Reg[MtkUfsPowerBankPwrap][0U] = InitDone[I];
+    M.RdataAllOnes = I == 3U;
+    CHECK(StartQuery(&Query) == MtkUfsPowerBusy);
+    CHECK(M.CommandWrites == 0U && M.ValidClearWrites == 0U && Core.WacsStage == 0U &&
+          Core.State != MtkUfsPowerFault);
+    M.Reg[MtkUfsPowerBankPwrap][0U] = 1U;
+    M.RdataAllOnes = 0;
+    CHECK(StartQuery(&Query) == MtkUfsPowerSuccess && M.CommandWrites != 0U);
+  }
+}
+
 static void
 TestPrepareCheckRetainsOwnedWacsResponse(void)
 {
@@ -2152,6 +2175,7 @@ main(void)
   TestStopPreparedQueryAcrossHostStop();
   TestRestoreWaitBoundaries();
   TestPrepareCheckRetainsOwnedWacsResponse();
+  TestPwrapNotReadyBeforeCommandIsBusy();
   TestUicPreSubmitReadinessJournal();
   TestRestorePowerMode();
   TestRestoreUicErrorRule();

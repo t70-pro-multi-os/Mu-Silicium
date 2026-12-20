@@ -40,7 +40,7 @@ Startup and runtime fault diagnostics are flushed to the device's
 `MtkMdmBootResult`, `MtkMdmBootState`, `MtkMdmPowerStep`, `MtkMdmPowerStatus`,
 `MtkMdmLastValue`, `MtkMdmBromResult`, `MtkMdmBootStatus0`).
 
-MtkMdm 0.1.5.13 records the Stage 8 / Substep 11 failure reason in
+MtkMdm 0.1.5.13 and later record the Stage 8 / Substep 11 failure reason in
 `MtkMdmSmemReason`: 1 normal CCISM ring, 2 exception CCISM ring,
 3 clear-plan failure, 4 planned span outside the mapped apertures.
 `MtkMdmSmemPlanResult` is the raw planner status (applicable to reason 3).
@@ -50,6 +50,19 @@ zero-based planned span index for reason 4; unknown region/index is
 `0xffffffff` on an SMEM failure. Missing or unmapped regions can have
 no accessible address; the backing address is reported when known.
 None of these diagnostics relax mapping validation or write SMEM on failure.
+
+Since 0.1.5.14, any SMEM failure also stores `MtkMdmSmemLayoutDiag`
+(REG_BINARY, at most 4 KiB): the parsed LK `nc_smem_layout` and
+`c_smem_layout` entries, in the `MtkMdSmemDescribe` format of `MdSmem.h`.
+The full device collector prints it as hex.
+
+On 12-19, 0.1.5.14 recorded the T70 tables. LK flags RAW_DFD (0x8E000000,
+8 MiB) `0x9`, which includes `SMEM_ATTR_NO_MAP`, so stock `map_phy_to_kernel`
+never maps it either. In the stock 6.12 modules no code calls
+`smem_md_state_notification`/`ccci_md_clear_smem`, and `md_cd_start` does
+not clear SMEM. 0.1.5.13 and 0.1.5.14 ran that clear before power-on and
+stopped at reason 3, plan 10 (unmapped), region 10. From 0.1.5.15 the
+driver clears no SMEM, as in stock. Reasons 3 and 4 no longer occur.
 
 ## LTE amplifier temperature
 

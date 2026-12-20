@@ -76,7 +76,8 @@ typedef enum {
   MtkChargerInputPdPps = 4     /* explicit contract on a PPS APDO */
 } MTK_CHARGER_INPUT_KIND;
 
-/* Rp the source presents, also while a PD contract is in place. */
+/* Rp the source presents before a PD contract. Under a contract it is
+ * MtkChargerRpNone: a PD 3.0 source then uses Rp for collision avoidance. */
 typedef enum {
   MtkChargerRpNone = 0,
   MtkChargerRpDefault = 1,     /* USB default */
@@ -117,6 +118,12 @@ typedef enum {
  * VBUS and the USB mux independently before connecting, and
  * repeat this report after detach, provider restart or a role change. */
 #define MTK_CHARGER_INPUT_CONFIRM_DATA_LINES 0x40U
+/* The port must not wait for the owner: a PD answer is due within 24-30 ms.
+ * A report without SUSPEND_SINK and CONFIRM_DATA_LINES that finds a charger
+ * poll in progress is kept and recorded when the poll ends, and the call
+ * returns STATUS_SUCCESS at once. The owner does not store this flag. Older
+ * owners ignore it and wait. */
+#define MTK_CHARGER_INPUT_NO_WAIT       0x80U
 
 typedef struct {
   uint32_t Size;         /* sizeof(MTK_CHARGER_INPUT) */
@@ -210,8 +217,15 @@ typedef struct {
   /* Formerly reserved, zero on older owners. QueryVbusSource requests
    * a fresh port read and ReportInput even if the offer did not change. */
   uint8_t InputRequired;
-  uint8_t Reserved[1];
+  /* In, for QueryVbusSource: MTK_CHARGER_QUERY_*. Zero in older clients
+   * (formerly reserved); older owners ignore it. */
+  uint8_t Request;
 } MTK_CHARGER_VBUS_RESULT;
+
+/* While a charger poll holds the owner, QueryVbusSource returns
+ * STATUS_DEVICE_BUSY at once instead of waiting for it (up to about 100 ms
+ * on the tablet, and a BC1.2 detection runs for up to 920 ms). */
+#define MTK_CHARGER_QUERY_NO_WAIT 0x01U
 
 /* Client callbacks, registered by Bind. Return 0 (STATUS_SUCCESS) or an
  * NTSTATUS error. They run in the caller's thread inside SetVbusSource or
@@ -258,7 +272,8 @@ typedef struct {
   NTSTATUS (NTAPI *SetVbusSource)(PVOID Context, ULONGLONG Token,
                                   BOOLEAN Enable, ULONG BudgetMs,
                                   MTK_CHARGER_VBUS_RESULT *Result);
-  /* Fresh charger/pin sample. A detected boost fault triggers shutdown. */
+  /* Fresh charger/pin sample. A detected boost fault triggers shutdown.
+   * With MTK_CHARGER_QUERY_NO_WAIT in Result->Request it never waits. */
   NTSTATUS (NTAPI *QueryVbusSource)(PVOID Context, ULONGLONG Token,
                                     MTK_CHARGER_VBUS_RESULT *Result);
   /* The stock PD sink limits. Constant for the owner's lifetime. */

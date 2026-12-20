@@ -1,0 +1,18 @@
+diff --git a/mtkclient/Library/mtk_class.py b/mtkclient/Library/mtk_class.py
+index 4a9be79..64a59c0 100644
+--- a/mtkclient/Library/mtk_class.py
++++ b/mtkclient/Library/mtk_class.py
+@@ -152,11 +152,8 @@ class Mtk(metaclass=LogBase):
+             interface = self.interface
+         if vid != -1 and pid != -1:
+             if interface == -1:
+-                for dev in default_ids:
+-                    if dev[0] == vid and dev[1] == pid:
+-                        interface = dev[2]
+-                        break
+-            portconfig = [[vid, pid, interface]]
++                interface = default_ids.get(vid, {}).get(pid, interface)
++            portconfig = {vid: {pid: interface}}
+         else:
+             portconfig = default_ids
+         self.port = Port(mtk=self, portconfig=portconfig, serialportname=serialportname, loglevel=self.__logger.level)

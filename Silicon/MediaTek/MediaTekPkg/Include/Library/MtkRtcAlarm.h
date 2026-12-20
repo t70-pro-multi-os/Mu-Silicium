@@ -272,4 +272,61 @@ static inline EFI_STATUS MtkRtcSetWakeAlarm(const MTK_RTC_IO *Io,BOOLEAN Enable,
   return MtkRtcProgramWakeAlarm(Io,Enable,TRUE,Time,WriteFault);
 }
 
+// RTC registers a write stages besides the calendar. The read-to-clear IRQ
+// status is not among them.
+static const UINT16 mMtkRtcStagedRegisters[]={
+  MTK_RTC_IRQ_ENABLE, MTK_RTC_ALARM_MASK, MTK_RTC_POWERON_FLAGS,
+  MTK_RTC_POWERON_YEAR_MONTH, MTK_RTC_POWERON_SECONDS, MTK_RTC_POWERON_DAY_TIME
+};
+
+// A failed RTC write can leave values in the RTC write buffer that the next
+// write trigger would apply. While *WriteFault is set, stage the live
+// calendar, alarm and wake registers over them and commit that once, so the
+// caller's own write that follows applies only its own values. Stock
+// rtc-mt6397 has no guard at all. The calendar is copied from a
+// second-stable read; a tick between that read and the trigger sets the
+// clock back by at most one second, once per failed write. Reads never need
+// this repair. Boot and runtime share it.
+static inline EFI_STATUS MtkRtcRestage(const MTK_RTC_IO *Io,BOOLEAN *WriteFault) {
+  UINT16 Calendar[MTK_RTC_FIELDS],Alarm[MTK_RTC_FIELDS],Second;
+  UINT16 Staged[sizeof(mMtkRtcStagedRegisters)/sizeof(mMtkRtcStagedRegisters[0])];
+  UINTN Index,Attempt;
+  EFI_STATUS Status;
+
+  if (!*WriteFault) return EFI_SUCCESS;
+  Status=MtkRtcWriteReady(Io);
+  if (EFI_ERROR(Status)) return Status;
+  for (Attempt=0;Attempt<3;Attempt++) {
+    for (Index=0;Index<MTK_RTC_FIELDS;Index++) {
+      Status=Io->Read(Io->Context,(UINT16)(MTK_RTC_SECONDS+2*Index),&Calendar[Index]);
+      if (EFI_ERROR(Status)) return Status;
+    }
+    Status=Io->Read(Io->Context,MTK_RTC_SECONDS,&Second);
+    if (EFI_ERROR(Status)) return Status;
+    if (Second==Calendar[0]) break;
+  }
+  if (Attempt==3) return EFI_NOT_READY;
+  for (Index=0;Index<MTK_RTC_FIELDS;Index++) {
+    Status=Io->Read(Io->Context,(UINT16)(MTK_RTC_ALARM_SECONDS+2*Index),&Alarm[Index]);
+    if (EFI_ERROR(Status)) return Status;
+  }
+  for (Index=0;Index<sizeof(Staged)/sizeof(Staged[0]);Index++) {
+    Status=Io->Read(Io->Context,mMtkRtcStagedRegisters[Index],&Staged[Index]);
+    if (EFI_ERROR(Status)) return Status;
+  }
+  for (Index=0;Index<MTK_RTC_FIELDS;Index++) {
+    Status=Io->Write(Io->Context,(UINT16)(MTK_RTC_ALARM_SECONDS+2*Index),Alarm[Index]);
+    if (EFI_ERROR(Status)) return Status;
+  }
+  for (Index=0;Index<sizeof(Staged)/sizeof(Staged[0]);Index++) {
+    Status=Io->Write(Io->Context,mMtkRtcStagedRegisters[Index],Staged[Index]);
+    if (EFI_ERROR(Status)) return Status;
+  }
+  for (Index=0;Index<MTK_RTC_FIELDS;Index++) {
+    Status=Io->Write(Io->Context,(UINT16)(MTK_RTC_SECONDS+2*Index),Calendar[Index]);
+    if (EFI_ERROR(Status)) return Status;
+  }
+  return MtkRtcCommit(Io,WriteFault);
+}
+
 #endif

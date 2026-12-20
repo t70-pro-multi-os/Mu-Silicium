@@ -1117,10 +1117,24 @@ static void TestV2AcceptedFailureAndCleanupReserve(void) {
     CHECK(DriveVersionToTerminal(2U,R.Generation,NULL)==MtkPmicBrokerResultIoError);
     CHECK(Core.State==MtkPmicBrokerStateFault && Core.KeyLeaseToken==Lease);
     CHECK(Which || (Core.KeySnapshotValid && Core.KeyAckWriteMayHaveEffect));
-    unsigned Reads=Model.ReadCalls,Writes=Model.WriteCalls;
+    unsigned Reads=Model.ReadCalls,Writes=Model.WriteCalls,Commands=Model.CommandAttempts;
     CHECK(StepVersion(2U,R.Generation,0,NULL)==MtkPmicBrokerResultIoError);
-    CHECK(AckVersion(2U,R.Generation)==MtkPmicBrokerResultWrongState);
     CHECK(Reads==Model.ReadCalls && Writes==Model.WriteCalls && MtkPmicBrokerBlocksUfs(&Core));
+    /* The owner closes the failed job once WACS2 is idle. No command is
+     * sent again: a W1C that may have gone out counts as sent, and the
+     * lease is still held for a release retry. */
+    CHECK(AckVersion(2U,R.Generation)==MtkPmicBrokerResultSuccess);
+    CHECK(Model.CommandAttempts==Commands && !MtkPmicBrokerBlocksUfs(&Core));
+    CHECK(Core.State==MtkPmicBrokerStateIdle && Core.KeyLeaseToken==Lease);
+    if (Which==0U) {
+      CHECK(!Core.KeySnapshotValid && Core.LastAckedSnapshotToken==Token);
+      MTK_PMIC_BROKER_REQUEST Cached;
+      CHECK(SendVersion(2U,MtkPmicBrokerAckKeySnapshot,Token,0,0,0,&Cached)==MtkPmicBrokerResultSuccess);
+      CHECK(Cached.State==MtkPmicBrokerStateIdle && Model.CommandAttempts==Commands);
+    } else {
+      V2Job(MtkPmicBrokerReleaseKeyLease,Lease,MtkPmicBrokerResultSuccess);
+      CHECK(!Core.KeyLeaseToken && Model.Pmic[0x910]==0U);
+    }
     V2CapabilityNoEffects();
   }
   ResetHarness();
@@ -1268,8 +1282,16 @@ TestSdPowerInheritedAndFailures(void)
   CHECK(Model.Pmic[0x1cd8]==1U && Model.Pmic[0x1cc4]==0U);
   CHECK(Core.State==MtkPmicBrokerStateFault && MtkPmicBrokerBlocksUfs(&Core));
   CHECK(StepVersion(SdVersion,Job,0,NULL)==MtkPmicBrokerResultIoError);
-  CHECK(AckVersion(SdVersion,Job)==MtkPmicBrokerResultWrongState);
-  CHECK(Writes==Model.WriteCommandEffects && !Core.SdPowerToken);
+  /* The owner closes the failed acquire once WACS2 is idle. Nothing is
+   * replayed; the rails found before it stay the baseline for a retry. */
+  CHECK(AckVersion(SdVersion,Job)==MtkPmicBrokerResultSuccess);
+  CHECK(Writes==Model.WriteCommandEffects && !Core.SdPowerToken && Core.SdBaselineHeld &&
+        !MtkPmicBrokerBlocksUfs(&Core));
+  Model.FailWriteOnce=0;
+  uint64_t Retry=SdPowerJob(MtkPmicBrokerAcquireSdPower,0,MtkPmicBrokerResultSuccess);
+  CHECK(Core.SdPowerToken==Retry && Model.Pmic[0x1cd8]==1U && Model.Pmic[0x1cc4]==1U);
+  SdPowerJob(MtkPmicBrokerReleaseSdPower,Retry,MtkPmicBrokerResultSuccess);
+  CHECK(Model.Pmic[0x1cd8]==0U && Model.Pmic[0x1cc4]==0U && !Core.SdBaselineHeld);
 }
 
 static void
@@ -1498,9 +1520,13 @@ TestConnVs2VoteAndFault(void)
   CHECK(Model.Pmic[0x1C58U]==1U);
   unsigned Writes=Model.WriteCalls;
   CHECK(StepVersion(ConnVersion,Job,0,NULL)==MtkPmicBrokerResultIoError);
-  CHECK(AckVersion(ConnVersion,Job)==MtkPmicBrokerResultWrongState);
-  CHECK(SendVersion(ConnVersion,MtkPmicBrokerReleaseConnRails,Lease,0,0,0,NULL)==MtkPmicBrokerResultBusy);
-  CHECK(Model.WriteCalls==Writes && Core.ConnLeaseToken==Lease);
+  /* The owner closes its failed job once WACS2 is idle. Nothing is
+   * replayed, and the possibly written field stays dirty under the lease. */
+  CHECK(AckVersion(ConnVersion,Job)==MtkPmicBrokerResultSuccess);
+  CHECK(Core.State==MtkPmicBrokerStateIdle && !MtkPmicBrokerBlocksUfs(&Core));
+  CHECK(AckVersion(ConnVersion,Job)==MtkPmicBrokerResultSuccess);
+  CHECK(SendVersion(ConnVersion,MtkPmicBrokerReleaseConnRails,Lease,0,0,0,NULL)==MtkPmicBrokerResultWrongState);
+  CHECK(Model.WriteCalls==Writes && Core.ConnLeaseToken==Lease && Core.ConnDirty);
 }
 
 static const uint16_t GaugeVersion=MTK_PMIC_BROKER_VERSION_GAUGE;
@@ -2221,10 +2247,134 @@ TestLateStepIsNotTimeout(void)
   CHECK(Core.State==MtkPmicBrokerStateFault && MtkPmicBrokerBlocksUfs(&Core));
 }
 
+/* An owner that stops calling (lost reply, driver timeout, unloaded) must
+ * not hold the journal, UFS or RTC for the rest of the boot. */
+static void
+TestStaleOwnerTakeover(void)
+{
+  MTK_PMIC_BROKER_REQUEST Reply;
+  uint64_t Left,Next;
+  unsigned Commands;
+
+  /* A pending read with its command already out is finished, not replayed. */
+  ResetHarness();
+  Model.Pmic[0x1520U]=0x1234U;
+  Model.Pmic[0x1508U]=0U;
+  CHECK(BeginRead(0x1520U,&Left)==MtkPmicBrokerResultInProgress);
+  CHECK(Step(Left,0,NULL)==MtkPmicBrokerResultInProgress);
+  Commands=Model.CommandAttempts;
+  CHECK(Commands==1U && MtkPmicBrokerBlocksUfs(&Core));
+  /* A live owner keeps its job. */
+  CHECK(BeginWrite(0x1508U,1U,NULL)==MtkPmicBrokerResultBusy);
+  CHECK(Core.Generation==Left && Core.State==MtkPmicBrokerStatePending);
+  Model.TimeUs+=MTK_PMIC_BROKER_STALE_US+1U;
+  CHECK(BeginWrite(0x1508U,1U,&Next)==MtkPmicBrokerResultInProgress);
+  CHECK(Next==Left+1U && Model.CommandAttempts==Commands && Model.ClearAttempts==1U);
+  CHECK(DriveToTerminal(Next,NULL)==MtkPmicBrokerResultSuccess && Ack(Next)==MtkPmicBrokerResultSuccess);
+  CHECK(Model.Pmic[0x1508U]==1U);
+  /* The owner's late Step and Ack get its own result. */
+  CHECK(Step(Left,0,&Reply)==MtkPmicBrokerResultSuccess);
+  CHECK(Reply.State==MtkPmicBrokerStateDone && Reply.Generation==Left &&
+        Reply.Address==0x1520U && Reply.Value==0x1234U);
+  CHECK(Ack(Left)==MtkPmicBrokerResultSuccess);
+  CHECK(Send(MtkPmicBrokerAck,Left,0,0,0,&Reply)==MtkPmicBrokerResultSuccess &&
+        Reply.State==MtkPmicBrokerStateIdle && Reply.Value==0x1234U);
+  CHECK(StepVersion(2U,Left,0,NULL)==MtkPmicBrokerResultWrongState);
+
+  /* A Done job nobody acknowledged is retired; a late Ack still succeeds. */
+  ResetHarness();
+  Model.Pmic[0x1520U]=0x55U;
+  CHECK(BeginRead(0x1520U,&Left)==MtkPmicBrokerResultInProgress);
+  CHECK(DriveToTerminal(Left,NULL)==MtkPmicBrokerResultSuccess);
+  CHECK(BeginRead(0x1520U,NULL)==MtkPmicBrokerResultBusy);
+  Model.TimeUs+=MTK_PMIC_BROKER_STALE_US+1U;
+  CHECK(BeginRead(0x1520U,&Next)==MtkPmicBrokerResultInProgress && Next==Left+1U);
+  CHECK(Ack(Left)==MtkPmicBrokerResultSuccess);
+  CHECK(Core.Generation==Next && Core.State==MtkPmicBrokerStatePending);
+
+  /* A faulted job is closed once the channel is idle; its leftover
+   * response is cleared as stock pwrap_leave_fsm_vldclr does. */
+  ResetHarness();
+  CHECK(BeginRead(0x1520U,&Left)==MtkPmicBrokerResultInProgress);
+  CHECK(Step(Left,0,NULL)==MtkPmicBrokerResultInProgress);
+  CHECK(Model.Fsm==6U);
+  Model.FailReadOffset=WACS_RDATA;
+  Model.FailReadOnce=1;
+  CHECK(Step(Left,0,NULL)==MtkPmicBrokerResultIoError && Core.State==MtkPmicBrokerStateFault);
+  CHECK(BeginRead(0x1520U,NULL)==MtkPmicBrokerResultBusy && Model.ClearAttempts==0U);
+  CHECK(MtkPmicBrokerService(&Core,&Io,0) && Model.ClearAttempts==0U);
+  Model.TimeUs+=MTK_PMIC_BROKER_STALE_US+1U;
+  CHECK(MtkPmicBrokerService(&Core,&Io,1)); /* a UFS response is never touched */
+  CHECK(Model.ClearAttempts==0U);
+  CHECK(!MtkPmicBrokerService(&Core,&Io,0));
+  CHECK(Model.ClearAttempts==1U && Model.Fsm==0U && Core.State==MtkPmicBrokerStateIdle);
+  CHECK(Model.CommandAttempts==1U);
+  CHECK(Step(Left,0,&Reply)==MtkPmicBrokerResultIoError);
+  CHECK(Reply.State==MtkPmicBrokerStateDone && Reply.Generation==Left);
+  CHECK(Ack(Left)==MtkPmicBrokerResultSuccess);
+  CHECK(BeginRead(0x1520U,&Next)==MtkPmicBrokerResultInProgress);
+  CHECK(DriveToTerminal(Next,NULL)==MtkPmicBrokerResultSuccess && Ack(Next)==MtkPmicBrokerResultSuccess);
+
+  /* The owner closes its own fault: Busy (not run) while WACS2 is busy. */
+  ResetHarness();
+  Model.HoldReadValid=1;
+  CHECK(BeginRead(0x1520U,&Left)==MtkPmicBrokerResultInProgress);
+  Model.TimeIncrement=6000U;
+  CHECK(DriveToTerminal(Left,NULL)==MtkPmicBrokerResultTimeout);
+  Model.TimeIncrement=1U;
+  CHECK(Send(MtkPmicBrokerAck,Left,0,0,0,&Reply)==MtkPmicBrokerResultBusy);
+  CHECK(Reply.State==MtkPmicBrokerStateIdle && Reply.Generation==Left && !Reply.Address &&
+        Core.State==MtkPmicBrokerStateFault);
+  Model.HoldReadValid=0;
+  Model.Fsm=6U;
+  CHECK(Ack(Left)==MtkPmicBrokerResultSuccess && Model.Fsm==0U && Model.CommandAttempts==1U);
+  CHECK(!MtkPmicBrokerBlocksUfs(&Core) && Ack(Left)==MtkPmicBrokerResultSuccess);
+
+  /* A channel that is not ready yet before the first command is waited
+   * for; it is not a fault. */
+  ResetHarness();
+  CHECK(BeginRead(0x1520U,&Left)==MtkPmicBrokerResultInProgress);
+  Model.Fsm=2U;
+  CHECK(Step(Left,0,NULL)==MtkPmicBrokerResultBusy && Core.State==MtkPmicBrokerStatePending);
+  Model.Fsm=0U;
+  CHECK(DriveToTerminal(Left,NULL)==MtkPmicBrokerResultSuccess && Ack(Left)==MtkPmicBrokerResultSuccess);
+
+  /* An unacknowledged lease grant is withdrawn; its late Ack fails. */
+  ResetHarness();
+  CHECK(SendVersion(MTK_PMIC_BROKER_VERSION_GAUGE,MtkPmicBrokerAcquireGaugeLease,0,0,0,0,&Reply)==
+        MtkPmicBrokerResultSuccess);
+  Left=Reply.Generation;
+  CHECK(Core.GaugeLeaseToken==Left && Core.State==MtkPmicBrokerStateDone);
+  Model.TimeUs+=MTK_PMIC_BROKER_STALE_US+1U;
+  CHECK(!MtkPmicBrokerService(&Core,&Io,0));
+  CHECK(!Core.GaugeLeaseToken && Core.State==MtkPmicBrokerStateIdle);
+  CHECK(AckVersion(MTK_PMIC_BROKER_VERSION_GAUGE,Left)!=MtkPmicBrokerResultSuccess);
+  CHECK(SendVersion(MTK_PMIC_BROKER_VERSION_GAUGE,MtkPmicBrokerAcquireGaugeLease,0,0,0,0,&Reply)==
+        MtkPmicBrokerResultSuccess && Reply.Generation>Left);
+  CHECK(AckVersion(MTK_PMIC_BROKER_VERSION_GAUGE,Reply.Generation)==MtkPmicBrokerResultSuccess);
+
+  /* A key lease acquire that failed after its write leaves the bits to the
+   * next lease, which restores them at release. */
+  ResetHarness();
+  Model.Pmic[0x910]=0xA0U;
+  Model.FailWriteOffset=WACS_CMD;Model.FailWriteValueMatch=1;
+  Model.FailWriteValue=0x20000910U;Model.FailWriteOnce=1;Model.FailAfterEffect=1;
+  CHECK(SendVersion(2U,MtkPmicBrokerAcquireKeyLease,0,0,0,0,&Reply)==MtkPmicBrokerResultInProgress);
+  Left=Reply.Generation;
+  CHECK(DriveVersionToTerminal(2U,Left,NULL)==MtkPmicBrokerResultIoError);
+  CHECK(Model.Pmic[0x910]==0xA5U);
+  CHECK(AckVersion(2U,Left)==MtkPmicBrokerResultSuccess && Core.KeyLeaseState==0U);
+  uint64_t Lease=V2Job(MtkPmicBrokerAcquireKeyLease,0,MtkPmicBrokerResultSuccess);
+  CHECK(Core.KeyLeaseOwnedMask==5U && !Core.KeyLeaseResidualMask);
+  V2Job(MtkPmicBrokerReleaseKeyLease,Lease,MtkPmicBrokerResultSuccess);
+  CHECK(Model.Pmic[0x910]==0xA0U);
+}
+
 int
 main(void)
 {
   TestGaugeLeaseBesideKeyLease();
+  TestStaleOwnerTakeover();
   TestLateStepIsNotTimeout();
   TestAccdetConfig();
   TestAccdetState();

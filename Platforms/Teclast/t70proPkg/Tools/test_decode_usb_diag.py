@@ -197,6 +197,30 @@ def main():
     assert "TcPdError: 0x04080003 8 no response in 4 source sending capabilities, detail 3" in other
     assert "TcPdPdo: 0x8b4190c8 variable 5000-9000 mV 2000 mA" in other
     assert "TcPd: 0x00010000 0 off, PD 2.0, no contract, sink/UFP, started 0 times" in other
+    # What led to a Hard Reset the partner sent, and the step times.
+    other = "\n".join(diag.decode_driver({
+        "TcPdHrAt": 0x0c018000, "TcPdHrError": 0x0c030000, "TcPdHrLog7": 0x00001161,
+        "TcPdHrLog6": 0, "TcStepPeakUs": 31000, "TcQueryPeakUs": 2400, "TcOwnerDefers": 37, "TcOwnerBusy": 5}))
+    assert "TcPdHrAt: 0x0c018000 received in 12 sink waiting for capabilities, Hard Reset count 0" in other
+    assert ("TcPdHrError: 0x0c030000 3 timeout in 12 sink waiting for capabilities, detail 0 "
+            "(before the Hard Reset)") in other
+    assert "TcPdHrLog7: 0x00001161 received SOP Source_Capabilities, ID 0, PD 2.0, 1 objects" in other
+    assert "TcPdHrLog6: 0 (empty)" in other
+    assert "TcStepPeakUs: 31000 us longest USB-C step since start" in other
+    assert "TcQueryPeakUs: 2400 us longest charger VBUS query since start" in other
+    assert "TcOwnerDefers: 37 steps answered PD as a sink without calling BAT0" in other
+    assert "TcOwnerBusy: 5 steps went on while a BAT0 charger poll held the owner" in other
+    assert "TcPdHrAt: 0 (none)" in "\n".join(diag.decode_driver({"TcPdHrAt": 0}))
+    # The longest PIO transfer and where the last pipe fault was.
+    other = "\n".join(diag.decode_driver({
+        "MaxXferUs": 4120, "MaxXferEp": 0x05070103, "PeakXferEp": 0x00020002,
+        "LastPipeFault": 0x37078103, "PrevStage": 0}))
+    assert "MaxXferUs: 4120 us longest single PIO transfer in the window" in other
+    assert "MaxXferEp: 0x05070103 device 7, EP1 OUT interrupt, 5 timeout" in other
+    assert "PeakXferEp: 0x00020002 device 2, EP0 OUT bulk, 0 ok" in other
+    assert "LastPipeFault: 0x37078103 a pipe receive, device 7, EP1 IN interrupt, 7 protocol error" in other
+    other = "\n".join(diag.decode_driver({"LastPipeFault": 0x20000000}))
+    assert "LastPipeFault: 0x20000000 retiring an isochronous pipe, no endpoint" in other
     # As a sink: a charger's Rp 3.0 A on CC2 and a 9 V contract.
     other = "\n".join(diag.decode_driver({"TcState": 8, "TcStage": 0x0b080001, "TcSink": 0x03002003,
                                            "TcSinkInput": 0x23280708, "TcPartner": 0x0707020c,

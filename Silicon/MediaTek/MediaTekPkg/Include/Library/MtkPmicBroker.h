@@ -100,15 +100,22 @@ typedef enum {
  * broker enabled and preserves current unrelated bits. All input
  * flags/reserved/state/result fields are zero. Firmware ResultBusy means the
  * input was not executed. Completed release and captured-ack retries are
- * cached without MMIO. Generation exhaustion is fail-closed; a fault has no
- * reset/forget/force-clear operation. A same-bit PMIC edge can coalesce with
+ * cached without MMIO. Generation exhaustion is fail-closed. A faulted job
+ * stays Fault until its owner's Ack (any version's Ack, same wire) finds
+ * WACS2 idle: Ack answers Busy, unexecuted, while the channel is not idle
+ * yet, then Idle/Success. Nothing is replayed; a key-status W1C that may
+ * have been issued counts as done. A Step or Ack for a job closed without
+ * its owner returns that job's Done/Ack reply. A same-bit PMIC edge can coalesce with
  * the captured W1C while that bit is set; this wire cannot promise edge counts.
  * Version 3 supports Query, AcquireSdPower, ReleaseSdPower, Step and Ack.
  * Acquire takes zero generation, address and value. After job completion and
  * metadata Ack, its generation is the lease token. Release takes that token
  * and zero address/value. Both operations return the job generation for
- * Step and Ack. Finish power-up settling before starting the host; quiesce
- * the slot and gate its card clock before releasing power.
+ * Step and Ack. An acquire finished by takeover and never acknowledged
+ * leaves its rails on: the next Acquire returns Idle/Success with that token
+ * as generation and Value 1, without MMIO. Finish power-up settling before
+ * starting the host; quiesce the slot and gate its card clock before
+ * releasing power.
  * Version 4 adds a lease for the MT6789 CONN power fields. Acquire uses zero
  * generation/address/value and returns Done with the lease generation. Read
  * and Write use the lease generation, an allowed address, and zero for reads
@@ -192,11 +199,28 @@ static inline const MTK_PMIC_ACCDET_REGISTER *MtkPmicAccdetProfile(void)
   return Profile;
 }
 
+/* A job finished without its owner's metadata Ack (see MTK_PMIC_BROKER). */
+typedef struct {
+  uint64_t Generation;
+  uint32_t Version,Operation,Result,Address,Value,Reserved;
+} MTK_PMIC_BROKER_ORPHAN;
+#define MTK_PMIC_BROKER_ORPHANS 4U
+/* An owner that has not called for this long has left its job. */
+#define MTK_PMIC_BROKER_STALE_US 50000U
+
 /* Scalar journal only. Firmware supplies converted MMIO callbacks each call.
  * One common firmware CAS lock encloses both this core and the UFS power core.
  * OtherOwned is the UFS WACS journal, including its unknown/faulted responses.
  * This arbitrates these two software clients; secure-world exclusion and live
- * parent supply/clock ownership still require separate platform qualification. */
+ * parent supply/clock ownership still require separate platform qualification.
+ *
+ * No job holds the journal forever. The owner of a faulted job closes it with
+ * Ack once WACS2 is idle again. When the owner has made no call for
+ * MTK_PMIC_BROKER_STALE_US, any other call (and MtkPmicBrokerService) takes
+ * the job over: it finishes the remaining phases exactly as the owner would,
+ * never replaying an issued command, closes a fault the same way, and keeps
+ * the result for the owner's late Step/Ack. An unacknowledged lease grant
+ * that needed no PMIC access is withdrawn instead. */
 typedef struct {
   uint32_t Signature,State,Phase,Operation,Address,RequestedValue,Value;
   uint32_t Mask,ReadValue,PollCount,FinalResult,WriteCallbackActive;
@@ -225,11 +249,26 @@ typedef struct {
   /* First cause of the current fault, and deadline re-arms granted to
    * the current job. A new job clears both. */
   uint32_t FaultCause,ResumeCount;
+  /* Last call by the job's owner; set when a helper took the job over. */
+  uint64_t OwnerUs;
+  uint32_t TakenOver;
+  /* 0x910 enable bits a failed key-lease acquire may have set. */
+  uint32_t KeyLeaseResidualMask;
+  /* The SD rails may differ from SdBaseline (acquire wrote, release not done). */
+  uint32_t SdBaselineHeld;
+  /* SdPowerToken came from an acquire finished by takeover that its owner
+   * has not acknowledged: the next AcquireSdPower is given that token. */
+  uint32_t SdTokenOrphaned;
+  uint32_t OrphanNext;
+  MTK_PMIC_BROKER_ORPHAN Orphan[MTK_PMIC_BROKER_ORPHANS];
 } MTK_PMIC_BROKER;
 #define MTK_PMIC_BROKER_MAX_RESUMES 8U
 
 void MtkPmicBrokerInitialize(MTK_PMIC_BROKER *);
 int MtkPmicBrokerBlocksUfs(const MTK_PMIC_BROKER *);
+/* Under the caller's WACS lock: take over a stale job (see above) and return
+ * MtkPmicBrokerBlocksUfs afterwards. Never touches a live owner's job. */
+int MtkPmicBrokerService(MTK_PMIC_BROKER *,const MTK_PMIC_BROKER_IO *,int OtherOwned);
 MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
   MTK_PMIC_BROKER *,const MTK_PMIC_BROKER_IO *,int OtherOwned,
   MTK_PMIC_BROKER_REQUEST *);

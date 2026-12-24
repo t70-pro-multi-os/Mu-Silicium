@@ -47,6 +47,7 @@
 #define MTK_SCP_STEP_RUNNING    10U
 #define MTK_SCP_STEP_SLEEP      11U
 #define MTK_SCP_STEP_DONE       12U
+#define MTK_SCP_STEP_POWER      13U  /* before calibration; preserve existing step IDs */
 
 /*
  * Stock scp-mem-tbl (all alignments 0), after the 0x200000 secure-dump area:

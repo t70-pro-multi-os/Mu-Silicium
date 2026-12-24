@@ -101,6 +101,11 @@ def replay(build, run, tmp):
         remote.tables.clear()
 
     reject("installed ACPI table set", lambda: probe.acpi_tables(not devinfo))
+    hub = bytearray(remote.memory(address("T7SC"), tables["T7SC"]["bytes"]))
+    hub[36:40] = bytes(4)
+    change(address("T7SC"), checksum(hub), "T7SC startup state")
+    hub[10] ^= 1
+    change(address("T7SC"), checksum(hub), "T7SC header")
     if devinfo:
         key = "SSDT-T70DVINF"
         words = bytearray(remote.memory(address(key), tables[key]["bytes"]))
@@ -149,7 +154,11 @@ def replay(build, run, tmp):
         if "acpi_parameter_buffer" in handler:
             broken = prm.copy()
             struct.pack_into("<Q", broken, at+16, 0)
-            change(address("PRMT"), checksum(broken), "PRMT RTC parameter address")
+            change(address("PRMT"), checksum(broken), "unaligned RTC AML page")
+            # A different page is aligned but does not belong to this handler.
+            other = int(handler["acpi_parameter_buffer"], 16) + 0x1000
+            struct.pack_into("<Q", broken, at+16, other)
+            change(address("PRMT"), checksum(broken), "PRMT RTC AML parameter address")
 
 
 if __name__ == "__main__":

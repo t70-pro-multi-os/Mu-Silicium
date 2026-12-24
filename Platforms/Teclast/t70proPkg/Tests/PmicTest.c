@@ -29,6 +29,18 @@ static MTK_PMIC_WRAPPER_PROTOCOL Wrapper={Read,Write};
 static void Reset(void) { CHECK(mRegulatorBusy==0); memset(Regs,0,sizeof(Regs)); Reads=Writes=FailRead=FailWrite=0; mPmicWrapper=&Wrapper; InjectRead=0; NestedStatus=EFI_DEVICE_ERROR; }
 int main(void) {
   UINT32 uv; BOOLEAN enabled;
+  // SCP votes, independent of the AP voltages and sleep selectors.
+  Reset(); Regs[0x14a6/2]=0xff80; Regs[0x1bc6/2]=0x5580;
+  Regs[0x14a4/2]=0x22; Regs[0x1bc4/2]=0x60;
+  CHECK(RegulatorSetVoltage("buck_vcore_sshub",550000)==EFI_SUCCESS);
+  CHECK(RegulatorSetVoltage("ldo_vsram_others_sshub",750000)==EFI_SUCCESS);
+  CHECK(Regs[0x14a6/2]==0xff88 && Regs[0x1bc6/2]==0x55a8);
+  CHECK(RegulatorSetEnable("buck_vcore_sshub",TRUE)==EFI_SUCCESS);
+  CHECK(RegulatorSetEnable("ldo_vsram_others_sshub",TRUE)==EFI_SUCCESS);
+  CHECK(Regs[0x14a4/2]==0x23 && Regs[0x1bc4/2]==0x61 && Writes==4);
+  CHECK(RegulatorGetVoltage("buck_vcore_sshub",&uv)==EFI_SUCCESS && uv==550000);
+  CHECK(RegulatorGetVoltage("ldo_vsram_others_sshub",&uv)==EFI_SUCCESS && uv==750000);
+  CHECK(RegulatorSetVoltage("buck_vcore_sshub",550001)==EFI_INVALID_PARAMETER && Writes==4);
   Reset(); InjectRead=2;
   CHECK(RegulatorSetEnable("vmch_eint_low",TRUE)==EFI_TIMEOUT);
   printf("nested=%llu final_eint=%x final_ldo=%x\n",(unsigned long long)NestedStatus,Regs[0x1d70/2],Regs[0x1cd8/2]);

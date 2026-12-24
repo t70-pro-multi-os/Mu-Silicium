@@ -29,6 +29,61 @@ static unsigned Checks;
 #define CHECK(x) do { Checks++; if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
 #define MUST(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
 
+
+static EFI_BOOT_SERVICES Boot;
+EFI_BOOT_SERVICES *gBS = &Boot;
+EFI_GUID gMediaTekPmicProtocolGuid, gEfiAcpiTableProtocolGuid;
+static UINT32 CoreUv, SramUv, Tune, TuneError, RailOps, FailOp;
+static BOOLEAN CoreEnabled, SramEnabled, NoPmic, NoAcpi, AcpiFault;
+static T70_SCP_STATUS Diagnostic;
+
+static BOOLEAN IsCore (CONST CHAR8 *Name) {
+  MUST (!strcmp (Name,"buck_vcore_sshub") || !strcmp (Name,"ldo_vsram_others_sshub"));
+  return !strcmp (Name,"buck_vcore_sshub");
+}
+static EFI_STATUS EFIAPI GetUv (CONST CHAR8 *N, UINT32 *V) {
+  *V = IsCore (N) ? CoreUv : SramUv;
+  return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI GetOn (CONST CHAR8 *N, BOOLEAN *On) {
+  *On = IsCore (N) ? CoreEnabled : SramEnabled;
+  return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI SetUv (CONST CHAR8 *N, UINT32 V) {
+  if (IsCore (N)) CoreUv = V; else SramUv = V;
+  return ++RailOps == FailOp ? EFI_TIMEOUT : EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI SetOn (CONST CHAR8 *N, BOOLEAN On) {
+  if (On) MUST (CoreUv >= 500000 && SramUv == 750000);
+  if (IsCore (N)) CoreEnabled = On;
+  else { if (On) MUST (CoreEnabled); SramEnabled = On; }
+  return ++RailOps == FailOp ? EFI_TIMEOUT : EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI Install (EFI_ACPI_TABLE_PROTOCOL *This, VOID *Data, UINTN Bytes, UINTN *Key) {
+  (void)This;
+  MUST (Bytes == 56 && sizeof (Diagnostic) == Bytes);
+  Diagnostic = *(T70_SCP_STATUS *)Data;
+  MUST (!memcmp (&Diagnostic.Header.Signature, "T7SC", 4) &&
+        !memcmp (&Diagnostic.Header.OemTableId, "T70SCP01", 8) &&
+        Diagnostic.Header.Length == 56 && Diagnostic.Header.Revision == 1);
+  *Key = 1;
+  return AcpiFault ? EFI_DEVICE_ERROR : EFI_SUCCESS;
+}
+static MTK_PMIC_PROTOCOL Pmic = { NULL, NULL, SetOn, GetOn, SetUv, GetUv };
+static EFI_ACPI_TABLE_PROTOCOL Acpi = { Install, NULL };
+static EFI_STATUS EFIAPI Locate (EFI_GUID *Guid, VOID *Registration, VOID **Interface) {
+  MUST (!Registration);
+  if (Guid == &gMediaTekPmicProtocolGuid) {
+    if (NoPmic) return EFI_NOT_FOUND;
+    *Interface = &Pmic;
+  } else {
+    MUST (Guid == &gEfiAcpiTableProtocolGuid);
+    if (NoAcpi) return EFI_NOT_FOUND;
+    *Interface = &Acpi;
+  }
+  return EFI_SUCCESS;
+}
+
 static EFI_DXE_SERVICES Dxe;
 EFI_DXE_SERVICES *gDS = &Dxe;
 
@@ -218,6 +273,13 @@ VOID EFIAPI ArmCallSmc (ARM_SMC_ARGS *Args) {
   Args->Arg0 = 0;
   if (F == SIP_SCP_DVFS) {
     MUST (!Released || Op == DVFS_RESOURCE_REQ);
+    if (Op == DVFS_VCORE_ACQUIRE) {
+      MUST (Args->Arg2 == 0 && RailOps == 0);
+      Args->Arg0 = TuneError;
+      Args->Arg1 = Tune;
+      return;
+    }
+    MUST (CoreEnabled && SramEnabled);
     if (Op == DVFS_ULPOSC2_ON) Ulposc = TRUE;
     else if (Op == DVFS_ULPOSC2_OFF) Ulposc = FALSE;
     else if (Op == DVFS_ULPOSC2_DONE) { MUST (!Ulposc); Done5++; Note (EvCal); }
@@ -318,6 +380,9 @@ static EFI_STATUS EFIAPI FakeAdd (EFI_GCD_MEMORY_TYPE T, EFI_PHYSICAL_ADDRESS B,
 static EFI_STATUS EFIAPI FakeAttr (EFI_PHYSICAL_ADDRESS B, UINT64 L, UINT64 A) { (void)B; MUST (L == SIZE_4KB && A == EFI_MEMORY_UC); return EFI_SUCCESS; }
 
 static void Reset (void) {
+  memset (&Diagnostic, 0, sizeof (Diagnostic));
+  CoreEnabled = SramEnabled = NoPmic = NoAcpi = AcpiFault = FALSE;
+  CoreUv = SramUv = 500000; Tune = TuneError = RailOps = FailOp = 0;
   memset (Record, 0xA5, sizeof (Record));
   memset (Order, 0, sizeof (Order)); OrderCount = 0;
   BootSig = BOOT_SIGNATURE; DtbAddr = FDT_ADDR; DtbBytes = 0x40000;
@@ -337,7 +402,13 @@ static void Reset (void) {
 }
 
 // Whatever happened, no awake request may stay up (stock clears its status).
-static void Run (void) { CHECK (ScpBootDxeEntryPoint (NULL, NULL) == EFI_SUCCESS && AwakeReq == 0); }
+static void Run (void) {
+  CHECK (ScpBootDxeEntryPoint (NULL, NULL) == EFI_SUCCESS && AwakeReq == 0);
+  if (!NoAcpi) {
+    CHECK (Diagnostic.Step == Record[3] && Diagnostic.Status == (INT32)Record[4]);
+    CHECK (Diagnostic.Flags == Record[2] && Diagnostic.ReadyMs == Record[12] && Diagnostic.SmcResult == Record[14]);
+  }
+}
 
 static UINT32 R (unsigned Offset) { return Record[Offset / 4]; }
 // Nothing of the start is left held on the AP side: scp_sel gated, no
@@ -488,10 +559,38 @@ static void RealTable (void) {
   CHECK (OrderCount == 0);
 }
 
+
+static void PowerTest (void) {
+  Reset (); Run ();
+  CHECK (CoreUv == 550000 && SramUv == 750000 && RailOps == 4);
+  Reset (); Tune = 568750; Run ();
+  CHECK (CoreUv == 568750 && R (0) == MTK_SCP_HANDOFF_SIGNATURE);
+  Reset (); Tune = 558001; Run (); CHECK (CoreUv == 562500);
+  Reset (); Tune = 700000; TuneError = 1; Run (); CHECK (CoreUv == 550000);
+  Reset (); Tune = 1300000; Run (); ExpectFail (MTK_SCP_STEP_POWER, E_RANGE, FALSE);
+  CHECK (RailOps == 0 && !Done5);
+  Reset (); NoPmic = TRUE; Run (); ExpectFail (MTK_SCP_STEP_POWER, E_PMIC, FALSE);
+  Reset (); NoShareNode = 1; Run (); CHECK (!RailOps && Diagnostic.Status == E_SHARE);
+  for (unsigned Op = 1; Op <= 4; Op++) {
+    Reset (); FailOp = Op; Run ();
+    ExpectFail (MTK_SCP_STEP_POWER, E_PMIC, FALSE);
+    CHECK (!CoreEnabled && !SramEnabled && CoreUv == 500000 && SramUv == 500000);
+    CHECK (!Done5 && !Released && Diagnostic.Step == 13 && Diagnostic.Status == -5);
+  }
+  Reset (); CoreEnabled = TRUE; FailOp = 3; Run ();
+  CHECK (CoreEnabled && !SramEnabled && CoreUv == 500000 && SramUv == 500000);
+  Reset (); CoreEnabled = SramEnabled = TRUE; CoreUv = 550000; SramUv = 750000; Run ();
+  CHECK (RailOps == 0 && R (0) == MTK_SCP_HANDOFF_SIGNATURE);
+  Reset (); AcpiFault = TRUE; Run (); CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE);
+  Reset (); NoAcpi = TRUE; Run (); CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE);
+}
+
 int main (void) {
+  Boot.LocateProtocol = Locate;
   Dxe.GetMemorySpaceDescriptor = FakeDescriptor;
   Dxe.AddMemorySpace = FakeAdd;
   Dxe.SetMemorySpaceAttributes = FakeAttr;
+  PowerTest ();
   Success ();
   Failures ();
   RealTable ();

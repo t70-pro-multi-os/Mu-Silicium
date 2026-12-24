@@ -25,10 +25,8 @@
 // SCP stays awake instead. No DVFS vote is made: the SCP keeps its default
 // operating point.
 //
-// Not replayed yet: stock mt_pmic_sshub_init (scp_dvfs.c:1431-1474, called from
-// the scp-dvfs probe before the ULPOSC calibration) sets and enables the two
-// PMIC sensor-hub rails, VCORE_SSHUB 550000 uV and VSRAM_OTHERS_SSHUB
-// 750000 uV (stock device tree, scp-dvfs operating point 0).
+// Stock mt_pmic_sshub_init runs before calibration. Only the two
+// dedicated regulator votes apply on this board (no-pmic-rg-access).
 //
 // Every step is recorded in the MtkScpHandoff record; SNS0 reports present
 // only when all steps completed. A missing table, image or acknowledgement
@@ -36,6 +34,10 @@
 // 26 MHz hold was taken gives the hold and the SCP_REQ_26M request back.
 //
 #include <PiDxe.h>
+#include <IndustryStandard/Acpi10.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Protocol/AcpiTable.h>
+#include <Protocol/MtkPmic.h>
 #include <Library/ArmSmcLib.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
@@ -100,6 +102,7 @@
 
 // Secure monitor calls (SMC64 fast calls).
 #define SIP_SCP_DVFS        0xC2000232UL
+#define DVFS_VCORE_ACQUIRE  0U
 #define DVFS_RESOURCE_REQ   1U
 #define DVFS_ULPOSC2_ON     2U
 #define DVFS_ULPOSC2_OFF    3U
@@ -124,6 +127,7 @@
 #define E_DTB               (-2)
 #define E_SHARE             (-3)
 #define E_TABLE             (-4)
+#define E_PMIC              (-5)
 #define E_IMAGE             (-6)
 #define E_FMETER            (-7)
 #define E_RANGE             (-8)
@@ -531,6 +535,66 @@ SendCSleep (UINT32 Word0, UINT32 Word1, UINT32 AckMs)
   return Reason;
 }
 
+
+// /soc/scp-dvfs: pmic-sshub-support, no-pmic-rg-access, dvfs-opp[0].
+// scp_dvfs.c scp_get_vcore_table returns the tuned voltage in a1 on
+// success, or uses the DT default. The two selectors are linear 6.25 mV
+// steps starting at 500 mV. regulator_map_voltage_linear_range rounds up.
+#define SSHUB_VCORE     "buck_vcore_sshub"
+#define SSHUB_VSRAM     "ldo_vsram_others_sshub"
+#define SSHUB_CORE_UV   550000U
+#define SSHUB_SRAM_UV   750000U
+#define SSHUB_MAX_OPP_UV 725000U
+
+STATIC INT32
+PowerHub (VOID)
+{
+  MTK_PMIC_PROTOCOL *Pmic;
+  ARM_SMC_ARGS Args;
+  UINT32 Vcore = SSHUB_CORE_UV;
+  UINT32 OldCore, OldSram;
+  BOOLEAN CoreOn, SramOn;
+  EFI_STATUS Status;
+
+  Status = gBS->LocateProtocol (&gMediaTekPmicProtocolGuid, NULL, (VOID **)&Pmic);
+  if (EFI_ERROR (Status) || Pmic == NULL) return E_PMIC;
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = SIP_SCP_DVFS;
+  Args.Arg1 = DVFS_VCORE_ACQUIRE;
+  Args.Arg2 = 0; // OPP 0, DVFSRC gear 0
+  ArmCallSmc (&Args);
+  if (Args.Arg0 == 0 && (INT32)Args.Arg1 > 0) {
+    // A successful but out-of-range response must never program a rail.
+    if (Args.Arg1 < 500000U || Args.Arg1 > SSHUB_MAX_OPP_UV) return E_RANGE;
+    Vcore = (((UINT32)Args.Arg1 + 6249U) / 6250U) * 6250U;
+  }
+  if (EFI_ERROR (Pmic->RegulatorGetVoltage (SSHUB_VCORE, &OldCore)) ||
+      EFI_ERROR (Pmic->RegulatorGetVoltage (SSHUB_VSRAM, &OldSram)) ||
+      EFI_ERROR (Pmic->RegulatorIsEnabled (SSHUB_VCORE, &CoreOn)) ||
+      EFI_ERROR (Pmic->RegulatorIsEnabled (SSHUB_VSRAM, &SramOn))) return E_PMIC;
+
+  // mt_pmic_sshub_init: program both selectors before either enable.
+  // Do not touch the AP selectors or the PMIC mode/PMRC registers.
+  if (OldCore != Vcore && EFI_ERROR (Pmic->RegulatorSetVoltage (SSHUB_VCORE, Vcore))) goto RestoreCore;
+  if (OldSram != SSHUB_SRAM_UV &&
+      EFI_ERROR (Pmic->RegulatorSetVoltage (SSHUB_VSRAM, SSHUB_SRAM_UV))) goto RestoreSram;
+  if (!CoreOn && EFI_ERROR (Pmic->RegulatorSetEnable (SSHUB_VCORE, TRUE))) goto RestoreCoreEnable;
+  if (!SramOn && EFI_ERROR (Pmic->RegulatorSetEnable (SSHUB_VSRAM, TRUE))) {
+    // A failed transaction may already have reached the PMIC.
+    (VOID)Pmic->RegulatorSetEnable (SSHUB_VSRAM, FALSE);
+    goto RestoreCoreEnable;
+  }
+  return 0;
+
+RestoreCoreEnable:
+  if (!CoreOn) (VOID)Pmic->RegulatorSetEnable (SSHUB_VCORE, FALSE);
+RestoreSram:
+  if (OldSram != SSHUB_SRAM_UV) (VOID)Pmic->RegulatorSetVoltage (SSHUB_VSRAM, OldSram);
+RestoreCore:
+  if (OldCore != Vcore) (VOID)Pmic->RegulatorSetVoltage (SSHUB_VCORE, OldCore);
+  return E_PMIC;
+}
+
 // ---- Sequence -------------------------------------------------------------
 
 STATIC VOID
@@ -554,6 +618,10 @@ Start (VOID)
   Reason = ReadTable ();
   if (Reason != 0) { Fail (MTK_SCP_STEP_TABLE, Reason); return; }
   mFlags |= MTK_SCP_FLAG_TABLE | MTK_SCP_FLAG_MPU;   // LK's share comes with its MPU region
+
+  Step (MTK_SCP_STEP_POWER);
+  Reason = PowerHub ();
+  if (Reason != 0) { Fail (MTK_SCP_STEP_POWER, Reason); return; }
 
   Step (MTK_SCP_STEP_CALIBRATE);
   Reason = Calibrate ();
@@ -612,6 +680,42 @@ Start (VOID)
   DEBUG ((DEBUG_INFO, "T70 SCP: running, READY after %u ms\n", MmioRead32 (REC + 0x30)));
 }
 
+
+// A failed handoff must leave SNS0 absent. Export only status fields so
+// Windows GetSystemFirmwareTable can still diagnose the failed stage.
+typedef struct {
+  EFI_ACPI_DESCRIPTION_HEADER Header;
+  UINT32 Step;
+  INT32  Status;
+  UINT32 Flags;
+  UINT32 ReadyMs;
+  UINT32 SmcResult;
+} T70_SCP_STATUS;
+
+STATIC VOID
+PublishStatus (VOID)
+{
+  EFI_ACPI_TABLE_PROTOCOL *Acpi;
+  UINTN Key;
+  T70_SCP_STATUS Table = {
+    { SIGNATURE_32 ('T','7','S','C'), sizeof (T70_SCP_STATUS), 1, 0,
+      { 'T','7','0','P','R','O' }, SIGNATURE_64 ('T','7','0','S','C','P','0','1'), 1,
+      SIGNATURE_32 ('T','7','0','P'), 1 },
+    0, 0, 0, 0, 0
+  };
+  if (EFI_ERROR (gBS->LocateProtocol (&gEfiAcpiTableProtocolGuid, NULL, (VOID **)&Acpi)) ||
+      Acpi == NULL) return;
+  Table.Step = MmioRead32 (REC + 0x0C);
+  Table.Status = (INT32)MmioRead32 (REC + 0x10);
+  Table.Flags = MmioRead32 (REC + 0x08);
+  Table.ReadyMs = MmioRead32 (REC + 0x30);
+  Table.SmcResult = MmioRead32 (REC + 0x38);
+  // InstallAcpiTable copies the table and computes its checksum.
+  if (EFI_ERROR (Acpi->InstallAcpiTable (Acpi, &Table, sizeof (Table), &Key))) {
+    DEBUG ((DEBUG_WARN, "T70 SCP: status table unavailable\n"));
+  }
+}
+
 EFI_STATUS EFIAPI
 ScpBootDxeEntryPoint (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
 {
@@ -623,5 +727,6 @@ ScpBootDxeEntryPoint (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTabl
   mFlags = 0;
   Step (MTK_SCP_STEP_MAP);
   Start ();
+  PublishStatus ();
   return EFI_SUCCESS;
 }

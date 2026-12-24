@@ -294,7 +294,7 @@ class Probe:
         assert "SSDT-T70DVINF" not in expected
         if devinfo:
             expected["SSDT-T70DVINF"] = expected_devinfo(self.b)
-        required=set(expected)|{"PRMT"}
+        required=set(expected)|{"PRMT","T7SC"}
         if "BGRT" in installed:
             # The normal boot path can advertise its boot logo dynamically.
             bgrt = installed["BGRT"][1]
@@ -303,6 +303,12 @@ class Probe:
             required.add("BGRT")
         assert installed.keys()==required,("installed ACPI table set",
             "missing",sorted(required-installed.keys()),"unexpected",sorted(installed.keys()-required))
+        hub_address,hub=installed["T7SC"]
+        assert len(hub)==56 and hub[8]==1 and hub[10:24]==b"T70PROT70SCP01", "T7SC header"
+        step,status,flags,ready,smc=struct.unpack_from("<IiIII",hub,36)
+        assert 1<=step<=13 and flags<=255 and ((step==12 and status==0 and flags==255)
+            or (step!=12 and status<0)), "T7SC startup state"
+        (self.out/"installed-T7SC.bin").write_bytes(hub)
         prm_address,prm=installed["PRMT"]
         handlers=check_prmt(prm,self.address,self.read64,(self.b/"AARCH64/MtkMdPrm.efi").is_file())
         (self.out/"installed-PRMT.bin").write_bytes(prm)
@@ -310,6 +316,9 @@ class Probe:
             installed_sha256=hashlib.sha256(prm).hexdigest(),
             dynamic_module_and_handlers_validated=True,handlers=handlers,
             handler_execution_validated=False)}
+        result["T7SC"]=dict(address=hex(hub_address),bytes=len(hub),
+            installed_sha256=hashlib.sha256(hub).hexdigest(),step=step,status=status,
+            flags=flags,ready_ms=ready,smc=smc)
         for sig,(name,original) in expected.items():
             address,actual=installed[sig]
             assert actual[:4]==original[:4] and len(actual)==len(original),(sig,len(actual),len(original))
@@ -566,6 +575,12 @@ def exercise(remote,monitor,build,out,mode,report):
     p=Probe(remote,monitor,build,out);report["probe_calls"]=p.calls;p.refresh()
     report["loaded_modules"]={n:hex(a) for n,a in sorted(p.images.items())}
     report["installed_acpi"]=p.acpi_tables(report.get("devinfo_fixture") == "valid")
+    # Compare the public status-only table to ScpBootDxe's private handoff.
+    hub=report["installed_acpi"]["tables"]["T7SC"]
+    record=remote.memory(0x43F7F6C0,64)
+    assert (hub["step"],hub["status"],hub["flags"],hub["ready_ms"],hub["smc"]) == (
+        *struct.unpack_from("<Ii",record,12),struct.unpack_from("<I",record,8)[0],
+        struct.unpack_from("<I",record,48)[0],struct.unpack_from("<I",record,56)[0]), "T7SC handoff mismatch"
     if (build/"AARCH64/T70SecureRngDxe.efi").is_file():
         handles = p.handles("3152bca5-eade-433d-862e-c01cdc291f44")
         assert not handles, ("RNG published without a secure source on the QEMU board", handles)

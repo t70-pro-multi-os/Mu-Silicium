@@ -104,6 +104,29 @@ Windows가 코어를 모두 켜려면 슬롯 B의 하이퍼바이저도 PSCI 규
 gz 파티션은 순정 그대로 두고, lk 파티션의 `bl2_ext`가 gz를 적재한 직후 이 고침을 적용한다
 (LK 쪽 명세는 문서의 "LK 쪽 구현 명세").
 
+### 센서 허브와 화면 회전
+
+SCP 시작 코드는 `Drivers/ScpBootDxe`에 있다. 순정 DT의
+`/soc/scp-dvfs`는 `pmic-sshub-support`와 `no-pmic-rg-access`를 함께 지정한다.
+Linux `drivers/misc/mediatek/scp/rv/scp_dvfs.c`의 `scp_get_vcore_table`과
+`mt_pmic_sshub_init` 순서대로 보정 전압과 OPP 0의 SRAM 전압을 선택하고
+전용 레귤레이터 두 개를 켠 뒤 ULPOSC2를 보정한다. 선택자와 활성 비트는
+`mt6358-regulator.c`의 `MT6358_SSHUB` 및 `include/linux/mfd/mt6358/registers.h`에 따른다.
+
+`Windows/Tools/Collect-T70Display.cmd`는 Windows의
+[GetSystemFirmwareTable](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemfirmwaretable)
+로 ACPI `T7SC`를 읽는다. 36바이트 헤더 뒤에는 단계, 상태, 완료 비트,
+READY 소요 시간(ms), SMC 결과가 32비트씩 있다. 상태만 부호가 있다.
+단계 13은 전원 설정, 4는 클럭 보정, 8은 READY 대기, 12는 완료다.
+실패한 경우 SNS0을 노출하지 않는다. QEMU 표준 시험은 SCP 공유 영역이
+없어 2단계에서 -3을 기록한다. PMIC와 SCP의 성공 경로는 아래 모의 시험으로 검사한다.
+
+```sh
+pkg=Platforms/Teclast/t70proPkg
+T70_BUILD_OUTPUT="$HOME/out/t70pro-firmware" python3 -B "$pkg/verify-mediatek.py" \
+  --tests ScpBootDxeTest PmicTest --output "$HOME/out/t70pro-firmware/hub-tests.json"
+```
+
 ## 3. Windows 드라이버
 
 ```sh

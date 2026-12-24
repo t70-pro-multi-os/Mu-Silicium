@@ -235,6 +235,18 @@ STATIC CONST MTK_REGULATOR_DESC mRegulators[] = {
     },
   },
   {
+    // MT6358_SSHUB in mt6358-regulator.c (MT6366). These selectors
+    // vote for the sensor hub independently of the AP's live VCORE.
+    .Name = "buck_vcore_sshub",
+    .Type = Buck,
+    .Buck = { 0x14a4, 0x14a6, 0x7f, 6250, 500000, 1293750 },
+  },
+  {
+    .Name = "ldo_vsram_others_sshub",
+    .Type = Buck,
+    .Buck = { 0x1bc4, 0x1bc6, 0x7f, 6250, 500000, 1293750 },
+  },
+  {
     .Name = "buck_vgpu",
     .Type = Buck,
     .Buck =

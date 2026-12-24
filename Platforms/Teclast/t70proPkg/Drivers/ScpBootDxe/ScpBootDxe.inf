@@ -26,6 +26,11 @@
   IoLib
   TimerLib
   UefiDriverEntryPoint
+  UefiBootServicesTableLib
+
+[Protocols]
+  gMediaTekPmicProtocolGuid
+  gEfiAcpiTableProtocolGuid
 
 [Depex]
-  TRUE
+  gMediaTekPmicProtocolGuid AND gEfiAcpiTableProtocolGuid

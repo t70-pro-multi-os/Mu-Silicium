@@ -20,6 +20,7 @@
   UefiBootServicesTableLib
   DebugLib
   PcdLib
+  TimerLib
 
 [Protocols]
   gMediaTekGpioProtocolGuid

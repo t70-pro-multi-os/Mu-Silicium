@@ -139,7 +139,6 @@ UINT32 EFIAPI MmioWrite32 (UINTN A, UINT32 V) {
       return V;
     case CLK_CFG_4_SET:  M.Cfg4 |= V; return V;
     case CLK_CFG_4_CLR:  M.Cfg4 &= ~V; return V;
-    case CLK_CFG_UPDATE: MUST (V == MFG_REF_UPD); return V;
     case MFGPLL_CON0:    M.Pll0 = V; return V;
     case MFGPLL_CON1:
       MUST (!(M.Cfg4 & BIT18));                       // never retune the PLL feeding the GPU

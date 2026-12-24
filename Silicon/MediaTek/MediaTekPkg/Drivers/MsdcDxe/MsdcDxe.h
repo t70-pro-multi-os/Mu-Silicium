@@ -121,6 +121,9 @@
 #define MSDC_IOCON_RSPL         (BIT1)
 #define MSDC_IOCON_DDLSEL       (BIT3)
 
+/* MSDC_PS */
+#define MSDC_PS_DAT0            (BIT16)
+
 /* MSDC_INT | INTEN */
 #define MSDC_INT_MMCIRQ         (BIT0)
 #define MSDC_INT_MSDCCDSC       (BIT1)
@@ -156,6 +159,7 @@
 #define SDC_CMD_RW              (BIT13)
 #define SDC_CMD_STOP_CMD        (BIT14)
 #define SDC_CMD_AUTO12          (BIT28)
+#define SDC_CMD_VOL_SWITCH      (BIT30)
 #define SDC_CMD_BLK_SIZE_SHIFT  (16)
 
 /* SDC_STS */
@@ -257,6 +261,8 @@ typedef struct {
   UINT8 ChildRetryDelay;
   UINT8 IdentifyRetryCountdown;
   UINT8 IdentifyRetryDelay;
+  // SdSwitchTo18V is sending CMD11; nobody else may.
+  BOOLEAN VoltageSwitch;
 } MSDC_PRIVATE_DATA;
 
 typedef
@@ -295,7 +301,7 @@ EFI_STATUS MsdcResetDevice (
   );
 
 EFI_STATUS
-MsdcSendCmd (
+MsdcExecute (
   MSDC_PRIVATE_DATA* Private,
   EFI_SD_MMC_PASS_THRU_COMMAND_PACKET *Packet
   );

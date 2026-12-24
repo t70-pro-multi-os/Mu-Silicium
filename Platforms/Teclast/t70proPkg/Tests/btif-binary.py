@@ -13,15 +13,14 @@ SHA='1570949e96c7d9495be844a05f50925088b60bfbd9054d40867f7c4885233bbc'
 READ=C.CFUNCTYPE(C.c_int,C.c_void_p,C.c_uint,C.c_uint,C.c_uint,C.POINTER(C.c_uint))
 WRITE=C.CFUNCTYPE(C.c_int,C.c_void_p,C.c_uint,C.c_uint,C.c_uint,C.c_uint)
 BARRIER=C.CFUNCTYPE(None,C.c_void_p)
-WAIT=C.CFUNCTYPE(C.c_int,C.c_void_p,C.c_uint,C.c_uint)
 class Io(C.Structure):
  _fields_=[('Context',C.c_void_p),('Read',READ),('Write',WRITE),('Barrier',BARRIER)]
 class Core(C.Structure):
- _fields_=[('Io',Io)]+[(n,C.c_uint) for n in ('Initialized','Owned','Running','Faulted','Uncertain')]+[('Saved',C.c_uint*5)]+[(n,C.c_uint) for n in ('SavedWake','WakeOwned','Head','Tail','Count')]+[('Tx',C.c_ubyte*4096)]
+ _fields_=[('Io',Io)]+[(n,C.c_uint) for n in ('Initialized','Owned','Running','Faulted','Uncertain','Head','Tail','Count')]+[('Tx',C.c_ubyte*4096)]
 class Service(C.Structure):
  _fields_=[(n,C.c_uint) for n in ('Received','Transmitted','More','Handled')]
 def compare(lib,loader,path):
- selected=('hal_btif_hw_init','hal_btif_send_data','hal_btif_irq_handler','hal_btif_raise_wak_sig','readl','writel','writeb')
+ selected=('hal_btif_hw_init','hal_btif_send_data','hal_btif_irq_handler','readl','writel','writeb')
  raw,sec,sy,ranges,bases,u,stub,external,address,relocations=loader(path,selected,image_base=0x18000000)
  assert hashlib.sha256(raw).hexdigest()==SHA
  assert sy['readl'][2]==0xa7f0 and sy['writel'][2]==0xa774
@@ -31,13 +30,13 @@ def compare(lib,loader,path):
  u.mem_map(dat,0x10000);u.mem_map(stack,0x10000);u.mem_map(mmio,0x1000)
  info=dat;kfifo=dat+0x1000;executed=set();old=None;port=None;pending=bytearray();inq=outq=0
  traps={v:k for k,v in external.items()};traps[callback]='rx_callback'
- allowed={'_raw_spin_lock_irqsave','_raw_spin_unlock_irqrestore','log_read_mmio','log_post_read_mmio','log_write_mmio','log_post_write_mmio','mtk_btif_hal_get_log_lvl','__kfifo_in','__kfifo_out','rx_callback','usleep_range_state'}
+ allowed={'_raw_spin_lock_irqsave','_raw_spin_unlock_irqrestore','log_read_mmio','log_post_read_mmio','log_write_mmio','log_post_write_mmio','mtk_btif_hal_get_log_lvl','__kfifo_in','__kfifo_out','rx_callback'}
  # Defined symbols called with direct branches also need explicit boundaries.
  for n in allowed:
   if n in sy:traps[address(sy[n])]=n
  def fresh(seed=0):
-  return {'words':{0x0c:0x37^seed,0x6c:0x80000002^(seed<<4),0x60:0x135a^seed,0x4c:0x80^(seed<<4),4:0xa0^(seed<<4),0x14:0x60,0x64:0xa4},
-   'rx':b'','offset':0,'kind':4,'sent':bytearray(),'writes':[],'barriers':0,'callbacks':[],'waits':[]}
+  return {'words':{0x0c:0x37^seed,0x6c:0x80000002^(seed<<4),0x60:0x135a^seed,0x4c:0x80^(seed<<4),4:0xa0^(seed<<4),0x14:0x60},
+   'rx':b'','offset':0,'kind':4,'sent':bytearray(),'writes':[],'barriers':0,'callbacks':[]}
  def read(state,region,offset,width):
   if region in (1,2):assert offset==8 and width==4;return 0
   assert region==0
@@ -61,16 +60,11 @@ def compare(lib,loader,path):
   write(port,region,offset,width,value);return 0
  @BARRIER
  def barrier(context):port['barriers']+=1
- @WAIT
- def wait(context,minimum,maximum):
-  assert (minimum,maximum)==(128,160) and not port['words'][0x64]&1
-  port['waits'].append((minimum,maximum));return 0
  io=Io(None,rd,wr,barrier);b=Core();result=Service();rx=C.create_string_buffer(256)
  lib.MtkBtifInit.argtypes=[C.POINTER(Core),C.POINTER(Io)]
  lib.MtkBtifStart.argtypes=[C.POINTER(Core),C.c_uint,C.c_uint]
  lib.MtkBtifService.argtypes=[C.POINTER(Core),C.c_void_p,C.c_uint,C.POINTER(Service)]
  lib.MtkBtifStpWrite.argtypes=[C.c_void_p,C.c_void_p,C.c_uint,C.POINTER(C.c_uint)]
- lib.MtkBtifRaiseWake.argtypes=[C.POINTER(Core),WAIT]
  lib.MtkBtifStop.argtypes=[C.POINTER(Core)]
  def memory_read(uc,access,at,size,value,context):
   assert mmio<=at<mmio+0x1000
@@ -90,9 +84,6 @@ def compare(lib,loader,path):
     assert a==kfifo and c<=4096-len(pending);pending.extend(bytes(uc.mem_read(p,c)));inq+=c;update_kfifo();v=c
    elif name=='__kfifo_out':
     assert a==kfifo and c in (8,16);v=min(c,len(pending));uc.mem_write(p,bytes(pending[:v]));del pending[:v];outq+=v;update_kfifo()
-   elif name=='usleep_range_state':
-    assert (a,p,c)==(128,160,2) and not old['words'][0x64]&1
-    old['waits'].append((a,p))
    elif name=='rx_callback':
     assert a==info and 1<=c<=256;old['callbacks'].append(bytes(uc.mem_read(p,c)))
    uc.reg_write(UC_ARM64_REG_X0,v);uc.reg_write(UC_ARM64_REG_PC,uc.reg_read(UC_ARM64_REG_LR));return
@@ -117,19 +108,12 @@ def compare(lib,loader,path):
   assert call('hal_btif_hw_init')==0
   assert lib.MtkBtifStart(C.byref(b),tx,trigger)==0
   assert old['writes']==port['writes'] and old['barriers']==port['barriers']==13
- init_cases=tx_cases=rx_cases=irq_cases=wake_cases=0
+ init_cases=tx_cases=rx_cases=irq_cases=0
  for seed in (0,1,4,0x80):
   for tx in range(16):
    for trigger in range(8):
     reset(seed,tx,trigger);start();init_cases+=1
  tx=8;trigger=1
- for baseline in (0,1,0xa4,0xa5,0x80000000,0x80000001):
-  reset();start();old['words'][0x64]=port['words'][0x64]=baseline
-  assert call('hal_btif_raise_wak_sig')==0 and lib.MtkBtifRaiseWake(C.byref(b),wait)==0
-  assert old['writes']==port['writes'] and old['barriers']==port['barriers']
-  assert old['waits']==port['waits']==[(128,160)] and b.SavedWake==baseline
-  assert lib.MtkBtifStop(C.byref(b))==0 and port['words'][0x64]==baseline
-  wake_cases+=1
  for count in (1,2,7,8,9,15,16,17,31,32,255,256,257,1994,1995,1996):
   for lsr in (0,0x20,0x40,0x60):
    reset();start();body=bytes((i*57+count)&255 for i in range(count))
@@ -166,11 +150,11 @@ def compare(lib,loader,path):
     assert original_result==(count%256 if count%256 else -1)
     assert old['writes']==port['writes'] and old['barriers']==port['barriers']
     rx_cases+=1
- print(f'Stock BTIF: {init_cases} initialization, {tx_cases} queued TX, {irq_cases} TX IRQ and {rx_cases} RX and {wake_cases} wake comparisons passed',flush=True)
+ print(f'Stock BTIF: {init_cases} initialization, {tx_cases} queued TX, {irq_cases} TX IRQ and {rx_cases} RX comparisons passed',flush=True)
  return {'status':'passed','module_sha256':SHA,'functions':{n:{'section':sy[n][1],'offset':sy[n][2],'bytes':sy[n][3]} for n in selected},
-  'relocations':relocations,'initialization_cases':init_cases,'tx_queue_cases':tx_cases,'tx_irq_cases':irq_cases,'rx_cases':rx_cases,'wake_cases':wake_cases,
-  'comparisons':init_cases+tx_cases+irq_cases+rx_cases+wake_cases,'executed_virtual_services':sorted(executed),
+  'relocations':relocations,'initialization_cases':init_cases,'tx_queue_cases':tx_cases,'tx_irq_cases':irq_cases,'rx_cases':rx_cases,
+  'comparisons':init_cases+tx_cases+irq_cases+rx_cases,'executed_virtual_services':sorted(executed),
   'actual_original_MMIO_instruction_widths_and_DSB_SY_checked':True,
   'FIFO_2002_byte_frame_through_original_hal_send_and_irq':True,
-  'intentional_changes':['Bound RX work to caller capacity instead of unbounded stock IRQ loop','Report all received bytes; stock return count omits complete 256-byte chunks','Reject queue pressure without accepting a frame prefix','Require idle exclusive handoff and retain baseline/lease after failed IO'],
+  'intentional_changes':['Bound RX work to caller capacity instead of unbounded stock IRQ loop','Report all received bytes; stock return count omits complete 256-byte chunks','Reject queue pressure without accepting a frame prefix'],
   'scope':'Original ARM64 init/send/IRQ and ordered readl/writel/writeb bodies in Unicorn; physical FIFO/IRQ, kfifo, locks and logging virtual. No module init, DMA engine, clock/power provider, OS IRQ registration, RF or tablet access'}

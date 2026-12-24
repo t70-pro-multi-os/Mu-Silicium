@@ -222,14 +222,20 @@ FakeUpdateRegister(
     return MtkHusb311TypecSuccess;
   }
   if ((Register == MTK_HUSB311_TYPEC_REG_FAULT_STATUS) && (Mask != 0xFFU)) {
-    /* The VCONN over-current clear. */
-    CHECK(Mask == MTK_HUSB311_TYPEC_FAULT_VCONN_OC_MASK && Value == Mask);
+    /* The VCONN over-current clear, or at run time the faults just read. */
+    CHECK(Value == Mask && Value != 0U && (Value & (MTK_HUSB311_U8)~Fake->Registers[Register]) == 0U);
+    if (!Fake->StickyFault) {
+      Fake->Registers[Register] &= (MTK_HUSB311_U8)~Value;
+    }
+    return MtkHusb311TypecSuccess;
+  }
+  if (Register == MTK_HUSB311_TYPEC_REG_ALERT_HIGH) {
+    CHECK(Mask == 0x02U && Value == Mask);
     Fake->Registers[Register] &= (MTK_HUSB311_U8)~Value;
     return MtkHusb311TypecSuccess;
   }
   if (Register == MTK_HUSB311_TYPEC_REG_VENDOR_ALERT) {
-    CHECK(Mask == Value && Value != 0U &&
-          (Value & (MTK_HUSB311_U8)~(2U | MTK_HUSB311_TYPEC_VENDOR_CC_EVENTS)) == 0U);
+    CHECK(Mask == Value && Value != 0U && (Value & (MTK_HUSB311_U8)~Fake->Registers[Register]) == 0U);
     Fake->Registers[Register] = (MTK_HUSB311_U8)(
       (Fake->Registers[Register] & (MTK_HUSB311_U8)~Value) | Fake->VendorAfterAck);
     Fake->Registers[MTK_HUSB311_TYPEC_REG_ALERT] |= Fake->AlertAfterAck;
@@ -1470,7 +1476,7 @@ CheckVconnPartner(void)
   CHECK(MtkHusb311TypecSetOptions(&Core, 0x10U) == MtkHusb311TypecInvalid);
   CHECK(MtkHusb311TypecSetOptions(0, 0U) == MtkHusb311TypecInvalid);
   CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
-                                  MTK_HUSB311_TYPEC_OPTION_CC_EVENTS) == MtkHusb311TypecSuccess);
+                                  MTK_HUSB311_TYPEC_OPTION_RUNTIME) == MtkHusb311TypecSuccess);
   CHECK(MtkHusb311TypecStopVconn(&Core, 1U) == MtkHusb311TypecStaleToken);
 
   for (Pin = MTK_HUSB311_TYPEC_CC_PIN_1; Pin <= MTK_HUSB311_TYPEC_CC_PIN_2; ++Pin) {
@@ -1507,7 +1513,7 @@ CheckVconnPartner(void)
     /* Detach: VCONN off again, then the release restores the rest. */
     Before = Fake.UpdateCount;
     CHECK(MtkHusb311TypecStopVconn(&Core, Token) == MtkHusb311TypecSuccess);
-    CHECK(Core.Diagnostic.Step == 19U && Core.VconnFaults == 0U);
+    CHECK(Core.Diagnostic.Step == 19U);
     CHECK(Fake.UpdateRegister[Before] == MTK_HUSB311_TYPEC_REG_POWER_CONTROL);
     CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] == 0U &&
           Fake.Registers[MTK_HUSB311_TYPEC_REG_IDLE_CTRL] == MTK_HUSB311_TYPEC_IDLE_RUN &&
@@ -1550,18 +1556,20 @@ CheckVconnPartner(void)
     CHECK(Core.State == MtkHusb311TypecStateIdle);
   }
 
-  /* VCONN over-current: the probe ends at the VCONN check, VCONN goes off,
-   * the fault is counted and cleared, and nothing else stays changed. */
+  /* VCONN over-current: the fault is counted and cleared and the port goes
+   * on, as stock tcpci_alert_fault does. */
   InitializeFake(&Fake, &Core);
   Fake.Registers[MTK_HUSB311_TYPEC_REG_IDLE_CTRL] = MTK_HUSB311_TYPEC_IDLE_RUN;
   Fake.AttachPin = MTK_HUSB311_TYPEC_CC_PIN_1;
   Fake.RaPin = MTK_HUSB311_TYPEC_CC_PIN_2;
   Fake.VconnOverload = 1U;
-  CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN) == MtkHusb311TypecSuccess);
-  CHECK(MtkHusb311TypecAcquireSource(&Core, &Token) == MtkHusb311TypecNotReady);
-  CHECK(Core.State == MtkHusb311TypecStateIdle && Token == 0U && Core.VconnFaults == 1U);
-  CHECK(Core.ProbeAbort.Step == 18U &&
-        Core.ProbeAbort.Register == MTK_HUSB311_TYPEC_REG_FAULT_STATUS);
+  CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
+                                  MTK_HUSB311_TYPEC_OPTION_RUNTIME) == MtkHusb311TypecSuccess);
+  CHECK(MtkHusb311TypecAcquireSource(&Core, &Token) == MtkHusb311TypecSuccess);
+  CHECK(Core.Partner == MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK && Core.Faults == 1U &&
+        Core.FaultBits == MTK_HUSB311_TYPEC_FAULT_VCONN_OC_MASK);
+  CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] == MTK_HUSB311_TYPEC_POWER_VCONN_MASK);
+  CHECK(MtkHusb311TypecReleaseSource(&Core, Token) == MtkHusb311TypecSuccess);
   CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_FAULT_STATUS] == 0U &&
         Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] == 0U &&
         Fake.Registers[MTK_HUSB311_TYPEC_REG_IDLE_CTRL] == MTK_HUSB311_TYPEC_IDLE_RUN &&
@@ -1619,6 +1627,9 @@ CheckPdReceive(void)
           Fake.Registers[MTK_HUSB311_TYPEC_REG_TCPC_CONTROL] == MTK_HUSB311_TYPEC_TCPC_ORIENT_MASK &&
           Fake.Registers[MTK_HUSB311_TYPEC_REG_POWER_CONTROL] == 0U);
     CHECK(MtkHusb311TypecSetPdRx(&Core, Token, 0x22U) == MtkHusb311TypecInvalid);
+    CHECK(MtkHusb311TypecSetPdRx(&Core, Token, MTK_HUSB311_TYPEC_RX_PD_HARD_RESET) ==
+          MtkHusb311TypecSuccess);
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] == MTK_HUSB311_TYPEC_RX_PD_HARD_RESET);
     CHECK(MtkHusb311TypecSetPdRx(&Core, Token, MTK_HUSB311_TYPEC_RX_PD_SOP) ==
           MtkHusb311TypecSuccess);
     CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] == MTK_HUSB311_TYPEC_RX_PD_SOP);
@@ -1984,7 +1995,7 @@ CheckAccessories(void)
     Fake.AttachPin = Kind == 0U ? MTK_HUSB311_TYPEC_CC_PIN_NONE : 3U;
     Fake.AttachAfterMs = 40U;
     CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
-                                    MTK_HUSB311_TYPEC_OPTION_CC_EVENTS |
+                                    MTK_HUSB311_TYPEC_OPTION_RUNTIME |
                                     MTK_HUSB311_TYPEC_OPTION_PD |
                                     MTK_HUSB311_TYPEC_OPTION_ACCESSORY) == MtkHusb311TypecSuccess);
     CHECK(MtkHusb311TypecAcquireSource(&Core, &Token) == MtkHusb311TypecSuccess);
@@ -1999,11 +2010,11 @@ CheckAccessories(void)
     CHECK(FindUpdate(&Fake, 0U, MTK_HUSB311_TYPEC_REG_TCPC_CONTROL) == Fake.UpdateCount);
     CHECK(FindUpdate(&Fake, 0U, MTK_HUSB311_TYPEC_REG_IDLE_CTRL) == Fake.UpdateCount);
     CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
-    /* Both pins keep the accessory's termination (stock typec_is_cc_attach):
-     * Ra and Rd mixed, one pin open, or both open is a detach. */
+    /* One pin open, or both, is a detach; Ra and Rd mixed is not (stock
+     * typec_is_cc_attach). */
     Fake.RaPin = MTK_HUSB311_TYPEC_CC_PIN_1;
     Fake.AttachPin = MTK_HUSB311_TYPEC_CC_PIN_2;
-    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecConflict);
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
     Fake.AttachPin = MTK_HUSB311_TYPEC_CC_PIN_NONE;
     CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecConflict);
     Fake.RaPin = 0U;
@@ -2072,7 +2083,7 @@ CheckAccessories(void)
                                                             MTK_HUSB311_TYPEC_CC_PIN_NONE;
       CHECK(MtkHusb311TypecBeginAccessoryProbe(&Core) == MtkHusb311TypecInvalid);
       CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_VCONN |
-                                      MTK_HUSB311_TYPEC_OPTION_CC_EVENTS |
+                                      MTK_HUSB311_TYPEC_OPTION_RUNTIME |
                                       MTK_HUSB311_TYPEC_OPTION_ACCESSORY) == MtkHusb311TypecSuccess);
       CHECK(MtkHusb311TypecBeginSourceProbe(&Core) == MtkHusb311TypecNotReady);
       CHECK(Core.State == MtkHusb311TypecStateIdle && !Core.VbusExternal);
@@ -2114,6 +2125,72 @@ CheckAccessories(void)
   CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_ROLE_CONTROL] == 0x52U);
 }
 
+/* MTK_HUSB311_TYPEC_OPTION_RUNTIME, as the stock alert handler works: faults
+ * and vendor alerts are written back and counted and refuse nothing. */
+static void
+CheckRuntime(void)
+{
+  FAKE_TCPC Fake;
+  MTK_HUSB311_TYPEC_CORE Core;
+  MTK_HUSB311_TOKEN Token;
+  MTK_HUSB311_U8 Level;
+  unsigned Index;
+
+  /* The power-up: a fault that latches again does not refuse it, and
+   * reception is off (PD_RX_CAP_PE_IDLE). The firmware keeps both as is. */
+  for (Index = 0U; Index < 2U; ++Index) {
+    InitializeFake(&Fake, &Core);
+    if (Index == 0U) {
+      CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_RUNTIME) == MtkHusb311TypecSuccess);
+    }
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_FAULT_STATUS] = 0x80U;
+    Fake.StickyFault = 1U;
+    CHECK(MtkHusb311TypecPowerUp(&Core) ==
+          (Index == 0U ? MtkHusb311TypecSuccess : MtkHusb311TypecNotReady));
+    CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_RX_DETECT] == (Index == 0U ? 0U : 0x07U));
+  }
+
+  /* A source: a VCONN over-voltage and every vendor alert at the probe. */
+  InitializeFake(&Fake, &Core);
+  CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_RUNTIME) == MtkHusb311TypecSuccess);
+  Fake.Registers[MTK_HUSB311_TYPEC_REG_BMC_CTRL] = 0x27U;
+  Fake.Registers[MTK_HUSB311_TYPEC_REG_FAULT_STATUS] = MTK_HUSB311_TYPEC_FAULT_VCONN_OV_MASK;
+  Fake.Registers[MTK_HUSB311_TYPEC_REG_ALERT_HIGH] = 0x02U;
+  Fake.Registers[MTK_HUSB311_TYPEC_REG_VENDOR_ALERT] = 0x27U;
+  Fake.AttachPin = MTK_HUSB311_TYPEC_CC_PIN_1;
+  CHECK(MtkHusb311TypecAcquireSource(&Core, &Token) == MtkHusb311TypecSuccess);
+  CHECK(Core.Faults == 1U && Core.FaultBits == MTK_HUSB311_TYPEC_FAULT_VCONN_OV_MASK);
+  /* husb311_fault_status_clear: the discharge goes off with the fault. */
+  CHECK(Fake.Registers[MTK_HUSB311_TYPEC_REG_BMC_CTRL] == 0x07U);
+  CHECK(!Fake.Registers[MTK_HUSB311_TYPEC_REG_FAULT_STATUS] &&
+        !Fake.Registers[MTK_HUSB311_TYPEC_REG_ALERT_HIGH] &&
+        !Fake.Registers[MTK_HUSB311_TYPEC_REG_VENDOR_ALERT]);
+  /* Any fault while it is attached, and another termination on its pin. */
+  for (Index = 0U; Index < 8U; ++Index) {
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_FAULT_STATUS] = (MTK_HUSB311_U8)(1U << Index);
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_ALERT_HIGH] = 0x02U;
+    Fake.Registers[MTK_HUSB311_TYPEC_REG_VENDOR_ALERT] = (MTK_HUSB311_U8)(1U << Index);
+    CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+    CHECK(Core.Faults == 2U + Index && Core.FaultBits == (0x80U | ((2U << Index) - 1U)));
+  }
+  Fake.AttachPin = MTK_HUSB311_TYPEC_CC_PIN_NONE;
+  Fake.RaPin = 3U;
+  CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecSuccess);
+  Fake.RaPin = MTK_HUSB311_TYPEC_CC_PIN_2;
+  CHECK(MtkHusb311TypecValidateSource(&Core, Token) == MtkHusb311TypecConflict);
+
+  /* A sink. */
+  InitializeSinkFake(&Fake, &Core, MTK_HUSB311_TYPEC_CC_PIN_1);
+  CHECK(MtkHusb311TypecSetOptions(&Core, MTK_HUSB311_TYPEC_OPTION_RUNTIME |
+                                  MTK_HUSB311_TYPEC_OPTION_PD) == MtkHusb311TypecSuccess);
+  Fake.Registers[MTK_HUSB311_TYPEC_REG_FAULT_STATUS] = 0x01U;
+  Fake.Registers[MTK_HUSB311_TYPEC_REG_VENDOR_ALERT] = 0x04U;
+  CHECK(MtkHusb311TypecAcquireSink(&Core, &Token) == MtkHusb311TypecSuccess && Core.Faults == 1U);
+  Fake.Registers[MTK_HUSB311_TYPEC_REG_FAULT_STATUS] = 0x02U;
+  CHECK(MtkHusb311TypecValidateSink(&Core, Token, &Level) == MtkHusb311TypecSuccess);
+  CHECK(Level == 3U && Core.Faults == 2U && !Fake.Registers[MTK_HUSB311_TYPEC_REG_FAULT_STATUS]);
+}
+
 int
 main(void)
 {
@@ -2146,6 +2223,7 @@ main(void)
   CheckSink();
   CheckPresentSink();
   CheckAccessories();
-  printf("HUSB311 Type-C core: %u checks passed (stock power-up, source/DFP attach, bounded TX quiet period, guarded rollback and quarantine, VCONN partners, PD reception, source Rp level, PD sink lease and PR_Swap, audio and debug accessories)\n", Checks);
+  CheckRuntime();
+  printf("HUSB311 Type-C core: %u checks passed (stock power-up, source/DFP attach, bounded TX quiet period, guarded rollback and quarantine, VCONN partners, PD reception, source Rp level, PD sink lease and PR_Swap, audio and debug accessories, run-time faults)\n", Checks);
   return 0;
 }

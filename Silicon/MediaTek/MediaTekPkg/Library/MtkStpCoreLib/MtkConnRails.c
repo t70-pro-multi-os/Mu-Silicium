@@ -30,12 +30,11 @@ typedef struct {
   unsigned Enable, OpEnable, OpConfig, Status, Voltage, VoltageMask, TargetVoltage, OtherEnable;
 } CONN_LDO;
 
-// Runtime fields from stock consys_hw_vcn18_ctrl and consys_hw_vcn33_ctrl.
-// MT6366 voltage selectors include the four-bit fine adjustment.
-static const CONN_LDO Vcn18 = {VCN18_ENABLE, 0x1c5aU, 0x1c60U, VCN18_STATUS,
-                             0x1e8cU, 0xf0fU, 0xc00U, 0};
+// Runtime fields from stock consys_hw_vcn18_ctrl and consys_hw_vcn33_ctrl, voltages
+// from mt6358-regulator.c: ldo-vcn18 is fixed at 1.8 V, ldo-vcn33-* select in 0x300.
+static const CONN_LDO Vcn18 = {VCN18_ENABLE, 0x1c5aU, 0x1c60U, VCN18_STATUS, 0, 0, 0, 0};
 static const CONN_LDO Vcn33 = {0x1d1cU, 0x1d1eU, 0x1d24U, 0x1d2cU,
-                             0x1e28U, 0x30fU, 0x100U, 0x1d2aU};
+                             0x1e28U, 0x300U, 0x100U, 0x1d2aU};
 
 static int ReadPmic(const MTK_CONN_RAIL_IO *Io, unsigned Address, unsigned *Value)
 {
@@ -141,11 +140,11 @@ static MTK_CONN_POWER_STATUS ReleaseVcn13(MTK_CONN_RAILS *Rails)
 static MTK_CONN_POWER_STATUS AcquireLdo(const MTK_CONN_RAIL_IO *Io, const CONN_LDO *Ldo,
                                        MTK_CONN_LDO_STATE *Saved, int ConfigureOps)
 {
-  unsigned Enable, OpEnable = 0, OpConfig = 0, Voltage, Status, Other = 0;
+  unsigned Enable, OpEnable = 0, OpConfig = 0, Voltage = 0, Status, Other = 0;
   if (!ReadPmic(Io, Ldo->Enable, &Enable) ||
       (ConfigureOps && (!ReadPmic(Io, Ldo->OpEnable, &OpEnable) ||
                         !ReadPmic(Io, Ldo->OpConfig, &OpConfig))) ||
-      !ReadPmic(Io, Ldo->Voltage, &Voltage) ||
+      (Ldo->VoltageMask && !ReadPmic(Io, Ldo->Voltage, &Voltage)) ||
       !ReadPmic(Io, Ldo->Status, &Status) ||
       (Ldo->OtherEnable && !ReadPmic(Io, Ldo->OtherEnable, &Other)))
     return MtkConnPowerIoError;
@@ -158,7 +157,7 @@ static MTK_CONN_POWER_STATUS AcquireLdo(const MTK_CONN_RAIL_IO *Io, const CONN_L
                               OpConfig & LDO_OP_MASK, Voltage};
   // Select the required voltage while the output is off. An inherited
   // live voltage passed the check above, so this leaves its selector alone.
-  if (!UpdatePmic(Io, Ldo->Voltage, Ldo->VoltageMask, Ldo->TargetVoltage) ||
+  if ((Ldo->VoltageMask && !UpdatePmic(Io, Ldo->Voltage, Ldo->VoltageMask, Ldo->TargetVoltage)) ||
       !UpdatePmic(Io, Ldo->Enable, 1U, 1U))
     return MtkConnPowerIoError;
 
@@ -201,9 +200,9 @@ static MTK_CONN_POWER_STATUS ReleaseLdo(const MTK_CONN_RAIL_IO *Io, const CONN_L
 
 static MTK_CONN_POWER_STATUS CheckRuntimeLdo(const MTK_CONN_RAIL_IO *Io, const CONN_LDO *Ldo)
 {
-  unsigned Enable, Voltage, Status;
+  unsigned Enable, Voltage = 0, Status;
   if (!ReadPmic(Io, Ldo->Enable, &Enable) ||
-      !ReadPmic(Io, Ldo->Voltage, &Voltage) ||
+      (Ldo->VoltageMask && !ReadPmic(Io, Ldo->Voltage, &Voltage)) ||
       !ReadPmic(Io, Ldo->Status, &Status))
     return MtkConnPowerIoError;
   return (Enable & 1U) && (Voltage & Ldo->VoltageMask) == Ldo->TargetVoltage && (Status & LDO_QI)

@@ -8,6 +8,7 @@ DefinitionBlock ("", "SSDT", 2, "T70PRO", "RTCTEST", 1)
     External (\_SB.RTC0.RIRQ, FieldUnitObj)
     External (\_SB.RTC0.TABI, FieldUnitObj)
     External (\_SB.RTC0.RCMD, FieldUnitObj)
+    External (\_SB.RTC0.RSTP, FieldUnitObj)
     External (\_SB.RTC0.RTIM, FieldUnitObj)
     External (\_SB.RTC0.RVAL, FieldUnitObj)
 
@@ -16,6 +17,8 @@ DefinitionBlock ("", "SSDT", 2, "T70PRO", "RTCTEST", 1)
         Name (RMCN, Zero)
         Name (RMPN, Zero)
         Name (RMCM, Zero)
+        Name (RMSN, Zero)
+        Name (RMST, One)
         Name (RREQ, Buffer (16) {})
         Name (RMAP, Buffer (16) {})
         Name (RMVA, One)
@@ -40,10 +43,10 @@ DefinitionBlock ("", "SSDT", 2, "T70PRO", "RTCTEST", 1)
             Store (Arg1, RMER)
         }
 
-        // The verifier redirects only the actual AML's PRM store here.
+        // The verifier redirects only the actual AML's PRM store here. RMER 5
+        // never finishes a request.
         Method (RPMK, 1, NotSerialized)
         {
-            Increment (RMCN)
             If (LOr (LNotEqual (ObjectType (Arg0), 3), LNotEqual (SizeOf (Arg0), 26)))
             {
                 Return (Buffer (26) { One })
@@ -53,6 +56,20 @@ DefinitionBlock ("", "SSDT", 2, "T70PRO", "RTCTEST", 1)
             {
                 Return (Buffer (26) { One })
             }
+
+            // Every request takes three calls. The first one carries
+            // MTK_RTC_STEP_FIRST, the others what the firmware returned.
+            If (LNotEqual (\_SB.RTC0.RSTP, RMST)) { Return (Buffer (26) { One }) }
+            Increment (RMSN)
+            If (LOr (LLess (RMSN, 3), LEqual (RMER, 5)))
+            {
+                Store (0x80000001, RMST)
+                Store (RMST, \_SB.RTC0.RSTP)
+                Return (Buffer (26) {})
+            }
+            Store (Zero, RMSN)
+            Store (One, RMST)
+            Increment (RMCN)
 
             Local0 = \_SB.RTC0.RCMD
             If (LEqual (Local0, 20))
@@ -81,6 +98,7 @@ DefinitionBlock ("", "SSDT", 2, "T70PRO", "RTCTEST", 1)
             If (LEqual (Local1, 2)) { Return (Buffer (26) { Zero, 7, 0, 0, 0, 0, 0, 0, 0x80 }) }
             If (LEqual (Local1, 3)) { Return (Zero) }
             If (LEqual (Local1, 4)) { Return (Buffer (25) {}) }
+            Store (Zero, \_SB.RTC0.RSTP)
             Return (Buffer (26) {})
         }
 

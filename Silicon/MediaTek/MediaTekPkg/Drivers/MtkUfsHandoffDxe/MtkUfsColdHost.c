@@ -712,7 +712,6 @@ static EFI_STATUS PrepareColdHost(CONST VOID *Fdt, MTK_UFS_COLD_HOST *Host)
   } else if (Length != -FDT_ERR_NOTFOUND) return EFI_COMPROMISED_DATA;
   Config.ControllerLength = COLD_UFS_LENGTH; Config.ResetLength = COLD_INFRA_LENGTH;
   Config.RefClockUngatingWaitUs = 32;
-  Config.AllowSramRetention = 1;
   for (I = 0; I < 3; I++) {
     UINTN R = (I + 1) * 7;
     Config.Reset[I].AssertOffset = ResetBits[R]; Config.Reset[I].DeassertOffset = ResetBits[R + 2];

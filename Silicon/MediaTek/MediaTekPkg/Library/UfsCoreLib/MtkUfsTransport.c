@@ -66,7 +66,7 @@ int MtkUfsTransportReadCdb(const uint8_t *C, size_t N, uint32_t Bytes) {
   case 0x25: return N==10 && !C[1] && !B32(C+2) && !C[6] && !C[7] && !C[8] && !C[9] && Bytes==8;
   case 0x9e: return N==16 && C[1]==0x10 && !B64(C+2) && !C[14] && !C[15] &&
                     B32(C+10)==Bytes && Bytes;
-  /* READ(6/10/12/16); reject protection/FUA/group/control extensions. */
+  /* READ(6/10/12/16), DPO and FUA (0x18) allowed; reject protection/group/control extensions. */
   case 0x08:
     if(N!=6 || C[1]&0xe0U || C[5]) return 0;
     Lba=((uint32_t)(C[1]&0x1fU)<<16)|((uint32_t)C[2]<<8)|C[3]; Blocks=C[4]?C[4]:256; break;

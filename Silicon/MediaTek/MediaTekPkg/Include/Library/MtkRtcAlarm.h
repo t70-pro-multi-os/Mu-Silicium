@@ -24,6 +24,8 @@
 #define MTK_RTC_POWERON_PENDING   BIT4
 #define MTK_RTC_POWERON_DATE_MASK 0x7F0FU
 #define MTK_RTC_SCK_ALARM         BIT0
+// RTC_BBPU_KEY | RTC_BBPU_CLR | RTC_BBPU_PWREN
+#define MTK_RTC_BBPU_ALARM_CLEAR  0x4303U
 
 typedef struct {
   EFI_TIME Time;
@@ -114,14 +116,21 @@ static inline EFI_STATUS MtkRtcAckSck(const MTK_RTC_IO *Io) {
   return (Verify&MTK_RTC_SCK_ALARM)?EFI_DEVICE_ERROR:EFI_SUCCESS;
 }
 
+// An alarm that fired also latches in BBPU. Stock clears it there after each
+// alarm interrupt when the RTC node has skip-lpsd-solution, as on the T70
+// (rtc-mt6397.c mtk_rtc_reset_bbpu_alarm_status, mt6358 RTC_BBPU_CLR).
+static inline EFI_STATUS MtkRtcClearAlarmLatch(const MTK_RTC_IO *Io,BOOLEAN *WriteFault) {
+  EFI_STATUS Status=Io->Write(Io->Context,MTK_RTC_BBPU,MTK_RTC_BBPU_ALARM_CLEAR);
+  return EFI_ERROR(Status)?Status:MtkRtcCommit(Io,WriteFault);
+}
+
+// Only the alarm bits of RTC_IRQ_EN are ours. As in stock mtk_rtc_set_alarm,
+// LP or TC enables that LK or another OS left on stay as they are.
 static inline EFI_STATUS MtkRtcDisarmWakeAlarm(const MTK_RTC_IO *Io,
   UINT16 IrqEnable,UINT16 Flags,UINT16 PowerOn,BOOLEAN *WriteFault) {
   EFI_STATUS Status;
   UINT16 Before, After;
 
-  // RTC_IRQ_STATUS is a single read-clear register shared with the RTC
-  // low-power exception. Leave its state to the owner of that interrupt.
-  if ((IrqEnable&~MTK_RTC_ALARM_ONESHOT)!=0) return EFI_ACCESS_DENIED;
   Status=Io->Read(Io->Context,MTK_RTC_SCK_IRQ_STATUS,&Before);
   if (EFI_ERROR(Status)) return Status;
   Status=MtkRtcDisableComparator(Io,IrqEnable,Flags,PowerOn,WriteFault);
@@ -131,6 +140,10 @@ static inline EFI_STATUS MtkRtcDisarmWakeAlarm(const MTK_RTC_IO *Io,
   if (EFI_ERROR(Status) || !((Before|After)&MTK_RTC_SCK_ALARM)) return Status;
   Status=Io->Read(Io->Context,MTK_RTC_IRQ_STATUS,&After);
   if (EFI_ERROR(Status)) return Status;
+  if (After&MTK_RTC_ALARM_STATUS) {
+    Status=MtkRtcClearAlarmLatch(Io,WriteFault);
+    if (EFI_ERROR(Status)) return Status;
+  }
   return MtkRtcAckSck(Io);
 }
 
@@ -255,7 +268,7 @@ static inline EFI_STATUS MtkRtcProgramWakeAlarm(const MTK_RTC_IO *Io,BOOLEAN Ena
 
   Status=Io->Read(Io->Context,MTK_RTC_POWERON_YEAR_MONTH,&PowerOn);
   if (EFI_ERROR(Status)) return Status;
-  if (!(IrqEnable&~MTK_RTC_ALARM_ONESHOT) && PowerOnModeMatches) {
+  if (PowerOnModeMatches) {
     UINT16 Pending;
     Status=Io->Read(Io->Context,MTK_RTC_SCK_IRQ_STATUS,&Pending);
     if (EFI_ERROR(Status)) return Status;

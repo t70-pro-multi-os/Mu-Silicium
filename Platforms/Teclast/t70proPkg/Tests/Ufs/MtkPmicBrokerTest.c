@@ -53,7 +53,7 @@ typedef struct {
   uint32_t Address, WriteData, Fsm;
   uint32_t IgnoreWriteAddress;
   unsigned DelayValidPolls, ValidPollsRemaining;
-  int HoldReadValid;
+  int HoldReadValid, IdleUntilValid;
   uint64_t TimeUs, TimeIncrement;
   uint32_t FailReadOffset, FailWriteOffset;
   uint32_t FailWriteValue;
@@ -131,7 +131,7 @@ ApplyWrite(uint32_t Offset, uint32_t Value)
         Model.Fsm = 1U;
         Model.ValidPollsRemaining = 0U;
       } else if (Model.DelayValidPolls != 0U) {
-        Model.Fsm = 1U;
+        Model.Fsm = Model.IdleUntilValid ? 0U : 1U;
         Model.ValidPollsRemaining = Model.DelayValidPolls;
       } else {
         Model.Fsm = 6U;
@@ -152,6 +152,13 @@ ModelWrite32(void *Context, uint32_t Offset, uint32_t Value)
   int Fail;
   if (Context != &Model) return MtkPmicBrokerIoFailed;
   CHECK(MtkPmicBrokerWacsWriteAllowed(&Core,Offset,Value));
+  if (Core.Operation==MtkPmicBrokerAckKeySnapshot && (Core.KeySnapshotAckMask&5U)!=0U) {
+    /* The gate lets no key edge through that the snapshot does not hold. */
+    uint32_t Captured=Core.KeySnapshotStatus;
+    Core.KeySnapshotStatus&=~5U;
+    CHECK(!MtkPmicBrokerWacsWriteAllowed(&Core,Offset,Value));
+    Core.KeySnapshotStatus=Captured;
+  }
   Model.WriteCalls++;
   Trace('w', Offset, Value);
   if (Offset == WACS_CMD) Model.CommandAttempts++;
@@ -626,7 +633,7 @@ TestKeySnapshotTimeoutAndFaultPreservation(void)
   Generation = Response.Generation;
   CHECK(Step(Generation, 0, NULL) == MtkPmicBrokerResultInProgress);
   CHECK(Model.ReadCommandEffects == 1U && Model.ClearEffects == 0U);
-  Model.TimeIncrement = 6000U;
+  Model.TimeIncrement = 30000U;
   for (int Index = 0; Index < 5 && Core.State != MtkPmicBrokerStateFault; Index++)
     (void)Step(Generation, 0, NULL);
   CHECK(Core.State == MtkPmicBrokerStateFault);
@@ -917,7 +924,7 @@ TestNoReplayAfterCommandOrClearFailure(void)
   Model.HoldReadValid = 1;
   CHECK(Step(Generation, 0, NULL) == MtkPmicBrokerResultInProgress);
   CHECK(Model.CommandEffects == 1U);
-  Model.TimeIncrement = 6000U;
+  Model.TimeIncrement = 30000U;
   for (int Index = 0; Index < 4 && Core.State != MtkPmicBrokerStateFault; Index++)
     (void)Step(Generation, 0, NULL);
   CHECK(Core.State == MtkPmicBrokerStateFault);
@@ -1069,23 +1076,27 @@ static void TestV2LeaseCaptureAndRestore(void) {
     V2CapabilityNoEffects();
   }
 }
-static void TestV2SiblingRetryAndProtocolGuards(void) {
+static void TestV2SiblingAckAndProtocolGuards(void) {
+  /* Status captured, status at the ack, written back, left. Like
+   * mt6358_irq_sp_handler, the ack clears PSC sources without a handler too;
+   * a key edge latched after the snapshot stays for the next one. */
+  static const uint16_t Cases[][4]={
+    {7U,7U,7U,0U}, {0x40U,0x40U,0x40U,0U}, {1U,0x8045U,0x8041U,4U}, {0U,0U,0U,0U}
+  };
   ResetHarness();
   uint64_t Lease=V2Job(MtkPmicBrokerAcquireKeyLease,0,MtkPmicBrokerResultSuccess);
-  Model.Pmic[0x19e]=4U;Model.Pmic[0x91c]=7U;Model.Pmic[0x28]=2U;
-  uint64_t Snap=V2Job(MtkPmicBrokerBeginKeySnapshot,Lease,MtkPmicBrokerResultSuccess);
-  unsigned Writes=Model.WriteCommandEffects;
-  V2Job(MtkPmicBrokerAckKeySnapshot,Snap,MtkPmicBrokerResultSiblingPending);
-  CHECK(Model.WriteCommandEffects==Writes && Model.Pmic[0x91c]==7U &&
-        Core.KeySnapshotValid && Core.KeySnapshotToken==Snap && Core.KeySnapshotStatus==7U);
-  /* A non-key upper bit is also owned by another consumer. */
-  Model.Pmic[0x91c]=0x8005U;
-  V2Job(MtkPmicBrokerAckKeySnapshot,Snap,MtkPmicBrokerResultSiblingPending);
-  CHECK(Model.WriteCommandEffects==Writes && Core.KeySnapshotValid);
-  Model.Pmic[0x91c]=5U;
-  V2Job(MtkPmicBrokerAckKeySnapshot,Snap,MtkPmicBrokerResultSuccess);
-  CHECK(Model.Pmic[0x91c]==0U && Model.WriteData==5U);
-  CHECK(!Core.KeySnapshotValid);
+  unsigned Writes;
+  Model.Pmic[0x19e]=4U;Model.Pmic[0x28]=2U;
+  for (unsigned I=0;I<sizeof(Cases)/sizeof(*Cases);I++) {
+    Model.Pmic[0x91c]=Cases[I][0];
+    uint64_t Snap=V2Job(MtkPmicBrokerBeginKeySnapshot,Lease,MtkPmicBrokerResultSuccess);
+    CHECK(Core.KeySnapshotStatus==Cases[I][0]);
+    Model.Pmic[0x91c]=Cases[I][1];
+    Writes=Model.WriteCommandEffects;
+    V2Job(MtkPmicBrokerAckKeySnapshot,Snap,MtkPmicBrokerResultSuccess);
+    CHECK(Model.WriteCommandEffects==Writes+(Cases[I][2]!=0U) && !Core.KeySnapshotValid);
+    CHECK((Cases[I][2]==0U || Model.WriteData==Cases[I][2]) && Model.Pmic[0x91c]==Cases[I][3]);
+  }
   V2Job(MtkPmicBrokerReleaseKeyLease,Lease,MtkPmicBrokerResultSuccess);
   ResetHarness();
   unsigned Reads=Model.ReadCalls;Writes=Model.WriteCalls;
@@ -1199,7 +1210,8 @@ TestSdPowerLease(void)
   ResetHarness();
   Model.TimeIncrement=100U;
   CHECK(SendVersion(SdVersion,MtkPmicBrokerQuery,0,0,0,1,&Request)==MtkPmicBrokerResultSuccess);
-  CHECK(Request.Flags==MTK_PMIC_BROKER_CAP_SD_POWER_LEASE && !Request.Generation);
+  CHECK(Request.Flags==(MTK_PMIC_BROKER_CAP_SD_POWER_LEASE | MTK_PMIC_BROKER_CAP_SD_POWER_CUT) &&
+        !Request.Generation);
   CHECK(SendVersion(2U,MtkPmicBrokerAcquireSdPower,0,0,0,0,NULL)==MtkPmicBrokerResultInvalid);
   CHECK(SendVersion(SdVersion,MtkPmicBrokerAcquireSdPower,1U,0,0,0,NULL)==MtkPmicBrokerResultInvalid);
   CHECK(SendVersion(SdVersion,MtkPmicBrokerAcquireSdPower,0,0,0,1,NULL)==MtkPmicBrokerResultBusy);
@@ -1232,32 +1244,38 @@ TestSdPowerLease(void)
 static void
 TestSdPowerInheritedAndFailures(void)
 {
-  for (unsigned Case=0;Case<4;++Case) {
+  for (unsigned Case=0;Case<5;++Case) {
+    uint32_t Vmc=Case==3?0x40AU:Case==4?0xB00U:0xD00U;
     ResetHarness();
     Model.TimeIncrement=100U;
     Model.Pmic[0x1e48]=Case==1?0x200U:0x500U;
     Model.Pmic[0x1d70]=Case==2?5U:1U;
     Model.Pmic[0x1cd8]=1U;
-    Model.Pmic[0x1e4c]=Case==3?0x400U:0xD00U;
+    Model.Pmic[0x1e4c]=(uint16_t)Vmc;
     Model.Pmic[0x1cc4]=1U;
-    /* Rails left on at another voltage (cases 1 and 3) are moved to 3.3 V
+    /* Rails left on at another voltage (cases 1 and 4) are moved to 3.3 V
      * while on, as Linux regulator_set_voltage does, and restored on release.
-     * Only an enable that disagrees with VMCH_EINT_LOW (case 2) is refused. */
+     * A card in 1.8 V signalling (case 3) must not see 3.3 V before it is
+     * powered off. Only an enable that disagrees with VMCH_EINT_LOW (case 2)
+     * is refused. */
     uint64_t Lease=SdPowerJob(MtkPmicBrokerAcquireSdPower,0,
                               Case==2?MtkPmicBrokerResultWrongState:MtkPmicBrokerResultSuccess);
     if (Case!=2) {
-      CHECK((Model.Pmic[0x1e48]&0x700U)==0x500U && (Model.Pmic[0x1e4c]&0xFFFU)==0xD00U);
+      CHECK((Model.Pmic[0x1e48]&0x700U)==0x500U && (Model.Pmic[0x1e4c]&0xFFFU)==(Case==3?Vmc:0xD00U));
       SdPowerJob(MtkPmicBrokerReleaseSdPower,Lease,MtkPmicBrokerResultSuccess);
       CHECK((Model.Pmic[0x1e48]&0x700U)==(Case==1?0x200U:0x500U) &&
-            (Model.Pmic[0x1e4c]&0xFFFU)==(Case==3?0x400U:0xD00U));
+            (Model.Pmic[0x1e4c]&0xFFFU)==Vmc);
     }
-    CHECK((Case==1 || Case==3 || Model.WriteCommandEffects==0) &&
+    CHECK((Case==1 || Case==4 || Model.WriteCommandEffects==0) &&
           Core.SdPowerToken==0 && !Core.SdPowerFault);
   }
 
+  /* A slot found off is powered up at 3.3 V whatever VMC was left at. */
   ResetHarness();
   Model.TimeIncrement=100U;
+  Model.Pmic[0x1e4c]=0x400U;
   uint64_t Lease=SdPowerJob(MtkPmicBrokerAcquireSdPower,0,MtkPmicBrokerResultSuccess);
+  CHECK((Model.Pmic[0x1e4c]&0xFFFU)==0xD00U);
   Model.Pmic[0x1e4c]=0x400U;
   unsigned Writes=Model.WriteCommandEffects;
   SdPowerJob(MtkPmicBrokerReleaseSdPower,Lease,MtkPmicBrokerResultIoError);
@@ -1292,6 +1310,50 @@ TestSdPowerInheritedAndFailures(void)
   CHECK(Core.SdPowerToken==Retry && Model.Pmic[0x1cd8]==1U && Model.Pmic[0x1cc4]==1U);
   SdPowerJob(MtkPmicBrokerReleaseSdPower,Retry,MtkPmicBrokerResultSuccess);
   CHECK(Model.Pmic[0x1cd8]==0U && Model.Pmic[0x1cc4]==0U && !Core.SdBaselineHeld);
+}
+
+/* mmc_sd_hw_reset takes the supplies of a card that hangs down, also when they
+ * were found on; the card starts again at 3.3 V. */
+static void
+TestSdPowerCut(void)
+{
+  static const uint32_t CutAddress[]={0x1cc4,0x1cd8,0x1d70};
+  static const uint16_t CutValue[]={0x40,0x20,0x80};
+  for (int Left=0;Left<2;++Left) {
+    MTK_PMIC_BROKER_REQUEST Request;
+    ResetHarness();
+    Model.TimeIncrement=100U;
+    Model.Pmic[0x1e48]=0xA500U; Model.Pmic[0x1e4c]=0xB40AU;
+    Model.Pmic[0x1d70]=0x81U; Model.Pmic[0x1cd8]=0x21U; Model.Pmic[0x1cc4]=0x41U;
+    CHECK(SendVersion(SdVersion,MtkPmicBrokerAcquireSdPower,0,0,1U,0,NULL)==MtkPmicBrokerResultInvalid);
+    uint64_t Lease=SdPowerJob(MtkPmicBrokerAcquireSdPower,0,MtkPmicBrokerResultSuccess);
+    CHECK(SendVersion(SdVersion,MtkPmicBrokerReleaseSdPower,Lease,0,2U,0,NULL)==MtkPmicBrokerResultInvalid);
+    CHECK(SendVersion(SdVersion,MtkPmicBrokerReleaseSdPower,Lease,0x1cd8U,1U,0,NULL)==MtkPmicBrokerResultInvalid);
+    CHECK(Core.SdPowerToken==Lease && Model.WriteCommandEffects==0);
+
+    CHECK(SendVersion(SdVersion,MtkPmicBrokerReleaseSdPower,Lease,0,1U,0,&Request)==
+          MtkPmicBrokerResultInProgress && !Request.Value);
+    uint64_t Job=Request.Generation;
+    if (Left) { /* finished by the calls of others */
+      Model.TimeUs+=MTK_PMIC_BROKER_STALE_US+1U;
+      while (MtkPmicBrokerService(&Core,&Io,0));
+    }
+    CHECK(DriveVersionToTerminal(SdVersion,Job,&Request)==MtkPmicBrokerResultSuccess &&
+          !Request.Address && !Request.Value);
+    CHECK(AckVersion(SdVersion,Job)==MtkPmicBrokerResultSuccess);
+    CheckSdWrites(CutAddress,CutValue,3);
+    CHECK(!Core.SdPowerToken && !Core.SdBaselineHeld && !MtkPmicBrokerBlocksUfs(&Core));
+    /* The lease is gone, and only a plain release counts as done by it. */
+    CHECK(SendVersion(SdVersion,MtkPmicBrokerReleaseSdPower,Lease,0,1U,0,NULL)==MtkPmicBrokerResultWrongState);
+    CHECK(SendVersion(SdVersion,MtkPmicBrokerReleaseSdPower,Lease,0,0,0,NULL)==MtkPmicBrokerResultSuccess);
+
+    Lease=SdPowerJob(MtkPmicBrokerAcquireSdPower,0,MtkPmicBrokerResultSuccess);
+    CHECK(Model.Pmic[0x1e48]==0xA500U && Model.Pmic[0x1e4c]==0xBD00U && Model.Pmic[0x1d70]==0x81U &&
+          Model.Pmic[0x1cd8]==0x21U && Model.Pmic[0x1cc4]==0x41U);
+    /* Off is what this acquire found. */
+    SdPowerJob(MtkPmicBrokerReleaseSdPower,Lease,MtkPmicBrokerResultSuccess);
+    CHECK(Model.Pmic[0x1d70]==0x80U && Model.Pmic[0x1cd8]==0x20U && Model.Pmic[0x1cc4]==0x40U);
+  }
 }
 
 static void
@@ -1362,8 +1424,6 @@ TestConnLease(void)
   CHECK(SendVersion(ConnVersion,MtkPmicBrokerBeginConnWrite,Lease,0x1726U,0x11U,0,NULL)==MtkPmicBrokerResultInvalid);
   CHECK(SendVersion(1U,MtkPmicBrokerBeginWrite,0,0x1E8CU,0xC00U,0,NULL)==MtkPmicBrokerResultInvalid);
   CHECK(!Model.WriteCalls && !Model.ReadCalls);
-  CHECK(MtkPmicBrokerConnAddressAllowed(0x1728U) && MtkPmicBrokerConnAddressAllowed(0x1D2AU));
-  CHECK(!MtkPmicBrokerConnAddressAllowed(0x1CD8U) && !MtkPmicBrokerConnAddressAllowed(0x1C59U));
 
   Model.Pmic[0x1E8CU]=0xB352U;
   Model.Pmic[0x1D2AU]=0x1001U;
@@ -1390,6 +1450,18 @@ TestConnLease(void)
   Model.IgnoreWriteAddress=0;
   ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1E8CU,0xB352U,MtkPmicBrokerResultSuccess);
   CHECK(!Core.ConnDirty);
+
+  /* VCN33: stock keeps the fine adjustment, older drivers clear it. */
+  Model.Pmic[0x1E28U]=0x1843U;
+  ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1E28U,0x1942U,MtkPmicBrokerResultInvalid);
+  ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1E28U,0x1A43U,MtkPmicBrokerResultInvalid);
+  CHECK(Model.Pmic[0x1E28U]==0x1843U && !Core.ConnDirty);
+  for (uint32_t Selected=0x1940U; Selected<=0x1943U; Selected+=3U) {
+    ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1E28U,Selected,MtkPmicBrokerResultSuccess);
+    CHECK(Model.Pmic[0x1E28U]==Selected && Core.ConnDirty);
+    ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1E28U,0x1843U,MtkPmicBrokerResultSuccess);
+    CHECK(Model.Pmic[0x1E28U]==0x1843U && !Core.ConnDirty);
+  }
   unsigned Writes=Model.WriteCalls;
   CHECK(SendVersion(ConnVersion,MtkPmicBrokerReleaseConnRails,Lease,0,0,1,&Reply)==MtkPmicBrokerResultBusy);
   CHECK(!Reply.State && Reply.Generation==Lease && !Reply.Address && !Reply.Value && Core.ConnLeaseToken==Lease);
@@ -1474,7 +1546,6 @@ TestConnVcn28(void)
   Model.Pmic[0x1d88U]=0x1200U;
   Model.Pmic[0x1d8aU]=0x1200U;
   Model.Pmic[0x1d90U]=0x1103U;
-  CHECK(MtkPmicBrokerConnAddressAllowed(0x1d96U));
   CHECK(SendVersion(ConnVersion,MtkPmicBrokerBeginConnWrite,Lease,0x1d96U,0,0,NULL)==MtkPmicBrokerResultInvalid);
   ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1d8aU,0x1203U,MtkPmicBrokerResultSuccess);
   ConnJob(MtkPmicBrokerBeginConnWrite,Lease,0x1d90U,0x1100U,MtkPmicBrokerResultSuccess);
@@ -1828,14 +1899,6 @@ TestGaugeLeaseAndRegisterScope(void)
   static const struct {uint32_t Output,Request,Raw;} Adc[]={
     {0x1088U,1U,0x9234U}, {0x108EU,8U,0x85ABU}, {0x1090U,16U,0x89CDU}
   };
-  CHECK(MtkPmicBrokerGaugeAddressAllowed(0x11CEU) &&
-        MtkPmicBrokerGaugeAddressAllowed(0x1108U) &&
-        MtkPmicBrokerGaugeAddressAllowed(0x1088U) &&
-        MtkPmicBrokerGaugeAddressAllowed(0x012EU) &&
-        MtkPmicBrokerGaugeAddressAllowed(0x038AU) &&
-        MtkPmicBrokerGaugeAddressAllowed(0x0D0AU) &&
-        MtkPmicBrokerGaugeAddressAllowed(0x0D9AU) &&
-        !MtkPmicBrokerGaugeAddressAllowed(0x1508U));
   for (uint32_t Index=0;Index<sizeof(Adc)/sizeof(Adc[0]);++Index) {
     GaugeJob(MtkPmicBrokerBeginGaugeWrite,Lease,0x1108U,Adc[Index].Request,
              MtkPmicBrokerResultSuccess,&Reply);
@@ -2247,6 +2310,43 @@ TestLateStepIsNotTimeout(void)
   CHECK(Core.State==MtkPmicBrokerStateFault && MtkPmicBrokerBlocksUfs(&Core));
 }
 
+/* pwrap_wait_for_state (mtk-pmic-wrap.c) polls through every other state, the
+ * idle one included, for 50 ms. */
+static void
+TestStockPwrapWait(void)
+{
+  MTK_PMIC_BROKER_REQUEST Reply;
+  uint64_t Generation;
+  for (int Idle=0;Idle<2;++Idle) {
+    ResetHarness();
+    Model.IdleUntilValid=Idle;
+    Model.DelayValidPolls=12U;
+    Model.Pmic[0x1520U]=0x5AA5U;
+    CHECK(BeginRead(0x1520U,&Generation)==MtkPmicBrokerResultInProgress);
+    CHECK(Step(Generation,0,NULL)==MtkPmicBrokerResultInProgress && Model.CommandAttempts==1U);
+    Model.TimeIncrement=4000U; /* 48 ms */
+    for (unsigned Poll=0;Poll<11U;++Poll)
+      CHECK(Step(Generation,0,&Reply)==MtkPmicBrokerResultInProgress &&
+            Reply.State==MtkPmicBrokerStatePending);
+    CHECK(DriveToTerminal(Generation,&Reply)==MtkPmicBrokerResultSuccess && Reply.Value==0x5AA5U);
+    CHECK(Model.CommandAttempts==1U && Ack(Generation)==MtkPmicBrokerResultSuccess);
+  }
+  /* By time alone, however often the status was read in it: for the owner
+   * and for the calls that finish a job it left. */
+  for (int Left=0;Left<2;++Left) {
+    ResetHarness();
+    Model.DelayValidPolls=12000U;
+    Model.Pmic[0x1520U]=0x5AA5U;
+    CHECK(BeginRead(0x1520U,&Generation)==MtkPmicBrokerResultInProgress);
+    CHECK(Step(Generation,0,NULL)==MtkPmicBrokerResultInProgress);
+    if (Left) Model.TimeUs+=MTK_PMIC_BROKER_STALE_US+1U;
+    while (Left?MtkPmicBrokerService(&Core,&Io,0):
+                Step(Generation,0,NULL)==MtkPmicBrokerResultInProgress);
+    CHECK(Model.StatusReads>=12000U && Model.CommandAttempts==1U);
+    CHECK(Step(Generation,0,&Reply)==MtkPmicBrokerResultSuccess && Reply.Value==0x5AA5U);
+  }
+}
+
 /* An owner that stops calling (lost reply, driver timeout, unloaded) must
  * not hold the journal, UFS or RTC for the rest of the boot. */
 static void
@@ -2280,6 +2380,30 @@ TestStaleOwnerTakeover(void)
   CHECK(Send(MtkPmicBrokerAck,Left,0,0,0,&Reply)==MtkPmicBrokerResultSuccess &&
         Reply.State==MtkPmicBrokerStateIdle && Reply.Value==0x1234U);
   CHECK(StepVersion(2U,Left,0,NULL)==MtkPmicBrokerResultWrongState);
+
+  /* One call drives a left job for about 50 us; the next goes on from there. */
+  ResetHarness();
+  Model.Pmic[0x1508U]=0U;
+  CHECK(BeginWrite(0x1508U,1U,&Left)==MtkPmicBrokerResultInProgress);
+  Model.TimeUs+=MTK_PMIC_BROKER_STALE_US+1U;
+  Model.TimeIncrement=20U;
+  Commands=1U;
+  for (uint64_t Start=Model.TimeUs; MtkPmicBrokerService(&Core,&Io,0); Start=Model.TimeUs) {
+    CHECK(Model.TimeUs-Start<=100U && ++Commands<20U);
+  }
+  CHECK(Commands>1U && Model.Pmic[0x1508U]==1U && Model.WriteCommandEffects==1U);
+  CHECK(Step(Left,0,&Reply)==MtkPmicBrokerResultSuccess && Reply.Value==1U);
+
+  /* The settle time of a left job is not waited out inside a call. */
+  ResetHarness();
+  CHECK(SendVersion(MTK_PMIC_BROKER_VERSION_MODEM_BOOT_RAILS,MtkPmicBrokerBeginModemBootRails,
+                    0,0,0,0,NULL)==MtkPmicBrokerResultInProgress);
+  Model.TimeUs+=MTK_PMIC_BROKER_STALE_US+1U;
+  CHECK(MtkPmicBrokerService(&Core,&Io,0) && Model.Pmic[0x15A6U]==52U);
+  uint64_t Settle=Model.TimeUs;
+  CHECK(MtkPmicBrokerService(&Core,&Io,0) && Model.TimeUs-Settle<5U && !Model.Pmic[0x1BF8U]);
+  Model.TimeUs+=2000U;
+  CHECK(!MtkPmicBrokerService(&Core,&Io,0) && Model.Pmic[0x1BF8U]==52U);
 
   /* A Done job nobody acknowledged is retired; a late Ack still succeeds. */
   ResetHarness();
@@ -2319,7 +2443,7 @@ TestStaleOwnerTakeover(void)
   ResetHarness();
   Model.HoldReadValid=1;
   CHECK(BeginRead(0x1520U,&Left)==MtkPmicBrokerResultInProgress);
-  Model.TimeIncrement=6000U;
+  Model.TimeIncrement=30000U;
   CHECK(DriveToTerminal(Left,NULL)==MtkPmicBrokerResultTimeout);
   Model.TimeIncrement=1U;
   CHECK(Send(MtkPmicBrokerAck,Left,0,0,0,&Reply)==MtkPmicBrokerResultBusy);
@@ -2370,12 +2494,94 @@ TestStaleOwnerTakeover(void)
   CHECK(Model.Pmic[0x910]==0xA0U);
 }
 
+static void
+TestModemBootRails(void)
+{
+  const uint16_t Version=MTK_PMIC_BROKER_VERSION_MODEM_BOOT_RAILS;
+  const uint32_t Vmodem=0x15A6U, Vsram=0x1BF8U;
+  MTK_PMIC_BROKER_REQUEST Response;
+  uint64_t Generation, FirstWrite=0;
+  unsigned RailWrites=0;
+
+  ResetHarness();
+  Model.TimeIncrement=100U;
+  Model.Pmic[Vmodem]=0xA928;
+  Model.Pmic[Vsram]=0x8580;
+  CHECK(SendVersion(Version,MtkPmicBrokerQuery,0,0,0,0,&Response)==MtkPmicBrokerResultSuccess);
+  CHECK(Response.Flags==MTK_PMIC_BROKER_CAP_MODEM_BOOT_RAILS);
+  CHECK(Send(MtkPmicBrokerBeginWrite,0,Vmodem,52,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(Version,MtkPmicBrokerBeginWrite,0,Vmodem,52,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(SendVersion(Version,MtkPmicBrokerBeginModemBootRails,0,Vmodem,52,0,NULL)==MtkPmicBrokerResultInvalid);
+  CHECK(Model.WriteCalls==0 && Model.ReadCalls==0);
+  CHECK(SendVersion(Version,MtkPmicBrokerBeginModemBootRails,0,0,0,1,&Response)==MtkPmicBrokerResultBusy);
+  CHECK(Response.State==MtkPmicBrokerStateIdle && !Response.Address && !Response.Value);
+  CHECK(SendVersion(Version,MtkPmicBrokerBeginModemBootRails,0,0,0,0,&Response)==
+        MtkPmicBrokerResultInProgress);
+  Generation=Response.Generation;
+  CHECK(Generation && !Response.Address && !Response.Value);
+  CHECK(StepVersion(Version,Generation,1,&Response)==MtkPmicBrokerResultBusy);
+  CHECK(Response.State==MtkPmicBrokerStateIdle && !Response.Address && !Response.Value);
+  CHECK(DriveVersionToTerminal(Version,Generation,&Response)==MtkPmicBrokerResultSuccess);
+  CHECK(Response.Generation==Generation && !Response.Address && !Response.Value);
+  CHECK(Model.Pmic[Vmodem]==0xA934 && Model.Pmic[Vsram]==0x85B4);
+  for (unsigned Index=0;Index<Model.TraceCount;++Index) {
+    const TRACE_EVENT *Event=&Model.Trace[Index];
+    if (Event->Kind!='w' || Event->Offset!=WACS_CMD) continue;
+    if (Event->Value==(0x20000000U|Vmodem)) {
+      CHECK(RailWrites++==0);
+      FirstWrite=Event->TimeUs;
+    } else if (Event->Value==(0x20000000U|Vsram)) {
+      CHECK(RailWrites++==1 && Event->TimeUs>=FirstWrite+2000U);
+    }
+  }
+  CHECK(RailWrites==2 && Model.WriteCommandEffects==2);
+  CHECK(AckVersion(Version,Generation)==MtkPmicBrokerResultSuccess);
+
+  // A failed second selector readback leaves no outstanding bus command.
+  // Repeating the stock sequence skips the selector already at 825 mV.
+  Model.Pmic[Vsram]=0x8580;
+  Model.IgnoreWriteAddress=Vsram;
+  CHECK(SendVersion(Version,MtkPmicBrokerBeginModemBootRails,0,0,0,0,&Response)==
+        MtkPmicBrokerResultInProgress);
+  Generation=Response.Generation;
+  CHECK(DriveVersionToTerminal(Version,Generation,&Response)==MtkPmicBrokerResultIoError);
+  CHECK(Model.Pmic[Vmodem]==0xA934 && Model.Pmic[Vsram]==0x8580 && Model.WriteCommandEffects==3);
+  CHECK(AckVersion(Version,Generation)==MtkPmicBrokerResultSuccess);
+  Model.IgnoreWriteAddress=0;
+  CHECK(SendVersion(Version,MtkPmicBrokerBeginModemBootRails,0,0,0,0,&Response)==
+        MtkPmicBrokerResultInProgress);
+  Generation=Response.Generation;
+  CHECK(DriveVersionToTerminal(Version,Generation,&Response)==MtkPmicBrokerResultSuccess);
+  CHECK(Model.Pmic[Vmodem]==0xA934 && Model.Pmic[Vsram]==0x85B4 && Model.WriteCommandEffects==4);
+  CHECK(AckVersion(Version,Generation)==MtkPmicBrokerResultSuccess);
+
+  // As md1_pmic_setting_on: a VMODEM that was not set does not keep VSRAM
+  // from its voltage. The job still reports it, the next job starts clean.
+  Model.Pmic[Vmodem]=0xA928;
+  Model.Pmic[Vsram]=0x8580;
+  Model.IgnoreWriteAddress=Vmodem;
+  CHECK(SendVersion(Version,MtkPmicBrokerBeginModemBootRails,0,0,0,0,&Response)==
+        MtkPmicBrokerResultInProgress);
+  Generation=Response.Generation;
+  CHECK(DriveVersionToTerminal(Version,Generation,&Response)==MtkPmicBrokerResultIoError);
+  CHECK(Model.Pmic[Vmodem]==0xA928 && Model.Pmic[Vsram]==0x85B4);
+  CHECK(AckVersion(Version,Generation)==MtkPmicBrokerResultSuccess);
+  Model.IgnoreWriteAddress=0;
+  CHECK(SendVersion(Version,MtkPmicBrokerBeginModemBootRails,0,0,0,0,&Response)==
+        MtkPmicBrokerResultInProgress);
+  Generation=Response.Generation;
+  CHECK(DriveVersionToTerminal(Version,Generation,&Response)==MtkPmicBrokerResultSuccess);
+  CHECK(Model.Pmic[Vmodem]==0xA934 && Model.Pmic[Vsram]==0x85B4);
+  CHECK(AckVersion(Version,Generation)==MtkPmicBrokerResultSuccess);
+}
+
 int
 main(void)
 {
   TestGaugeLeaseBesideKeyLease();
   TestStaleOwnerTakeover();
   TestLateStepIsNotTimeout();
+  TestStockPwrapWait();
   TestAccdetConfig();
   TestAccdetState();
   TestAccdetTrim();
@@ -2390,9 +2596,10 @@ main(void)
   TestConnVcn28();
   TestSdPowerLease();
   TestSdPowerInheritedAndFailures();
+  TestSdPowerCut();
   TestSdPowerGenerationReserve();
   TestV2LeaseCaptureAndRestore();
-  TestV2SiblingRetryAndProtocolGuards();
+  TestV2SiblingAckAndProtocolGuards();
   TestV2AcceptedFailureAndCleanupReserve();
   TestWireAndInvalidRequests();
   TestKeySnapshotOrderResultAndMetadataAck();
@@ -2407,6 +2614,7 @@ main(void)
   TestNoReplayAfterCommandOrClearFailure();
   TestBlocksUfsFailsClosedForCorruptJournal();
   TestUfsOwnerAndFaultBlocking();
+  TestModemBootRails();
   printf("MtkPmicBrokerTest: %u checks; journal=%zu bytes\n", Checks, sizeof(Core));
   return 0;
 }

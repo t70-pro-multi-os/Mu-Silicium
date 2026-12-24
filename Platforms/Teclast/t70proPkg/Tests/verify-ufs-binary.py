@@ -4,9 +4,9 @@
 
 ufs_mtk_link_startup_notify is executed. Its external DME calls are
 replaced with a controlled attribute store, and its two kernel canary reads
-use a fixture. Optional factory TEE checks execute only reset and unsupported
-UFS handler branches, with modeled MMIO and return context; they never execute
-key-management commands or the EL3 dispatcher. Suspend/resume execute only the
+use a fixture. The optional factory TEE check sends the UFS calls through the
+stock secure monitor's own dispatcher and kernel handler, with modeled MMIO;
+key-management commands are never run. Suspend/resume execute only the
 selected module callbacks; generic Hibern8 UIC and platform rail operations
 remain mocked or outside the module. No module is loaded and no physical
 device address is accessible.
@@ -22,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 from unicorn import (Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE,
-    UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MEM_WRITE)
+    UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE)
 from unicorn.arm64_const import (UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2,
     UC_ARM64_REG_X3, UC_ARM64_REG_X4, UC_ARM64_REG_X5, UC_ARM64_REG_X6,
     UC_ARM64_REG_X7, UC_ARM64_REG_X8, UC_ARM64_REG_SP,
@@ -107,10 +107,11 @@ static MTK_UFS_PLATFORM_STATUS Dme(void *C, int G, uint16_t A, uint32_t *V) {
   F->Count++;
   return MtkUfsPlatformOk;
 }
+static const MTK_UFS_PLATFORM_CONFIG T70Config = { .ControllerLength = 0x2300, .ResetLength = 0x1000,
+  .RefClockUngatingWaitUs = 32,
+  .Reset = { {0x130,0x134,0x8000}, {0x140,0x144,0x80}, {0x150,0x154,0x200000} } };
 int Run(uint32_t Version, int Post, const uint32_t *Initial, uint32_t *Output, uint32_t *Trace) {
   const uint16_t Attr[] = { 0xD0A8, 0x155E, 0xD0A6, 0xD09E, 0xD0A1 };
-  const MTK_UFS_PLATFORM_CONFIG Config = { 0x2300, 0x1000, 0, 0, 32,
-    { {0x130,0x134,0x8000}, {0x140,0x144,0x80}, {0x150,0x154,0x200000} }, 0 };
   MTK_UFS_PLATFORM P;
   FIXTURE F;
   MTK_UFS_PLATFORM_IO Io = { .Context=&F, .Read32=Read, .Write32=Write,
@@ -118,7 +119,7 @@ int Run(uint32_t Version, int Post, const uint32_t *Initial, uint32_t *Output, u
   unsigned I;
   memset(&F, 0, sizeof(F));
   for (I = 0; I < 5; I++) F.Attr[Attr[I]] = Initial[I];
-  if (MtkUfsPlatformInitialize(&P, &Io, &Config)) return -1;
+  if (MtkUfsPlatformInitialize(&P, &Io, &T70Config)) return -1;
   P.IpVersion = Version; P.RefClock = MtkUfsRefClockOn;
   P.State = Post ? MtkUfsPlatformLinkPrepared : MtkUfsPlatformHostEnabled;
   if (Post ? MtkUfsPlatformPostLink(&P) : MtkUfsPlatformPreLink(&P)) return -2;
@@ -131,7 +132,7 @@ typedef struct {
   uint32_t Reg[0x2300 / 4], Attr[65536];
   int64_t OffResult, OnResult;
   int FailOffTransport, FailOnTransport;
-  unsigned SmcCalls, SramOffCalls, SramOnCalls;
+  unsigned SramOffCalls, SramOnCalls;
 } POLICY_FIXTURE;
 static MTK_UFS_PLATFORM_STATUS PolicyRead(void *C, MTK_UFS_MMIO_BANK B, uint32_t O, uint32_t *V) {
   POLICY_FIXTURE *F = C;
@@ -147,7 +148,6 @@ static MTK_UFS_PLATFORM_STATUS PolicyWrite(void *C, MTK_UFS_MMIO_BANK B, uint32_
 static MTK_UFS_PLATFORM_STATUS PolicySmc(void *C, const uint64_t A[8], int64_t *R) {
   POLICY_FIXTURE *F = C;
   if (A[0] != MTK_UFS_SMC_FUNCTION || A[4] != 0 || A[5] || A[6] || A[7]) return MtkUfsPlatformInvalid;
-  F->SmcCalls++;
   if (A[1] == 8U) { *R = 0; return MtkUfsPlatformOk; }
   if (A[1] != 32U || (A[2] != 0U && A[2] != 1U) || A[3] != 0U) return MtkUfsPlatformInvalid;
   if (A[2] == 0U) { F->SramOffCalls++; *R = F->OffResult; return F->FailOffTransport ? MtkUfsPlatformIoError : MtkUfsPlatformOk; }
@@ -165,13 +165,9 @@ static MTK_UFS_PLATFORM_STATUS PolicyHibernate(void *C, int Enter) {
   return MtkUfsPlatformOk;
 }
 static void PolicyDelay(void *C, uint32_t U) { (void)C; (void)U; }
-int RunSramPolicy(uint32_t Allow, int64_t OffResult, int64_t OnResult,
-                  int FailOffTransport, int FailOnTransport, int DoResume,
-                  int *SuspendStatus, int *ResumeStatus, int *FinalState,
-                  int *SramResume, unsigned *SmcCalls, unsigned *SramOffCalls,
-                  unsigned *SramOnCalls) {
-  const MTK_UFS_PLATFORM_CONFIG Config = { 0x2300, 0x1000, 0, 0, 32,
-    { {0x130,0x134,0x8000}, {0x140,0x144,0x80}, {0x150,0x154,0x200000} }, Allow };
+int RunSuspend(int64_t OffResult, int64_t OnResult, int FailOffTransport, int FailOnTransport,
+               int *SuspendStatus, int *ResumeStatus, int *FinalState,
+               unsigned *SramOffCalls, unsigned *SramOnCalls) {
   MTK_UFS_PLATFORM P;
   POLICY_FIXTURE F;
   MTK_UFS_PLATFORM_IO Io = { .Context=&F, .Read32=PolicyRead, .Write32=PolicyWrite,
@@ -181,110 +177,109 @@ int RunSramPolicy(uint32_t Allow, int64_t OffResult, int64_t OnResult,
   F.FailOffTransport = FailOffTransport; F.FailOnTransport = FailOnTransport;
   F.Reg[0x34 / 4] = 1U;
   F.Reg[0x22C8 / 4] = (2U << 28) | 1U;
-  if (MtkUfsPlatformInitialize(&P, &Io, &Config) != MtkUfsPlatformOk) return -1;
+  if (MtkUfsPlatformInitialize(&P, &Io, &T70Config) != MtkUfsPlatformOk) return -1;
   P.State = MtkUfsPlatformLinkReady; P.RefClock = MtkUfsRefClockOn;
   *SuspendStatus = MtkUfsPlatformSuspend(&P);
-  *ResumeStatus = -1;
-  if (DoResume && *SuspendStatus == MtkUfsPlatformOk) *ResumeStatus = MtkUfsPlatformResume(&P);
-  *FinalState = P.State; *SramResume = P.SramResume;
-  *SmcCalls = F.SmcCalls; *SramOffCalls = F.SramOffCalls; *SramOnCalls = F.SramOnCalls;
+  *ResumeStatus = *SuspendStatus == MtkUfsPlatformOk ? (int)MtkUfsPlatformResume(&P) : -1;
+  *FinalState = P.State;
+  *SramOffCalls = F.SramOffCalls; *SramOnCalls = F.SramOnCalls;
   return 0;
 }
 '''
 
-def verify_secure_handlers(archive):
-    # Read only this public firmware member into memory; never extract a copy
-    # or execute its key-management commands. The two dispatch records identify
-    # the distinct kernel/bootloader UFS handlers used by this exact firmware.
-    raw = subprocess.check_output(["bsdtar", "-xOf", str(archive), "Firmware/tee.img"], timeout=60)
+def verify_secure_handlers(source):
+    """Send UFS calls through the stock secure monitor (BL31) in Unicorn.
+
+    Its own dispatcher looks up the function ID, so each answer is the one the
+    firmware and Windows get. Commands: ufs-mediatek-sip.h:14-24 (stock Linux).
+    """
+    # Read only this public firmware member into memory; never extract a copy.
+    raw = (source.read_bytes() if source.suffix == ".img" else
+           subprocess.check_output(["bsdtar", "-xOf", str(source), "Firmware/tee.img"], timeout=60))
     expected = "e1000e08cfb8d7bd077839306ba8597e930554df6765423333ba4ab626f86182"
     if len(raw) != 863200 or hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError("T70 factory secure firmware identity mismatch")
-    base = 0x48200000
-    records = ((0x2C7C8, 0x82000276, 0xC2000276, "MTK_SIP_KERNEL_UFS_CONTROL", 0x4821EC80),
-               (0x2C7E8, 0x8200040D, 0xC200040D, "MTK_SIP_BL_UFS_CONTROL", 0x4821EDFC))
-    for at, fid32, fid64, name, target in records:
-        a, b, name_ptr, _, handler = struct.unpack_from("<IIQQQ", raw, at)
-        name_at = name_ptr - base + 0x200
-        if ((a, b, handler) != (fid32, fid64, target) or not 0 <= name_at < len(raw) or
-                raw[name_at:name_at + len(name) + 1] != name.encode() + b"\0"):
-            raise ValueError("Secure UFS dispatch record mismatch")
-    reset, stack, sentinel = 0x10003448, 0x60000000, 0x70000000
-    fixtures = []
-    for initial in (0, 0xFFFFFFFF, 0xA5A5A5A5, 0x5A5A5A5A):
-        for high in (0, 1):
-            fixtures.append(("kernel-reset", 0x4821EC80, 2, high, 0, initial, 0,
-                             (initial & ~8) | (high << 3), True))
-    for initial in (0, 0xFFFFFFFF):
-        for on in (0, 1):
-            for stage in (0, 1):
-                fixtures.append(("kernel-refclock-notification", 0x4821EC80, 8, on, stage,
-                                 initial, -1, initial, False))
-            fixtures.append(("kernel-SRAM-power", 0x4821EC80, 32, on, 0, initial, -1, initial, False))
-            fixtures.append(("bootloader-command-2", 0x4821EDFC, 2, on, 0, initial, -3, initial, False))
-    for command in (0, 1, 4, 64, 128, 256, 512):
-        fixtures.append(("kernel-other-unsupported", 0x4821EC80, command, 0, 0, 0, -1, 0, False))
-    cases = []
-    for name, target, command, value, stage, initial, result, final, touches_reset in fixtures:
-        machine = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
-        code = raw[0x200:]
-        machine.mem_map(base, (len(code) + 4095) & ~4095)
-        machine.mem_write(base, code)
-        machine.mem_map(reset & ~4095, 4096)
-        machine.mem_write(reset, struct.pack("<I", initial))
-        machine.mem_map(stack, 0x10000)
-        machine.mem_map(sentinel, 4096)
-        return_context = stack + 0x1000
-        context_before = bytes([0xA5]) * 32
-        machine.mem_write(return_context, context_before)
-        memory = []
-        def access(uc, kind, address, size, data, _):
-            if address != reset or size != 4:
-                raise RuntimeError("Secure handler accessed an unexpected MMIO register")
-            memory.append(("write" if kind == UC_MEM_WRITE else "read", address, size, data))
-        def guard(uc, address, size, _):
-            if address == sentinel:
-                uc.emu_stop()
-            elif not target <= address < (0x4821EDFC if target == 0x4821EC80 else 0x4821EF4C):
-                raise RuntimeError("Secure handler escaped the selected no-external-call branch")
-        machine.hook_add(UC_HOOK_CODE, guard)
-        machine.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, access,
-                         begin=reset & ~4095, end=(reset & ~4095) + 4095)
-        machine.reg_write(UC_ARM64_REG_SP, stack + 0xF000)
-        machine.reg_write(UC_ARM64_REG_LR, sentinel)
-        machine.reg_write(UC_ARM64_REG_X0, command)
-        machine.reg_write(UC_ARM64_REG_X1, value)
-        machine.reg_write(UC_ARM64_REG_X2, stage)
-        machine.reg_write(UC_ARM64_REG_X5, return_context)
-        try:
-            machine.emu_start(target, sentinel + 4, count=1000)
-        except Exception as error:
-            raise RuntimeError((name, command, value, stage,
-                hex(machine.reg_read(UC_ARM64_REG_PC)), hex(machine.reg_read(UC_ARM64_REG_SP)))) from error
-        observed = machine.reg_read(UC_ARM64_REG_X0)
-        if observed & (1 << 63):
-            observed -= 1 << 64
-        writes = [(a, width, data) for kind, a, width, data in memory if kind == "write"]
-        context_after = bytearray(context_before)
-        context_write = target == 0x4821EDFC and value == 0
-        if context_write:
-            struct.pack_into("<q", context_after, 16, -3)
+    base, code = 0x48200000, raw[0x200:0x200 + struct.unpack_from("<I", raw, 4)[0]]
+    index_init, index_init_end, dispatcher, kernel_handler = 0x48210DE0, 0x48210E38, 0x48210E3C, 0x4821EF4C
+    kernel_fid, loader_fid = 0xC2000276, 0xC200040D
+    # Buffer 6 of the MT6366 clock table (XO_EXT, PMIC register 0x7A2) and the
+    # monitor's notifier chain are outside this model: record the call and skip.
+    outside = {0x48205800: "clock-buffer", 0x4820D928: "notifier"}
+    control, clock_gates, hce = 0x10003448, 0x100010AC, 0x11270034
+    stack, sentinel = 0x60000000, 0x70000000
+    # The handler starts with the reference clock counted as on.
+    if struct.unpack_from("<I", code, 0x2FFB0)[0] != 1:
+        raise ValueError("Secure UFS clock flag mismatch")
 
-        if (machine.reg_read(UC_ARM64_REG_PC) != sentinel or observed != result or
-                struct.unpack("<I", machine.mem_read(reset, 4))[0] != final or
-                writes != ([(reset, 4, final)] if touches_reset else []) or
-                len(memory) != (2 if touches_reset else 0) or
-                machine.mem_read(return_context, 32) != context_after):
-            raise AssertionError((name, command, value, stage, observed, memory))
-        cases.append({"case": name, "command": command, "value": value, "stage": stage,
-                      "return": observed, "reset_writes": len(writes), "error_return_context_written": context_write})
+    def run(calls, registers):
+        machine = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        machine.mem_map(base, 0x100000)
+        machine.mem_write(base, code)
+        for page in (control, clock_gates, hce, stack, sentinel):
+            machine.mem_map(page & ~0xFFF, 0x10000 if page == stack else 0x1000)
+        for address, value in registers.items():
+            machine.mem_write(address, struct.pack("<I", value))
+        handled, events, writes = [], [], []
+        def step(uc, address, _size, _):
+            if address == kernel_handler:
+                handled.append(True)
+            elif address in outside:
+                events.append((outside[address], uc.reg_read(UC_ARM64_REG_X0), uc.reg_read(UC_ARM64_REG_X1)))
+                uc.reg_write(UC_ARM64_REG_X0, 0)
+                uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
+        machine.hook_add(UC_HOOK_CODE, step)
+        machine.hook_add(UC_HOOK_MEM_WRITE, lambda uc, kind, address, size, value, _:
+                         writes.append((address, value)), begin=0x10000000, end=0x1127FFFF)
+        machine.reg_write(UC_ARM64_REG_SP, stack + 0xF000)
+        machine.emu_start(index_init, index_init_end, count=10000)
+        for fid, command, value, stage in calls:
+            handled.clear(); events.clear(); writes.clear()
+            for register, argument in zip((UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3,
+                    UC_ARM64_REG_X4, UC_ARM64_REG_X5, UC_ARM64_REG_SP, UC_ARM64_REG_LR),
+                    (fid, command, value, stage, 0, stack, stack + 0xF000, sentinel)):
+                machine.reg_write(register, argument)
+            machine.emu_start(dispatcher, sentinel, count=10000)
+            place = machine.reg_read(UC_ARM64_REG_PC)
+            if place != sentinel:
+                raise RuntimeError(("Secure call did not return", hex(fid), command, hex(place)))
+        answer = struct.unpack("<4q", machine.mem_read(stack, 32))  # a0..a3
+        return answer, bool(handled), list(events), list(writes)
+
+    accepted, cases = (0, 0, 0, 0), []
+    def check(name, calls, expect, events=(), writes=(), registers=None, handled=True):
+        observed = run(calls, registers or {})
+        if observed != (expect, handled, list(events), list(writes)):
+            raise AssertionError((name, calls, observed))
+        cases.append({"case": name, "command": calls[-1][1], "value": calls[-1][2], "stage": calls[-1][3],
+                      "return": expect[0], "register_writes": len(writes)})
+    for initial in (0, 0xFFFFFFFF, 0xA5A5A5A5, 0x5A5A5A5A):
+        for on in (0, 1):
+            for name, command, bit in (("va09-power", 1, 1), ("device-reset", 2, 3)):
+                check(name, [(kernel_fid, command, on, 0)], accepted, registers={control: initial},
+                      writes=[(control, initial & ~(1 << bit) | on << bit)])
+    for on in (0, 1):
+        for stage in (0, 1):
+            # Buffer on before the request, off after the release.
+            check("reference-clock", [(kernel_fid, 8, on, stage)], accepted,
+                  events=[("clock-buffer", 6, on), ("notifier", 0, 8)] if on != stage else [])
+        check("sram-power", [(kernel_fid, 32, on, 0)], accepted)
+        check("device-power", [(kernel_fid, 128, on, 0)], accepted)
+    check("vcc-number", [(kernel_fid, 64, 0, 0)], (0, 1, 0, 0))
+    crypto = [(control, 0xFFFFFFEF), (hce, 3), (hce + 0xFC, 1), (hce + 0x100, 0)]
+    for name, calls, gates, writes in (
+            ("crypto", [(kernel_fid, 4, 1, 0)], 0, crypto),
+            ("crypto-gated", [(kernel_fid, 4, 1, 0)], 1 << 28, []),
+            ("crypto-no-reference-clock", [(kernel_fid, 8, 0, 1), (kernel_fid, 4, 1, 0)], 0, [])):
+        check(name, calls, accepted, writes=writes, registers={control: 0xFFFFFFFF, clock_gates: gates, hce: 1})
+    for command in (0, 3, 16, 256, 512, 1024):
+        check("unsupported", [(kernel_fid, command, 0, 0)], (-1, 0, 0, 0))
+    check("lk-function-after-lk", [(loader_fid, 2, 1, 0)], (-1, 0, 0, 0), handled=False)
     return {"status": "passed", "firmware_member": "Firmware/tee.img", "bytes": len(raw),
-            "sha256": expected, "original_archive": str(archive),
-            "scope": "Original ARM64 secure handler branches at their exact dispatch targets in Unicorn; modeled reset register/return context/stack, no external calls or key-management commands; full SMC dispatcher/EL3/device not executed",
-            "dispatch_records_verified": len(records), "cases": cases,
-            "kernel_reset_command": 2, "kernel_reset_register": hex(reset), "kernel_reset_bit": 3,
-            "kernel_refclock_notification_result": -1, "kernel_SRAM_power_result": -1,
-            "bootloader_command_2_result": -3, "input_copies_created": 0}
+            "sha256": expected, "source": source.name,
+            "scope": "Original ARM64 dispatcher and kernel UFS handler in Unicorn; modeled registers; clock buffer and notifier calls recorded, not run; no key management, EL3 or device",
+            "kernel_handler": hex(kernel_handler), "cases": cases,
+            "reset_register": hex(control), "reset_bit": 3,
+            "reference_clock_result": 0, "sram_power_result": 0}
 
 
 def verify_suspend_resume(text, callback_ranges, callback_calls):
@@ -471,68 +466,49 @@ def verify_suspend_resume(text, callback_ranges, callback_calls):
                 "cmd32_result_buffer_reads": result_buffer_reads}
 
     cases = []
-    for result in (-1, -3):
+    for result in (0, -1):  # the stock handler's answer, and an unknown function
         for callback in ("suspend", "resume"):
             cases.append(run_one(callback, result))
     return {"status": "passed", "cases": cases,
             "scope": "Hash-pinned original ARM64 ufs_mtk_suspend/ufs_mtk_resume and NULL-M-PHY helper paths in Unicorn. Fake MMIO and bounded external-call mocks only; Hibern8 UIC implementation, generic UFS clock framework, analog rails, firmware/TEE, and physical hardware were not executed.",
             "assertions": ["HBA link state starts in Hibern8 (2); resume reaches active (1)",
                            "cmd32 off follows M-PHY-off helper; cmd32 on precedes M-PHY-on helper",
-                           "cmd32 result buffer is set to -1 or -3 and not inspected by stock callback",
+                           "cmd32 result buffer is set to 0 or -1 and not inspected by stock callback",
                            "NULL M-PHY performs no phy_power_* or regulator_* operation"]}
 
 
-def verify_edk2_sram_policy(core):
-    """Exercise the production C core's stricter retention policy in a fixture."""
-    function = core.RunSramPolicy
-    function.argtypes = [C.c_uint32, C.c_int64, C.c_int64, C.c_int, C.c_int, C.c_int,
-                         C.POINTER(C.c_int), C.POINTER(C.c_int), C.POINTER(C.c_int),
-                         C.POINTER(C.c_int), C.POINTER(C.c_uint), C.POINTER(C.c_uint),
-                         C.POINTER(C.c_uint)]
+def verify_edk2_suspend(core):
+    """Suspend and resume the production C core with the secure handler's answers."""
+    function = core.RunSuspend
+    function.argtypes = [C.c_int64, C.c_int64, C.c_int, C.c_int] + [C.POINTER(C.c_int)] * 3 + [C.POINTER(C.c_uint)] * 2
     function.restype = C.c_int
-    fixtures = (
-        {"name": "exact-minus-one-retained-off-and-on", "args": (1, -1, -1, 0, 0, 1),
-         "expect": (0, 0, 4, 0, 1, 1)},
-        {"name": "exact-minus-one-rejected-with-default-policy", "args": (0, -1, 0, 0, 0, 0),
-         "expect": (3, -1, 4, 0, 1, 0)},
-        {"name": "ordinary-off-error-with-successful-recovery-on", "args": (1, -3, 0, 0, 0, 0),
-         "expect": (3, -1, 4, 0, 1, 1)},
-        {"name": "ordinary-off-and-on-errors-preserve-fault", "args": (1, -3, -3, 0, 0, 0),
-         "expect": (3, -1, 6, 1, 1, 1)},
-        {"name": "ordinary-on-error-after-retained-suspend", "args": (1, -1, -3, 0, 0, 1),
-         "expect": (0, 3, 6, 2, 1, 1)},
-        {"name": "completed-minus-one-is-not-accepted-on-transport-error", "args": (1, -1, -1, 1, 0, 0),
-         "expect": (3, -1, 6, 1, 1, 1)},
-        {"name": "on-transport-error-after-retained-suspend", "args": (1, -1, -1, 0, 1, 1),
-         "expect": (0, 3, 6, 2, 1, 1)},
+    ok, io_error, ready, fault = 0, 3, 4, 6
+    fixtures = (  # off and on result, off and on transport failure; suspend, resume, final state
+        ("stock-answers", (0, 0, 0, 0), (ok, ok, ready)),
+        ("off-refused-link-recovered", (-3, 0, 0, 0), (io_error, -1, ready)),
+        ("off-and-recovery-refused", (-3, -3, 0, 0), (io_error, -1, fault)),
+        ("on-refused", (0, -3, 0, 0), (ok, io_error, fault)),
+        ("off-transport-failure", (0, 0, 1, 1), (io_error, -1, fault)),
+        ("on-transport-failure", (0, 0, 0, 1), (ok, io_error, fault)),
     )
     results = []
-    for fixture in fixtures:
-        suspend_status, resume_status, state = C.c_int(), C.c_int(), C.c_int()
-        sram_resume, smc_calls, off_calls, on_calls = C.c_int(), C.c_uint(), C.c_uint(), C.c_uint()
-        status = function(*fixture["args"], C.byref(suspend_status), C.byref(resume_status),
-                          C.byref(state), C.byref(sram_resume), C.byref(smc_calls),
+    for name, inputs, expect in fixtures:
+        suspend, resume, state = C.c_int(), C.c_int(), C.c_int()
+        off_calls, on_calls = C.c_uint(), C.c_uint()
+        status = function(*inputs, C.byref(suspend), C.byref(resume), C.byref(state),
                           C.byref(off_calls), C.byref(on_calls))
-        if status != 0:
-            raise RuntimeError((fixture["name"], "native retention fixture setup failed", status))
-        observed = (suspend_status.value, resume_status.value, state.value,
-                    sram_resume.value, off_calls.value, on_calls.value)
-        if observed != fixture["expect"]:
-            raise AssertionError((fixture["name"], observed, fixture["expect"], smc_calls.value))
-        results.append({"case": fixture["name"], "status": "passed",
-                        "suspend_status": observed[0], "resume_status": observed[1],
-                        "final_state": observed[2], "sram_resume": observed[3],
-                        "cmd32_off_calls": observed[4], "cmd32_on_calls": observed[5],
-                        "smc_calls_including_refclock_cmd8": smc_calls.value})
+        observed = (suspend.value, resume.value, state.value)
+        if status or observed != expect or (off_calls.value, on_calls.value) != (1, 1):
+            raise AssertionError((name, status, observed, expect, off_calls.value, on_calls.value))
+        results.append({"case": name, "suspend_status": observed[0], "resume_status": observed[1],
+                        "final_state": observed[2]})
     return {"status": "passed", "cases": results,
-            "scope": "Production MtkUfsPlatform.c in a compiled native fixture with fake MMIO/SMC/DME/Hibern8; not the stock ARM64 module or device.",
-            "policy": "Only callback-completed exact -1 may use explicit AllowSramRetention; transport failures and ordinary nonzero results stay errors.",
-            "bridge_config_trailing_allow_sram_retention": 0}
+            "scope": "Production MtkUfsPlatform.c in a compiled native fixture with fake MMIO/SMC/DME/Hibern8; not the stock ARM64 module or device."}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tee-firmware", type=Path, help="original factory RAR; stream only Firmware/tee.img")
+    parser.add_argument("--tee-firmware", type=Path, help="factory RAR (only Firmware/tee.img is read) or that tee.img")
     args = parser.parse_args()
     secure_handlers = verify_secure_handlers(args.tee_firmware) if args.tee_firmware else None
     raw = BINARY.read_bytes()
@@ -698,7 +674,7 @@ def main():
         core = C.CDLL(str(library))
         core.Run.argtypes = [C.c_uint32, C.c_int, C.POINTER(C.c_uint32), C.POINTER(C.c_uint32), C.POINTER(C.c_uint32)]
         core.Run.restype = C.c_int
-        edk2_sram_policy = verify_edk2_sram_policy(core)
+        edk2_suspend = verify_edk2_suspend(core)
         rng = random.Random(0x6789)
         for version in versions:
             for post in (0, 1):
@@ -731,7 +707,7 @@ def main():
             label: {hex(place): name for place, name in sites.items()}
             for label, sites in callback_calls.items()},
         "stock_suspend_resume": stock_power_callbacks,
-        "edk2_sram_retention_policy": edk2_sram_policy,
+        "edk2_suspend_resume": edk2_suspend,
         "production_source_sha256": hashlib.sha256(CORE.read_bytes()).hexdigest(),
         "header_sha256": hashlib.sha256((REPO / "Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPlatform.h").read_bytes()).hexdigest(),
         "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -739,9 +715,9 @@ def main():
     (REPO.parent / "analysis/ufs-binary-tests.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"Stock UFS UniPro binary / production C: {cases} cases passed; no device")
     print(f"Stock UFS suspend/resume callbacks: {len(stock_power_callbacks['cases'])} cases passed; generic UIC/rails not executed")
-    print(f"Production C SRAM retention policy: {len(edk2_sram_policy['cases'])} controlled cases passed")
+    print(f"Production C suspend/resume: {len(edk2_suspend['cases'])} controlled cases passed")
     if secure_handlers:
-        print(f"Stock UFS secure handlers: {len(secure_handlers['cases'])} cases passed; no EL3/device execution")
+        print(f"Stock UFS secure handlers: {len(secure_handlers['cases'])} cases passed; not executed in EL3 or on a device")
 
 if __name__ == "__main__":
     main()

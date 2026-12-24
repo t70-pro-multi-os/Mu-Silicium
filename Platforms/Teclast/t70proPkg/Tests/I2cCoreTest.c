@@ -21,7 +21,7 @@ typedef struct {
   MI_U64 StopAt;
 } MOCK;
 static MI_U32 Read(void *P,unsigned Region,unsigned Off,unsigned Width) {
-  MOCK *M=P; CHECK(Width==(Region?4:(Off?2:1)));
+  MOCK *M=P; CHECK(Width==(Region||Off?4:1));
   if (Region) {
     if (Off==0x0c && !M->WarmStuck) M->Dma[Off/4]&=~1U;
     return M->Dma[Off/4];
@@ -51,7 +51,7 @@ static MI_U32 Read(void *P,unsigned Region,unsigned Off,unsigned Width) {
   return M->Reg[Off/2];
 }
 static void Write(void *P,unsigned Region,unsigned Off,unsigned Width,MI_U32 V) {
-  MOCK *M=P; M->Writes++; CHECK(Width==(Region?4:(Off?2:1)));
+  MOCK *M=P; M->Writes++; CHECK(Width==(Region||Off?4:1));
   if (Region) {
     M->Dma[Off/4]=V;
     if (Off==0x0c && (V==5 || V==6) && !M->Stuck) M->Dma[0x08/4]=0;
@@ -186,7 +186,7 @@ int main(void) {
   Init(&M,&C); M.Status=3; CHECK(MiTransfer(&C,0x48,Tx,32,0x1000,0,0,0)==MiNack);
   CHECK(M.Starts==1&&C.Ready&&C.DmaSafe);
   Init(&M,&C); M.Status=9; CHECK(MiTransfer(&C,0x48,Tx,1,0,0,0,0)==MiArbitration);
-  Init(&M,&C); M.Status=0; CHECK(MiTransfer(&C,0x48,Tx,1,0,0,0,0)==MiTimeout); CHECK(M.Time<60000);
+  Init(&M,&C); M.Status=0; CHECK(MiTransfer(&C,0x48,Tx,1,0,0,0,0)==MiTimeout); CHECK(M.Time>=2000000 && M.Time<2010000);
   Init(&M,&C); M.Status=0;
   MI_U64 Before=M.Time;
   CHECK(MiTransferTimed(&C,0x48,Tx,1,0x1000,Rx,32,0x2000,5000)==MiTimeout);
@@ -223,10 +223,10 @@ int main(void) {
   CHECK(M.Waits==1 && M.Starts==1 && C.DmaSafe && !M.Reg[4] && Rx[0]==0x55);
   Init(&M,&C); C.Io.WaitForEvent=Wait; M.Status=0;
   CHECK(MiTransfer(&C,0x48,Tx,1,0,0,0,0)==MiTimeout);
-  CHECK(M.Waits<=12 && M.Time<60000 && C.DmaSafe && !M.Reg[4]);
+  CHECK(M.Waits<=402 && M.Time<2010000 && C.DmaSafe && !M.Reg[4]);
   Init(&M,&C); C.Io.WaitForEvent=Wait; M.Status=0; M.FrozenTimer=1;
   CHECK(MiTransfer(&C,0x48,Tx,1,0,0,0,0)==MiTimeout);
-  CHECK(M.Waits<=13 && !M.Reg[4]);
+  CHECK(M.Waits<=402 && !M.Reg[4]);
   Init(&M,&C); C.Io.WaitForEvent=Wait; M.Status=9;
   CHECK(MiTransfer(&C,0x48,Tx,1,0,0,0,0)==MiArbitration);
   CHECK(!M.Waits && M.Starts==1 && !M.Reg[4]);
@@ -271,7 +271,7 @@ int main(void) {
     CHECK(C.DmaSafe && C.Ready && !C.SequenceHeld && M.Resets==Resets+1);
     Init(&M,&C); M.SequenceMode=1; M.FrozenTimer=1; M.SequenceFlags[0]=0; C.Io.WaitForEvent=Wait;
     Messages[0]=(MI_MESSAGE){Tx,1,0,0,0};
-    CHECK(MiSequence(&C,0x48,Messages,1,&Done)==MiTimeout && !Done && M.Waits<=13);
+    CHECK(MiSequence(&C,0x48,Messages,1,&Done)==MiTimeout && !Done && M.Waits<=402);
     Init(&M,&C); W=M.Writes; Messages[0]=(MI_MESSAGE){Tx,1,0,0,0}; Messages[1]=Messages[0]; Messages[2]=Messages[0];
     Messages[2].Buffer=0;
     CHECK(MiSequence(&C,0x48,Messages,3,&Done)==MiInvalid && !Done && W==M.Writes);

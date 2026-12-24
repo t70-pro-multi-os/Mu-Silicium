@@ -204,6 +204,14 @@ PowerControl (
 }
 
 EFI_STATUS
+SetIoVoltage (
+  UINT32 Index,
+  UINT32 Uv)
+{
+  return EFI_UNSUPPORTED;
+}
+
+EFI_STATUS
 InitGpio (
   UINT32 Index)
 {

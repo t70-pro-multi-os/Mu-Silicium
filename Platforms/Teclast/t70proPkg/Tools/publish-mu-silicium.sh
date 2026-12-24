@@ -49,7 +49,7 @@ git ls-tree -r "$tree" | awk '$2 == "commit" {print $3, $4}' | while read -r sha
   fi
 done
 if [ "$tree" = "$(git rev-parse "$parent^{tree}")" ]; then echo "Nothing new to publish"; exit 0; fi
-commit=$(printf '%s\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n' "$message" | git commit-tree "$tree" -p "$parent")
+commit=$(printf '%s\n' "$message" | git commit-tree "$tree" -p "$parent")
 echo "public commit $commit (tree $tree, parent $parent)"
 git diff --stat "$parent" "$commit" | tail -1
 if [ "${1:-}" = --push ]; then

@@ -66,7 +66,7 @@ for _i, _n in enumerate("RomVersion PatchVersion PatchBytes CoeffBytes ReceiverI
     FIELDS.append((_n, "<I", 0x50 + _i * 4))
 FIELDS.append(("Flags", "<I", 0x9C))
 COUNTERS = ("PowerUps PowerFailures PowerDowns Resets Opens Closes LowerFailures LastLowerFunction LastLowerStatus "
-            "WriteRetries ReadyWaitMs Tunes Seeks Scans Commands Timeouts Malformed Oversize JunkBytes LastOpcode "
+            "Reserved ReadyWaitMs Tunes Seeks Scans Commands Timeouts Malformed Oversize JunkBytes LastOpcode "
             "LastCoreStatus RdsGroups RdsBadBlocks EventsDropped").split()
 for _i, _n in enumerate(COUNTERS):
     FIELDS.append((_n, "<I", 0xA0 + _i * 4))
@@ -157,7 +157,7 @@ def report(r, out, values=None):
     if r["LowerFailures"]:
         lower += (f", last {LOWER.get(r['LastLowerFunction'], hex(r['LastLowerFunction']))} "
                   f"{status_text(r['LastLowerStatus'])}")
-    w(lower + f"; {r['WriteRetries']} WRITE retries while busy")
+    w(lower)
     core = r["LastCoreStatus"]
     w(f"  receiver commands: {r['Commands']}, timeouts {r['Timeouts']}, malformed {r['Malformed']}, "
       f"oversize {r['Oversize']}, junk bytes {r['JunkBytes']}, last command "

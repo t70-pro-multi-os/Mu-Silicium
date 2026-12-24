@@ -6,18 +6,18 @@
 
 enum {
   Vcn18Enable, Vcn18Status, Vs2Status, Voter, VoteVoltage, Elr0, Con1,
-  Vcn18OpEn, Vcn18OpCfg, Vcn18Voltage,
+  Vcn18OpEn, Vcn18OpCfg,
   Vcn33Enable, Vcn33OpEn, Vcn33OpCfg, Vcn33Voltage, Vcn33Wifi, Vcn33Status, PmicCount
 };
 enum { Mode, Direction, Output, PinCount };
 
 static const unsigned PmicAddress[] = {
-  0x1c58, 0x1c66, 0x1720, 0x1724, 0x172a, 0x172e, 0x170a, 0x1c5a, 0x1c60, 0x1e8c,
+  0x1c58, 0x1c66, 0x1720, 0x1724, 0x172a, 0x172e, 0x170a, 0x1c5a, 0x1c60,
   0x1d1c, 0x1d1e, 0x1d24, 0x1e28, 0x1d2a, 0x1d2c
 };
 static const unsigned PmicInitial[] = {
-  0x4000, 0, 1, 0x81, 0x35, 0, 0x43, 0x4800, 0x2441, 0xac50,
-  0x4100, 0x8040, 0x2111, 0x5203, 0x40, 0
+  0x4000, 0, 1, 0x81, 0x35, 0, 0x43, 0x4800, 0x2441,
+  0x4100, 0x8040, 0x2111, 0x5205, 0x40, 0 // 0x1e28 with a fine adjustment, which stock leaves alone
 };
 static const unsigned PinOffset[] = {0x380, 0x20, 0x120};
 static const unsigned PinInitial[] = {0x53051234, 0x404, 0x6210};
@@ -93,7 +93,6 @@ static int WritePmic(void *Context, unsigned Address, unsigned Value)
   if (Index == Vcn18Enable || Index == Vcn33Enable) {
     CHECK((Value & ~1U) == (Model->Pmic[Index] & ~1U));
     if (Index == Vcn18Enable) {
-      if (Value & 1U) CHECK((Model->Pmic[Vcn18Voltage] & 0xf0fU) == 0xc00U);
       if (!(Value & 1U)) {
         CHECK(!(Model->Pmic[Voter] & 0x10U));
         if (Model->Runtime) {
@@ -102,7 +101,7 @@ static int WritePmic(void *Context, unsigned Address, unsigned Value)
         }
       }
     } else if (Value & 1U) {
-      CHECK((Model->Pmic[Vcn33Voltage] & 0x30fU) == 0x100U);
+      CHECK((Model->Pmic[Vcn33Voltage] & 0x300U) == 0x100U);
       Model->Vcn33ReadyAt = Model->Us + 290U;
     } else {
       if (!Model->NeverVcn33Ready && Model->Us >= Model->Vcn33ReadyAt)
@@ -110,12 +109,10 @@ static int WritePmic(void *Context, unsigned Address, unsigned Value)
       Model->SecondaryOffAt = Model->Us;
     }
   }
-  if (Index == Vcn18Voltage || Index == Vcn33Voltage) {
-    unsigned Mask = Index == Vcn18Voltage ? 0xf0fU : 0x30fU;
-    CHECK((Value & ~Mask) == (Model->Pmic[Index] & ~Mask));
-    if (Index == Vcn18Voltage) CHECK(!(Model->Pmic[Vcn18Enable] & 1U));
-    else CHECK(!((Model->Pmic[Vcn33Enable] | Model->Pmic[Vcn33Wifi]) & 1U) &&
-               !(Model->Pmic[Vcn33Status] & 0x8000U) && Model->Us >= Model->Vcn33OffAt);
+  if (Index == Vcn33Voltage) {
+    CHECK((Value & ~0x300U) == (Model->Pmic[Index] & ~0x300U));
+    CHECK(!((Model->Pmic[Vcn33Enable] | Model->Pmic[Vcn33Wifi]) & 1U) &&
+          !(Model->Pmic[Vcn33Status] & 0x8000U) && Model->Us >= Model->Vcn33OffAt);
   }
   if (Index == Vcn18OpEn || Index == Vcn18OpCfg || Index == Vcn33OpEn || Index == Vcn33OpCfg)
     CHECK((Value & ~3U) == (Model->Pmic[Index] & ~3U));
@@ -285,18 +282,6 @@ static void TestSharedVoltages(void)
 {
   MODEL Model;
   MTK_CONN_RAILS Rails;
-  Reset(&Model, &Rails);
-  Model.Pmic[Vcn18Voltage] = 0xa850;
-  CHECK(MtkConnRailsSetProbeRail(&Rails, MtkConnProbeVcn18, 1) == MtkConnPowerOk);
-  CHECK(Model.WriteAddress[0] == 0x1e8cU && Model.WriteAddress[1] == 0x1c58U);
-  CHECK(MtkConnRailsSetProbeRail(&Rails, MtkConnProbeVcn18, 0) == MtkConnPowerOk);
-  CHECK(Model.Pmic[Vcn18Voltage] == 0xa850U && Model.Pmic[Vcn18Enable] == PmicInitial[Vcn18Enable]);
-
-  Reset(&Model, &Rails);
-  Model.Pmic[Vcn18Enable] |= 1U;
-  Model.Pmic[Vcn18Voltage] = 0xad50;
-  CHECK(MtkConnRailsSetProbeRail(&Rails, MtkConnProbeVcn18, 1) == MtkConnPowerBusy && !Model.Writes);
-
   ResetRuntime(&Model, &Rails);
   Model.Pmic[Vcn33Wifi] |= 1U;
   CHECK(MtkConnRailsAcquireRuntime(&Rails, 0x6631, &Model) == MtkConnPowerBusy &&
@@ -305,19 +290,19 @@ static void TestSharedVoltages(void)
   CHECK(Model.Pmic[Vcn33Voltage] == PmicInitial[Vcn33Voltage]);
 
   ResetRuntime(&Model, &Rails);
-  Model.Pmic[Vcn33Voltage] = 0x5100U;
+  Model.Pmic[Vcn33Voltage] = 0x5107U;
   Model.Pmic[Vcn33Wifi] |= 1U;
   CHECK(MtkConnRailsAcquireRuntime(&Rails, 0x6631, &Model) == MtkConnPowerOk);
   CHECK(MtkConnRailsReleaseRuntime(&Rails, &Model) == MtkConnPowerOk);
   CHECK(Model.Pmic[Vcn33Wifi] == (PmicInitial[Vcn33Wifi] | 1U));
-  CHECK(Model.Pmic[Vcn33Voltage] == 0x5100U && Model.Pmic[Vcn33Enable] == PmicInitial[Vcn33Enable]);
+  CHECK(Model.Pmic[Vcn33Voltage] == 0x5107U && Model.Pmic[Vcn33Enable] == PmicInitial[Vcn33Enable]);
 
   ResetRuntime(&Model, &Rails);
   CHECK(MtkConnRailsAcquireRuntime(&Rails, 0x6631, &Model) == MtkConnPowerOk);
   Model.Pmic[Vcn33Wifi] |= 1U;
   CHECK(MtkConnRailsReleaseRuntime(&Rails, &Model) == MtkConnPowerBusy);
   CHECK(Rails.Vcn33.Captured && Rails.RuntimeOwner == &Model && (Model.Pmic[Vcn18Enable] & 1U));
-  CHECK((Model.Pmic[Vcn33Voltage] & 0x30fU) == 0x100U);
+  CHECK((Model.Pmic[Vcn33Voltage] & 0x300U) == 0x100U);
   Model.Pmic[Vcn33Wifi] &= ~1U;
   CHECK(MtkConnRailsReleaseRuntime(&Rails, &Model) == MtkConnPowerOk);
   CheckRestored(&Model, &Rails);
@@ -342,7 +327,7 @@ static void TestSharedVoltages(void)
   Model.Pmic[Vcn33Status] = 0x8000U;
   CHECK(MtkConnRailsReleaseRuntime(&Rails, &Model) == MtkConnPowerTimeout);
   CHECK(Rails.Vcn33.Captured && Rails.RuntimeOwner == &Model);
-  CHECK((Model.Pmic[Vcn33Voltage] & 0x30fU) == 0x100U && (Model.Pmic[Vcn18Enable] & 1U));
+  CHECK((Model.Pmic[Vcn33Voltage] & 0x300U) == 0x100U && (Model.Pmic[Vcn18Enable] & 1U));
   Model.Pmic[Vcn33Status] = 0;
   CHECK(MtkConnRailsReleaseRuntime(&Rails, &Model) == MtkConnPowerOk);
   CheckRestored(&Model, &Rails);

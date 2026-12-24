@@ -2,44 +2,62 @@
 #include <Library/MsdcImplLib.h>
 
 MSDC_PLATFORM_INFO gPlatformInfo = {
-  .NumberOfHosts  = 0,
+  .HostMask = 0,
 };
 
-VOID
+EFI_STATUS
 GetSourceClockRate (
   UINT32 Index,
   UINTN *Hz)
 {
-  if (Hz != NULL) {
-    *Hz = 0;
-  }
+  return EFI_UNSUPPORTED;
 }
 
-VOID
+EFI_STATUS
 SourceClockControl (
   UINT32 Index,
   BOOLEAN Enable)
 {
+  return EFI_UNSUPPORTED;
 }
 
-VOID
+EFI_STATUS
 ClockControl (
   UINT32 Index,
   BOOLEAN Enable)
 {
+  return EFI_UNSUPPORTED;
 }
 
-VOID
+EFI_STATUS
 PowerControl (
   UINT32 Index,
   BOOLEAN Enable)
 {
+  return EFI_UNSUPPORTED;
 }
 
-VOID
+EFI_STATUS
+SetIoVoltage (
+  UINT32 Index,
+  UINT32 Uv)
+{
+  return EFI_UNSUPPORTED;
+}
+
+EFI_STATUS
 InitGpio (
   UINT32 Index)
 {
+  return EFI_UNSUPPORTED;
+}
+
+EFI_STATUS
+GetCardPresent (
+  UINT32 Index,
+  BOOLEAN *Present)
+{
+  return EFI_UNSUPPORTED;
 }
 
 RETURN_STATUS

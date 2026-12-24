@@ -13,6 +13,7 @@ typedef struct {
   int (*Write)(void *Context, MTK_CONN_REGION Region, unsigned Offset, unsigned Value);
   int (*WaitUs)(void *Context, unsigned Microseconds);
   void (*Barrier)(void *Context);
+  unsigned long long MdDirectBase; /* zero disables the optional modem direct window */
 } MTK_CONN_POWER_IO;
 
 typedef enum {
@@ -27,6 +28,8 @@ typedef enum {
 #define MTK_CONN_EMI_SIZE  0x00500000U
 #define MTK_CONN_EMI_ALIGN 0x01000000U
 #define MTK_CONN_EMI_LIMIT 0x80000000ULL
+#define MTK_CONN_DIRECT_LIMIT 0x1000000000ULL /* 36-bit AP physical space */
+#define MTK_CONN_DIRECT_ALIGN 0x00010000ULL  /* 0x39c maps bits 35:16 */
 
 typedef struct {
   MTK_CONN_POWER_IO Io;
@@ -34,8 +37,8 @@ typedef struct {
   unsigned IslandOwned;
   unsigned RestoreCcifGate;
   unsigned RemapOwned;
-  unsigned SavedRemap[2];
-  unsigned TargetRemap[2];
+  unsigned SavedRemap[3];
+  unsigned TargetRemap[3];
 } MTK_CONN_POWER;
 
 /*

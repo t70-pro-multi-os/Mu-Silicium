@@ -70,8 +70,19 @@ static int SharedTest(void) {
     CHECK(MtkVcn28Set(&Rail,3U^U,1)==MtkVcn28Ok && Rail.Users==3);
     CHECK(MtkVcn28Set(&Rail,U,0)==MtkVcn28Ok && Rail.Users==(3U^U));
     CHECK(MtkVcn28Set(&Rail,3U^U,0)==MtkVcn28Ok && !Rail.Users);
+    CHECK(MtkVcn28Set(&Rail,MTK_VCN28_EFUSE,1)==MtkVcn28Ok && Rail.Users==4);
+    CHECK(MtkVcn28Set(&Rail,MTK_VCN28_EFUSE,0)==MtkVcn28Ok && !Rail.Users);
   }
   CHECK(!Model.Calls && !Model.Writes && !Rail.Captured);
+  /* The efuse vote taken for the WMT start hands over to a later radio. */
+  Reset(0x10,4,3);
+  CHECK(MtkVcn28Initialize(&Rail,&Io,0x6631)==MtkVcn28Ok && MtkVcn28Set(&Rail,MTK_VCN28_EFUSE,1)==MtkVcn28Ok);
+  CHECK(Rail.Users==4 && Model.Reg[0]==0x11 && Model.Reg[1]==7 && !Model.Reg[2]);
+  Writes=Model.Writes;
+  CHECK(MtkVcn28Set(&Rail,1,1)==MtkVcn28Ok && MtkVcn28Set(&Rail,MTK_VCN28_EFUSE,0)==MtkVcn28Ok);
+  CHECK(Rail.Users==1 && Model.Writes==Writes && MtkVcn28Set(&Rail,1,0)==MtkVcn28Ok);
+  CHECK(!Rail.Users && !Rail.Captured && Model.Reg[1]==4 && Model.Reg[2]==3);
+  CHECK(MtkVcn28Set(&Rail,8,1)==MtkVcn28Invalid && MtkVcn28Set(&Rail,6,1)==MtkVcn28Invalid);
   /* Exercise every enable-register bit, including inherited always-on power. */
   for (E=0;E<0x10000U;E+=127U) for (U=1;U<=2;U++) {
     unsigned SavedOpEnable=(E*7U)&0xffffU,SavedOpConfig=(E*11U)&0xffffU;

@@ -107,6 +107,7 @@ APRIORI DXE {
   INF t70proPkg/Drivers/IdleRecordDxe/IdleRecordDxe.inf
   INF t70proPkg/Drivers/DriverDiskDxe/DriverDiskDxe.inf
   INF t70proPkg/Drivers/DevinfoAcpiDxe/DevinfoAcpiDxe.inf
+  INF t70proPkg/Drivers/ResetReasonDxe/ResetReasonDxe.inf
   # SMBIOS: system and processor identity for the OS.
   INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
   INF SiliciumPkg/Drivers/SmBiosTableDxe/SmBiosTableDxe.inf

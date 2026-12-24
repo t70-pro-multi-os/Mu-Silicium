@@ -34,7 +34,7 @@ typedef struct {
   MI_U32 SourceHz, RequestedHz;
   int Ready, DmaSafe, SequenceHeld;
 } MI_CONTROLLER;
-/* Region 0: controller 16-bit MMIO/8-bit FIFO (shipped MT6983 variant); region 1: APDMA 32-bit.
+/* Region 0: controller 32-bit MMIO/8-bit FIFO (shipped MT6983 variant); region 1: APDMA 32-bit.
  * Max transfer 65535 bytes in each direction, unshifted 7-bit non-reserved address.
  * Tx+Rx is one repeated-START transaction. No STOP is inserted between them.
  * No implicit retry: replay could duplicate a charger/register write. */

@@ -179,6 +179,7 @@ typedef struct {
   uint8_t State;
   uint8_t Initialized;
   uint8_t PortPowerLost;
+  uint8_t PortDetection;
   MUSB_HOST_ISO_SLOT Iso[MUSB_HOST_PIPE_LAST_ENDPOINT - MUSB_HOST_PIPE_FIRST_ENDPOINT + 1U];
 } MUSB_HOST;
 
@@ -273,6 +274,37 @@ MusbHostControlTransferRouted(
   const MUSB_HOST_ROUTE *Route,
   uint32_t *BytesTransferred
   );
+
+/*
+ * The same control transfer in short steps, for a caller that serves other
+ * endpoints meanwhile. EP0 carries one transfer at a time. The controller
+ * repeats a token while the device answers NAK, so nothing waits for it.
+ */
+typedef struct {
+  uint8_t Setup[8];
+  uint8_t DeviceAddress;
+  uint8_t DeviceSpeed;
+  uint8_t MaximumPacketLength;
+  MUSB_HOST_ROUTE Route;
+  uint8_t *Data;             // valid until the transfer has ended
+  uint32_t DataCapacity;
+  uint32_t Actual;           // data stage bytes moved
+  uint32_t Packets;          // tokens the device has answered
+  uint16_t Token;            // private: CSR0 command under way
+} MUSB_HOST_CONTROL;
+
+/* MusbOk: the SETUP packet is out. MusbBusy: the controller lock was taken
+ * and nothing has changed. */
+MUSB_STATUS
+MusbHostControlStart(MUSB_HOST *Host, MUSB_HOST_CONTROL *Control);
+
+/* MusbBusy: not finished, call again. Any other result ends the transfer. */
+MUSB_STATUS
+MusbHostControlContinue(MUSB_HOST *Host, MUSB_HOST_CONTROL *Control);
+
+/* Give up the transfer under way and clear EP0. Allowed while halted. */
+MUSB_STATUS
+MusbHostControlAbort(MUSB_HOST *Host);
 
 MUSB_STATUS
 MusbHostDataTransferRouted(

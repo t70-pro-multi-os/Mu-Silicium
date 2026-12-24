@@ -32,6 +32,8 @@
 #define CSR0_H_REQPKT 0x0020U
 #define CSR0_H_STATUSPKT 0x0040U
 #define CSR0_H_SETUPPKT 0x0008U
+#define CSR0_H_RXSTALL 0x0004U
+#define CSR0_H_ERROR 0x0010U
 #define CSR0_FLUSHFIFO 0x0100U
 #define TXCSR_TXPKTRDY 0x0001U
 #define TXCSR_FIFONOTEMPTY 0x0002U
@@ -70,6 +72,10 @@ typedef struct {
   uint32_t RxFifoPosition;
   uint8_t ControlResponse[64];
   uint8_t ControlResponseLength;
+  uint8_t ControlPacket;    // cut the response into packets of this size
+  uint8_t ControlSent;
+  uint8_t Ep0Nak;           // the device answers only in FakeEp0Answer
+  uint16_t Ep0Token;
   uint8_t RxPackets[8][512];
   uint16_t RxPacketLengths[8];
   uint8_t RxPacketToggle[8];
@@ -459,6 +465,33 @@ FakeIsoCsr(FAKE_MUSB *Bus, unsigned Register, uint16_t Value)
   Csr[1] = (uint8_t)(Value >> 8);
 }
 
+/* The device answers the token that is out on EP0. */
+static void
+FakeEp0Answer(FAKE_MUSB *Bus)
+{
+  uint8_t *Csr0 = &Bus->Indexed[0][REG_TXCSR];
+  uint8_t Length = 0U;
+
+  if ((Bus->Ep0Token & CSR0_H_REQPKT) == 0U) {
+    // The controller completes TX while retaining the status selector.
+    *Csr0 = (uint8_t)(Bus->Ep0Token & CSR0_H_STATUSPKT);
+  } else if ((Bus->Ep0Token & CSR0_H_STATUSPKT) != 0U) {
+    *Csr0 = 0U;
+  } else {
+    *Csr0 = CSR0_RXPKTRDY;
+    Length = Bus->ControlResponseLength;
+    if (Bus->ControlPacket != 0U) {
+      Length = (uint8_t)(Length - Bus->ControlSent);
+      if (Length > Bus->ControlPacket) Length = Bus->ControlPacket;
+    }
+    memcpy(Bus->RxFifo, Bus->ControlResponse + Bus->ControlSent, Length);
+    if (Bus->ControlPacket != 0U) Bus->ControlSent = (uint8_t)(Bus->ControlSent + Length);
+    Bus->RxFifoLength = Length;
+    Bus->RxFifoPosition = 0U;
+  }
+  Bus->Indexed[0][REG_RXCOUNT] = Length;
+}
+
 static int
 FakeWrite16(void *Context, uint32_t Offset, uint16_t Value)
 {
@@ -514,23 +547,12 @@ FakeWrite16(void *Context, uint32_t Offset, uint16_t Value)
         *Csr0 = 0U;
         Bus->RxFifoLength = 0U;
         Bus->RxFifoPosition = 0U;
-      } else if ((Value & CSR0_H_REQPKT) != 0U) {
-        if ((Value & CSR0_H_STATUSPKT) != 0U) {
-          *Csr0 = 0U;
-          Bus->Indexed[0][REG_RXCOUNT] = 0U;
-        } else {
-          *Csr0 = CSR0_RXPKTRDY;
-          Bus->Indexed[0][REG_RXCOUNT] = Bus->ControlResponseLength;
-          Bus->RxFifoLength = Bus->ControlResponseLength;
-          Bus->RxFifoPosition = 0U;
-          memcpy(Bus->RxFifo, Bus->ControlResponse,
-                 Bus->ControlResponseLength);
-        }
-      } else if ((Value & CSR0_TXPKTRDY) != 0U) {
-        // The controller completes TX while retaining the status selector.
-        *Csr0 = (uint8_t)(Value & CSR0_H_STATUSPKT);
+      } else if ((Value & (CSR0_H_REQPKT | CSR0_TXPKTRDY)) != 0U) {
+        Bus->Ep0Token = Value;
+        *Csr0 = (uint8_t)Value;
+        if (!Bus->Ep0Nak) FakeEp0Answer(Bus);
       } else {
-        *Csr0 = 0U;
+        *Csr0 = (uint8_t)Value;
       }
     } else if ((Bus->Index == 1U) &&
                (Offset == REG_EP_BASE + REG_TXCSR)) {
@@ -1744,6 +1766,172 @@ TestCancellationDuringControlSetupAndStatus(void)
 }
 
 static void
+InitControl(FAKE_MUSB *Bus, MUSB_HOST *Host, MUSB_HOST_CONTROL *Control,
+            uint8_t RequestType, uint8_t Length, uint8_t *Data)
+{
+  InitFakeHost(Bus, Host);
+  CHECK(MusbHostSetState(Host, MUSB_HOST_STATE_OPERATIONAL) == MusbOk);
+  CHECK(MusbHostSetPortFeature(Host, 0U, MUSB_PORT_FEATURE_RESET) == MusbOk);
+  EnableCancellation(Host);
+  Bus->Ep0Nak = 1U;
+  Bus->ControlPacket = 8U;
+  *Control = (MUSB_HOST_CONTROL){ .Setup = { RequestType, 9U, 0U, 0U, 0U, 0U, Length, 0U },
+    .DeviceAddress = 1U, .DeviceSpeed = MUSB_SPEED_FULL, .MaximumPacketLength = 8U,
+    .Data = Data, .DataCapacity = Length };
+}
+
+/* The device answers NAK first at every stage. No call may wait for it, hold
+ * the lock or disturb the token, and other endpoints move INDEX meanwhile. */
+static void
+TestControlSteps(void)
+{
+  static const uint16_t Tokens[][5] = {
+    { 0x080AU, 0x0020U, 0x0020U, 0x0020U, 0x0042U },
+    { 0x080AU, 0x0002U, 0x0002U, 0x0002U, 0x0060U },
+    { 0x080AU, 0x0060U },
+  };
+  FAKE_MUSB Bus;
+  MUSB_HOST Host;
+  MUSB_HOST_CONTROL Control;
+  uint8_t Data[20], Expected[28];
+  unsigned Kind, Stage;
+
+  for (Kind = 0U; Kind < 3U; ++Kind) {
+    const unsigned Stages = Kind == 2U ? 2U : 5U;
+    const uint8_t Length = Kind == 2U ? 0U : (uint8_t)sizeof(Data);
+
+    InitControl(&Bus, &Host, &Control, Kind == 0U ? 0x80U : 0U, Length, Length ? Data : NULL);
+    for (unsigned Index = 0U; Index < sizeof(Data); ++Index) {
+      Bus.ControlResponse[Index] = (uint8_t)(0x30U + Index);
+      Data[Index] = Kind == 0U ? 0U : (uint8_t)(0x30U + Index);
+    }
+    Bus.ControlResponseLength = Length;
+    CHECK(MusbHostControlStart(&Host, &Control) == MusbOk);
+    for (Stage = 0U; Stage < Stages; ++Stage) {
+      const uint32_t Reads = Bus.ReadCount, Writes = Bus.WriteCount, Delays = Bus.DelayCount;
+
+      CHECK(Bus.Ep0Token == Tokens[Kind][Stage] && !Bus.LockHeld);
+      Bus.Index = 5U;
+      CHECK(MusbHostControlContinue(&Host, &Control) == MusbBusy);
+      CHECK(Control.Packets == Stage && !Bus.LockHeld && Bus.DelayCount == Delays);
+      CHECK(Bus.ReadCount - Reads <= 3U * MUSB_SPIN_POLLS && Bus.WriteCount == Writes + 1U);
+      FakeEp0Answer(&Bus);
+      Bus.Index = 5U;
+      CHECK(MusbHostControlContinue(&Host, &Control) == (Stage + 1U == Stages ? MusbOk : MusbBusy));
+      CHECK(Control.Packets == Stage + 1U && !Bus.LockHeld);
+    }
+    CHECK(Control.Actual == Length && Bus.Indexed[0][REG_TXCSR] == 0U);
+    CHECK(Bus.Ep0SetupWriteCount == 1U && Bus.Ep0StatusWriteCount == 1U);
+    memcpy(Expected, Control.Setup, 8U);
+    memcpy(Expected + 8U, Bus.ControlResponse, sizeof(Data));
+    CHECK(memcmp(Bus.TxFifo, Expected, Bus.TxFifoLength) == 0);
+    CHECK(Bus.TxFifoLength == (Kind == 1U ? sizeof(Expected) : 8U));
+    if (Kind == 0U) CHECK(memcmp(Data, Bus.ControlResponse, sizeof(Data)) == 0);
+  }
+
+  /* A device that never pauses cannot keep the caller for the whole transfer. */
+  {
+    static uint8_t Large[1024];
+
+    InitControl(&Bus, &Host, &Control, 0U, 0U, Large);
+    Bus.Ep0Nak = 0U;
+    Control.Setup[7] = 4U;
+    Control.DataCapacity = sizeof(Large);
+    CHECK(MusbHostControlStart(&Host, &Control) == MusbOk);
+    CHECK(MusbHostControlContinue(&Host, &Control) == MusbBusy);
+    CHECK(Control.Packets == MUSB_SPIN_POLLS && Control.Actual == 8U * (MUSB_SPIN_POLLS - 1U));
+    CHECK(MusbHostControlContinue(&Host, &Control) == MusbBusy);
+    CHECK(MusbHostControlContinue(&Host, &Control) == MusbOk && Control.Actual == sizeof(Large));
+  }
+}
+
+static void
+TestControlStepEndings(void)
+{
+  static const struct { uint8_t Length, Response, Packet; MUSB_STATUS Status; } Sizes[] = {
+    { 20U, 20U, 9U, MusbProtocolError }, { 4U, 8U, 8U, MusbBufferOverflow } };
+  FAKE_MUSB Bus;
+  MUSB_HOST Host;
+  MUSB_HOST_CONTROL Control;
+  uint8_t Data[20] = { 0U };
+  uint32_t Bytes, Reads, Writes;
+  unsigned In, Case;
+
+  for (In = 0U; In < 2U; ++In) {
+    for (Case = 0U; Case < 6U; ++Case) {
+      static const MUSB_STATUS Results[] = { MusbStall, MusbProtocolError, MusbDisconnected,
+                                             MusbCancelled, MusbCancelled, MusbNotReady };
+      const uint8_t RequestType = In ? 0x80U : 0U;
+
+      InitControl(&Bus, &Host, &Control, RequestType, sizeof(Data), Data);
+      Bus.ControlResponseLength = sizeof(Data);
+      CHECK(MusbHostControlStart(&Host, &Control) == MusbOk);
+      FakeEp0Answer(&Bus);
+      CHECK(MusbHostControlContinue(&Host, &Control) == MusbBusy);
+      CHECK(Bus.Indexed[0][REG_TXCSR] == (In ? CSR0_H_REQPKT : CSR0_TXPKTRDY));
+      Bus.Index = 4U;
+      if (Case == 0U) Bus.Indexed[0][REG_TXCSR] = CSR0_H_RXSTALL;
+      if (Case == 1U) Bus.Indexed[0][REG_TXCSR] = CSR0_H_ERROR;
+      if (Case == 2U) Bus.Registers[REG_DEVCTL] = 0x19U;
+      if (Case == 4U) FakeEp0Answer(&Bus);    // the packet has landed, then the cancel
+      if (Case == 3U || Case == 4U) Bus.CancelImmediately = 1U;
+      if (Case == 5U) CHECK(MusbHostSetState(&Host, MUSB_HOST_STATE_HALTED) == MusbOk);
+      CHECK(MusbHostControlContinue(&Host, &Control) == Results[Case]);
+      CHECK(Control.Actual == ((Case == 4U && !In) ? 8U : 0U));
+      CHECK(Bus.Indexed[0][REG_TXCSR] == 0U && Bus.Index == 0U && !Bus.LockHeld);
+    }
+
+    /* Abort clears a token that is still out, also on a halted controller. */
+    InitControl(&Bus, &Host, &Control, In ? 0x80U : 0U, sizeof(Data), Data);
+    CHECK(MusbHostControlStart(&Host, &Control) == MusbOk);
+    FakeEp0Answer(&Bus);
+    CHECK(MusbHostControlContinue(&Host, &Control) == MusbBusy);
+    CHECK(MusbHostSetState(&Host, MUSB_HOST_STATE_HALTED) == MusbOk);
+    Bus.Index = 4U;
+    Bus.ForceBusy = 1U;
+    CHECK(MusbHostControlAbort(&Host) == MusbBusy && Bus.Index == 4U);
+    Bus.ForceBusy = 0U;
+    CHECK(MusbHostControlAbort(&Host) == MusbOk);
+    CHECK(Bus.Indexed[0][REG_TXCSR] == 0U && !Bus.LockHeld);
+  }
+
+  for (Case = 0U; Case < sizeof(Sizes) / sizeof(Sizes[0]); ++Case) {
+    InitControl(&Bus, &Host, &Control, 0x80U, Sizes[Case].Length, Data);
+    Bus.Ep0Nak = 0U;
+    Bus.ControlResponseLength = Sizes[Case].Response;
+    Bus.ControlPacket = Sizes[Case].Packet;
+    CHECK(MusbHostControlStart(&Host, &Control) == MusbOk);
+    CHECK(MusbHostControlContinue(&Host, &Control) == Sizes[Case].Status);
+    CHECK(Control.Actual == 0U && Bus.Indexed[0][REG_TXCSR] == 0U);
+  }
+
+  /* A taken lock changes nothing. */
+  InitControl(&Bus, &Host, &Control, 0x80U, sizeof(Data), Data);
+  Bus.ForceBusy = 1U;
+  Reads = Bus.ReadCount;
+  Writes = Bus.WriteCount;
+  CHECK(MusbHostControlStart(&Host, &Control) == MusbBusy);
+  Bus.ForceBusy = 0U;
+  CHECK(Bus.ReadCount == Reads && Bus.WriteCount == Writes);
+  CHECK(MusbHostControlStart(&Host, &Control) == MusbOk);
+  FakeEp0Answer(&Bus);
+  Bus.ForceBusy = 1U;
+  Reads = Bus.ReadCount;
+  Writes = Bus.WriteCount;
+  CHECK(MusbHostControlContinue(&Host, &Control) == MusbBusy);
+  CHECK(Bus.ReadCount == Reads && Bus.WriteCount == Writes && Control.Packets == 0U);
+
+  /* The blocking form gives up at its timeout, not before. */
+  InitControl(&Bus, &Host, &Control, 0x80U, sizeof(Data), Data);
+  Bus.TimeUs = 0U;
+  Bytes = 99U;
+  CHECK(MusbHostControlTransfer(&Host, 1U, MUSB_SPEED_FULL, 8U, Control.Setup, Data,
+                                sizeof(Data), 10U, &Bytes) == MusbTimeout);
+  CHECK(Bytes == 0U && Bus.TimeUs >= 10000U && Bus.TimeUs <= 10100U);
+  CHECK(Bus.Indexed[0][REG_TXCSR] == 0U && !Bus.LockHeld);
+}
+
+static void
 TestCancellationAfterReceiveBeforePacketRead(void)
 {
   FAKE_MUSB Bus;
@@ -1829,6 +2017,50 @@ TestCancellationSurvivesOutputCleanupFailure(void)
   CHECK(!Bus.LockHeld);
 }
 
+
+static void
+TestPortReattachWaitsForDisconnect(void)
+{
+  const uint8_t Connect = 0x10U, Disconnect = 0x20U;
+
+  for (unsigned EarlyConnect = 0; EarlyConnect <= 1; ++EarlyConnect) {
+    FAKE_MUSB Bus;
+    MUSB_HOST Host;
+    uint16_t Port, Change;
+
+    InitFakeHost(&Bus, &Host);
+    CHECK(MusbHostSetState(&Host, MUSB_HOST_STATE_OPERATIONAL) == MusbOk);
+    CHECK(MusbHostSetPortFeature(&Host, 0U, MUSB_PORT_FEATURE_RESET) == MusbOk);
+    CHECK(MusbHostClearPortFeature(&Host, 0U, MUSB_PORT_FEATURE_CHANGE_CONNECTION) == MusbOk);
+    CHECK(MusbHostClearPortFeature(&Host, 0U, MUSB_PORT_FEATURE_CHANGE_ENABLE) == MusbOk);
+    CHECK(MusbHostClearPortFeature(&Host, 0U, MUSB_PORT_FEATURE_CHANGE_RESET) == MusbOk);
+
+    // The controller reports DISCONNECT while DEVCTL still shows valid VBUS
+    // and the previous device's speed. Repeated GET_PORT_STATUS must agree.
+    Bus.Registers[REG_INTRUSB] = Disconnect;
+    for (unsigned Read = 0; Read < 2; ++Read) {
+      CHECK(MusbHostGetPortStatus(&Host, 0U, &Port, &Change) == MusbOk);
+      CHECK(Port == MUSB_PORT_POWER && (Change & MUSB_PORT_CHANGE_CONNECTION));
+    }
+    if (EarlyConnect) {
+      Bus.Registers[REG_INTRUSB] = Connect;
+      CHECK(MusbHostGetPortStatus(&Host, 0U, &Port, &Change) == MusbOk);
+      CHECK(Port == MUSB_PORT_POWER && (Change & MUSB_PORT_CHANGE_CONNECTION));
+      CHECK(Bus.Registers[REG_INTRUSB] == 0U);
+    }
+    CHECK(MusbHostClearPortFeature(&Host, 0U, MUSB_PORT_FEATURE_CHANGE_CONNECTION) == MusbOk);
+    if (!EarlyConnect) {
+      CHECK(MusbHostGetPortStatus(&Host, 0U, &Port, &Change) == MusbOk);
+      CHECK(Port == MUSB_PORT_POWER && !(Change & MUSB_PORT_CHANGE_CONNECTION));
+      Bus.Registers[REG_INTRUSB] = Connect;
+    }
+    // An actual CONNECT is reported after the detach is acknowledged,
+    // with the port disabled until the hub performs a new reset.
+    CHECK(MusbHostGetPortStatus(&Host, 0U, &Port, &Change) == MusbOk);
+    CHECK(Port == (MUSB_PORT_POWER | MUSB_PORT_CONNECTION));
+    CHECK(Change & MUSB_PORT_CHANGE_CONNECTION);
+  }
+}
 
 static void
 TestVbusLossPreservesDisconnect(void)
@@ -2702,9 +2934,12 @@ main(int Argc, char **Argv)
   TestPortChangesDuringSuspendAndResume();
   TestResetRequiresHardwareCompletion();
   TestAdoptPortState();
+  TestPortReattachWaitsForDisconnect();
   TestVbusLossPreservesDisconnect();
   TestReadinessAndLock();
   TestControlInAndOutStatus();
+  TestControlSteps();
+  TestControlStepEndings();
   TestBulkOutWidthsToggleAndStall();
   TestInterruptMultiPacket();
   TestBulkOutZeroLengthAndInterruptTimeouts();

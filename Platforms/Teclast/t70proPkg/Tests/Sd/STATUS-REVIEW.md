@@ -10,7 +10,9 @@ Up to 100 CMD13 calls are made, separated by 10 ms when another poll remains.
 Transport failures propagate immediately; card COM_CRC_ERROR, ILLEGAL_COMMAND,
 CARD_ECC_FAILED, CC_ERROR and ERROR bits also reject readiness immediately.
 Other R1 fields are not a complete status-conformance validation here.
-Exhaustion returns EFI_TIMEOUT; the enclosing initialization path invalidates
+Exhaustion returns EFI_TIMEOUT. `SdCardIdentification` then power-cycles the card
+and identifies it again, at 3.3 V with four data lines and then with one
+(BUS-WIDTH-REVIEW.md); if that fails too, the initialization path invalidates
 capacity/card identity and does not publish a ready child.
 
 This is a poll-count cap, not an aggregate wall-clock deadline: each CMD13 has

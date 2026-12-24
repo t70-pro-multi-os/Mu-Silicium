@@ -31,6 +31,19 @@ typedef enum {
   MtkRtcTadGetAbi
 } MTK_RTC_ACPI_COMMAND;
 
+/* Windows calls PRM handlers at DISPATCH_LEVEL, where MSDN allows 100 us.
+ * A request with Reserved 0 waits for the PMIC within its call. With
+ * MTK_RTC_STEP_FIRST there, a call returns after about 50 us: EFI_SUCCESS with
+ * Reserved not zero means "in progress, call again with this buffer
+ * unchanged", Reserved 0 means finished, and an EFI error ends the request.
+ * A request nobody continues for a second gives way to another one and starts
+ * over when it is called again.
+ * Firmware without steps refuses a nonzero Reserved before it accesses
+ * anything. A caller detects them with MtkRtcTadGetAbi: EFI_SUCCESS to a
+ * request with MTK_RTC_STEP_FIRST. */
+#define MTK_RTC_STEP_FIRST     0x00000001U
+#define MTK_RTC_STEP_TICKET    0x80000000U  // set by the firmware
+
 #define MTK_RTC_EVENT_PENDING  0x01U
 #define MTK_RTC_EVENT_SERVICED 0x02U
 #define MTK_RTC_ROUTE_TOKEN   0x80000000U

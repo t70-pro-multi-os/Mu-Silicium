@@ -32,10 +32,11 @@ static int ReceiveCase(unsigned Mode,unsigned Channel,unsigned N,unsigned Chunk)
     Part=Total-Offset; if (Part>Chunk) Part=Chunk;
     S=MtkStpReceive(&Decoder,Wire+Offset,Part,&Count,&F);
     CHECK(Count==Part); Offset+=Count;
-    if (Offset<Total) CHECK(S==MtkStpNeedMore && F.Channel==99 && F.Data==0);
+    /* A frame without payload ends after its header. */
+    if (Offset<Total || !N) CHECK(S==MtkStpNeedMore && F.Channel==99 && F.Data==0);
     else CHECK(S==MtkStpFrameReady && F.Channel==Channel && F.Length==N);
   }
-  CHECK(Equal(F.Data,Payload,N));
+  CHECK(!N || Equal(F.Data,Payload,N));
   CHECK(Decoder.State==0 && Decoder.Faulted==0);
   return 0;
 }
@@ -413,6 +414,7 @@ int TestMain(void) {
   CHECK(MtkStpReceive(&Decoder,Wire,1,0,&F)==MtkStpInvalid);
   for (M=0;M<3;M++) for (K=0;K<sizeof(Sizes)/sizeof(Sizes[0]);K++)
     for (J=0;J<sizeof(Chunks)/sizeof(Chunks[0]);J++) for (I=0;I<8;I++) {
+      if (I==5 || I==6) continue;
       Result=ReceiveCase(Modes[M],I,Sizes[K],Chunks[J]); CHECK(Result==0);
     }
   for (M=0;M<3;M++) for (N=1;N<=MTK_STP_TX_MAX;N++) {
@@ -445,13 +447,30 @@ int TestMain(void) {
     CHECK(Count==14 && F.Channel==2 && F.Length==8 && Equal(F.Data,Payload,8));
     Offset+=Count;
   }
+  /* stp_parser_data_in_mand_mode: a wrong first byte or a length of 2000 or
+   * more drops the rest of the batch. Header bit 7, the checksum byte and the
+   * tail are not looked at. */
   for (J=0;J<6;J++) {
     MakeWire(2,3);
-    I=J<4?J:J+3; Wire[I]=J==0?0x81:J==1?0x80:J==2?0xff:1;
-    if (J==2) Wire[1]=0x27; /* 2047-byte header exceeds stock receive bound. */
+    I=J<4?J:J+3; Wire[I]=J==0?0x81:J==1?0xa0:J==2?0xd0:1;
+    if (J==2) Wire[1]=0x27;
     CHECK(MtkStpDecoderInit(&Decoder,8)==MtkStpOk); F.Channel=99;
-    CHECK(MtkStpReceive(&Decoder,Wire,9,&Count,&F)==MtkStpMalformed);
-    CHECK(Count==I+1 && F.Channel==99 && Decoder.Faulted==1);
+    S=MtkStpReceive(&Decoder,Wire,9,&Count,&F);
+    CHECK(Count==9 && !Decoder.Faulted && Decoder.State==0);
+    if (J==0 || J==2) CHECK(S==MtkStpNeedMore && F.Channel==99);
+    else CHECK(S==MtkStpFrameReady && F.Channel==2 && F.Length==3 && Equal(F.Data,Payload,3));
+    MakeWire(4,5);
+    CHECK(MtkStpReceive(&Decoder,Wire,11,&Count,&F)==MtkStpFrameReady && Count==11);
+    CHECK(F.Channel==4 && F.Length==5 && Equal(F.Data,Payload,5));
+  }
+  /* Tasks 5 and 6 carry the firmware's assert text. The decoder keeps what
+   * came with the header. */
+  for (I=5;I<7;I++) for (J=4;J<10;J++) {
+    MakeWire(I,3);
+    CHECK(MtkStpDecoderInit(&Decoder,8)==MtkStpOk);
+    CHECK(MtkStpReceive(&Decoder,Wire,J,&Count,&F)==MtkStpFaulted && Count==(J<7?J:7));
+    CHECK(Decoder.Channel==I && Decoder.Length==3 && Decoder.Used==Count-4);
+    CHECK(Equal(Decoder.Payload,Payload,Decoder.Used));
     CHECK(MtkStpReceive(&Decoder,Wire,9,&Count,&F)==MtkStpFaulted && Count==0);
   }
   CHECK(MtkStpDecoderInit(&Decoder,8)==MtkStpOk);

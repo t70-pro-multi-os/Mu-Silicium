@@ -51,8 +51,8 @@ Android에서 사용하는 기능, 비활성 노드, Android가 노출하지 않
 |---|---:|
 | 순정 기능 (GPU 제외) | 66 |
 | ● 동작 | 5 |
-| ◐ 일부 | 12 |
-| ○ 안 됨 | 49 |
+| ◐ 일부 | 45 |
+| ○ 안 됨 | 16 |
 | ○ 중 제외(사용자 결정) | 1 |
 | 5절 해당 없음·실장 확인 필요 | 15 |
 
@@ -109,7 +109,7 @@ Android에서 사용하는 기능, 비활성 노드, Android가 노출하지 않
 | E3 | Wi-Fi Direct·핫스팟 | ○ | WLN0, WCN0 | P2P·AP 모드 미구현 | woa/radios |
 | E4 | Bluetooth | ○ | BTI0 `HANA6795` | MtkBtif 1.0.3.1 (장치 열거 안 됨) | woa/radios |
 | E5 | GNSS | ◐ | WCN0 자식 `MTK\MT6789_GNSS` | MtkGnss 0.2.0.2, CONN 및 위치 응답 모의 시험 통과 | woa/radios |
-| E6 | FM 라디오 | ◐ | WCN0 자식 `MTK\MT6789_FM`, AFE0 | MtkFm 0.1.0.3, FM Radio 앱 및 FM 캡처 경로. 실기 청취 확인 필요 | woa/radios |
+| E6 | FM 라디오 | ◐ | WCN0 자식 `MTK\MT6789_FM`, AFE0 | MtkFm, FM Radio 앱 및 FM 캡처 경로. 실기 청취 확인 필요 | woa/radios |
 | F1 | LTE 데이터 | ◐ | MDM0 `HANA67B8` | MtkMdm 0.1.5.5, ARM64 빌드 및 호스트 시험 통과, 통신사 망 실기 확인 필요 | woa/wwan |
 | F2 | SIM 2개·SIM 감지 | ◐ | MDM0 | 활성 SIM 감지·PIN, 제거·재삽입 모의 시험 통과, 두 슬롯 선택 미구현 | woa/wwan |
 | F3 | SMS | ◐ | MDM0 | PDU 방식 송신·조회·삭제 및 수신 알림 구현, 실기 확인 필요 | woa/wwan |
@@ -132,7 +132,7 @@ Android에서 사용하는 기능, 비활성 노드, Android가 노출하지 않
 | H7 | 깨우기 원인 | ◐ | GPO0 `_AEI`, PWK0 | 덮개·충전기 깨우기 마스크 유지, PMIC 이벤트 분배 | woa/power |
 | H8 | RTC 시계 | ◐ | RTC0 (ACPI000E) | 기본 ACPI 시계와 UEFI 런타임 서비스 | woa/power (실기 확인) |
 | H9 | RTC 알람·예약 켜짐 | ◐ | RTC0, PWK0, MtkPmicWake | ACPI S0 예약 타이머와 UEFI 알람. 실기 깨우기 확인 필요 | woa/power |
-| H10 | 하드웨어 워치독 | ◐ | WDAT | 순정 TOPRGU 워치독 명령을 모의 실행. 실기 재시작 확인 필요 | woa/power |
+| H10 | 하드웨어 워치독 | ○ | WDAT | Windows가 이 WDAT를 쓰지 않는다(최대 31초, 아래 H10). 멈춘 Windows는 스스로 재시작하지 않는다 | woa/power |
 | H11 | 진동 | — | 없음 | 없음 | 해당 없음(부품 없음, 5절) |
 | H12 | 충전·알림 LED | — | 없음 | 없음 | 해당 없음(부품 없음, 5절) |
 | H13 | GPU 가속 | (별도) | MFG0 `HANA678F`, GPU0 `HANA678E` | MtkMali* (GPU 세션) | GPU 세션 |
@@ -512,9 +512,10 @@ DT의 cam2 자원은 PDN GPIO21, RST GPIO22, MCLK GPIO129(CMMCLK3), AVDD GPIO150
 - 규모: M.
 - 담당: woa/power.
 
-#### H10 하드웨어 워치독 ◐
+#### H10 하드웨어 워치독 ○
 - 순정: `watchdog@10007000` (DT:3169), `reboot-mode` (DT:3174), `mtk_wdt` (VB, K `mindone/modules/mtk_wdt`).
-- Windows: WDAT가 TOPRGU 워치독을 제공한다. 순정 키·카운트·재시작 명령을 레지스터 모의 모델에서 대조했다.
+- Windows: WDAT에 TOPRGU의 순정 키·카운트·재시작 명령을 적었고 레지스터 모의 모델에서 대조했지만, Windows는 이 워치독을 고르지 않는다. ntoskrnl 26100.9457의 선택 함수(RVA 0x476e28)는 주기가 30초 미만인 워치독을 버리고, 300초 미만이면 WDAT 워치독에는 없는 플래그를 요구한다. TOPRGU는 31초까지만 센다. SEC가 워치독을 멈춘 상태로 Windows에 넘긴다.
+- 재시작 원인: ResetReasonDxe가 LK의 부팅 원인과 TOPRGU `NONRST_REG`를 SMBIOS OEM 문자열로 전달한다. `(Get-CimInstance Win32_ComputerSystem).OEMStringArray`로 읽는다. 둘째 값의 비트 10:4는 보안 영역이 남긴 코드다(0 없음, 1 워치독, 4 mrdump, 9 TF-A, 0xB GenieZone).
 - 모델: WDAT 표(Microsoft 하드웨어 감시 타이머 규격. Learn 문서는 없다).
 - 규모: S~M.
 - 담당: woa/power.

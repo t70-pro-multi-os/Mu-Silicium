@@ -46,15 +46,13 @@ typedef struct {
  *
  * No data is exported on failure. A failed hardware transaction can retain a
  * lease for recovery. Read with token zero obtains that token. Service and
- * acknowledge any captured event, then retry Release or an exact Program.
- * Program/Release require a delay callback that waits at least 1 ms. */
+ * acknowledge any captured event, then retry Release or an exact Program. */
 EFI_STATUS
 MtkPmicBatteryTripControl (
   MTK_PMIC_BATTERY_TRIP_CORE *Core,
   const MTK_RTC_IO          *Io,
   UINT32                    Command,
-  MTK_PMIC_BATTERY_TRIP     *Data,
-  VOID                      (*DelayMillisecond)(VOID)
+  MTK_PMIC_BATTERY_TRIP     *Data
   );
 
 #endif

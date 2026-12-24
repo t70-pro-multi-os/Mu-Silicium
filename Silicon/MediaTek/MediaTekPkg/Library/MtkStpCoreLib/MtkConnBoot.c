@@ -178,8 +178,7 @@ static MTK_CONN_POWER_STATUS WaitForIdle(MTK_CONN_BOOT *Boot) {
 MTK_CONN_POWER_STATUS MtkConnBootInit(MTK_CONN_BOOT *Boot, const MTK_CONN_POWER_IO *PowerIo,
                                     const MTK_CONN_BOOT_IO *Io) {
   MTK_CONN_POWER_STATUS Status;
-  if (!Boot || !Io || !Io->Write32 || !Io->Rom.Read32 || !Io->Rom.Sha256 ||
-      !Io->Rom.WriteEmi || !Io->Rom.ReadEmi)
+  if (!Boot || !Io || !Io->Write32 || !Io->Rom.Read32 || !Io->Rom.Sha256 || !Io->Rom.WriteEmi)
     return MtkConnPowerInvalid;
   Status = MtkConnPowerInit(&Boot->Power, PowerIo);
   if (Status != MtkConnPowerOk) return Status;
@@ -251,9 +250,9 @@ static MTK_CONN_POWER_STATUS PowerOnCore(MTK_CONN_BOOT *Boot, unsigned long long
   const MTK_CONN_POWER_IO *Io = &Boot->Power.Io;
   MTK_CONN_POWER_STATUS Status;
   unsigned Reset;
-  if (!ConfigurePins(Boot, Adie) || Io->WaitUs(Io->Context, 150U) ||
-      !ReadReg(Boot, MtkConnRomRgu, MCU_RESET_REG, &Reset))
-    return MtkConnPowerIoError;
+  if (!ConfigurePins(Boot, Adie) || Io->WaitUs(Io->Context, 150U)) return MtkConnPowerIoError;
+  if (!Boot->ProbeRails && Boot->Io.StartEfuse) Boot->Io.StartEfuse(Boot->Io.Rom.Context);
+  if (!ReadReg(Boot, MtkConnRomRgu, MCU_RESET_REG, &Reset)) return MtkConnPowerIoError;
   Boot->SavedReset = Reset & MCU_RESET_BIT;
   Boot->ResetOwned = 1;
   if (!SetMcuReset(Boot, MCU_RESET_BIT) || !EnableSpmClock(Io))
@@ -270,7 +269,7 @@ static MTK_CONN_POWER_STATUS Start(MTK_CONN_BOOT *Boot, unsigned long long EmiBa
                                    unsigned EmiSize, unsigned Adie, const MTK_CONN_ROM_SET *Set,
                                    MTK_CONN_RAILS *Rails) {
   const MTK_CONN_POWER_IO *Io;
-  MTK_CONN_POWER_STATUS Status, StopStatus;
+  MTK_CONN_POWER_STATUS Status;
   unsigned Idle;
   if (!Boot || !Boot->Io.Write32 || !Set || (Adie != 0x6631U && Adie != 0x6635U))
     return MtkConnPowerInvalid;
@@ -280,44 +279,30 @@ static MTK_CONN_POWER_STATUS Start(MTK_CONN_BOOT *Boot, unsigned long long EmiBa
     if (Rails->RuntimeOwner) return MtkConnPowerBusy;
     Status = MtkConnRailsAcquireRuntime(Rails, Adie, Boot);
     if (Rails->RuntimeOwner == Boot) Boot->RuntimeRails = Rails;
-    if (Status != MtkConnPowerOk) goto Fail;
+    if (Status != MtkConnPowerOk) return Status;
   }
 
   Io = &Boot->Power.Io;
   Status = PowerOnCore(Boot, EmiBase, EmiSize, Adie);
-  if (Status != MtkConnPowerOk) goto Fail;
+  if (Status != MtkConnPowerOk) return Status;
   Status = MtkConnRomLoad(&Boot->Power, &Boot->Io.Rom, Adie, Set);
-  if (Status != MtkConnPowerOk) goto Fail;
-  if (!ConfigureMcu(Boot, Adie) || !ReadReg(Boot, MtkConnRomMcuCfg, MCU_IDLE_REG, &Idle)) {
-    Status = MtkConnPowerIoError;
-    goto Fail;
-  }
-  if (Idle == MCU_IDLE) {
-    // A retained sample cannot establish that this startup executed.
-    Status = MtkConnPowerNotReady;
-    goto Fail;
-  }
+  if (Status != MtkConnPowerOk) return Status;
+  if (!ConfigureMcu(Boot, Adie) || !ReadReg(Boot, MtkConnRomMcuCfg, MCU_IDLE_REG, &Idle))
+    return MtkConnPowerIoError;
+  // A retained sample cannot establish that this startup executed.
+  if (Idle == MCU_IDLE) return MtkConnPowerNotReady;
   Status = CheckMcuReset(Boot, MCU_RESET_BIT);
-  if (Status != MtkConnPowerOk) goto Fail;
-  if (!SetMcuReset(Boot, 0) || !UpdateReg(Boot, MtkConnHostCsr, 0x1cU, 0x80U, 0x80U)) {
-    Status = MtkConnPowerIoError;
-    goto Fail;
-  }
+  if (Status != MtkConnPowerOk) return Status;
+  if (!SetMcuReset(Boot, 0) || !UpdateReg(Boot, MtkConnHostCsr, 0x1cU, 0x80U, 0x80U))
+    return MtkConnPowerIoError;
   Status = WaitForIdle(Boot);
-  if (Status != MtkConnPowerOk) goto Fail;
+  if (Status != MtkConnPowerOk) return Status;
   if ((Adie == 0x6635U && !SetPin(Boot, WifiMode, WIFI_MODE_MASK, 0x10U)) ||
-      Io->WaitUs(Io->Context, 20000U)) {
-    Status = MtkConnPowerIoError;
-    goto Fail;
-  }
+      Io->WaitUs(Io->Context, 20000U))
+    return MtkConnPowerIoError;
   Status = CheckMcuReset(Boot, 0);
-  if (Status != MtkConnPowerOk) goto Fail;
-  Boot->Ready = 1;
-  return MtkConnPowerOk;
-
-Fail:
-  StopStatus = MtkConnBootStop(Boot);
-  return StopStatus == MtkConnPowerOk ? Status : StopStatus;
+  if (Status == MtkConnPowerOk) Boot->Ready = 1;
+  return Status;
 }
 
 MTK_CONN_POWER_STATUS MtkConnBootStart(MTK_CONN_BOOT *Boot, unsigned long long EmiBase,
@@ -405,7 +390,7 @@ MTK_CONN_POWER_STATUS MtkConnBootProbeAdie(MTK_CONN_BOOT *Boot, unsigned long lo
                                          unsigned EmiSize, const MTK_CONN_PROBE_IO *Io,
                                          unsigned *Adie) {
   static const unsigned Candidate[] = {0x6631U, 0x6635U};
-  MTK_CONN_POWER_STATUS Status, Shutdown, Result = MtkConnPowerNotReady;
+  MTK_CONN_POWER_STATUS Status, Stop, Result = MtkConnPowerNotReady;
   unsigned Round, Index, Part;
   if (!Boot || !Boot->Io.Write32 || !Io || !Io->SetRail || !Adie) return MtkConnPowerInvalid;
   *Adie = 0;
@@ -416,8 +401,8 @@ MTK_CONN_POWER_STATUS MtkConnBootProbeAdie(MTK_CONN_BOOT *Boot, unsigned long lo
       Boot->ProbeIo = *Io;
       Part = 0;
       Status = ProbeCandidate(Boot, EmiBase, EmiSize, Candidate[Index], &Part);
-      Shutdown = MtkConnBootStop(Boot);
-      if (Shutdown != MtkConnPowerOk) return Shutdown;
+      Stop = MtkConnBootStop(Boot);
+      if (Stop != MtkConnPowerOk) return Status != MtkConnPowerOk ? Status : Stop;
       if (Status == MtkConnPowerOk && Part == Candidate[Index]) {
         *Adie = Part;
         return MtkConnPowerOk;

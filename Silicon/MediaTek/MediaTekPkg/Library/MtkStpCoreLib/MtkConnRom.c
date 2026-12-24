@@ -81,24 +81,14 @@ MTK_CONN_POWER_STATUS MtkConnRomWaitIp(const MTK_CONN_POWER *Power, const MTK_CO
   }
 }
 
-static int LoadAndVerify(const MTK_CONN_POWER *Power, const MTK_CONN_ROM_IO *Io,
-                         unsigned long long Address, const MTK_CONN_ROM_IMAGE *Image) {
-  const unsigned char *Payload = Image->Data + ROM_HEADER_BYTES;
-  unsigned Remaining = Image->Bytes - ROM_HEADER_BYTES;
-  unsigned char Readback[256];
-  int Error = Io->WriteEmi(Io->Context, Address, Payload, Remaining);
+// Stock copies each patch once (memcpy_toio, wmt_ic_soc.c:3625) and does not
+// read it back.
+static int CopyPart(const MTK_CONN_POWER *Power, const MTK_CONN_ROM_IO *Io,
+                    unsigned long long Address, const MTK_CONN_ROM_IMAGE *Image) {
+  int Error = Io->WriteEmi(Io->Context, Address, Image->Data + ROM_HEADER_BYTES,
+                           Image->Bytes - ROM_HEADER_BYTES);
   Power->Io.Barrier(Power->Io.Context);
-  if (Error) return 0;
-  while (Remaining) {
-    unsigned Size = Remaining < sizeof(Readback) ? Remaining : sizeof(Readback);
-    if (Io->ReadEmi(Io->Context, Address, Readback, Size) ||
-        !SameBytes(Payload, Readback, Size))
-      return 0;
-    Remaining -= Size;
-    Address += Size;
-    Payload += Size;
-  }
-  return 1;
+  return !Error;
 }
 
 MTK_CONN_POWER_STATUS MtkConnRomLoad(const MTK_CONN_POWER *Power, const MTK_CONN_ROM_IO *Io,
@@ -106,7 +96,7 @@ MTK_CONN_POWER_STATUS MtkConnRomLoad(const MTK_CONN_POWER *Power, const MTK_CONN
   unsigned Index, Variant, Version;
   unsigned long long Base;
   MTK_CONN_POWER_STATUS Status;
-  if (!Power || !Io || !Io->Read32 || !Io->Sha256 || !Io->WriteEmi || !Io->ReadEmi || !Set)
+  if (!Power || !Io || !Io->Read32 || !Io->Sha256 || !Io->WriteEmi || !Set)
     return MtkConnPowerInvalid;
   if (Adie == 0x6631U) Variant = 0;
   else if (Adie == 0x6635U) Variant = 1;
@@ -133,7 +123,7 @@ MTK_CONN_POWER_STATUS MtkConnRomLoad(const MTK_CONN_POWER *Power, const MTK_CONN
   for (Index = 0; Index < MtkConnRomPartCount; ++Index) {
     Status = CheckReset(Power, Io);
     if (Status != MtkConnPowerOk) return Status;
-    if (!LoadAndVerify(Power, Io, Base + Parts[Index].Offset, &Set->Image[Index]))
+    if (!CopyPart(Power, Io, Base + Parts[Index].Offset, &Set->Image[Index]))
       return MtkConnPowerIoError;
   }
   return CheckReset(Power, Io);

@@ -766,10 +766,12 @@ STATIC BOOLEAN ReadConnEmiCell (CONST VOID *Fdt, INT32 Node, CONST CHAR8 *Name, 
   return TRUE;
 }
 
-// Stock LK allocates the connsys EMI ("consys_emi_reserved" mblock) and patches
-// /soc/consys emi-addr; connsys may DMA only there. Accept it only when one
-// enabled LK /reserved-memory no-map node covers it, it is RAM above the
-// bootstrap DTB area, and it overlaps no other firmware-owned reservation.
+// Stock LK (consys_init_wmt) allocates the connsys EMI ("consys_emi_reserved"
+// mblock), patches /soc/consys emi-addr and opens EMI MPU region 27 over all of
+// it for domains 0 (AP), 2 (CONN) and 3; connsys may DMA only there. Accept it
+// only when one enabled LK /reserved-memory no-map node covers it, it is RAM
+// above the bootstrap DTB area, and it overlaps no other firmware-owned
+// reservation.
 STATIC VOID FindConnEmi (CONST VOID *Fdt, CONST RAM_RANGE *Ram, UINTN RamCount,
                          CONST RAM_RANGE *Reserved, UINTN ReservedCount) {
   UINT64 Base, Bytes, End;
@@ -813,10 +815,12 @@ STATIC VOID FindConnEmi (CONST VOID *Fdt, CONST RAM_RANGE *Ram, UINTN RamCount,
   mConnEmi.ReservedBytes = Reserved[Covering].End - Reserved[Covering].Start;
   mConnEmiValid = TRUE;
 
+  // GNSS uses the part of that range the /gps node names, for domains region 27
+  // already opens. Stock adds no region of its own (gps_emi.c, MTK_GENERIC_HAL),
+  // and the ATF refuses one after LK.
   INT32 Gps = FdtPathOffset (Fdt, "/gps");
-  UINT64 Region, Offset, Size, Ap, Conn;
+  UINT64 Offset, Size, Ap, Conn;
   mGpsEmiValid = Gps >= 0 && NodeEnabled (Fdt, Gps) &&
-                 ReadConnEmiCell (Fdt, Gps, "emi-region", &Region) && Region == 29U &&
                  ReadConnEmiCell (Fdt, Gps, "emi-offset", &Offset) && Offset == MTK_CONN_GPS_EMI_OFFSET &&
                  ReadConnEmiCell (Fdt, Gps, "emi-size", &Size) && Size == MTK_CONN_GPS_EMI_BYTES &&
                  ReadConnEmiCell (Fdt, Gps, "emi-domain-ap", &Ap) && Ap == 0U &&
@@ -1134,33 +1138,12 @@ EFI_STATUS BuildRuntimeMemoryMap (CONST VOID *Fdt, UINTN Size,
   return EFI_SUCCESS;
 }
 
-// Stock gps_emi_mpu_set_region_protection on MT6789 allows AP domain 0 and
-// CONN domain 2 in region 29. Program the reserved CONN tail before publishing
-// it to WCN0. An incomplete SMC sequence leaves ordinary CONN available.
-STATIC BOOLEAN ProtectGpsEmi (VOID) {
-  CONST UINTN Start = (UINTN)(mConnEmi.EmiBase + MTK_CONN_GPS_EMI_OFFSET);
-  CONST UINTN End = Start + (UINTN)MTK_CONN_GPS_EMI_BYTES - 1U;
-  CONST UINTN Forbidden = 0xB6DB6DU; // eight three-bit fields, permission 5
-  for (INTN Group = 1; Group >= 0; --Group) {
-    ARM_SMC_ARGS Args;
-    ZeroMem (&Args, sizeof (Args));
-    Args.Arg0 = 0xC200050BU; // MTK_SIP_EMIMPU_CONTROL
-    Args.Arg1 = 0;          // MTK_EMIMPU_SET
-    Args.Arg2 = (Start >> 16) | (29U << 24);
-    Args.Arg3 = (End >> 16) | ((UINTN)Group << 24);
-    Args.Arg4 = Group ? Forbidden : Forbidden & ~(7U | (7U << 6));
-    ArmCallSmc (&Args);
-    if (Args.Arg0 != 0U) return FALSE;
-  }
-  return TRUE;
-}
-
 // Publish nothing unless every check passed. The signature is written last and
 // cleared first, so a reader never sees a partly written or stale record.
 STATIC VOID PublishConnEmiHandoff (BOOLEAN Valid) {
   CONST UINTN Address = (UINTN)MTK_CONN_EMI_HANDOFF_ADDRESS;
   // Unlike the CCCI record this is never reused across images or boots: it is
-  // derived from the current LK DTB and GNSS MPU result every boot.
+  // derived from the current LK DTB every boot.
   MmioWrite64 (Address, 0U);
   MemoryFence ();
   WriteBackDataCacheRange ((VOID *)Address, sizeof (UINT64));
@@ -1168,14 +1151,13 @@ STATIC VOID PublishConnEmiHandoff (BOOLEAN Valid) {
     MemoryFence ();
     return;
   }
-  CONST BOOLEAN GpsProtected = mGpsEmiValid && ProtectGpsEmi ();
   MmioWrite64 (Address + 8U, ((UINT64)sizeof (MTK_CONN_EMI_HANDOFF) << 32) |
-                                 (GpsProtected ? MTK_CONN_EMI_HANDOFF_VERSION : MTK_CONN_EMI_HANDOFF_LEGACY));
+                                 (mGpsEmiValid ? MTK_CONN_EMI_HANDOFF_VERSION : MTK_CONN_EMI_HANDOFF_LEGACY));
   MmioWrite64 (Address + 16U, mConnEmi.EmiBase);
   MmioWrite64 (Address + 24U, mConnEmi.EmiBytes);
   MmioWrite64 (Address + 32U, mConnEmi.ReservedBase);
   MmioWrite64 (Address + 40U, mConnEmi.ReservedBytes);
-  MmioWrite64 (Address + 48U, GpsProtected ? MTK_CONN_EMI_GPS_PROTECTED : 0U);
+  MmioWrite64 (Address + 48U, mGpsEmiValid ? MTK_CONN_EMI_GPS_PROTECTED : 0U);
   MmioWrite64 (Address + 56U, 0U);
   MemoryFence ();
   WriteBackDataCacheRange ((VOID *)(Address + sizeof (UINT64)),

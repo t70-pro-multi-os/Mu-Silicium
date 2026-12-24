@@ -15,7 +15,7 @@ xnu_os_args=()
 xnu_stage=XnuStage
 case "$target" in
   acpi) platform=Acpi.dsc ;;
-  firmware|firmware-trial) platform=t70pro.dsc; mode=RELEASE ;;
+  firmware|firmware-trial|firmware-no-modem) platform=t70pro.dsc; mode=RELEASE ;;
   module)
     platform=t70pro.dsc; mode=RELEASE
     [[ ${2:-} == MediaTekPkg/Drivers/*.inf || ${2:-} == t70proPkg/Drivers/*.inf ||
@@ -27,7 +27,7 @@ case "$target" in
   linuxboot) platform=t70pro.dsc; mode=RELEASE; module_args=(-m t70proPkg/Applications/LinuxBoot/LinuxBoot.inf) ;;
   xnuboot|xnuboot-macos) platform=t70pro.dsc; mode=RELEASE; xnu_args=(-D T70_XNU_BOOT=TRUE); module_args=(-m t70proPkg/Applications/XnuBoot/XnuBoot.inf) ;;
   xnuqemu) platform=t70pro.dsc; mode=RELEASE; xnu_args=(-D T70_XNU_BOOT=TRUE -D T70_XNU_QEMU_TEST=TRUE); module_args=(-m t70proPkg/Tests/QemuXnu/QemuXnu.inf) ;;
-  *) echo "Usage: $0 [acpi [DEBUG|RELEASE]|firmware|firmware-trial|devicecheck|linuxboot|xnuboot|xnuboot-macos|xnuqemu|module MediaTekPkg/Drivers/name/name.inf]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [acpi [DEBUG|RELEASE]|firmware|firmware-trial|firmware-no-modem|devicecheck|linuxboot|xnuboot|xnuboot-macos|xnuqemu|module MediaTekPkg/Drivers/name/name.inf]" >&2; exit 2 ;;
 esac
 # Use one output root for both EDK2 and post-processing.
 build_output=${T70_BUILD_OUTPUT:-Build/t70proPkg}
@@ -109,6 +109,13 @@ if [[ ${T70_WINDOWS_URS:-} == 1 && ${T70_WINDOWS_URS_AUTO:-} == 1 ]]; then
 fi
 [[ ${T70_WINDOWS_URS:-} != 1 ]] || host_args+=(-D T70_WINDOWS_URS=TRUE)
 [[ ${T70_WINDOWS_URS_AUTO:-} != 1 ]] || host_args+=(-D T70_WINDOWS_URS_AUTO=TRUE)
+# Only the Windows SD boot profile enables CMD24/CMD25 on MSDC1.
+if [[ $target == firmware || $target == firmware-trial ]]; then
+  [[ ${T70_WINDOWS_SD:-0} != 1 ]] || host_args+=(-D T70_WINDOWS_SD=TRUE)
+fi
+if [[ $target == firmware-no-modem ]]; then
+  host_args+=(-D T70_DISABLE_MODEM=TRUE)
+fi
 # The platform defaults to Mali power-on at ReadyToBoot. Explicit opt-out
 # is reserved for diagnostics; it does not change OS power management.
 case "${T70_GPU_POWER_ON:-1}" in
@@ -161,7 +168,7 @@ for p in files:
         p.write_bytes(data)
 FINALIZE
 
-if [[ $target == firmware || $target == firmware-trial ]]; then
+if [[ $target == firmware || $target == firmware-trial || $target == firmware-no-modem ]]; then
   output="$build_output/RELEASE_CLANGPDB"
   fd="$output/FV/SILICIUM_UEFI.fd"
   [[ $("$PYTHON_COMMAND" -c 'import os,sys;print(os.stat(sys.argv[1]).st_size)' "$fd") == 4194304 ]] || { echo "Unexpected FD size" >&2; exit 1; }
@@ -171,6 +178,8 @@ if [[ $target == firmware || $target == firmware-trial ]]; then
   if [[ $target == firmware-trial ]]; then
     stem=T70Pro-UEFI-Trial
     trial=1
+  elif [[ $target == firmware-no-modem ]]; then
+    stem=T70Pro-UEFI-NoModem
   fi
   clang --target=aarch64-none-elf -c "$repo/Platforms/Teclast/t70proPkg/BootShim.S" \
     -DT70_RAM_TRIAL="$trial" -DFD_PATH="\"$fd\"" -o "$output/BootShim.o"

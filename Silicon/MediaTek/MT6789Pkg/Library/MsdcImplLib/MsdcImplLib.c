@@ -2,6 +2,7 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/DebugLib.h>
 #include <Library/PcdLib.h>
+#include <Library/TimerLib.h>
 #include <Library/MsdcImplLib.h>
 
 #include <Protocol/MtkGpio.h>
@@ -18,7 +19,9 @@ MSDC_PLATFORM_INFO gPlatformInfo = {
   .AsyncFifo = TRUE,
   .BusyCheck = TRUE,
   .StopClkFix = TRUE,
-  .EnhanceRx = TRUE
+  .EnhanceRx = TRUE,
+  .Sd18V = TRUE,
+  .SdBlockWritesOnly = TRUE
 };
 
 STATIC MTK_GPIO_PROTOCOL *mGpio = NULL;
@@ -124,6 +127,17 @@ ClockControl (
   return Status;
 }
 
+// Card supply first, then the I/O supply: mtk-mmc.c:2797-2810 (MMC_POWER_OFF).
+STATIC
+EFI_STATUS
+SdPowerOff (
+  CONST CHAR8 *Vmch)
+{
+  EFI_STATUS VmchStatus = mPmic->RegulatorSetEnable (Vmch, FALSE);
+  EFI_STATUS VmcStatus = mPmic->RegulatorSetEnable ("ldo_vmc", FALSE);
+  return EFI_ERROR (VmchStatus) ? VmchStatus : VmcStatus;
+}
+
 EFI_STATUS
 PowerControl (
   UINT32 Index,
@@ -146,50 +160,43 @@ PowerControl (
   } else {
     CONST CHAR8 *Vmch = FixedPcdGet32 (PcdSdVmchEint) == 1 ? "vmch_eint_low" :
                        FixedPcdGet32 (PcdSdVmchEint) == 2 ? "vmch_eint_high" : "ldo_vmch";
-    CONST CHAR8 *Rails[] = { Enable ? Vmch : "ldo_vmc", Enable ? "ldo_vmc" : Vmch };
-    BOOLEAN WasEnabled[2], EnableAttempted[2] = { FALSE, FALSE };
-    BOOLEAN VoltageAttempted[2] = { FALSE, FALSE };
-    UINT32 OldUv[2];
-    BOOLEAN RestoreFailed = FALSE;
     if (FixedPcdGet32 (PcdSdVmchEint) > 2) { return EFI_INVALID_PARAMETER; }
-    for (UINTN I = 0; I < ARRAY_SIZE (Rails); I++) {
-      Status = mPmic->RegulatorIsEnabled (Rails[I], &WasEnabled[I]);
-      if (EFI_ERROR (Status)) return Status;
-      if (!Enable) continue;
-      Status = mPmic->RegulatorGetVoltage (Rails[I], &OldUv[I]);
-      if (EFI_ERROR (Status)) return Status;
-      if (WasEnabled[I] && OldUv[I] != 3300000) return EFI_ACCESS_DENIED;
+    // LK or the last system may have left the card on, signalling at 1.8 V. It
+    // returns to 3.3 V only when it loses power, so a power-on is always a power
+    // cycle, and VMC rises only while VMCH is off. If a later step fails, both
+    // rails stay off. Waits: mmc_power_off, mmc_power_cycle and mmc_power_up in
+    // drivers/mmc/core/core.c:1332-1394.
+    Status = SdPowerOff (Vmch);
+    if (!Enable || EFI_ERROR (Status)) { return Status; }
+    MicroSecondDelay (2000);
+    Status = mPmic->RegulatorSetVoltage (Vmch, 3300000);
+    if (!EFI_ERROR (Status)) { Status = mPmic->RegulatorSetVoltage ("ldo_vmc", 3300000); }
+    if (!EFI_ERROR (Status)) { Status = mPmic->RegulatorSetEnable (Vmch, TRUE); }
+    if (!EFI_ERROR (Status)) {
+      MicroSecondDelay (10000);
+      Status = mPmic->RegulatorSetEnable ("ldo_vmc", TRUE);
     }
-    for (UINTN I = 0; I < ARRAY_SIZE (Rails); I++) {
-      if (WasEnabled[I] == Enable) continue;
-      if (Enable && OldUv[I] != 3300000) {
-        VoltageAttempted[I] = TRUE;
-        Status = mPmic->RegulatorSetVoltage (Rails[I], 3300000);
-        if (EFI_ERROR (Status)) goto RestoreRails;
-      }
-      EnableAttempted[I] = TRUE;
-      Status = mPmic->RegulatorSetEnable (Rails[I], Enable);
-      if (EFI_ERROR (Status)) goto RestoreRails;
-    }
-    return EFI_SUCCESS;
-
-RestoreRails:
-    // Reverse the power sequence. Only restore voltage after confirming the
-    // rail is off, including when a failed enable may have reached the PMIC.
-    for (UINTN I = ARRAY_SIZE (Rails); I-- > 0;) {
-      if (EnableAttempted[I] &&
-          EFI_ERROR (mPmic->RegulatorSetEnable (Rails[I], WasEnabled[I]))) {
-        RestoreFailed = TRUE;
-        continue;
-      }
-      if (VoltageAttempted[I] &&
-          EFI_ERROR (mPmic->RegulatorSetVoltage (Rails[I], OldUv[I]))) {
-        RestoreFailed = TRUE;
-      }
-    }
-    return RestoreFailed ? EFI_DEVICE_ERROR : Status;
+    if (EFI_ERROR (Status)) { SdPowerOff (Vmch); }
+    return Status;
   }
   return EFI_SUCCESS;
+}
+
+EFI_STATUS
+SetIoVoltage (
+  UINT32 Index,
+  UINT32 Uv)
+{
+  EFI_STATUS Status;
+  UINT32 ActualUv;
+
+  if ((Index != 1) || ((gPlatformInfo.HostMask & BIT1) == 0)) { return EFI_UNSUPPORTED; }
+  // 3.3 V belongs to the power cycle in PowerControl.
+  if (Uv != 1800000) { return EFI_INVALID_PARAMETER; }
+  Status = mPmic->RegulatorSetVoltage ("ldo_vmc", Uv);
+  if (!EFI_ERROR (Status)) { Status = mPmic->RegulatorGetVoltage ("ldo_vmc", &ActualUv); }
+  if (!EFI_ERROR (Status) && (ActualUv != Uv)) { Status = EFI_DEVICE_ERROR; }
+  return Status;
 }
 
 EFI_STATUS

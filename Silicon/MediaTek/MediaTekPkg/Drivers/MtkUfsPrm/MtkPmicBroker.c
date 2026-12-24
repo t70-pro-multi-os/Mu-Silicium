@@ -3,11 +3,12 @@
 #include <Library/MtkPmicBroker.h>
 #include <Library/MtkVcn28Core.h>
 
-#define PMIC_TIMEOUT_US 10000U
-#define PMIC_MAX_POLLS 4096U
-/* A takeover drives the left job for at most this long per call. */
-#define PMIC_SERVICE_US 2000U
-#define PMIC_SERVICE_STEPS 256U
+/* mtk-pmic-wrap.c pwrap_wait_for_state: 50 ms for each state on the MT6789
+ * (PWRAP_CAP_ARB), and any other state is only waited out. */
+#define PMIC_TIMEOUT_US 50000U
+/* A takeover drives the left job for at most this long per call. PRM handlers
+ * run at DISPATCH_LEVEL, where MSDN allows 100 us; the next call goes on. */
+#define PMIC_SERVICE_US 50U
 #define WACS_COMMAND 0x880U
 #define WACS_WRITE_DATA 0x884U
 #define WACS_READ_DATA 0x894U
@@ -48,11 +49,19 @@ enum {
   PhaseKeyAckWriteData, PhaseKeyAckWriteCommand, PhaseKeyAckWriteWait,
   PhaseSdPowerDelay, PhaseInitialConnRead,
   /* Only while a faulted job's leftover response is being cleared. */
-  PhaseRecoverClear
+  PhaseRecoverClear, PhaseModemRailDelay
 };
 enum { KeyLeaseNone=0, KeyLeaseAcquiring, KeyLeaseActive };
-enum { KeyAckNone=0, KeyAckReading, KeyAckSiblingPending, KeyAckWriting, KeyAckCompleted };
+enum { KeyAckNone=0, KeyAckReading, KeyAckWriting, KeyAckCompleted };
 #define PMIC_KEY_IRQ_MASK 0x5U
+/* /soc/mddriver on the T70: md-vmodem and md-vsram both 825000 uV.
+ * The supplies resolve to MT6366 VMODEM and VSRAM_CORE. The stock
+ * mt6358-regulator driver uses a 0.5 V base and 6.25 mV selector steps. */
+#define MODEM_VMODEM_SELECTOR 0x15A6U
+#define MODEM_VSRAM_SELECTOR  0x1BF8U
+#define MODEM_SELECTOR_MASK   0x007FU
+#define MODEM_BOOT_SELECTOR   52U
+#define MODEM_RAIL_SETTLE_US  2000U
 #define PMIC_NORMAL_GENERATION_LIMIT (UINT64_MAX-2U)
 typedef char RequestIs64Bytes[(sizeof(MTK_PMIC_BROKER_REQUEST)==64)?1:-1];
 
@@ -107,6 +116,15 @@ static uint32_t ConnRegisterIndex(uint32_t Address)
   return Index;
 }
 
+/* Stock selects VCN33 in 0x300 and keeps the fine adjustment below it
+ * (mt6358-regulator.c:789-792); older MtkConn drivers clear the adjustment. */
+static int ConnTarget(uint32_t Index,uint32_t Saved,uint32_t Wanted)
+{
+  return Wanted==ConnRegisters[Index].Target ||
+         (ConnRegisters[Index].Address==0x1E28U &&
+          Wanted==(ConnRegisters[Index].Target|(Saved&0xFU)));
+}
+
 static int ConnReadable(uint32_t Address)
 {
   return Address==0x1C66U || Address==0x1D2CU || Address==0x1D2AU /* Wi-Fi vote */ ||
@@ -123,11 +141,6 @@ static uint32_t ConnWriteIndex(uint32_t Address)
 {
   if (Address==CONN_VS2_VOTER) return MTK_PMIC_CONN_REG_COUNT;
   return ConnRegisterIndex(ConnVoterAlias(Address)?CONN_VS2_VOTER:Address);
-}
-
-int MtkPmicBrokerConnAddressAllowed(uint32_t Address)
-{
-  return ConnReadable(Address) || ConnVoterAlias(Address);
 }
 
 static int SdPowerOperation(uint32_t Operation)
@@ -210,10 +223,6 @@ static int GaugeReadable(uint32_t Address)
          Address==PMIC_AUXADC_TEMP_SLOPE_TRIM || Address==PMIC_OTP_ROW ||
          Address==PMIC_OTP_READ_TRIGGER || Address==PMIC_OTP_READ_ENABLE ||
          Address==PMIC_OTP_READ_DATA || Address==PMIC_OTP_READ_BUSY;
-}
-int MtkPmicBrokerGaugeAddressAllowed(uint32_t Address)
-{
-  return GaugeReadable(Address) || GaugeAlias(Address)!=NULL;
 }
 static int GaugeControlValueAllowed(uint32_t Value)
 {
@@ -490,7 +499,7 @@ static int AudioOperation(uint32_t Operation)
   return Operation>=MtkPmicBrokerAcquireAudioLease && Operation<=MtkPmicBrokerBeginAudioWrite;
 }
 
-static int NextGeneration(MTK_PMIC_BROKER *Core,uint32_t Operation,uint64_t *Generation)
+static int NextGeneration(const MTK_PMIC_BROKER *Core,uint32_t Operation,uint64_t *Generation)
 {
   uint64_t SdReserve=(Core->SdPowerToken!=0U || Operation==MtkPmicBrokerAcquireSdPower)?1U:0U;
   uint64_t Limit=PMIC_NORMAL_GENERATION_LIMIT-SdReserve;
@@ -499,7 +508,7 @@ static int NextGeneration(MTK_PMIC_BROKER *Core,uint32_t Operation,uint64_t *Gen
   else if (Operation==MtkPmicBrokerReleaseSdPower)
     Limit=UINT64_MAX-(Core->KeyLeaseToken!=0U)-(Core->KeySnapshotValid!=0U);
   if (Core->Generation>=Limit) return 0;
-  *Generation=++Core->Generation;
+  *Generation=Core->Generation+1U;
   return 1;
 }
 static MTK_PMIC_BROKER_RESULT Finish(
@@ -510,7 +519,7 @@ static MTK_PMIC_BROKER_RESULT Finish(
     Request->State=Valid(Core)?Core->State:MtkPmicBrokerStateFault;
     Request->Generation=Valid(Core)?Core->Generation:0;
     Request->Result=(uint32_t)Result;
-    Request->Address=Valid(Core)?Core->Address:0;
+    Request->Address=Valid(Core)&&Core->Operation!=MtkPmicBrokerBeginModemBootRails?Core->Address:0;
     Request->Value=Valid(Core)?Core->Value:0;
   }
   return Result;
@@ -569,14 +578,10 @@ static MTK_PMIC_BROKER_RESULT Done(MTK_PMIC_BROKER *Core,MTK_PMIC_BROKER_RESULT 
     Core->KeySnapshotLeaseToken=Core->KeyLeaseToken;
     Core->KeySnapshotAckState=KeyAckNone;
     Core->KeySnapshotAckMask=0U;
-    Core->KeySnapshotSiblingStatus=0U;
     Core->KeyAckWriteMayHaveEffect=0U;
     Core->LastAckedSnapshotToken=0U;
     Core->LastKeyAckJobGeneration=0U;
     Core->LastKeyAckValue=0U;
-  } else if (Core->Operation==MtkPmicBrokerAckKeySnapshot &&
-             Result==MtkPmicBrokerResultSiblingPending) {
-    Core->KeySnapshotAckState=KeyAckSiblingPending;
   } else if (Core->Operation==MtkPmicBrokerAckKeySnapshot &&
              Result==MtkPmicBrokerResultSuccess) {
     Core->KeySnapshotAckState=KeyAckCompleted;
@@ -662,7 +667,7 @@ static MTK_PMIC_BROKER_RESULT ReadConnWrite(
   if (!Verify) {
     if ((!ConnVoterAlias(Core->Address) &&
          ((Core->ReadValue^Core->RequestedValue)&~Core->Mask)!=0U) ||
-        (Wanted!=Saved && Wanted!=ConnRegisters[Index].Target))
+        (Wanted!=Saved && !ConnTarget(Index,Saved,Wanted)))
       return Done(Core,MtkPmicBrokerResultInvalid);
     Core->ConnBaseline[Index]=(uint16_t)Saved;
     Core->ConnCaptured|=Bit;
@@ -739,9 +744,25 @@ static MTK_PMIC_BROKER_RESULT NextSdPowerStage(
     Core->Address=SdRegisters[Step->Register].Address;
   }
   Core->StartedUs=Io->NowUs(Io->Context);
-  Core->PollCount=0U;
   Core->Phase=PhaseReadStart;
   return MtkPmicBrokerResultInProgress;
+}
+
+/* A powered card in 1.8 V signalling keeps VMC there: only CMD11 or a power-up
+ * moves it (mmc core.c mmc_set_uhs_voltage, mmc_power_up). */
+static uint32_t SdOnValue(const MTK_PMIC_BROKER *Core,uint32_t Register)
+{
+  const uint32_t *Found=Core->SdBaseline;
+  if (Register==SdVmcVoltage && Found[SdVmchEnable] && Found[SdVmcEnable] &&
+      (Found[SdVmcVoltage]&0xF00U)==0x400U) return Found[SdVmcVoltage];
+  return SdRegisters[Register].Enabled;
+}
+
+/* A release leaves the rails as found, or off for a power cycle
+ * (mtk-mmc.c MMC_POWER_OFF, mt6358-regulator.c mt6358_vmch_eint_disable). */
+static uint32_t SdOffValue(const MTK_PMIC_BROKER *Core,uint32_t Register)
+{
+  return Core->SdCut && Register>SdVmcVoltage?0U:Core->SdBaseline[Register];
 }
 
 static MTK_PMIC_BROKER_RESULT ReadSdPower(
@@ -763,7 +784,7 @@ static MTK_PMIC_BROKER_RESULT ReadSdPower(
             (Saved[SdVmchEnable] && Saved[SdVmchEint]!=1U))
           return Done(Core,MtkPmicBrokerResultWrongState);
       }
-    } else if (Bits!=SdRegisters[Index].Enabled) {
+    } else if (Bits!=SdOnValue(Core,Index)) {
       Core->SdPowerFault=1U;
       return Done(Core,MtkPmicBrokerResultIoError);
     }
@@ -773,15 +794,27 @@ static MTK_PMIC_BROKER_RESULT ReadSdPower(
   if (Step==NULL) return Fault(Core,MtkPmicBrokerResultIoError);
   Core->Mask=Step->Mask;
   if (Acquire) Core->SdBaselineHeld=1U;
-  uint32_t Wanted=Acquire?SdRegisters[Step->Register].Enabled:Core->SdBaseline[Step->Register];
+  uint32_t Wanted=Acquire?SdOnValue(Core,Step->Register):SdOffValue(Core,Step->Register);
   Core->RequestedValue=(Core->ReadValue&~Core->Mask)|(Wanted&Core->Mask);
-  /* A rail left on at another voltage is moved while on, as the MT6358
+  /* Any other voltage of a rail left on is moved while on, as the MT6358
    * regulator's set_voltage_sel does for mmc_regulator_set_ocr. */
   if (Core->RequestedValue!=Core->ReadValue) {
     Core->Phase=PhaseWriteData;
     return MtkPmicBrokerResultInProgress;
   }
   return NextSdPowerStage(Core,Io);
+}
+
+/* Stock md1_pmic_setting_on goes on to the next supply after one it could not
+ * set (eccci md_sys1_platform.c), so VSRAM is written either way. */
+static MTK_PMIC_BROKER_RESULT ModemRailComplete(MTK_PMIC_BROKER *Core,uint64_t Now)
+{
+  if ((Core->ReadValue&MODEM_SELECTOR_MASK)!=MODEM_BOOT_SELECTOR) Core->ModemRailFailed=1U;
+  if (Core->Address==MODEM_VSRAM_SELECTOR)
+    return Done(Core,Core->ModemRailFailed?MtkPmicBrokerResultIoError:MtkPmicBrokerResultSuccess);
+  Core->StartedUs=Now;
+  Core->Phase=PhaseModemRailDelay;
+  return MtkPmicBrokerResultInProgress;
 }
 
 static MTK_PMIC_BROKER_RESULT Step(
@@ -794,6 +827,14 @@ static MTK_PMIC_BROKER_RESULT Step(
   const int Conn=Core->Operation==MtkPmicBrokerBeginConnRead ||
                  Core->Operation==MtkPmicBrokerBeginConnWrite;
   MTK_PMIC_BROKER_RESULT Result;
+  if (Core->Phase==PhaseModemRailDelay) {
+    if (Now<Core->StartedUs) return Done(Core,MtkPmicBrokerResultIoError);
+    if (Now-Core->StartedUs<MODEM_RAIL_SETTLE_US) return MtkPmicBrokerResultInProgress;
+    Core->Address=MODEM_VSRAM_SELECTOR;
+    Core->StartedUs=Now;
+    Core->Phase=PhaseReadStart;
+    return MtkPmicBrokerResultInProgress;
+  }
   if (Core->Phase==PhaseSdPowerDelay) {
     if (Now<Core->StartedUs) {
       Core->SdPowerFault=1U;
@@ -803,11 +844,9 @@ static MTK_PMIC_BROKER_RESULT Step(
   }
   /* Each Step is one PRM call, and the caller can be descheduled between
    * calls. Read the channel first: a transfer that finished while the caller
-   * was away is complete, not late. Elapsed time and the poll budget only
-   * judge a channel that is still not where this phase needs it. */
-  if (Core->PollCount<UINT32_MAX) ++Core->PollCount;
-  Expired=Now<Core->StartedUs || Now-Core->StartedUs>PMIC_TIMEOUT_US ||
-          Core->PollCount>PMIC_MAX_POLLS;
+   * was away is complete, not late. Elapsed time only judges a channel that
+   * is still not where this phase needs it. */
+  Expired=Now<Core->StartedUs || Now-Core->StartedUs>PMIC_TIMEOUT_US;
 
   if (Core->Phase==PhaseInitialConnRead || Core->Phase==PhaseReadStart ||
       Core->Phase==PhaseVerifyStart) {
@@ -834,7 +873,7 @@ static MTK_PMIC_BROKER_RESULT Step(
       }
       Result=Read(Core,Io,WACS_STATUS,&Raw);
       if (Result!=MtkPmicBrokerResultSuccess) return Result;
-      if (Raw==UINT32_MAX || (Conn && !(Raw&WACS_INIT_DONE)))
+      if (Raw==UINT32_MAX || !(Raw&WACS_INIT_DONE))
         return Expired?Fault(Core,MtkPmicBrokerResultTimeout):MtkPmicBrokerResultBusy;
     }
     /* An unread response belongs to an unknown client. Never clear it. */
@@ -871,11 +910,10 @@ static MTK_PMIC_BROKER_RESULT Step(
   }
   Result=Read(Core,Io,WACS_STATUS,&Raw);
   if (Result!=MtkPmicBrokerResultSuccess) return Result;
-  if (Raw==UINT32_MAX || (Conn && !(Raw&WACS_INIT_DONE)))
+  if (Raw==UINT32_MAX || !(Raw&WACS_INIT_DONE))
     return Fault(Core,MtkPmicBrokerResultIoError);
   Fsm=(Raw>>1)&7U;
   if (Core->Phase==PhaseReadWait || Core->Phase==PhaseVerifyWait) {
-    if (Fsm==0U) return Fault(Core,MtkPmicBrokerResultIoError);
     if (Fsm!=6U) return Pending(Core,Expired);
     Result=Read(Core,Io,WACS_READ_DATA,&Core->ReadValue);
     if (Result!=MtkPmicBrokerResultSuccess) return Result;
@@ -885,6 +923,12 @@ static MTK_PMIC_BROKER_RESULT Step(
   }
   if (Core->Phase==PhaseReadDrain) {
     if (Fsm!=0U) return Pending(Core,Expired);
+    if (Core->Operation==MtkPmicBrokerBeginModemBootRails) {
+      Core->RequestedValue=(Core->ReadValue&~MODEM_SELECTOR_MASK)|MODEM_BOOT_SELECTOR;
+      if (Core->RequestedValue==Core->ReadValue) return ModemRailComplete(Core,Now);
+      Core->Phase=PhaseWriteData;
+      return MtkPmicBrokerResultInProgress;
+    }
     if (SdPowerOperation(Core->Operation)) return ReadSdPower(Core,Io);
     if (Core->Operation==MtkPmicBrokerBeginConnWrite) return ReadConnWrite(Core,0);
     if (Core->Operation==MtkPmicBrokerBeginGaugeWrite &&
@@ -917,12 +961,11 @@ static MTK_PMIC_BROKER_RESULT Step(
       return Fault(Core,MtkPmicBrokerResultIoError);
     }
     if (Core->Operation==MtkPmicBrokerAckKeySnapshot) {
-      uint32_t SiblingBits=Core->ReadValue&~PMIC_KEY_IRQ_MASK;
-      if (SiblingBits!=0U) {
-        Core->KeySnapshotSiblingStatus=SiblingBits;
-        return Done(Core,MtkPmicBrokerResultSiblingPending);
-      }
-      Core->KeySnapshotAckMask=Core->KeySnapshotStatus&PMIC_KEY_IRQ_MASK;
+      /* mt6358-irq.c mt6358_irq_sp_handler writes back the whole status it
+       * read: a PSC source without a handler must not hold the group. A key
+       * edge latched after the snapshot is left for the next one. */
+      Core->KeySnapshotAckMask=(Core->KeySnapshotStatus&PMIC_KEY_IRQ_MASK)|
+                               (Core->ReadValue&~PMIC_KEY_IRQ_MASK);
       Core->KeySnapshotAckState=KeyAckWriting;
       Core->KeyAckWriteMayHaveEffect=0U;
       if (Core->KeySnapshotAckMask==0U)
@@ -995,6 +1038,7 @@ static MTK_PMIC_BROKER_RESULT Step(
   }
   if (Core->Phase==PhaseVerifyDrain) {
     if (Fsm!=0U) return Pending(Core,Expired);
+    if (Core->Operation==MtkPmicBrokerBeginModemBootRails) return ModemRailComplete(Core,Now);
     if (Core->Operation==MtkPmicBrokerBeginConnWrite) return ReadConnWrite(Core,1);
     if (Core->Operation==MtkPmicBrokerBeginGaugeWrite && GaugeAlias(Core->Address)!=NULL)
       return ReadGaugeAliasWrite(Core,1);
@@ -1019,7 +1063,6 @@ static MTK_PMIC_BROKER_RESULT Step(
       }
       if (PowerStep->DelayAfter) {
         Core->StartedUs=Now;
-        Core->PollCount=0U;
         Core->Phase=PhaseSdPowerDelay;
         return MtkPmicBrokerResultInProgress;
       }
@@ -1067,9 +1110,6 @@ static void AckDone(MTK_PMIC_BROKER *Core)
       Core->KeySnapshotToken=0U;
       Core->KeySnapshotLeaseToken=0U;
       Core->KeySnapshotAckMask=0U;
-      Core->KeySnapshotSiblingStatus=0U;
-      Core->KeySnapshotAckState=KeyAckNone;
-    } else if (Core->FinalResult==MtkPmicBrokerResultSiblingPending) {
       Core->KeySnapshotAckState=KeyAckNone;
     }
   }
@@ -1143,7 +1183,7 @@ static void KeepOrphan(MTK_PMIC_BROKER *Core,uint32_t Result)
   Orphan->Version=Core->ProtocolVersion;
   Orphan->Operation=Core->Operation;
   Orphan->Result=Result;
-  Orphan->Address=Core->Address;
+  Orphan->Address=Core->Operation==MtkPmicBrokerBeginModemBootRails?0U:Core->Address;
   Orphan->Value=Core->Value;
   Orphan->Reserved=0U;
 }
@@ -1175,7 +1215,6 @@ static int OwnerGone(const MTK_PMIC_BROKER *Core,uint64_t Now)
 static void ServiceStale(MTK_PMIC_BROKER *Core,const MTK_PMIC_BROKER_IO *Io,int OtherOwned)
 {
   uint64_t Start=Io->NowUs(Io->Context),Now=Start;
-  uint32_t Steps;
   if (OtherOwned || Core->State==MtkPmicBrokerStateIdle || Core->WriteCallbackActive!=0U)
     return;
   if (Now<Core->OwnerUs) Core->OwnerUs=Now;
@@ -1183,11 +1222,11 @@ static void ServiceStale(MTK_PMIC_BROKER *Core,const MTK_PMIC_BROKER_IO *Io,int 
   if (Core->State==MtkPmicBrokerStatePending && !Core->TakenOver) {
     Core->TakenOver=1U;
     Core->StartedUs=Now;
-    Core->PollCount=0U;
   }
-  for (Steps=0U;Core->State==MtkPmicBrokerStatePending && Steps<PMIC_SERVICE_STEPS &&
-       Now>=Start && Now-Start<PMIC_SERVICE_US;++Steps) {
+  while (Core->State==MtkPmicBrokerStatePending && Now-Start<PMIC_SERVICE_US) {
     (void)Step(Core,Io,&Now);
+    /* A settle delay outlasts the slice: the next call looks at it again. */
+    if (Core->Phase==PhaseSdPowerDelay || Core->Phase==PhaseModemRailDelay) break;
   }
   if (Core->State==MtkPmicBrokerStateFault) {
     uint32_t Cause=Core->FaultCause?Core->FaultCause:Core->FinalResult;
@@ -1234,7 +1273,7 @@ static int WireOperationSupported(uint32_t Version,uint32_t Operation)
 {
   if (Operation==MtkPmicBrokerResume)
     return Version>=MTK_PMIC_BROKER_VERSION &&
-           Version<=MTK_PMIC_BROKER_VERSION_AUDIO_DUPLEX;
+           Version<=MTK_PMIC_BROKER_VERSION_MODEM_BOOT_RAILS;
   switch (Version) {
     case MTK_PMIC_BROKER_VERSION: return Operation<=MtkPmicBrokerBeginKeySnapshot;
     case MTK_PMIC_BROKER_VERSION_KEY_IRQ: return Operation<=MtkPmicBrokerAckKeySnapshot;
@@ -1259,6 +1298,9 @@ static int WireOperationSupported(uint32_t Version,uint32_t Operation)
     case MTK_PMIC_BROKER_VERSION_ACCDET:
       return Operation==MtkPmicBrokerBeginGaugeRead || Operation==MtkPmicBrokerBeginGaugeWrite ||
              Operation==MtkPmicBrokerQuery || Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
+    case MTK_PMIC_BROKER_VERSION_MODEM_BOOT_RAILS:
+      return Operation==MtkPmicBrokerBeginModemBootRails || Operation==MtkPmicBrokerQuery ||
+             Operation==MtkPmicBrokerStep || Operation==MtkPmicBrokerAck;
     case MTK_PMIC_BROKER_VERSION_HEADPHONE:
     case MTK_PMIC_BROKER_VERSION_AUDIO:
     case MTK_PMIC_BROKER_VERSION_AUDIO_DUPLEX:
@@ -1298,7 +1340,7 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     if (Version==MTK_PMIC_BROKER_VERSION_KEY_IRQ)
       Request->Flags=MTK_PMIC_BROKER_CAP_KEY_IRQ_LEASE | MTK_PMIC_BROKER_CAP_CAPTURED_KEY_ACK;
     else if (Version==MTK_PMIC_BROKER_VERSION_SD_POWER)
-      Request->Flags=MTK_PMIC_BROKER_CAP_SD_POWER_LEASE;
+      Request->Flags=MTK_PMIC_BROKER_CAP_SD_POWER_LEASE | MTK_PMIC_BROKER_CAP_SD_POWER_CUT;
     else if (Version==MTK_PMIC_BROKER_VERSION_CONN_RAILS)
       Request->Flags=MTK_PMIC_BROKER_CAP_CONN_RAIL_LEASE;
     else if (Version==MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG)
@@ -1315,6 +1357,8 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Request->Flags=MTK_PMIC_BROKER_CAP_AUDIO_LEASE;
     else if (Version==MTK_PMIC_BROKER_VERSION_AUDIO_DUPLEX)
       Request->Flags=MTK_PMIC_BROKER_CAP_AUDIO_DUPLEX;
+    else if (Version==MTK_PMIC_BROKER_VERSION_MODEM_BOOT_RAILS)
+      Request->Flags=MTK_PMIC_BROKER_CAP_MODEM_BOOT_RAILS;
     else
       Request->Flags=MTK_PMIC_BROKER_CAP_CONN_RAIL_LEASE|MTK_PMIC_BROKER_CAP_GAUGE_LEASE;
     return (MTK_PMIC_BROKER_RESULT)Request->Result;
@@ -1350,7 +1394,6 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       return Finish(Core,Request,MtkPmicBrokerResultExhausted);
     ++Core->ResumeCount;
     Core->FaultCause=0U;
-    Core->PollCount=0U;
     Core->StartedUs=Io->NowUs(Io->Context);
     Core->OwnerUs=Core->StartedUs;
     Core->FinalResult=(uint32_t)MtkPmicBrokerResultInProgress;
@@ -1461,20 +1504,22 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Operation==MtkPmicBrokerBeginGaugeRead || Operation==MtkPmicBrokerBeginGaugeWrite ||
       Operation==MtkPmicBrokerAcquireAudioLease ||
       Operation==MtkPmicBrokerBeginAudioRead || Operation==MtkPmicBrokerBeginAudioWrite ||
-      SdPowerOperation(Operation)) {
+      Operation==MtkPmicBrokerBeginModemBootRails || SdPowerOperation(Operation)) {
     uint32_t Address=0U,Value=0U,Mask=0U;
     int StartsHardware=1;
     const int ConnIo=Operation==MtkPmicBrokerBeginConnRead || Operation==MtkPmicBrokerBeginConnWrite;
-    const int ConnBegin=ConnIo || Operation==MtkPmicBrokerAcquireConnRails;
+    const int EchoBusy=ConnIo || Operation==MtkPmicBrokerAcquireConnRails ||
+                       Operation==MtkPmicBrokerBeginModemBootRails;
     if (Request->Address || Request->Value) {
       if (Operation!=MtkPmicBrokerBeginRead && Operation!=MtkPmicBrokerBeginWrite &&
           Operation!=MtkPmicBrokerBeginConnRead && Operation!=MtkPmicBrokerBeginConnWrite &&
           Operation!=MtkPmicBrokerBeginGaugeRead && Operation!=MtkPmicBrokerBeginGaugeWrite &&
-          Operation!=MtkPmicBrokerBeginAudioRead && Operation!=MtkPmicBrokerBeginAudioWrite)
+          Operation!=MtkPmicBrokerBeginAudioRead && Operation!=MtkPmicBrokerBeginAudioWrite &&
+          (Operation!=MtkPmicBrokerReleaseSdPower || Request->Address || Request->Value!=1U))
         return Finish(Core,Request,MtkPmicBrokerResultInvalid);
     }
     if (Core->State!=MtkPmicBrokerStateIdle)
-      return ConnBegin?UnexecutedBusy(Request):Finish(Core,Request,MtkPmicBrokerResultBusy);
+      return EchoBusy?UnexecutedBusy(Request):Finish(Core,Request,MtkPmicBrokerResultBusy);
     if (SdPowerOperation(Operation)) {
       if (Core->SdPowerFault) return Finish(Core,Request,MtkPmicBrokerResultWrongState);
       if (Operation==MtkPmicBrokerAcquireSdPower) {
@@ -1491,7 +1536,9 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
         }
         if (Core->SdPowerToken) return Finish(Core,Request,MtkPmicBrokerResultBusy);
       } else {
-        if (InputGeneration && InputGeneration==Core->SdReleasedToken && !Core->SdPowerToken) {
+        /* That release may have left the rails on: a cut is not done by it. */
+        if (InputGeneration && InputGeneration==Core->SdReleasedToken && !Core->SdPowerToken &&
+            !Request->Value) {
           Request->State=MtkPmicBrokerStateIdle;
           Request->Generation=Core->SdReleaseGeneration;
           Request->Result=MtkPmicBrokerResultSuccess;
@@ -1618,6 +1665,10 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
           return Finish(Core,Request,MtkPmicBrokerResultInvalid);
         Value=Request->Value;
       }
+    } else if (Operation==MtkPmicBrokerBeginModemBootRails) {
+      if (InputGeneration) return Finish(Core,Request,MtkPmicBrokerResultInvalid);
+      Address=MODEM_VMODEM_SELECTOR;
+      Mask=MODEM_SELECTOR_MASK;
     } else if (Operation==MtkPmicBrokerBeginRead || Operation==MtkPmicBrokerBeginWrite) {
       if (InputGeneration || !Readable(Request->Address) || Request->Value>0xFFFFU ||
           (Operation==MtkPmicBrokerBeginRead && Request->Value) ||
@@ -1700,7 +1751,7 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Value=Core->Value;
     }
     if (OtherOwned) {
-      if (ConnBegin) return UnexecutedBusy(Request);
+      if (EchoBusy) return UnexecutedBusy(Request);
       if (Operation==MtkPmicBrokerAcquireGaugeLease ||
           Operation==MtkPmicBrokerBeginGaugeRead ||
           Operation==MtkPmicBrokerBeginGaugeWrite || AudioOperation(Operation)) {
@@ -1711,16 +1762,17 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       }
       return Finish(Core,Request,MtkPmicBrokerResultBusy);
     }
+    if (!NextGeneration(Core,Operation,&NewGeneration))
+      return Finish(Core,Request,MtkPmicBrokerResultExhausted);
     /* Refuse hardware jobs before allocating a generation or modifying its payload.
      * No command has been issued; keep the same lease and allow retry. */
-    if (ConnIo || Operation==MtkPmicBrokerBeginAudioRead || Operation==MtkPmicBrokerBeginAudioWrite) {
+    if (StartsHardware) {
       uint32_t ChannelStatus;
       if (Io->Read32(Io->Context,WACS_STATUS,&ChannelStatus)!=MtkPmicBrokerIoOk ||
           ChannelStatus==UINT32_MAX || !(ChannelStatus&WACS_INIT_DONE))
         return UnexecutedBusy(Request);
     }
-    if (!NextGeneration(Core,Operation,&NewGeneration))
-      return Finish(Core,Request,MtkPmicBrokerResultExhausted);
+    Core->Generation=NewGeneration;
     if (Operation==MtkPmicBrokerBeginAudioWrite) Core->AudioWriteData=Value&0xFFFFU;
     Core->ProtocolVersion=Version;
     Core->Operation=Operation;
@@ -1729,10 +1781,11 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
     Core->Value=Value;
     Core->Mask=Mask;
     Core->ReadValue=0U;
-    Core->PollCount=0U;
     Core->FaultCause=0U;
     Core->ResumeCount=0U;
     Core->SdStage=0U;
+    Core->SdCut=Operation==MtkPmicBrokerReleaseSdPower?Request->Value:0U;
+    Core->ModemRailFailed=0U;
     Core->SnapshotStage=0U;
     Core->SnapshotGroupStatus=0U;
     Core->StartedUs=Io->NowUs(Io->Context);
@@ -1766,7 +1819,6 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
       Core->LastKeyAckValue=0U;
     } else if (Operation==MtkPmicBrokerAckKeySnapshot) {
       Core->KeySnapshotAckMask=0U;
-      Core->KeySnapshotSiblingStatus=0U;
       Core->KeySnapshotAckState=KeyAckReading;
     }
     if (Operation==MtkPmicBrokerAckKeySnapshot)
@@ -1833,15 +1885,16 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
   /* Step has already validated the live job's version/token. A clean
    * Busy stalls this step only; the journal stays owned. Side-effecting
    * writes return Fault on ambiguity and never take this retry path. */
-  const int ConnJob=Core->Operation==MtkPmicBrokerBeginConnRead ||
-                    Core->Operation==MtkPmicBrokerBeginConnWrite;
+  const int EchoBusy=Core->Operation==MtkPmicBrokerBeginConnRead ||
+                     Core->Operation==MtkPmicBrokerBeginConnWrite ||
+                     Core->Operation==MtkPmicBrokerBeginModemBootRails;
   if (OtherOwned) {
     /* The owner is still calling; UFS holds WACS2 for now. */
     Core->OwnerUs=Io->NowUs(Io->Context);
-    return ConnJob?UnexecutedBusy(Request):Finish(Core,Request,MtkPmicBrokerResultBusy);
+    return EchoBusy?UnexecutedBusy(Request):Finish(Core,Request,MtkPmicBrokerResultBusy);
   }
   Result=Step(Core,Io,&Core->OwnerUs);
-  return ConnJob && Result==MtkPmicBrokerResultBusy?
+  return EchoBusy && Result==MtkPmicBrokerResultBusy?
     UnexecutedBusy(Request):Finish(Core,Request,Result);
 }
 
@@ -1852,9 +1905,29 @@ static int ConnWriteAllowed(const MTK_PMIC_BROKER *Core)
          Index<MTK_PMIC_CONN_REG_COUNT && Core->Mask==ConnRegisters[Index].Mask &&
          (Core->ConnCaptured&Core->ConnDirty&(1U<<Index))!=0U &&
          (ConnDesired(Core)==Core->ConnBaseline[Index] ||
-          ConnDesired(Core)==ConnRegisters[Index].Target) &&
+          ConnTarget(Index,Core->ConnBaseline[Index],ConnDesired(Core))) &&
          (ConnVoterAlias(Core->Address)?Core->RequestedValue==CONN_VS2_VOTE:
           ((Core->RequestedValue^Core->ReadValue)&~Core->Mask)==0U);
+}
+
+static int ModemRailAddressAllowed(const MTK_PMIC_BROKER *Core)
+{
+  return Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_MODEM_BOOT_RAILS &&
+         (Core->Address==MODEM_VMODEM_SELECTOR || Core->Address==MODEM_VSRAM_SELECTOR) &&
+         Core->Mask==MODEM_SELECTOR_MASK;
+}
+
+static int ModemRailWriteAllowed(const MTK_PMIC_BROKER *Core)
+{
+  return ModemRailAddressAllowed(Core) &&
+         (Core->RequestedValue&MODEM_SELECTOR_MASK)==MODEM_BOOT_SELECTOR &&
+         ((Core->RequestedValue^Core->ReadValue)&~MODEM_SELECTOR_MASK)==0U;
+}
+
+static int KeyAckAllowed(const MTK_PMIC_BROKER *Core)
+{
+  return Core->KeySnapshotAckMask!=0U &&
+         (Core->KeySnapshotAckMask&PMIC_KEY_IRQ_MASK&~Core->KeySnapshotStatus)==0U;
 }
 
 int MtkPmicBrokerWacsWriteAllowed(
@@ -1871,6 +1944,7 @@ int MtkPmicBrokerWacsWriteAllowed(
         Value==((Core->Operation==MtkPmicBrokerBeginGaugeWrite &&
                  GaugeAlias(Core->Address)!=NULL)?Core->GaugeWriteData:Core->RequestedValue))
       return Core->Operation==MtkPmicBrokerBeginWrite ||
+             (Core->Operation==MtkPmicBrokerBeginModemBootRails && ModemRailWriteAllowed(Core)) ||
              (Core->Operation==MtkPmicBrokerBeginGaugeWrite && GaugeWriteAllowed(Core)) ||
              (Core->Operation==MtkPmicBrokerBeginConnWrite && ConnWriteAllowed(Core)) ||
              (Core->Operation==MtkPmicBrokerBeginAudioWrite && AudioWriteAllowedCore(Core)) ||
@@ -1880,8 +1954,7 @@ int MtkPmicBrokerWacsWriteAllowed(
               Core->ProtocolVersion==MTK_PMIC_BROKER_VERSION_SD_POWER);
     return Core->Phase==PhaseKeyAckWriteCommand &&
            Core->Operation==MtkPmicBrokerAckKeySnapshot &&
-           Value==Core->KeySnapshotAckMask && Value!=0U &&
-           (Value&~PMIC_KEY_IRQ_MASK)==0U;
+           Value==Core->KeySnapshotAckMask && KeyAckAllowed(Core);
   }
   if (Offset!=WACS_COMMAND || (Value&~0x2000FFFFU)!=0U)
     return 0;
@@ -1914,6 +1987,8 @@ int MtkPmicBrokerWacsWriteAllowed(
          Core->Operation==MtkPmicBrokerBeginAudioWrite) &&
         (Core->ProtocolVersion!=Core->AudioLeaseVersion ||
          !Core->AudioLeaseToken || !AudioReadAllowed(Core->ProtocolVersion,Address))) return 0;
+    if (Core->Operation==MtkPmicBrokerBeginModemBootRails &&
+        !ModemRailAddressAllowed(Core)) return 0;
     return (Core->Phase==PhaseReadWait || Core->Phase==PhaseVerifyWait) &&
            Address==ReadCommandAddress(Core);
   }
@@ -1921,6 +1996,8 @@ int MtkPmicBrokerWacsWriteAllowed(
       Value==(0x20000000U|Core->Address)) {
     if (Core->Operation==MtkPmicBrokerBeginWrite)
       return AllowedMask(Address)!=0U;
+    if (Core->Operation==MtkPmicBrokerBeginModemBootRails)
+      return ModemRailWriteAllowed(Core);
     if (Core->Operation==MtkPmicBrokerBeginConnWrite)
       return ConnWriteAllowed(Core);
     if (Core->Operation==MtkPmicBrokerBeginGaugeWrite)
@@ -1939,6 +2016,5 @@ int MtkPmicBrokerWacsWriteAllowed(
   return Core->Phase==PhaseKeyAckWriteWait &&
          Core->Operation==MtkPmicBrokerAckKeySnapshot &&
          Address==PMIC_KEY_STATUS && Value==(0x20000000U|PMIC_KEY_STATUS) &&
-         Core->KeySnapshotAckMask!=0U &&
-         (Core->KeySnapshotAckMask&~PMIC_KEY_IRQ_MASK)==0U;
+         KeyAckAllowed(Core);
 }

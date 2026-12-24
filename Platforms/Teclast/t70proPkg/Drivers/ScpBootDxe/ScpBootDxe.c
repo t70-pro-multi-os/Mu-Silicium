@@ -6,20 +6,29 @@
 // job. This driver replays their AP-side sequence so that a Windows driver
 // can talk to the running sensor hub over mailbox 2:
 //
-//   at entry (stock scp-dvfs probe, module init and SCP probe)
+//   stock scp-dvfs probe, module init and SCP probe
 //     ULPOSC2 calibration for 250/330/400 MHz (algorithm v0, fmeter ABIST 36,
 //     ULPOSC2 on/off through the secure monitor), scp_sel on 26 MHz,
-//     SCP_REQ_26M, region queries, EMI MPU region 7 over the LK share memory
-//     for domains 0 and 3, then the reset release;
-//   at ReadyToBoot (stock scp_A_notify_ws)
-//     READY (IPI 9), SPM clear 0xFF, ULPOSC code sync (IPI 5) under the
-//     awake lock, scp_sel gated, secure op 12, SCP_REQ_26M dropped.
+//     SCP_REQ_26M, region query, then the reset release;
+//   stock scp_A_notify_ws, as soon as the SCP reports READY (IPI 9)
+//     SPM clear 0xFF, ULPOSC code sync (IPI 5) under the awake lock,
+//     scp_sel gated, secure op 12, SCP_REQ_26M dropped.
+//
+// Stock set_scp_mpu has no counterpart here: LK's scp_sharedram_alloc reserves
+// scp_share and opens EMI MPU region 7 over it for domains 0 and 3. The kernel
+// asks for the same words again, the stock ATF answers -2 because only LK may
+// set regions, and the kernel logs that and goes on.
 //
 // It then disables SCP sleep (C_SLEEP SCP_SLEEP_OFF, IPI 5). Stock keeps the
 // SCP asleep when idle and wraps every mailbox access in the infracfg_ao
 // awake lock; Windows has no owner for that page in the sensor device, so the
 // SCP stays awake instead. No DVFS vote is made: the SCP keeps its default
 // operating point.
+//
+// Not replayed yet: stock mt_pmic_sshub_init (scp_dvfs.c:1431-1474, called from
+// the scp-dvfs probe before the ULPOSC calibration) sets and enables the two
+// PMIC sensor-hub rails, VCORE_SSHUB 550000 uV and VSRAM_OTHERS_SSHUB
+// 750000 uV (stock device tree, scp-dvfs operating point 0).
 //
 // Every step is recorded in the MtkScpHandoff record; SNS0 reports present
 // only when all steps completed. A missing table, image or acknowledgement
@@ -36,10 +45,7 @@
 #include <Library/FdtLib.h>
 #include <Library/IoLib.h>
 #include <Library/TimerLib.h>
-#include <Library/UefiBootServicesTableLib.h>
-#include <Library/UefiLib.h>
 #include <Library/MtkScpHandoff.h>
-#include <Guid/EventGroup.h>
 
 #define REC                 ((UINTN)MTK_SCP_HANDOFF_ADDRESS)
 
@@ -54,7 +60,6 @@
 #define HANDOFF_PAGE        BOOT_SIGNATURE_ADDR
 
 // Stock /soc/scp@10500000 reg entries.
-#define SCP_SRAM            0x10500000UL
 #define SCP_CFG             0x10724000UL
 #define SCP_CFG_SPM_CLEAR   (SCP_CFG + 0x94)
 #define MBOX1               0x107FC000UL
@@ -88,7 +93,7 @@
 // Awake lock in infracfg_ao (stock scp_awake_lock, direct MMIO path).
 #define INFRACFG_AO         0x10001000UL
 #define AWAKE_REQ           (INFRACFG_AO + 0xB14)
-#define AWAKE_SET           (INFRACFG_AO + 0xB18)
+#define AWAKE_CLEAR         (INFRACFG_AO + 0xB18)
 #define AWAKE_LOCK          0xA1U
 #define AWAKE_UNLOCK        0xA2U
 #define AWAKE_TRIES         100000U
@@ -102,18 +107,14 @@
 #define SIP_TINYSYS_SCP     0xC2000528UL
 #define SCP_RESET_RELEASE   3U
 #define SCP_REGION_INFO     10U
-#define SCP_REGION_COUNT    14U
+#define SCP_FIRMWARE_SIZE   3U    // word index in struct scp_region_info_st
 #define SCP_START_DONE      12U
-#define SIP_EMIMPU_SET      0xC200050BUL
-#define MPU_REGION          7U
-#define MPU_GROUP1_PERM     0xB6DB6DU   // domains 8..15: 5 (forbidden)
-#define MPU_GROUP0_PERM     0xB6D168U   // domains 0 and 3: 0 (no protection)
 
 // IPI 5 C_SLEEP commands.
 #define SCP_SLEEP_OFF       0U
 #define SCP_SYNC_ULPOSC     7U
 
-#define READY_MS            3000U
+#define READY_MS            10000U   // stock SCP_READY_TIMEOUT (10 * HZ), scp_helper.c:74
 #define SYNC_ACK_MS         100U
 #define SLEEP_ACK_MS        500U
 #define MBOX_BUSY_US        10000U
@@ -123,11 +124,9 @@
 #define E_DTB               (-2)
 #define E_SHARE             (-3)
 #define E_TABLE             (-4)
-#define E_ALREADY           (-5)
 #define E_IMAGE             (-6)
 #define E_FMETER            (-7)
 #define E_RANGE             (-8)
-#define E_SMC               (-9)
 #define E_ALIGN             (-10)
 #define E_TIMEOUT           (-11)
 #define E_AWAKE             (-12)
@@ -157,11 +156,8 @@ STATIC CONST ULPOSC_TARGET mTargets[3] = {
   { 400, 0x005EA940, 0x2900, 0x41 },
 };
 
-STATIC EFI_EVENT mReadyToBoot;
-STATIC UINT32    mFlags;
-STATIC UINT32    mCodes[3];
-STATIC UINT64    mReleaseNs;
-STATIC BOOLEAN   mStarted;
+STATIC UINT32 mFlags;
+STATIC UINT32 mCodes[3];
 
 STATIC VOID Rec (UINTN Offset, UINT32 Value) { MmioWrite32 (REC + Offset, Value); }
 
@@ -204,29 +200,29 @@ MapMmio (EFI_PHYSICAL_ADDRESS Base, UINT64 Bytes)
 }
 
 STATIC UINTN
-Smc (UINTN Function, UINTN A1, UINTN A2, UINTN A3, UINTN A4)
+Smc (UINTN Function, UINTN Operation, UINTN Argument)
 {
   ARM_SMC_ARGS Args;
   ZeroMem (&Args, sizeof (Args));
   Args.Arg0 = Function;
-  Args.Arg1 = A1;
-  Args.Arg2 = A2;
-  Args.Arg3 = A3;
-  Args.Arg4 = A4;
+  Args.Arg1 = Operation;
+  Args.Arg2 = Argument;
   ArmCallSmc (&Args);
   return Args.Arg0;
+}
+
+// Stock goes on after a refusal of these calls; the record keeps the first one.
+STATIC VOID
+SmcLogged (UINTN Function, UINTN Operation, UINTN Argument)
+{
+  CONST UINT32 Result = (UINT32)Smc (Function, Operation, Argument);
+  if (Result != 0 && MmioRead32 (REC + 0x38) == 0) Rec (0x38, Result);
 }
 
 STATIC UINT32
 Be32 (CONST UINT8 *P)
 {
   return ((UINT32)P[0] << 24) | ((UINT32)P[1] << 16) | ((UINT32)P[2] << 8) | P[3];
-}
-
-STATIC UINT64
-NowNs (VOID)
-{
-  return GetTimeInNanoSecond (GetPerformanceCounter ());
 }
 
 // ---- LK share memory and scp-mem-tbl --------------------------------------
@@ -368,20 +364,13 @@ Hold26M (BOOLEAN Enable)
   MmioWrite32 (CLK_CFG_UPDATE, SCP_SEL_UPDATE);
 }
 
-// A start that stops once the 26 MHz hold is taken gives it back, and the
-// SCP_REQ_26M request when it was granted, as the running path does; a
-// failed start must not keep scp_sel on 26 MHz or the 26 MHz request up.
-// The SMC result of the failure itself stays in the record.
+// A start that stops once the 26 MHz hold is taken gives it and the SCP_REQ_26M
+// request back (stock scp_init, "remember to release scp_dvfs resource").
 STATIC VOID
-FailHeld (UINT32 Number, INT32 Reason, BOOLEAN Requested)
+FailHeld (UINT32 Number, INT32 Reason)
 {
-  UINTN Result;
-
   Hold26M (FALSE);
-  if (Requested) {
-    Result = Smc (SIP_SCP_DVFS, DVFS_RESOURCE_REQ, 0, 0, 0);
-    if (Result != 0 && MmioRead32 (REC + 0x38) == 0) Rec (0x38, (UINT32)Result);
-  }
+  SmcLogged (SIP_SCP_DVFS, DVFS_RESOURCE_REQ, 0);
   Fail (Number, Reason);
 }
 
@@ -440,12 +429,12 @@ CalibrateOne (CONST ULPOSC_TARGET *Target, UINT32 *Code)
   CONST UINT32 Want = (Target->Mhz << 9) / 26U;
   UINT32 Lo = 0, Hi = ULPOSC_CODE_MASK, Mid, Measured, AtLo, AtHi;
 
-  (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_OFF, 0, 0, 0);
+  (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_OFF, 0);
   MicroSecondDelay (50);
   MmioWrite32 (ULPOSC2_CON0, Target->Con0);
   MmioWrite32 (ULPOSC2_CON1, Target->Con1);
   MmioWrite32 (ULPOSC2_CON2, Target->Con2);
-  (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_ON, 0, 0, 0);
+  (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_ON, 0);
   MicroSecondDelay (50);
 
   for (;;) {
@@ -471,49 +460,63 @@ Calibrate (VOID)
   for (UINTN Index = 0; Index < ARRAY_SIZE (mTargets); ++Index) {
     INT32 Reason = CalibrateOne (&mTargets[Index], &mCodes[Index]);
     if (Reason != 0) {
-      (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_OFF, 0, 0, 0);
+      (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_OFF, 0);
       MicroSecondDelay (50);
       return Reason;
     }
   }
-  (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_OFF, 0, 0, 0);
+  (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_OFF, 0);
   MicroSecondDelay (50);
-  (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_DONE, 0, 0, 0);
+  (VOID)Smc (SIP_SCP_DVFS, DVFS_ULPOSC2_DONE, 0);
   Rec (0x2C, mCodes[0] | (mCodes[1] << 8) | (mCodes[2] << 16));
   return 0;
 }
 
 // ---- Mailbox 1 and the awake lock -----------------------------------------
 
+// Stock scp_awake_lock/unlock: the status is cleared whether or not the SCP
+// took the request.
 STATIC BOOLEAN
 AwakeRequest (UINT32 Value, UINT32 Busy)
 {
+  UINT32 State, Tries = 0;
+
   MmioWrite32 (AWAKE_REQ, Value);
-  if (0xA0U & ~MmioRead32 (AWAKE_REQ)) return FALSE;
-  for (UINT32 Tries = 0; MmioRead32 (AWAKE_REQ) & Busy; ++Tries) {
-    if (Tries >= AWAKE_TRIES) return FALSE;
+  for (;;) {
+    State = MmioRead32 (AWAKE_REQ) & (0xA0U | Busy);
+    if (State != (0xA0U | Busy) || ++Tries == AWAKE_TRIES) break;
     MicroSecondDelay (10);
   }
-  MmioWrite32 (AWAKE_SET, Value);
-  return TRUE;
+  MmioWrite32 (AWAKE_CLEAR, Value);
+  return State == 0xA0U;
 }
 
-// IPI 5 send under the awake lock, then wait for its 1-word acknowledgement.
+// Wait for one inbound message and take it in the order of stock mtk_mbox_isr:
+// payload, SPM wake source (scp_clr_spm_reg), then the mailbox bit.
 STATIC INT32
-SendCSleep (UINT32 Word0, UINT32 Word1, UINT32 AckMs, UINT32 *Ack)
+Receive (UINT32 Slot, UINT32 TimeoutMs, UINT32 *Value)
 {
-  CONST UINT32 Bit = 1U << SLOT_C_SLEEP;
-  CONST UINT32 AckBit = 1U << SLOT_C_SLEEP_ACK;
+  for (UINT32 Waited = 0; !(MmioRead32 (MBOX1_CLR) & (1U << Slot)); ++Waited) {
+    if (Waited >= TimeoutMs) return E_TIMEOUT;
+    MicroSecondDelay (1000);
+  }
+  if (Value != NULL) *Value = MmioRead32 (MBOX1 + Slot * 8U);
+  MmioWrite32 (SCP_CFG_SPM_CLEAR, 1);
+  MmioWrite32 (MBOX1_CLR, 1U << Slot);
+  return 0;
+}
+
+// IPI 5 send and its 1-word acknowledgement. The awake lock is held until the
+// answer is in: the SCP bus is only safe to poll while the SCP is awake (stock
+// scp_request_freq_vcore, "Keep SCP active to read").
+STATIC INT32
+SendCSleep (UINT32 Word0, UINT32 Word1, UINT32 AckMs)
+{
   INT32 Reason = 0;
   UINT32 Waited;
 
-  // A stale acknowledgement must not complete this request.
-  if (MmioRead32 (MBOX1_CLR) & AckBit) {
-    MmioWrite32 (MBOX1_CLR, AckBit);
-    MmioWrite32 (SCP_CFG_SPM_CLEAR, 1);
-  }
   if (!AwakeRequest (AWAKE_LOCK, BIT0)) return E_AWAKE;
-  for (Waited = 0; MmioRead32 (MBOX1_SET) & Bit; Waited += 10U) {
+  for (Waited = 0; MmioRead32 (MBOX1_SET) & (1U << SLOT_C_SLEEP); Waited += 10U) {
     if (Waited >= MBOX_BUSY_US) { Reason = E_BUSY; break; }
     MicroSecondDelay (10);
   }
@@ -521,31 +524,25 @@ SendCSleep (UINT32 Word0, UINT32 Word1, UINT32 AckMs, UINT32 *Ack)
     MmioWrite32 (MBOX1 + SLOT_C_SLEEP * 8U, Word0);
     MmioWrite32 (MBOX1 + SLOT_C_SLEEP * 8U + 4U, Word1);
     MemoryFence ();
-    MmioWrite32 (MBOX1_SET, Bit);
+    MmioWrite32 (MBOX1_SET, 1U << SLOT_C_SLEEP);
+    Reason = Receive (SLOT_C_SLEEP_ACK, AckMs, NULL);
   }
   if (!AwakeRequest (AWAKE_UNLOCK, BIT1) && Reason == 0) Reason = E_AWAKE;
-  if (Reason != 0) return Reason;
-  for (Waited = 0; !(MmioRead32 (MBOX1_CLR) & AckBit); ++Waited) {
-    if (Waited >= AckMs) return E_TIMEOUT;
-    MicroSecondDelay (1000);
-  }
-  *Ack = MmioRead32 (MBOX1 + SLOT_C_SLEEP_ACK * 8U);
-  MmioWrite32 (MBOX1_CLR, AckBit);
-  MmioWrite32 (SCP_CFG_SPM_CLEAR, 1);
-  return 0;
+  return Reason;
 }
 
 // ---- Sequence -------------------------------------------------------------
 
 STATIC VOID
-Prepare (VOID)
+Start (VOID)
 {
   STATIC CONST struct { UINTN Base; UINTN Bytes; } Windows[] = {
     { TOPCKGEN, SIZE_4KB }, { INFRACFG_AO, SIZE_4KB }, { APMIXED, SIZE_4KB },
-    { SCP_SRAM, SIZE_4KB }, { SCP_CFG, SIZE_4KB }, { MBOX1, SIZE_4KB },
+    { SCP_CFG, SIZE_4KB }, { MBOX1, SIZE_4KB },
   };
   INT32 Reason;
-  UINTN Result;
+  UINT32 Value;
+  UINT64 Released;
 
   for (UINTN Index = 0; Index < ARRAY_SIZE (Windows); ++Index) {
     if (EFI_ERROR (MapMmio (Windows[Index].Base, Windows[Index].Bytes))) {
@@ -556,92 +553,54 @@ Prepare (VOID)
   Step (MTK_SCP_STEP_TABLE);
   Reason = ReadTable ();
   if (Reason != 0) { Fail (MTK_SCP_STEP_TABLE, Reason); return; }
-  mFlags |= MTK_SCP_FLAG_TABLE;
-
-  // A pending READY means something else already started the SCP.
-  Step (MTK_SCP_STEP_IMAGE);
-  if (MmioRead32 (MBOX1_CLR) & (1U << SLOT_READY)) { Fail (MTK_SCP_STEP_IMAGE, E_ALREADY); return; }
-  // LK copies the image into SCP SRAM; an erased or absent image reads 0 or ~0.
-  Result = MmioRead32 (SCP_SRAM);
-  if (Result == 0 || Result == MAX_UINT32) { Fail (MTK_SCP_STEP_IMAGE, E_IMAGE); return; }
+  mFlags |= MTK_SCP_FLAG_TABLE | MTK_SCP_FLAG_MPU;   // LK's share comes with its MPU region
 
   Step (MTK_SCP_STEP_CALIBRATE);
   Reason = Calibrate ();
   if (Reason != 0) { Fail (MTK_SCP_STEP_CALIBRATE, Reason); return; }
   mFlags |= MTK_SCP_FLAG_CALIBRATED;
 
+  // Stock scp_init: "pll maybe gate, request pll before access any scp reg/sram".
   Step (MTK_SCP_STEP_RESOURCE);
   Hold26M (TRUE);
-  Result = Smc (SIP_SCP_DVFS, DVFS_RESOURCE_REQ, 1, 0, 0);
-  if (Result != 0) { Rec (0x38, (UINT32)Result); FailHeld (MTK_SCP_STEP_RESOURCE, E_SMC, FALSE); return; }
-  for (UINTN Region = 0; Region < SCP_REGION_COUNT; ++Region) (VOID)Smc (SIP_TINYSYS_SCP, SCP_REGION_INFO, Region, 0, 0);
+  SmcLogged (SIP_SCP_DVFS, DVFS_RESOURCE_REQ, 1);
 
-  Step (MTK_SCP_STEP_MPU);
-  {
-    CONST UINT64 Start = MmioRead32 (REC + 0x14);
-    CONST UINT64 End = Start + MmioRead32 (REC + 0x18) - 1U;
-    Result = Smc (SIP_EMIMPU_SET, 0, (UINTN)((Start >> 16) | ((UINT64)MPU_REGION << 24)),
-                  (UINTN)((End >> 16) | (1ULL << 24)), MPU_GROUP1_PERM);
-    if (Result == 0) {
-      Result = Smc (SIP_EMIMPU_SET, 0, (UINTN)((Start >> 16) | ((UINT64)MPU_REGION << 24)),
-                    (UINTN)(End >> 16), MPU_GROUP0_PERM);
-    }
-    if (Result != 0) { Rec (0x38, (UINT32)Result); FailHeld (MTK_SCP_STEP_MPU, E_SMC, TRUE); return; }
-  }
-  mFlags |= MTK_SCP_FLAG_MPU;
+  // Stock scp_region_info_init; LK saves these words once it has loaded the image.
+  Step (MTK_SCP_STEP_IMAGE);
+  if (Smc (SIP_TINYSYS_SCP, SCP_REGION_INFO, SCP_FIRMWARE_SIZE) == 0) { FailHeld (MTK_SCP_STEP_IMAGE, E_IMAGE); return; }
 
   Step (MTK_SCP_STEP_RELEASE);
   Hold26M (FALSE);
   Hold26M (TRUE);
-  // Stock reset_scp ignores x0 here; READY is what proves the release.
-  Result = Smc (SIP_TINYSYS_SCP, SCP_RESET_RELEASE, 0, 0, 0);
-  if (Result != 0) Rec (0x38, (UINT32)Result);
-  mReleaseNs = NowNs ();
+  SmcLogged (SIP_TINYSYS_SCP, SCP_RESET_RELEASE, 0);
+  Released = GetPerformanceCounter ();
   mFlags |= MTK_SCP_FLAG_RELEASED;
-  mStarted = TRUE;
+
+  // Only READY proves the release. An idle SCP may sleep, so it is taken here
+  // and not at a later event.
   Step (MTK_SCP_STEP_READY);
-}
-
-STATIC VOID
-Finish (VOID)
-{
-  CONST UINT32 Ready = 1U << SLOT_READY;
-  UINT32 Ack = 0;
-  INT32 Reason;
-  UINTN Result;
-  UINT64 Now;
-
-  for (;;) {
-    if (MmioRead32 (MBOX1_CLR) & Ready) break;
-    Now = NowNs ();
-    if (Now - mReleaseNs >= (UINT64)READY_MS * 1000000ULL) { FailHeld (MTK_SCP_STEP_READY, E_TIMEOUT, TRUE); return; }
-    MicroSecondDelay (1000);
-  }
-  Rec (0x30, (UINT32)DivU64x32 (NowNs () - mReleaseNs, 1000000U));
-  Rec (0x34, MmioRead32 (MBOX1 + SLOT_READY * 8U));
-  MmioWrite32 (MBOX1_CLR, Ready);
-  MmioWrite32 (SCP_CFG_SPM_CLEAR, 1);
+  Reason = Receive (SLOT_READY, READY_MS, &Value);
+  if (Reason != 0) { FailHeld (MTK_SCP_STEP_READY, Reason); return; }
+  Rec (0x30, (UINT32)DivU64x32 (GetTimeInNanoSecond (GetPerformanceCounter () - Released), 1000000U));
+  Rec (0x34, Value);
   MmioWrite32 (SCP_CFG_SPM_CLEAR, 0xFF);
   mFlags |= MTK_SCP_FLAG_READY;
 
   Step (MTK_SCP_STEP_SYNC);
   for (UINTN Index = 0; Index < ARRAY_SIZE (mTargets); ++Index) {
-    Reason = SendCSleep (SCP_SYNC_ULPOSC, mTargets[Index].Mhz | (mCodes[Index] << 16), SYNC_ACK_MS, &Ack);
-    if (Reason != 0) { FailHeld (MTK_SCP_STEP_SYNC, Reason, TRUE); return; }
+    Reason = SendCSleep (SCP_SYNC_ULPOSC, mTargets[Index].Mhz | (mCodes[Index] << 16), SYNC_ACK_MS);
+    if (Reason != 0) { FailHeld (MTK_SCP_STEP_SYNC, Reason); return; }
   }
   mFlags |= MTK_SCP_FLAG_SYNCED;
 
   Step (MTK_SCP_STEP_RUNNING);
   Hold26M (FALSE);
-  // The SCP is already running: stock only logs these results.
-  Result = Smc (SIP_TINYSYS_SCP, SCP_START_DONE, 0, 0, 0);
-  if (Result != 0) Rec (0x38, (UINT32)Result);
-  Result = Smc (SIP_SCP_DVFS, DVFS_RESOURCE_REQ, 0, 0, 0);
-  if (Result != 0) Rec (0x38, (UINT32)Result);
+  SmcLogged (SIP_TINYSYS_SCP, SCP_START_DONE, 0);
+  SmcLogged (SIP_SCP_DVFS, DVFS_RESOURCE_REQ, 0);
   mFlags |= MTK_SCP_FLAG_RUNNING;
 
   Step (MTK_SCP_STEP_SLEEP);
-  Reason = SendCSleep (SCP_SLEEP_OFF, 0, SLEEP_ACK_MS, &Ack);
+  Reason = SendCSleep (SCP_SLEEP_OFF, 0, SLEEP_ACK_MS);
   if (Reason != 0) { Fail (MTK_SCP_STEP_SLEEP, Reason); return; }
   mFlags |= MTK_SCP_FLAG_SLEEP_OFF;
 
@@ -653,14 +612,6 @@ Finish (VOID)
   DEBUG ((DEBUG_INFO, "T70 SCP: running, READY after %u ms\n", MmioRead32 (REC + 0x30)));
 }
 
-STATIC VOID EFIAPI
-OnReadyToBoot (EFI_EVENT Event, VOID *Context)
-{
-  (VOID)Context;
-  gBS->CloseEvent (Event);
-  if (mStarted) Finish ();
-}
-
 EFI_STATUS EFIAPI
 ScpBootDxeEntryPoint (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
 {
@@ -670,10 +621,7 @@ ScpBootDxeEntryPoint (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTabl
   for (UINTN Offset = 0; Offset < MTK_SCP_HANDOFF_BYTES; Offset += 4U) Rec (Offset, 0);
   Rec (0x04, MTK_SCP_HANDOFF_VERSION | (MTK_SCP_HANDOFF_BYTES << 16));
   mFlags = 0;
-  mStarted = FALSE;
   Step (MTK_SCP_STEP_MAP);
-  Prepare ();
-  if (!mStarted) return EFI_SUCCESS;
-  return gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, OnReadyToBoot, NULL,
-                             &gEfiEventReadyToBootGuid, &mReadyToBoot);
+  Start ();
+  return EFI_SUCCESS;
 }

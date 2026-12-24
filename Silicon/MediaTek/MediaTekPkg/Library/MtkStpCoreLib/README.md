@@ -56,8 +56,14 @@ This carries opaque channel bytes; it does not calculate or publish positions.
   wait/cancellation. Call `MtkWmtControlExpire` on the owner's timeout. Queue
   reads never block. Frame data is copied before the decoder is reused.
 
-Intentional differences from stock: reject reserved/nonzero mandatory header or
-trailer fields; latch malformed streams rather than searching payload for sync;
+`MtkStpReceive` and `MtkStpFullReceive` take the stream as the stock parsers do
+(`stp_parser_data_in_mand_mode`, `stp_parser_data_in_full_mode` in `stp_core.c`):
+a wrong first byte or length drops the rest of the bytes passed in, the mandatory
+header checksum and trailer are not checked, and full mode searches for the next
+sync pattern and stops the link after more than ten misplaced frames in a row. A
+frame of the firmware assert text ends the session with `MtkStpFaulted`.
+
+Intentional differences from stock:
 require the actual fifth WMT reply byte; invalidate an overflowed GPS stream;
 wipe consumed queue bytes; reject malformed/oversized MCU replies and missing
 power-save status/detail; validate register reply type/opcode/declared size/status
@@ -68,7 +74,34 @@ from its zero-initialized receive buffer. Original MCU code checks only opcode a
 actual reply; its GPS power-save caller accepts missing status/detail from a
 cleared buffer. No NMEA or fitted L5 support is inferred.
 
-## BTIF FIFO and wake signal
+## WMT power-on
+
+`MtkWmtMode.c` runs the stock MT6789 WMT power-on on a newly booted MCU, one
+command per stage, in the order of `opfunc_pwr_on` and the function-on that
+follows it (`wmt_core.c`, `wmt_ic_soc.c`). The ROM patch is already in EMI at
+that point (`MtkConnRom.c`).
+
+| Stage | Step | After a failure |
+| --- | --- | --- |
+| 0-2 | read chip ID, hardware and firmware version (`wmt_core_hw_check`) | power-on fails |
+| 3-5 | query STP, switch to full mode, query again after 10 ms | power-on fails |
+| 6 | set chip ID | goes on |
+| 7 | query A-die ID, two attempts | power-on fails |
+| 8, 9 | BT TSSI target, Wi-Fi antenna swap (`WMT_SOC.cfg`) | goes on |
+| 10 | RF calibration | power-on fails |
+| 11-13 | coex: BT control, OPP ratio, scan ratio | next is stage 14 |
+| 14 | FM strap | power-on fails |
+| 15, 16 | UTC time, screen state | goes on |
+
+Each reply has the stock limit of 2 seconds. As `wmt_core_init_script_retry`,
+the check covers the bytes of the expected event and not the length that the
+reply announces: the A-die reply announces nine bytes and stock compares five.
+A calibration reply is not compared. `FailedSteps` has one bit for each stage
+that failed where stock goes on. The commands contain the values that
+`consys_get_options` and `WMT_SOC.cfg` give on this tablet. The shipped driver
+is built without the LTE coex command, so there is none here.
+
+## BTIF FIFO
 
 `MtkBtifCore.c` is a working `MTK_STP_WRITE` backend and a bounded FIFO/IRQ
 engine recovered from `btif_drv.ko` (SHA-256
@@ -79,11 +112,10 @@ maps those three entries in their original order; the core only reads the DMA
 enable bits and never programs a DMA address or channel. DT clocks `btifc`
 and `apdmac`, interrupt routing and peer/conninfra ownership need OS providers.
 
-- `MtkBtifInit` touches software only. `Start` requires exclusive ownership,
-  clocked mappings, inactive DMA, masked controller IRQs and empty RX/TX before
-  the original 13 initialization writes/FIFO reset pulses. Stock trigger
-  defaults are 8/1. Stable control writes are checked by reading the device;
-  the aliased IIR/FCR reset pulses cannot be checked by reading them back.
+- `MtkBtifInit` touches software only. `Start` is `hal_btif_hw_init`: its 13
+  writes and FIFO reset pulses run whatever an earlier owner left there. It
+  requires exclusive ownership and clocked mappings. Stock trigger defaults are
+  8/1.
 - The 4096-byte TX queue accepts a whole encoded mandatory frame or none.
   `MtkBtifStpWrite` enables the physical TX interrupt after queue publication.
   `Service` writes one 8/16-byte batch, using byte accesses and DSB SY after
@@ -95,16 +127,10 @@ and `apdmac`, interrupt routing and peer/conninfra ownership need OS providers.
   reports remaining work without consuming beyond that buffer. Dispatch its
   successful bytes, in order, to `MtkStpReceive`; then route complete WMT
   replies to the control owner and GPS channel 2 to the receiver queue.
-- `MtkBtifRaiseWake` clears `0x64` bit 0, waits 128..160 microseconds through
-  the owner's bounded timer, then sets it. Preserve the first inherited value
-  until Stop. This requests a wake signal; it does not prove firmware readiness
-  or RF/position engine power-on. The owner supplies a timer that actually
-  waits at least the requested minimum.
 - FIFO byte IO failures latch ambiguity and prohibit replay. Queue pressure
-  accepts no prefix. Faults retain the baseline and lease. Stop never flushes
-  pending bytes, rejects active DMA or unfinished/unread FIFO data, and retries
-  failed control/wake restoration. An uncertain FIFO needs external stream and
-  hardware recovery. A peer must be quiesced before Start or Stop.
+  accepts no prefix. `Stop` masks both controller interrupt enables and drops
+  the queue; as in stock `btif_close`, no control is restored. A lost byte needs
+  a new STP session, which only a chip reset gives.
 
 The OS owns one serialized dispatcher, clocks/mappings, IRQ registration and
 work scheduling. This library is not a WDF or Linux device driver. It supplies
@@ -167,11 +193,12 @@ as packet transfer. This is static source/binary evidence only.
 lock, runs ASan/UBSan, compares selected original ARM64 functions with virtual
 OS/physical services, builds Linux AArch64 ELF and Windows ARM64 COFF libraries,
 and executes the same STP and BTIF test suites in ARM64 PEs under Unicorn.
-The selected BTIF initialization, queued TX, IRQ and wake bodies execute their
+The selected BTIF initialization, queued TX and IRQ bodies execute their
 original MMIO instructions against virtual registers/FIFOs; kernel kfifo, locks,
 logging and sleep are virtual. RX budgets, full duplex, queue wrap/pressure,
-failed/ignored control writes, ambiguous TX, wake delay failure and retryable
-baseline restoration are checked in the production C suite. Register/sync
+failed control writes and ambiguous TX are checked in the production C suite.
+`wmt-mode-binary.py` compares the WMT commands and expected events with the
+tables in the shipped `wmt_drv.ko`. Register/sync
 commands run through the STP/BTIF queues and fragmented reply dispatch too.
 The verifier executes the original register worker and pin-control branch for
 2,832 register and 514 GPS sync comparisons, including intentional stricter
@@ -228,7 +255,7 @@ Unknown firmware auto-GPS/FM ownership must be reconciled before authorization.
 
 The common Windows ARM64 COFF and Linux AArch64 ELF archives include this core;
 EDK2 lists it in the existing library instance. `MtkVcn28CoreTest` runs native
-ASan/UBSan and as a real ARM64 PE (20,157 assertions each). `vcn28-binary.py` executes the original
+ASan/UBSan and as a real ARM64 PE (20,171 assertions each). `vcn28-binary.py` executes the original
 PALDO dispatch, wrapper and MT6789 callback for 49 comparisons with virtual
 regmap/regulator/probe services, authenticates the regulator descriptor and
 exact DT, and checks shared leases and retained errors. This is physical power
@@ -398,8 +425,8 @@ catalog clears byte 24 before making the low 24-bit EMI offset, which
 places Bluetooth at 0x170000, Wi-Fi at 0x2a0000 and MCU at 0x0.
 
 The loader checks the live remap, powered island, asserted MCU reset and
-CONN IP/firmware revision. It verifies each copy through the same EMI
-mapping. `MtkConnBootStart` holds the MCU in reset, powers CONN, loads the
+CONN IP/firmware revision. Like stock it copies each part once and does not
+read it back. `MtkConnBootStart` holds the MCU in reset, powers CONN, loads the
 ROM and then programs the MCU's firmware entries, XO setup, ADIE selection
 and bus timing. The stock `WMT_SOC.cfg` uses co-clock mode and the MT6789
 driver reports RC mode disabled. GPIO185 changes to the Wi-Fi function
@@ -413,7 +440,7 @@ an incomplete shutdown, and publishes the ID only after shutdown and
 rail release. A timed-out transaction supplies no chip ID.
 
 `MtkConnRailsSetProbeRail` follows stock `consys_adie_chipid_checking_flow`.
-It selects 1.8 V on VCN18, enables it and checks the ready bit after the
+It enables VCN18, a fixed 1.8 V supply, and checks the ready bit after the
 DT's 270 us ramp delay. For MT6635 it holds GPIO68 low until the VS2 vote
 and selectors from `consys_hw_vcn13_ctrl` have been set and verified.
 
@@ -429,7 +456,7 @@ The LDO voltage and status fields follow the
 
 After island shutdown the driver restores the secondary supply first.
 It waits the stock 300 us before releasing VCN18 and restores its saved
-enable, operation and voltage fields. The owner keeps the PMIC/GPIO
+enable and operation fields. The owner keeps the PMIC/GPIO
 reservation until restoration succeeds, including after an I/O failure.
 
 `MtkConnRailsTest.c` exercises both runtime paths and the probe callback
@@ -438,8 +465,9 @@ and discharge delays, inherited votes, timeout and recovery after failures
 during acquisition and release.
 
 Start requires the idle word at MCU_CFG + 0x600 to become 0x1d1e after
-MCU reset release. Stop asserts MCU reset before isolating an owned
-island, then restores the shared GPIO fields, reset bit and EMI mapping.
+MCU reset release. A failed start leaves CONN as it is; Stop undoes it.
+Stop asserts MCU reset before isolating an owned island, then restores the
+shared GPIO fields, reset bit and EMI mapping.
 A failed Stop keeps the lease for retry. The OS owner supplies the
 detected analog chip, MMIO and pinned EMI, serializes shared register
 access and connects PCCIF, WMT and the radio clients. Callers of

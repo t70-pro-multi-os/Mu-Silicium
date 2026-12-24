@@ -52,8 +52,8 @@ MTK_VCN28_STATUS_CODE MtkVcn28Initialize(MTK_VCN28 *D,
 MTK_VCN28_STATUS_CODE MtkVcn28Set(MTK_VCN28 *D,unsigned User,unsigned Enable) {
   MTK_VCN28_STATUS_CODE R;
   unsigned E,M,S;
-  if (!D || !D->Initialized || (User!=MTK_VCN28_GPS && User!=MTK_VCN28_FM) ||
-      Enable>1 || (D->Users&~3U)) return MtkVcn28Invalid;
+  if (!D || !D->Initialized || (User!=MTK_VCN28_GPS && User!=MTK_VCN28_FM && User!=MTK_VCN28_EFUSE) ||
+      Enable>1 || (D->Users&~7U)) return MtkVcn28Invalid;
   if (!D->Io.Authorized(D->Io.Context)) return MtkVcn28Offline;
   if (D->AdieChipId==0x6635U) {
     if (Enable) D->Users|=User; else D->Users&=~User;

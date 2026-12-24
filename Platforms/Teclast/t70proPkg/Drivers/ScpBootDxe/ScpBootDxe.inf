@@ -25,12 +25,7 @@
   FdtLib
   IoLib
   TimerLib
-  UefiBootServicesTableLib
   UefiDriverEntryPoint
-  UefiLib
-
-[Guids]
-  gEfiEventReadyToBootGuid
 
 [Depex]
   TRUE

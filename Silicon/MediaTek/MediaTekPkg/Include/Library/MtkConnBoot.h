@@ -8,6 +8,10 @@
 typedef struct {
   MTK_CONN_ROM_IO Rom;
   int (*Write32)(void *Context, MTK_CONN_ROM_REGION Region, unsigned Offset, unsigned Value);
+  // Optional: switch VCN28 on for the efuse. Stock does it in a runtime start
+  // only, between the pinmux and the MCU reset (mtk_wcn_consys_hw.c:751), and
+  // goes on after a failure.
+  void (*StartEfuse)(void *Context);
 } MTK_CONN_BOOT_IO;
 
 typedef struct {
@@ -29,14 +33,15 @@ typedef struct {
  * and shared GPIO, RGU, and SPM access. The platform supplies the detected
  * analog chip ID for Start, stable CONN clocks and reserved MMIO and EMI.
  * For Start it also keeps the analog supplies stable until Stop succeeds.
- * Write32 uses Rom.Context and returns zero on success.
+ * Write32 and StartEfuse use Rom.Context; Write32 returns zero on success.
  */
 MTK_CONN_POWER_STATUS MtkConnBootInit(MTK_CONN_BOOT *Boot, const MTK_CONN_POWER_IO *PowerIo,
                                     const MTK_CONN_BOOT_IO *Io);
 /*
  * Success means the MCU reached its startup idle state. Clients must still
- * initialize WMT and their own transports and radio functions. On failure
- * keep the supplied resources until Stop confirms shutdown and restoration.
+ * initialize WMT and their own transports and radio functions. A failure
+ * leaves CONN as it is: Stop undoes it, and every other start.
+ * Keep the supplied resources until Stop confirms shutdown and restoration.
  */
 MTK_CONN_POWER_STATUS MtkConnBootStart(MTK_CONN_BOOT *Boot, unsigned long long EmiBase,
                                      unsigned EmiSize, unsigned Adie, const MTK_CONN_ROM_SET *Set);

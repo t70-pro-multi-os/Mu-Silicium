@@ -53,16 +53,7 @@ static EFI_STATUS SetEnable(const MTK_RTC_IO *Io, UINT16 Mask, UINT16 Bits)
 
 static EFI_STATUS WaitLatch(const MTK_RTC_IO *Io, BOOLEAN Set)
 {
-  UINT16 Value;
-  EFI_STATUS Status;
-
-  for (UINTN Index = 0; Index < FG_LATCH_POLLS; ++Index) {
-    Status = Io->Read(Io->Context, FG_CTRL, &Value);
-    if (EFI_ERROR(Status)) return Status;
-    if (((Value & FG_LATCHED) != 0) == Set) return EFI_SUCCESS;
-  }
-
-  return EFI_TIMEOUT;
+  return MtkRtcPoll(Io, FG_CTRL, FG_LATCHED, Set ? FG_LATCHED : 0, FG_LATCH_POLLS, 0);
 }
 
 /* Always attempt to drop FG_SW_CLEAR, even if the clear command or its
@@ -118,8 +109,7 @@ static INT64 DeltaCounts(UINT32 MahTenth)
   return (INT64)((Counts * 1000U) / 1010U);
 }
 
-static EFI_STATUS WriteThresholds(const MTK_RTC_IO *Io, UINT16 Mask,
-                                  const UINT16 Words[4], VOID (*DelayMillisecond)(VOID))
+static EFI_STATUS WriteThresholds(const MTK_RTC_IO *Io, UINT16 Mask, const UINT16 Words[4])
 {
   UINT16 Value;
   EFI_STATUS Status;
@@ -131,7 +121,9 @@ static EFI_STATUS WriteThresholds(const MTK_RTC_IO *Io, UINT16 Mask,
     if (EFI_ERROR(Status)) return Status;
   }
 
-  DelayMillisecond();
+  /* mdelay(1) in stock coulomb_interrupt_ht_set and _lt_set. */
+  Status = MtkRtcDelay(Io, 1000U);
+  if (EFI_ERROR(Status)) return Status;
   for (UINTN Index = 0; Index < ARRAY_SIZE(mThresholdRegister); ++Index) {
     if (!(Mask & (Index < 2 ? BAT1_LOW : BAT1_HIGH))) continue;
     Status = Io->Read(Io->Context, mThresholdRegister[Index], &Value);
@@ -154,8 +146,7 @@ static EFI_STATUS Capture(MTK_PMIC_BATTERY_TRIP_CORE *Core, UINT16 Pending)
   return EFI_SUCCESS;
 }
 
-static EFI_STATUS SamplePending(MTK_PMIC_BATTERY_TRIP_CORE *Core, const MTK_RTC_IO *Io,
-                                UINT16 Changing)
+static EFI_STATUS SamplePending(MTK_PMIC_BATTERY_TRIP_CORE *Core, const MTK_RTC_IO *Io)
 {
   UINT16 Pending;
   EFI_STATUS Status = Io->Read(Io->Context, BM_RAW_STATUS, &Pending);
@@ -163,35 +154,29 @@ static EFI_STATUS SamplePending(MTK_PMIC_BATTERY_TRIP_CORE *Core, const MTK_RTC_
   if (EFI_ERROR(Status)) return Status;
   Status = Capture(Core, Pending);
   if (EFI_ERROR(Status)) return Status;
-  if (Core->Generation) return EFI_NOT_READY;
-  return (Pending & Changing) ? EFI_ACCESS_DENIED : EFI_SUCCESS;
+  return Core->Generation ? EFI_NOT_READY : EFI_SUCCESS;
 }
 
 /* Leave any already-latched event for Service. Check again after disabling
  * to catch a crossing during the enable RMW. Armed stays valid until then. */
 static EFI_STATUS StopForChange(MTK_PMIC_BATTERY_TRIP_CORE *Core, const MTK_RTC_IO *Io,
-                                UINT16 Changing, BOOLEAN RequireQuiet)
+                                UINT16 Changing)
 {
-  UINT16 Enable;
   EFI_STATUS Status;
 
   Changing |= Core->Armed;
   if (!Changing) return EFI_SUCCESS;
-  Status = Io->Read(Io->Context, BM_ENABLE, &Enable);
-  if (EFI_ERROR(Status)) return Status;
-  if (Enable & Changing & ~Core->Armed) return EFI_ACCESS_DENIED;
-  Status = SamplePending(Core, Io, RequireQuiet ? Changing : 0);
+  Status = SamplePending(Core, Io);
   if (EFI_ERROR(Status)) return Status;
   Status = SetEnable(Io, Changing, 0);
   if (EFI_ERROR(Status)) return Status;
-  Status = SamplePending(Core, Io, RequireQuiet ? Changing : 0);
+  Status = SamplePending(Core, Io);
   if (EFI_ERROR(Status)) return Status;
   Core->Armed = 0;
   return EFI_SUCCESS;
 }
 
-static EFI_STATUS RestoreBaseline(MTK_PMIC_BATTERY_TRIP_CORE *Core, const MTK_RTC_IO *Io,
-                                  VOID (*DelayMillisecond)(VOID))
+static EFI_STATUS RestoreBaseline(MTK_PMIC_BATTERY_TRIP_CORE *Core, const MTK_RTC_IO *Io)
 {
   EFI_STATUS Status;
 
@@ -202,9 +187,9 @@ static EFI_STATUS RestoreBaseline(MTK_PMIC_BATTERY_TRIP_CORE *Core, const MTK_RT
     Status = ClearLatch(Core, Io);
     if (EFI_ERROR(Status)) return Status;
   }
-  Status = StopForChange(Core, Io, Core->Touched, FALSE);
+  Status = StopForChange(Core, Io, Core->Touched);
   if (EFI_ERROR(Status)) return Status;
-  Status = WriteThresholds(Io, Core->Touched, Core->OriginalThreshold, DelayMillisecond);
+  Status = WriteThresholds(Io, Core->Touched, Core->OriginalThreshold);
   if (EFI_ERROR(Status)) return Status;
   Core->Touched = 0;
   Core->RestorePending = FALSE;
@@ -223,32 +208,17 @@ static VOID ForgetLease(MTK_PMIC_BATTERY_TRIP_CORE *Core)
   Core->ProgramCurrent = FALSE;
 }
 
-static EFI_STATUS RequireUnowned(const MTK_RTC_IO *Io)
-{
-  UINT16 Enable, Pending;
-  EFI_STATUS Status = Io->Read(Io->Context, BM_ENABLE, &Enable);
-
-  if (EFI_ERROR(Status)) return Status;
-  Status = Io->Read(Io->Context, BM_RAW_STATUS, &Pending);
-  if (EFI_ERROR(Status)) return Status;
-  return ((Enable | Pending) & BAT1_MASK) ? EFI_ACCESS_DENIED : EFI_SUCCESS;
-}
-
 static EFI_STATUS Acquire(MTK_PMIC_BATTERY_TRIP_CORE *Core, const MTK_RTC_IO *Io,
                           const MTK_PMIC_BATTERY_TRIP *Data)
 {
   EFI_STATUS Status;
 
   if (Core->TokenEpoch == MAX_UINT32) return EFI_OUT_OF_RESOURCES;
-  Status = RequireUnowned(Io);
-  if (EFI_ERROR(Status)) return Status;
   for (UINTN Index = 0; Index < ARRAY_SIZE(mThresholdRegister); ++Index) {
     Status = Io->Read(Io->Context, mThresholdRegister[Index], &Core->OriginalThreshold[Index]);
     if (EFI_ERROR(Status)) return Status;
   }
 
-  Status = RequireUnowned(Io);
-  if (EFI_ERROR(Status)) return Status;
   Core->Token = ++Core->TokenEpoch;
   Core->LowMahTenth = Data->Program.LowMahTenth;
   Core->HighMahTenth = Data->Program.HighMahTenth;
@@ -256,7 +226,7 @@ static EFI_STATUS Acquire(MTK_PMIC_BATTERY_TRIP_CORE *Core, const MTK_RTC_IO *Io
 }
 
 static EFI_STATUS Program(MTK_PMIC_BATTERY_TRIP_CORE *Core, const MTK_RTC_IO *Io,
-                          MTK_PMIC_BATTERY_TRIP *Data, VOID (*DelayMillisecond)(VOID))
+                          MTK_PMIC_BATTERY_TRIP *Data)
 {
   UINT16 Wanted = 0, Words[4] = {0}, Pending, Crossed = 0;
   INT64 Sample, Low = 0, High = 0;
@@ -285,13 +255,15 @@ static EFI_STATUS Program(MTK_PMIC_BATTERY_TRIP_CORE *Core, const MTK_RTC_IO *Io
 
   if (Core->Generation) return EFI_NOT_READY;
   if (Core->RestorePending) {
-    Status = RestoreBaseline(Core, Io, DelayMillisecond);
+    Status = RestoreBaseline(Core, Io);
     if (EFI_ERROR(Status)) return Status;
   }
   if (Data->Program.LowMahTenth) Wanted |= BAT1_LOW;
   if (Data->Program.HighMahTenth) Wanted |= BAT1_HIGH;
   Core->ProgramCurrent = FALSE;
-  Status = StopForChange(Core, Io, Wanted, TRUE);
+  /* The lease owns both bounds. An enable that LK or another OS left on goes
+   * off first, as disable_gauge_irq in coulomb_interrupt_ht_set and _lt_set. */
+  Status = StopForChange(Core, Io, BAT1_MASK);
   if (EFI_ERROR(Status)) goto Failed;
 
   if (Wanted) {
@@ -317,9 +289,11 @@ static EFI_STATUS Program(MTK_PMIC_BATTERY_TRIP_CORE *Core, const MTK_RTC_IO *Io
     }
 
     Core->Touched |= Wanted;
-    Status = WriteThresholds(Io, Wanted, Words, DelayMillisecond);
+    Status = WriteThresholds(Io, Wanted, Words);
     if (EFI_ERROR(Status)) goto Failed;
-    Status = SamplePending(Core, Io, Wanted);
+    /* A status from before these thresholds is not a trip of this program.
+     * The CAR check below finds a crossing up to the enable. */
+    Status = Io->Write(Io->Context, BM_STATUS, Wanted);
     if (EFI_ERROR(Status)) goto Failed;
 
     /* A timed-out enable may still have taken effect. Keep those bits
@@ -353,7 +327,7 @@ static EFI_STATUS Program(MTK_PMIC_BATTERY_TRIP_CORE *Core, const MTK_RTC_IO *Io
 
 Failed:
   Core->RestorePending = TRUE;
-  if (!EFI_ERROR(RestoreBaseline(Core, Io, DelayMillisecond)) && !Core->ProgramPublished)
+  if (!EFI_ERROR(RestoreBaseline(Core, Io)) && !Core->ProgramPublished)
     ForgetLease(Core);
   return Status;
 }
@@ -400,8 +374,7 @@ MtkPmicBatteryTripControl (
   MTK_PMIC_BATTERY_TRIP_CORE *Core,
   const MTK_RTC_IO          *Io,
   UINT32                    Command,
-  MTK_PMIC_BATTERY_TRIP     *Data,
-  VOID                      (*DelayMillisecond)(VOID)
+  MTK_PMIC_BATTERY_TRIP     *Data
   )
 {
   UINT32 Token, Generation;
@@ -410,8 +383,8 @@ MtkPmicBatteryTripControl (
 
   if (!Core || !Io || !Io->Read || !Data) return EFI_INVALID_PARAMETER;
   if (Command == MtkPmicBatteryTripProgram) {
-    if (!Io->Write || !DelayMillisecond) return EFI_INVALID_PARAMETER;
-    return Program(Core, Io, Data, DelayMillisecond);
+    if (!Io->Write) return EFI_INVALID_PARAMETER;
+    return Program(Core, Io, Data);
   }
 
   Token = Data->Event.Token;
@@ -419,9 +392,9 @@ MtkPmicBatteryTripControl (
   if (Command == MtkPmicBatteryTripRead) {
     if (Token && Token != Core->Token) return EFI_NOT_FOUND;
   } else if (Command == MtkPmicBatteryTripRelease) {
-    if (!Token || !Io->Write || !DelayMillisecond) return EFI_INVALID_PARAMETER;
+    if (!Token || !Io->Write) return EFI_INVALID_PARAMETER;
     if (Token == Core->Token) {
-      Status = RestoreBaseline(Core, Io, DelayMillisecond);
+      Status = RestoreBaseline(Core, Io);
       if (EFI_ERROR(Status)) return Status;
     } else if (Core->Token || Token != Core->LastReleasedToken) {
       return EFI_NOT_FOUND;

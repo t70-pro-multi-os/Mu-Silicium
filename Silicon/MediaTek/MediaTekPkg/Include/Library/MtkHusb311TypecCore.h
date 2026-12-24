@@ -43,7 +43,9 @@ typedef MTK_HUSB311_TYPEC_STATUS (*MTK_HUSB311_TYPEC_READ_REGISTERS)(
 /* ROLE/RX/HEADER use masked updates. VENDOR_ALERT accepts mask=value=02 (and,
  * during MtkHusb311TypecPowerUp only, mask FF like ALERT, ALERT_HIGH and
  * FAULT_STATUS): write the literal W1C value, never a read/modify/write of an
- * alert or fault byte. */
+ * alert or fault byte. MTK_HUSB311_TYPEC_OPTION_RUNTIME adds FAULT_STATUS and
+ * any VENDOR_ALERT bits with mask=value, ALERT_HIGH mask=value=02 and a masked
+ * clear of BMC_CTRL bit 5. */
 typedef MTK_HUSB311_TYPEC_STATUS (*MTK_HUSB311_TYPEC_UPDATE_REGISTER)(
   void *Context,
   MTK_HUSB311_U8 Register,
@@ -158,8 +160,10 @@ typedef struct {
   MTK_HUSB311_U8 ExpectedTcpcControl;
   MTK_HUSB311_U8 ExpectedPowerControl;
   MTK_HUSB311_U8 ExpectedIdleControl;
-  /* VCONN over-current faults found latched when VCONN was turned off. */
-  MTK_HUSB311_U8 VconnFaults;
+  /* MTK_HUSB311_TYPEC_OPTION_RUNTIME: faults cleared, and every FAULT_STATUS
+   * bit seen. */
+  MTK_HUSB311_U32 Faults;
+  MTK_HUSB311_U8 FaultBits;
   /* The observation that ended the last probe, taken before its cleanup
    * reads replace Diagnostic. Cleared when a probe begins. */
   MTK_HUSB311_TYPEC_DIAGNOSTIC ProbeAbort;
@@ -239,9 +243,9 @@ typedef struct {
 #define MTK_HUSB311_TYPEC_IDLE_AUTO_MASK      0x08U
 #define MTK_HUSB311_TYPEC_IDLE_VCONN          0x30U  // stock set_vconn(true): auto idle off
 #define MTK_HUSB311_TYPEC_FAULT_VCONN_OC_MASK 0x02U
-/* Vendor alert events that only report a CC change: wake-up from auto idle
- * (bit 0) and Ra detach (bit 5). */
-#define MTK_HUSB311_TYPEC_VENDOR_CC_EVENTS    0x21U
+#define MTK_HUSB311_TYPEC_FAULT_VCONN_OV_MASK 0x80U
+#define MTK_HUSB311_TYPEC_BMC_DISCHARGE_MASK  0x20U
+#define MTK_HUSB311_TYPEC_ALERT_FAULT_MASK    0x0200U
 /* ROLE_CONTROL of a VCONN source: Rp (default level) on the Rd pin, the Ra
  * pin open for VCONN (stock husb311_set_cc in attached_src, mainline
  * tcpci_set_polarity). */
@@ -254,11 +258,14 @@ typedef struct {
  * tcpci_typec typec_source_attached_entry and mainline tcpm_src_attach do.
  * Ra alone (a cable with nothing at the far end), Ra+Ra (audio adapter
  * accessory) and Rd+Rd (debug accessory) are then seen and left unattached
- * instead of refused. CC_EVENTS: the CC event bits are cleared like VBUS_80
- * whenever the alert check finds them, so a presentation change never
- * refuses a step. */
+ * instead of refused. */
 #define MTK_HUSB311_TYPEC_OPTION_VCONN        0x01U
-#define MTK_HUSB311_TYPEC_OPTION_CC_EVENTS    0x02U
+/* RUNTIME: the owner runs the port the way the stock driver does. Latched
+ * vendor alerts, FAULT_STATUS and ALERT.Fault bits are cleared as the stock
+ * alert handler does (husb311_alert_status_clear, tcpci_alert_fault) and never
+ * refuse a step or end an attachment; faults are counted. A source attachment
+ * is judged by its own CC pin alone. */
+#define MTK_HUSB311_TYPEC_OPTION_RUNTIME      0x02U
 /* PD: a sink on CC2 also gets the plug orientation (stock set_polarity on
  * every attach) so the TCPC talks BMC on its pin, and MtkHusb311TypecSetPdRx
  * may hand message reception and the PD alert bits to a PD layer. */
@@ -276,9 +283,10 @@ typedef struct {
 #define MTK_HUSB311_TYPEC_OPTION_ACCESSORY    0x08U
 
 /* RECEIVE_DETECT for a PD layer: SOP and Hard Reset, plus SOP' while this
- * port is the VCONN source (stock PD_RX_CAP_PE_*). */
+ * port is the VCONN source, or Hard Reset alone (stock PD_RX_CAP_PE_*). */
 #define MTK_HUSB311_TYPEC_RX_PD_SOP           0x21U
 #define MTK_HUSB311_TYPEC_RX_PD_SOP_CABLE     0x23U
+#define MTK_HUSB311_TYPEC_RX_PD_HARD_RESET    0x20U
 /* ALERT bits a PD layer owns: RX status, received Hard Reset, the transmit
  * results and RX buffer overflow. */
 #define MTK_HUSB311_TYPEC_ALERT_PD_MASK       0x047CU
@@ -386,10 +394,11 @@ MtkHusb311TypecAcquireSink(
   MTK_HUSB311_TOKEN *Token
   );
 
-/* While a sink lease is held: the role is still the sink presentation, Rp is
- * on no pin but the attached one, and RECEIVE_DETECT is what the lease set
- * (or zero after a Hard Reset). RpLevel receives the attached pin's CC_STATUS
- * as a sink reads it: 0 open, 1 default, 2 1.5 A, 3 3.0 A (SinkTxOk). */
+/* While a sink lease is held: the role is still the sink presentation and
+ * RECEIVE_DETECT is what the lease set (or zero after a Hard Reset). Only the
+ * attached pin is judged, as in stock typec_get_cc_res. RpLevel receives its
+ * CC_STATUS as a sink reads it: 0 open, 1 default, 2 1.5 A, 3 3.0 A
+ * (SinkTxOk). */
 MTK_HUSB311_TYPEC_STATUS
 MtkHusb311TypecValidateSink(
   MTK_HUSB311_TYPEC_CORE *Core,
@@ -445,7 +454,7 @@ MtkHusb311TypecSetPdRoles(
   );
 
 /* With MTK_HUSB311_TYPEC_OPTION_PD, set RECEIVE_DETECT of the owned source
- * or sink lease to Rx (0, MTK_HUSB311_TYPEC_RX_PD_SOP or MTK_HUSB311_TYPEC_RX_PD_SOP_CABLE)
+ * or sink lease to Rx (0 or MTK_HUSB311_TYPEC_RX_PD_*)
  * and read it back. While it is nonzero the PD alert bits and transmit
  * results belong to the caller; a TCPC that cleared RECEIVE_DETECT on a Hard
  * Reset is accepted. Setting zero takes the transmit results found then as

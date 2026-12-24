@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <Library/MtkI2cCore.h>
-/* The shipped i2c-mt65xx.c (mt6983_compat) accesses controller registers with
- * readw/writew and the FIFO with readb/writeb; APDMA uses readl/writel. Every
- * controller value written here fits in 16 bits. */
-#define R(c,o) ((c)->Io.Read((c)->Io.Context,0,(o),2))
-#define W(c,o,v) ((c)->Io.Write((c)->Io.Context,0,(o),2,(v)))
+/* The shipped i2c-mt65xx.c (mt6983_compat, trans_32bits_support=1) accesses the
+ * controller registers and APDMA with readl/writel, the FIFO with readb/writeb. */
+#define R(c,o) ((c)->Io.Read((c)->Io.Context,0,(o),4))
+#define W(c,o,v) ((c)->Io.Write((c)->Io.Context,0,(o),4,(v)))
 #define DR(c,o) ((c)->Io.Read((c)->Io.Context,1,(o),4))
 #define DW(c,o,v) ((c)->Io.Write((c)->Io.Context,1,(o),4,(v)))
 #define IRQ_ALL 0x21fU
@@ -15,6 +14,7 @@
 #define RESTART 16U
 #define IRQ_RESULT (COMPLETE|ACKERR|NACK|ARBLOST)
 #define BASE_CONTROL 0x28U
+#define TRANSFER_US 2000000U /* i2c-mt65xx.c probe: adap.timeout = 2 * HZ */
 static MI_U32 Ceil(MI_U64 N, MI_U32 D) { return (MI_U32)((N+D-1)/D); }
 /*
  * Stock selects mt6983_compat with timing_adjust and ltiming_adjust.
@@ -114,7 +114,7 @@ static int Cancelled(MI_CONTROLLER *C) {
   return C->Io.Cancelled && C->Io.Cancelled(C->Io.Context);
 }
 static MI_STATUS StopWithBudget(MI_CONTROLLER *C, MI_U32 TimeoutUs) {
-  MI_U64 Start; unsigned Poll;
+  MI_U64 Start; unsigned Poll; int Expired;
   if (!C || !ValidIo(&C->Io)) return MiInvalid;
   C->Ready=0; C->DmaSafe=0; C->SequenceHeld=0;
   /* i2c-mt65xx.c: mtk_i2c_init_hw, MT6983 APDMA sync and DMA HW v1. */
@@ -136,8 +136,9 @@ static MI_STATUS StopWithBudget(MI_CONTROLLER *C, MI_U32 TimeoutUs) {
   Start=C->Io.NowUs(C->Io.Context);
   /* Iteration cap also terminates if a broken timer stops advancing. */
   for (Poll=0;Poll<=TimeoutUs/10;Poll++) {
+    Expired=C->Io.NowUs(C->Io.Context)-Start>=TimeoutUs;
     if (!(DR(C,0x08)&1)) { C->DmaSafe=1; W(C,0x0c,IRQ_ALL); W(C,0x38,1); return MiOk; }
-    if (Poll==TimeoutUs/10 || C->Io.NowUs(C->Io.Context)-Start>=TimeoutUs) break;
+    if (Expired) break;
     C->Io.DelayUs(C->Io.Context,10);
   }
   return MiDmaStuck;
@@ -171,7 +172,7 @@ static int DmaRange(MI_U64 A,MI_U32 N) {
 static MI_STATUS Transaction(MI_CONTROLLER *C,unsigned Address,const MI_U8 *Tx,MI_U32 TxLen,
                      MI_U64 TxDma,MI_U8 *Rx,MI_U32 RxLen,MI_U64 RxDma,
                      unsigned SequenceCount,unsigned Index,MI_U64 BudgetUs,MI_U32 RecoveryUs) {
-  MI_U32 Control=BASE_CONTROL, Flags, I, Total, PollLimit; MI_U64 Begin, Limit, Elapsed; int Dma;
+  MI_U32 Control=BASE_CONTROL, Flags, I, PollLimit; MI_U64 Begin, Limit, Elapsed; int Dma;
   MI_STATUS Result=MiTimeout, StopStatus;
   MI_U32 Expected=SequenceCount && Index+1<SequenceCount?RESTART:COMPLETE;
   MI_U32 Mask=IRQ_RESULT|(SequenceCount?RESTART:0);
@@ -220,23 +221,19 @@ static MI_STATUS Transaction(MI_CONTROLLER *C,unsigned Address,const MI_U8 *Tx,M
   if (C->Io.WaitForEvent) W(C,0x08,Mask);
   C->Io.Fence(C->Io.Context);
   W(C,0x24,SequenceCount?(Expected==RESTART?0xc001:0x4001):(TxLen&&RxLen?1:0x4001));
-  Total=TxLen+RxLen+4;
-  Limit=((MI_U64)Total*9000000ULL+C->Timing.ActualHz-1)/C->Timing.ActualHz+50000;
+  Limit=BudgetUs<TRANSFER_US?BudgetUs:TRANSFER_US;
   Begin=C->Io.NowUs(C->Io.Context);
-  /* A 65535+65535-byte 10kHz transaction can take two minutes. Cap total
-   * occupancy at the caller's remaining budget (at most 10 seconds).
-   * Sequence preflight also rejects excessive total wire time before START. */
-  if (Limit>BudgetUs) Limit=BudgetUs;
   /* A failed clock or repeated spurious wakeups must not extend the bound. */
   PollLimit=C->Io.WaitForEvent?(MI_U32)(Limit/5000+2):(MI_U32)((Limit+9)/10+1);
   for (I=0;I<PollLimit;I++) {
+    /* Time before status: a thread resumed late must still see a completion. */
+    Elapsed=C->Io.NowUs(C->Io.Context)-Begin;
     Flags=R(C,0x0c);
     if (Cancelled(C)) { Result=MiCancelled; break; }
     if (Flags&ARBLOST) { Result=MiArbitration; break; }
     if (Flags&(ACKERR|NACK)) { Result=MiNack; break; }
     if (Flags&Expected) { Result=MiOk; break; }
     if (Flags&(COMPLETE|RESTART)) { Result=MiBusError; break; }
-    Elapsed=C->Io.NowUs(C->Io.Context)-Begin;
     if (Elapsed>=Limit) break;
     if (C->Io.WaitForEvent) {
       unsigned Us=(unsigned)(Limit-Elapsed>5000?5000:Limit-Elapsed);
@@ -271,11 +268,12 @@ static MI_STATUS Transaction(MI_CONTROLLER *C,unsigned Address,const MI_U8 *Tx,M
   if (Result==MiOk) {
     MI_U64 Drain=C->Io.NowUs(C->Io.Context);
     for (I=0;I<=RecoveryUs/10;I++) {
+      Elapsed=C->Io.NowUs(C->Io.Context)-Drain;
       if (Cancelled(C)) { Result=MiCancelled; break; }
       if (!(R(C,0x24)&1U)) {
         W(C,0x0c,IRQ_ALL); C->SequenceHeld=0; return MiOk;
       }
-      if (I==RecoveryUs/10 || C->Io.NowUs(C->Io.Context)-Drain>=RecoveryUs) {
+      if (I==RecoveryUs/10 || Elapsed>=RecoveryUs) {
         Result=MiTimeout; break;
       }
       C->Io.DelayUs(C->Io.Context,10);
@@ -314,7 +312,7 @@ MI_STATUS MiSequence(MI_CONTROLLER *C,unsigned Address,const MI_MESSAGE *M,
   for (I=0;I<Count;I++) {
     if (!M[I].Buffer || !M[I].Length || M[I].Length>65535 || M[I].Read>1 ||
         M[I].DelayUs>1000000 || (M[I].Length>16 && !DmaRange(M[I].Dma,M[I].Length))) return MiInvalid;
-    Estimate+=M[I].DelayUs+((MI_U64)(M[I].Length+2)*9000000+C->Timing.ActualHz-1)/C->Timing.ActualHz+50000;
+    Estimate+=M[I].DelayUs+((MI_U64)(M[I].Length+2)*9000000+C->Timing.ActualHz-1)/C->Timing.ActualHz;
   }
   if (Estimate>10000000) return MiUnsupported;
   Begin=C->Io.NowUs(C->Io.Context);

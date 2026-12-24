@@ -4,6 +4,8 @@
 #define SEQUENCE_MASK 7U
 #define HEADER_BYTES 4U
 #define SYNC_BYTE 0x7fU
+#define DELIMITER 0x55U
+#define ANY_SEQUENCE 0xffU
 
 static unsigned char HeaderSum(const unsigned char *Header) {
   return (unsigned char)(Header[0]+Header[1]+Header[2]);
@@ -52,6 +54,7 @@ MTK_STP_STATUS MtkStpFullInit(MTK_STP_FULL_LINK *Link,void *Context,
   Link->RxNext=Link->AckPending=Link->Faulted=0;
   Link->HeaderUsed=Link->BodyUsed=Link->Resync=Link->SyncUsed=0;
   Link->OfferedLength=Link->GpsL5=0;
+  Link->Repeating=Link->RepeatNext=Link->Misplaced=0;
   for (I=0;I<MTK_STP_FULL_SYNC_BYTES;I++) Link->Tx[I]=SYNC_BYTE;
   return MtkStpOk;
 }
@@ -128,10 +131,24 @@ static void ConsumeAck(MTK_STP_FULL_LINK *Link) {
   }
 }
 
+/* stp_process_packet: a peer that resends its window after the marker repeats
+ * taken frames in order. More than ten other misplaced frames in a row make
+ * stock assert the firmware (wmt_lib_trigger_assert) and reset the chip. */
+static int MisplacedFrame(MTK_STP_FULL_LINK *Link,unsigned Sequence) {
+  unsigned Expected=Link->RepeatNext;
+  Link->AckPending=1;
+  Link->RepeatNext=(Sequence+1U)&SEQUENCE_MASK;
+  if (Link->Repeating && (Expected==ANY_SEQUENCE || Expected==Sequence)) return 0;
+  Link->Repeating=0;
+  return ++Link->Misplaced>MTK_STP_FULL_RETRIES;
+}
+
+/* stp_parser_data_in_full_mode, byte for byte. Broken framing drops the rest
+ * of the batch, and the peer sends the lost frame again after its timeout. */
 MTK_STP_STATUS MtkStpFullReceive(MTK_STP_FULL_LINK *Link,
   const unsigned char *Data,unsigned Length,unsigned *Consumed,
   MTK_STP_FRAME *Frame) {
-  unsigned Position,Byte,Size,Channel,ReceivedCrc,I;
+  unsigned Position,Byte,Size,ReceivedCrc,Sequence;
   if (!Consumed) return MtkStpInvalid;
   *Consumed=0;
   if (!Link || !Link->Write || (!Data && Length) || !Frame) return MtkStpInvalid;
@@ -140,35 +157,42 @@ MTK_STP_STATUS MtkStpFullReceive(MTK_STP_FULL_LINK *Link,
   for (Position=0;Position<Length;Position++) {
     Byte=Data[Position];
     if (Link->HeaderUsed<HEADER_BYTES) {
-      if (Link->Resync || (!Link->HeaderUsed && Byte==SYNC_BYTE)) {
-        Link->Resync=1;
-        Link->SyncUsed=Byte==SYNC_BYTE?Link->SyncUsed+1U:0;
-        if (Link->SyncUsed==MTK_STP_FULL_SYNC_BYTES)
-          Link->Resync=Link->SyncUsed=0;
-        continue;
-      }
-      if (!Link->HeaderUsed && (Byte&0xc0U)!=0x80U) {
-        Link->Resync=1;
-        continue;
+      if (!Link->HeaderUsed) {
+        if (Byte==SYNC_BYTE) {
+          /* More of the same byte after a complete marker is skipped. */
+          if (Link->SyncUsed<MTK_STP_FULL_SYNC_BYTES) {
+            Link->Resync=++Link->SyncUsed<MTK_STP_FULL_SYNC_BYTES;
+            if (!Link->Resync) {
+              Link->Repeating=1;
+              Link->RepeatNext=ANY_SEQUENCE;
+            }
+          }
+          continue;
+        }
+        if (Link->Resync) { Link->SyncUsed=0; continue; }
+        if (Byte==DELIMITER) continue;
+        if ((Byte&0xc0U)!=0x80U) break;
+        Link->SyncUsed=0;
       }
       Link->Header[Link->HeaderUsed++]=(unsigned char)Byte;
-      if (Link->HeaderUsed<HEADER_BYTES) continue;
+      if (Link->HeaderUsed<HEADER_BYTES-1U) continue;
       Size=PayloadLength(Link->Header);
-      if (Size>MTK_STP_FULL_RX_MAX || HeaderSum(Link->Header)!=Byte) {
+      if (Size>MTK_STP_FULL_RX_MAX ||
+          (Link->HeaderUsed==HEADER_BYTES && HeaderSum(Link->Header)!=Byte)) {
         Link->HeaderUsed=0;
         Link->Resync=1;
-        /* A retry marker can begin inside a truncated header. */
-        for (I=HEADER_BYTES;I && Link->Header[I-1U]==SYNC_BYTE;I--)
-          Link->SyncUsed++;
-        continue;
+        break;
       }
-      Channel=(Link->Header[1]>>4)&7U;
-      /* Task 6 carries diagnostic data until GPS L5 has been enabled. */
-      if (UnsupportedChannel(Link,Channel) || (!Size && Channel)) {
-        *Consumed=Position+1U;
+      if (Link->HeaderUsed<HEADER_BYTES) continue;
+      /* The firmware's assert text. Stock ends the session for it. */
+      if (UnsupportedChannel(Link,(Link->Header[1]>>4)&7U)) {
+        while (++Position<Length && Link->BodyUsed<Size)
+          Link->Body[Link->BodyUsed++]=Data[Position];
+        *Consumed=Position;
         Link->Faulted=1;
         return MtkStpFaulted;
       }
+      /* A header without payload is an ACK on any channel. */
       if (!Size) {
         ConsumeAck(Link);
         Link->HeaderUsed=0;
@@ -181,11 +205,15 @@ MTK_STP_STATUS MtkStpFullReceive(MTK_STP_FULL_LINK *Link,
     if (Link->BodyUsed<Size+2U) continue;
     Link->HeaderUsed=Link->BodyUsed=0;
     ReceivedCrc=Link->Body[Size]|((unsigned)Link->Body[Size+1U]<<8);
-    if (ReceivedCrc!=PayloadCrc(Link->Body,Size)) continue;
-    if (((Link->Header[0]>>3)&SEQUENCE_MASK)!=Link->RxNext) {
-      Link->AckPending=1;
-      continue;
+    if (ReceivedCrc!=PayloadCrc(Link->Body,Size)) break;
+    Sequence=(Link->Header[0]>>3)&SEQUENCE_MASK;
+    if (Sequence!=Link->RxNext) {
+      if (!MisplacedFrame(Link,Sequence)) continue;
+      *Consumed=Position+1U;
+      Link->Faulted=1;
+      return MtkStpFaulted;
     }
+    Link->Repeating=Link->Misplaced=0;
     ConsumeAck(Link);
     Link->OfferedLength=Size;
     Frame->Channel=(Link->Header[1]>>4)&7U;
@@ -194,7 +222,7 @@ MTK_STP_STATUS MtkStpFullReceive(MTK_STP_FULL_LINK *Link,
     *Consumed=Position+1U;
     return MtkStpFrameReady;
   }
-  *Consumed=Position;
+  *Consumed=Length;
   return MtkStpNeedMore;
 }
 
@@ -208,6 +236,24 @@ MTK_STP_STATUS MtkStpFullAccept(MTK_STP_FULL_LINK *Link) {
   return MtkStpOk;
 }
 
+int MtkWmtNextMessage(const MTK_STP_FRAME *Frame,unsigned *Position,
+  MTK_STP_FRAME *Message) {
+  while (*Position<Frame->Length) {
+    const unsigned char *Data=Frame->Data+*Position;
+    unsigned Left=Frame->Length-*Position,Size=Left;
+    if (Left>=4U) {
+      Size=4U+Data[2]+((unsigned)Data[3]<<8);
+      if (Size>Left) Size=Left;
+    }
+    *Position+=Size;
+    if (Left>=4U && Data[1]==MTK_WMT_LTE_COEX_OPCODE) continue;
+    Message->Channel=Frame->Channel;
+    Message->Length=Size;
+    Message->Data=Data;
+    return 1;
+  }
+  return 0;
+}
 
 MTK_WMT_STATUS MtkWmtFullControlInit(MTK_WMT_FULL_CONTROL *Control,
   MTK_STP_FULL_LINK *Link) {

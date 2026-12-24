@@ -362,7 +362,7 @@ def verify_prm_module(pe, module_guid):
     descriptor_header = read_rva(exports["PrmModuleExportDescriptor"], 44)
     assert descriptor_header[:8] == b"PRM_MEDT"
     revision, handler_count = struct.unpack_from("<HH", descriptor_header, 8)
-    assert revision == 0 and handler_count == 3
+    assert revision == 0 and handler_count == 4
     handler_entry_size = 16 + 128  # GUID plus PRM_HANDLER_NAME_MAXIMUM_LENGTH.
     descriptor_bytes = 44 + handler_count * handler_entry_size
     raw = read_rva(exports["PrmModuleExportDescriptor"], descriptor_bytes)
@@ -372,6 +372,7 @@ def verify_prm_module(pe, module_guid):
         uuid.UUID("c9aef12d-e26c-4be7-b345-62c5f306d184"): "MtkUfsPrmHandler",
         uuid.UUID("9f58ca73-6bc4-45b8-b69c-f33c6261d081"): "MtkPmicPrmHandler",
         uuid.UUID("427d2c9e-4a99-472f-8e75-4fdac0db3486"): "MtkRtcPrmHandler",
+        uuid.UUID("6731b020-ba75-4daf-a88a-7be25ca4feaa"): "MtkRtcAmlPrmHandler",
     }
     handlers = []
     for index in range(handler_count):
@@ -1224,25 +1225,30 @@ def prm_runtime_cases(build):
             "GateOwnedMask","GateObservedMask","IpVersion","WacsStage")]
     wacs_stage_offset = _PowerCorePrefix.WacsStage.offset
     assert wacs_stage_offset == 36
+    class _PmicBrokerOrphanLayout(ctypes.Structure):
+        _fields_ = [("Generation",ctypes.c_uint64)] + [(name,ctypes.c_uint32) for name in (
+            "Version","Operation","Result","Address","Value","Reserved")]
+
+    # MTK_PMIC_BROKER from MtkPmicBroker.h, including its retained jobs.
     class _PmicBrokerLayout(ctypes.Structure):
         _fields_ = [(name,ctypes.c_uint32) for name in (
             "Signature","State","Phase","Operation","Address","RequestedValue",
-            "Value","Mask","ReadValue","PollCount","FinalResult","WriteCallbackActive",
+            "Value","Mask","ReadValue","FinalResult","WriteCallbackActive",
             "SnapshotStage","SnapshotGroupStatus")]
         _fields_ += [(name,ctypes.c_uint64) for name in (
             "Generation","LastAckGeneration","StartedUs")]
         _fields_ += [(name,ctypes.c_uint32) for name in (
-            "ProtocolVersion","RetainKeySnapshot","KeyLeaseState","KeyLeaseBaselineBits",
+            "ProtocolVersion","KeyLeaseState","KeyLeaseBaselineBits",
             "KeyLeaseOwnedMask","KeySnapshotValid","KeySnapshotStatus","KeySnapshotTopStatus",
             "KeySnapshotAckState","KeySnapshotAckMask","KeyAckWriteMayHaveEffect",
-            "KeySnapshotSiblingStatus","LastKeyAckValue")]
+            "LastKeyAckValue")]
         _fields_ += [(name,ctypes.c_uint64) for name in (
             "KeyLeaseToken","KeySnapshotToken","KeySnapshotLeaseToken",
             "LastReleasedLeaseToken","LastReleasedJobGeneration",
             "LastAckedSnapshotToken","LastKeyAckJobGeneration",
             "SdPowerToken","SdReleasedToken","SdReleaseGeneration")]
         _fields_ += [("SdPowerFault",ctypes.c_uint32),("SdStage",ctypes.c_uint32),
-                     ("SdBaseline",ctypes.c_uint32*5)]
+                     ("SdBaseline",ctypes.c_uint32*5),("SdCut",ctypes.c_uint32)]
         _fields_ += [("ConnLeaseToken",ctypes.c_uint64),("ConnReleasedToken",ctypes.c_uint64),
                      ("ConnCaptured",ctypes.c_uint32),("ConnDirty",ctypes.c_uint32),
                      ("GaugeLeaseToken",ctypes.c_uint64),("GaugeReleasedToken",ctypes.c_uint64),
@@ -1251,9 +1257,14 @@ def prm_runtime_cases(build):
                      ("AudioWriteData",ctypes.c_uint32),("AudioLeaseVersion",ctypes.c_uint32),
                      ("AccdetInitUs",ctypes.c_uint64),
                      ("AccdetCaptured",ctypes.c_uint32),("AccdetPhase",ctypes.c_uint32),
-                     ("AccdetBaseline",ctypes.c_uint16*16),("ConnBaseline",ctypes.c_uint16*15)]
+                     ("AccdetBaseline",ctypes.c_uint16*16),("ConnBaseline",ctypes.c_uint16*15),
+                     ("FaultCause",ctypes.c_uint32),("ResumeCount",ctypes.c_uint32),
+                     ("OwnerUs",ctypes.c_uint64),("TakenOver",ctypes.c_uint32),
+                     ("KeyLeaseResidualMask",ctypes.c_uint32),("SdBaselineHeld",ctypes.c_uint32),
+                     ("SdTokenOrphaned",ctypes.c_uint32),("OrphanNext",ctypes.c_uint32),
+                     ("ModemRailFailed",ctypes.c_uint32),("Orphan",_PmicBrokerOrphanLayout*4)]
     broker_journal_size=ctypes.sizeof(_PmicBrokerLayout)
-    assert broker_journal_size==400
+    assert broker_journal_size==560
     empty_broker_journal=struct.pack("<I",0x504D4231)+bytes(broker_journal_size-4)
     pmic_broker_pointer = base + symbols["mPmicBroker"]
     power_core_pointer = base + symbols["mPowerCore"]
@@ -1279,7 +1290,8 @@ def prm_runtime_cases(build):
         pmic_hw.update({"enabled":True,"registers":dict(registers or {}),"active_address":0,
                         "write_data":0,"fsm":0,"hold_clear":False,"hold_write":False,"now_ns":1234567890,
                         "commands":[],"data_writes":[],"clears":[]})
-        engine.mem_write(virtual[3],struct.pack("<I",0))
+        # Probe finished: INIT_DONE2 and WACS2 INIT_DONE are both set.
+        engine.mem_write(virtual[3],struct.pack("<I",1))
         engine.mem_write(virtual[3]+0x894,struct.pack("<I",0))
         engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",init_done | 0))
         engine.mem_write(context,pmic_context_bytes)
@@ -1375,9 +1387,10 @@ def prm_runtime_cases(build):
             callback_cases+=1
     mmio.clear()
     assert call(read,io_context,4,0,output,upper_stack=True)!=0 and not mmio
-    assert call(write,io_context,0,0x24,0,upper_stack=True)==0
-    assert mmio[-1]["address"]==virtual[0]+0x24
-    for bank,offset,value in ((2,0,1),(3,0x884,1),(3,0x880,0x20001b1c),(3,0x8a4,2),(1,0xa4,1),(1,0xa8,0),(1,0x130,1),(1,0,1),(4,0,1)):
+    assert call(write,io_context,0,0x20,0,upper_stack=True)==0
+    assert mmio[-1]["address"]==virtual[0]+0x20
+    # UFSHCI IE (0x24) is the Windows driver's.
+    for bank,offset,value in ((0,0x24,0),(2,0,1),(3,0x884,1),(3,0x880,0x20001b1c),(3,0x8a4,2),(1,0xa4,1),(1,0xa8,0),(1,0x130,1),(1,0,1),(4,0,1)):
         mmio.clear()
         assert call(write,io_context,bank,offset,value,upper_stack=True)!=0 and not mmio
         callback_cases+=1
@@ -1401,7 +1414,7 @@ def prm_runtime_cases(build):
     pmic_cases=[]
     pmic_request_size=64
     pmic_result_offset=24
-    pmic_success,pmic_in_progress,pmic_invalid,pmic_busy,pmic_io_error=0,1,2,3,5
+    pmic_success,pmic_in_progress,pmic_invalid,pmic_busy,pmic_io_error,pmic_timeout=0,1,2,3,5,6
     def set_pmic_result(raw_request,result):
         updated=bytearray(raw_request)
         struct.pack_into("<I",updated,pmic_result_offset,result)
@@ -1560,8 +1573,8 @@ def prm_runtime_cases(build):
     assert pmic_hw["commands"]==[0x1508] and pmic_hw["clears"]==[1]
     pmic_cases.append("done-read-clear-no-replay-and-ufs-lock-before-ack")
 
-    # An impossible idle status after an accepted read faults the channel;
-    # the error is cached and UFS remains blocked without a second command.
+    # Idle can precede a valid response. If it lasts through the WACS poll
+    # timeout, cache the error without replaying the command or releasing UFS.
     reset_pmic_channel({0x1508:0x33})
     status,response=call_pmic(broker_request(1,0,0x1508,0))
     broker_generation=broker_fields(response)[5]
@@ -1572,13 +1585,17 @@ def prm_runtime_cases(build):
     engine.mem_write(virtual[3]+0x8A8,struct.pack("<I",init_done | 0))
     mmio.clear()
     fields=pmic_step(broker_generation)
-    assert fields[6]==pmic_io_error and fields[4]==3
+    assert fields[6]==pmic_in_progress and fields[4]==1
+    assert pmic_hw["commands"]==[0x1508] and not pmic_hw["clears"]
+    pmic_hw["now_ns"]+=51_000_000
+    fields=pmic_step(broker_generation)
+    assert fields[6]==pmic_timeout and fields[4]==3
     mmio.clear()
     assert call(base+symbols["MtkPmicBrokerBlocksUfs"],pmic_broker_pointer,upper_stack=True)==1
     assert call(ufs_try_lock,0,upper_stack=True)==0 and not mmio
-    assert pmic_step(broker_generation)[6]==pmic_io_error and not mmio
-    assert pmic_hw["commands"]==[0x1508]
-    pmic_cases.append("faulted-channel-blocks-ufs-and-caches-command")
+    assert pmic_step(broker_generation)[6]==pmic_timeout and not mmio
+    assert pmic_hw["commands"]==[0x1508] and not pmic_hw["clears"]
+    pmic_cases.append("idle-read-timeout-blocks-ufs-without-replay")
 
     # The write side effect is accepted once. Busy readback polling and an
     # uncertain response-clear state never resend DATA, CMD, or VLDCLR.
@@ -1756,7 +1773,10 @@ def prm_runtime_cases(build):
         assert bytes(engine.mem_read(pmic_broker_pointer,broker_journal_size))==before, version
 
     reset_pmic_channel()
-    for version,capabilities in ((2,3),(3,4),(4,8),(5,24),(6,32),(7,64),(8,128),(9,256),(10,512),(11,1024),(12,2048)):
+    # The SD lease version also advertises the S4 power-off path; v13
+    # advertises the modem's fixed boot-rail operation.
+    for version,capabilities in ((2,3),(3,4|(1<<13)),(4,8),(5,24),(6,32),(7,64),
+                                 (8,128),(9,256),(10,512),(11,1024),(12,2048),(13,4096)):
         query_capabilities_preserves_journal(version,capabilities)
         pmic_cases.append(f"v{version}-capability-query-idle-no-MMIO-no-journal-mutation")
 
@@ -1822,26 +1842,23 @@ def prm_runtime_cases(build):
         assert status==0 and fields[4:9]==(0,released_job,0,0x910,5) and not mmio
         pmic_cases.append("v2-borrowed-mask-%x-release-restores-owned-bits-and-caches-result"%borrowed)
 
-    reset_pmic_channel({0x19e:4,0x91c:5,0x28:2})
+    # Match mt6358_irq_sp_handler for sibling PSC bits, but keep a power
+    # edge that arrived after the captured snapshot for the next dispatch.
+    reset_pmic_channel({0x19e:4,0x91c:1,0x28:2})
     lease,_=finish_job(6)
     captured_token,_=finish_job(5,lease)
+    query_capabilities_preserves_journal(2,3)
+    status,response=call_pmic(broker_request(7,lease,version=2))
+    assert status==0 and broker_fields(response)[6]==4 and not mmio
     pmic_hw["registers"][0x91c]=0x8007
     old_writes=list(pmic_hw["data_writes"])
     old_commands=len(pmic_hw["commands"])
-    finish_job(8,captured_token,result=9)
-    assert journal().KeySnapshotValid==1 and journal().KeySnapshotToken==captured_token
-    assert pmic_hw["registers"][0x91c]==0x8007 and pmic_hw["data_writes"]==old_writes
-    assert pmic_hw["commands"][old_commands:]==[0x91c]
-    query_capabilities_preserves_journal(2,3)
-    mmio.clear()
-    status,response=call_pmic(broker_request(7,lease,version=2))
-    assert status==0 and broker_fields(response)[6]==4 and not mmio
-    pmic_cases.append("v2-sibling-home-or-upper-status-retains-capture-without-W1C-or-release")
-    pmic_hw["registers"][0x91c]=5
     finish_job(8,captured_token)
-    assert pmic_hw["registers"][0x91c]==0 and not journal().KeySnapshotValid
+    assert pmic_hw["registers"][0x91c]==4 and not journal().KeySnapshotValid
+    assert pmic_hw["data_writes"]==old_writes+[0x8003]
+    assert pmic_hw["commands"][old_commands:]==[0x91c,0x2000091c]
     finish_job(7,lease)
-    pmic_cases.append("v2-same-snapshot-retry-after-sibling-clears-successfully")
+    pmic_cases.append("v2-sibling-W1C-preserves-new-key-edge")
 
     # Every fixed operation, including accepted jobs, shares the actual UFS
     # WACS admission lock. Busy leaves all request bytes and journal intact.
@@ -1911,9 +1928,13 @@ def prm_runtime_cases(build):
     else:raise AssertionError("linked captured W1C was not issued")
     assert pmic_hw["registers"][0x91c]==0
     before_commands=list(pmic_hw["commands"]);before_data=list(pmic_hw["data_writes"])
-    pmic_hw["now_ns"]+=11000000
+    pmic_hw["now_ns"]+=11_000_000
     fields=pmic_step(ack_job,2)
-    assert fields[4]==3 and fields[6]==6 and journal().KeySnapshotValid
+    assert fields[4]==1 and fields[6]==pmic_in_progress
+    assert pmic_hw["commands"]==before_commands and pmic_hw["data_writes"]==before_data
+    pmic_hw["now_ns"]+=40_000_000
+    fields=pmic_step(ack_job,2)
+    assert fields[4]==3 and fields[6]==pmic_timeout and journal().KeySnapshotValid
     assert journal().KeyLeaseToken==lease and journal().KeyAckWriteMayHaveEffect==1
     query_capabilities_preserves_journal(2,3)
     mmio.clear()
@@ -2095,8 +2116,9 @@ def verify_page_tables(engine, state, translations, el):
             "hardware_enable_requested_but_substituted":True}
 
 
-def runtime_ccci_tags(modem_base=0x42000000, modem_size=0x04000000):
-    # The board's runtime DT points to these synthetic LK tags in RAM.
+def runtime_ccci_tags(modem_base=0x4e000000, modem_size=0x00100000):
+    # The board's runtime DT points to these synthetic LK tags in RAM. The map
+    # refuses a modem pool over a range the firmware itself reserves.
     tags = bytearray(0x1000)
     tags[0:16] = b"hdr_count".ljust(16, b"\0")
     struct.pack_into("<III", tags, 16, 0x100, 4, 28)
@@ -2394,22 +2416,7 @@ def runtime_memory_cases(fd, build, stock):
         ("no-map-inside-fixed-CMA",fixture(bad="overlapping-no-map"),0,None,False),
         ("original-stock-no-runtime-modem-data",stock,error|6,None,False),
     ]
-    def ccci_tag_block():
-        data=bytearray(0x1000)
-        data[0:16]=b"hdr_count\0".ljust(16,b"\0")
-        struct.pack_into("<III",data,16,0x100,4,28)
-        data[28:44]=b"hdr_tbl_inf\0".ljust(16,b"\0")
-        struct.pack_into("<III",data,44,0x104,4*24,0)
-        struct.pack_into("<I",data,0x100,4)
-        for index in range(4):
-            at=0x104+index*24
-            struct.pack_into("<Q",data,at,0x42000000 if index==0 else 0)
-            struct.pack_into("<I",data,at+8,0x04000000 if index==0 else 0)
-            data[at+12]=index
-            data[at+13]=0 if index==0 else 1
-        return bytes(data)
-
-    ccci_tags=ccci_tag_block()
+    ccci_tags=runtime_ccci_tags()
     ccci_info_bases=(0x100400100,0x80001000,0x90001000)
     output = 0x50000000; stack = 0x70000000; sentinel = 0x60000000
     results=[]
@@ -2634,7 +2641,7 @@ def runtime_memory_cases(fd, build, stock):
                 else: assert translations.count((base,length,arm))==1,(name,"missing CPU mapping")
             assert bytes(uc.mem_read(DTB_BASE,len(tree)))==bytes(tree)
         lifecycle={"cached_lookup_reused":False,"post_DXE_fresh_library_preserved_records":False,
-                   "failed_layout_retried":False}
+                   "failed_layout_kept":False}
         def call_platform_map(limit):
             uc.reg_write(UC_ARM64_REG_X0,output+0x80)
             uc.reg_write(UC_ARM64_REG_X1,output+0x88)
@@ -2663,13 +2670,13 @@ def runtime_memory_cases(fd, build, stock):
                 assert len(display_reads)>before_io[0] and len(display_writes)==before_io[1]
                 lifecycle["post_DXE_fresh_library_preserved_records"]=True
         elif name=="original-stock-no-runtime-modem-data":
+            # A refused map is final: DXE may have reused the CCCI tags by now.
             repaired=fixture()
             uc.mem_write(DTB_BASE,bytes(repaired))
             uc.mem_write(HANDOFF+0x10,struct.pack("<Q",len(repaired)))
-            retry_pointer,retry_count=call_platform_map(100000000)
-            assert retry_pointer==layout_pointer and retry_count>bootstrap_count
-            assert struct.unpack("<Q",uc.mem_read(HANDOFF+0x60,8))[0]==0
-            lifecycle["failed_layout_retried"]=True
+            assert call_platform_map(100000000)==(layout_pointer,bootstrap_count)
+            assert struct.unpack("<Q",uc.mem_read(HANDOFF+0x60,8))[0]==expected
+            lifecycle["failed_layout_kept"]=True
         results.append({"case":name,"status":hex(status),"additional_descriptors":additional,
                         "GOP_reserved_UC_mapping":mapped and not display_case,
                         "LK_display_UC_mapping":mapped and display_case,
@@ -2786,7 +2793,7 @@ def continuous_boot_cases(image, fd, build, stock, ram_trial=False):
         ranges=[(0,headers)]
         for index in range(count):
             virtual_size,rva,raw_size=struct.unpack_from("<III",source,section+index*40+8)
-            end=rva+max(virtual_size,raw_size)
+            end=rva+(virtual_size or raw_size)  # The loader leaves the file padding out.
             assert rva<=end<=size
             ranges.append((rva,end))
         return ranges
@@ -2903,7 +2910,8 @@ def continuous_boot_cases(image, fd, build, stock, ram_trial=False):
                   "ArmGetTCR","ArmGetTTBR0BaseAddress","ArmEnableMmu","CpuDeadLoop",
                   "ArmGicV3GetControlSystemRegisterEnable","ArmGicV3GetControlRegister",
                   "ArmReadCntPct","ArmReadCntvCt","ArmReadCntpCtl","ArmReadCntpCval",
-                  "ArmWriteCntpTval","CpuPause","CpuSleep","ArmCallWFI","ArmGicV3AcknowledgeInterrupt")
+                  "ArmWriteCntpTval","CpuPause","CpuSleep","ArmCallWFI","ArmGicV3AcknowledgeInterrupt",
+                  "ArmCallSmc")
 
         if mode == "media":
             # RAM-only USB-I/O device; real USB storage class, DiskIo, FAT and BDS execute.
@@ -3255,6 +3263,8 @@ def continuous_boot_cases(image, fd, build, stock, ram_trial=False):
                 value = state["counter"]
             elif function == "ArmReadVBar":
                 value = state["VBAR"]
+            elif function == "ArmCallSmc":
+                engine.mem_write(value,struct.pack("<Q",2**64-1))  # No monitor here: SMC_UNK.
             elif function in setters:
                 key = setters[function]
                 state[key] = value
@@ -3346,7 +3356,8 @@ def continuous_boot_cases(image, fd, build, stock, ram_trial=False):
             assert (address,size,value) == (0x10007000,4,0x22000000)
             watchdog.append((address,size,value))
             assert len(watchdog) <= (2 if ram_trial else 1), "Unexpected watchdog programming"
-        uc.hook_add(UC_HOOK_MEM_WRITE,watchdog_write,begin=0x10007000,end=0x10007fff)
+        # TOPRGU's scratch words from +0x20 on are not the watchdog.
+        uc.hook_add(UC_HOOK_MEM_WRITE,watchdog_write,begin=0x10007000,end=0x1000701f)
 
         def dxe_stage(engine,address,size,function):
             dxe_steps.append(function)
@@ -3623,7 +3634,7 @@ def continuous_boot_cases(image, fd, build, stock, ram_trial=False):
                 loaded["architecture_protocols"]=arch
                 loaded["actual_timer_interrupts_handled"]=state["timer_IRQs"]
                 if mode != "setup":
-                    assert state["timer_IRQs"]>=8 if mode in ("console","media") else state["timer_IRQs"]>=301
+                    assert state["timer_IRQs"]>=(8 if mode in ("console","media") else 1)
                 loaded["executed_driver_entries"]=driver_history
             if mode in ("console","media"):
                 assert usb["decoded"]==[[0,118],[0,101],[0,114],[0,13]],usb

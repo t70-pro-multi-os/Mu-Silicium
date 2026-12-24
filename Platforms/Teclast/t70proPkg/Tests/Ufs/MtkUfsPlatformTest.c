@@ -31,7 +31,7 @@ static MODEL M;
 static MTK_UFS_PLATFORM P;
 static const MTK_UFS_PLATFORM_CONFIG Config = {
   0x2300, 0x1000, 0, 0, 32,
-  { { 0x130, 0x134, 1U << 15 }, { 0x140, 0x144, 1U << 7 }, { 0x150, 0x154, 1U << 21 } }, 0
+  { { 0x130, 0x134, 1U << 15 }, { 0x140, 0x144, 1U << 7 }, { 0x150, 0x154, 1U << 21 } }
 };
 static MTK_UFS_PLATFORM_STATUS Step(void) { return ++M.Calls == M.FailAt ? MtkUfsPlatformIoError : MtkUfsPlatformOk; }
 static EVENT *Log(char Kind, unsigned Bank, uint32_t Offset, uint64_t Value) {
@@ -187,132 +187,83 @@ static void TestFailures(void) {
       CHECK(Released);
     }
   }
-  for (At = 1; At <= 4; At++) {
-    int Results[] = { -1, -3, 1, 7 };
-    for (I = 0; I < 4; I++) {
-      MTK_UFS_PLATFORM_STATUS S;
-      Reset(0x10450000); M.FailSmcAt = At; M.SmcResult = Results[I];
-      S = MtkUfsPlatformResetDevice(&P);
-      if (S == MtkUfsPlatformOk) S = MtkUfsPlatformSetRefClock(&P, 1);
-      if (At >= 3 && Results[I] == -1) {
-        CHECK(S == MtkUfsPlatformOk && P.State == MtkUfsPlatformIdle && P.RefClock == MtkUfsRefClockOn);
-      } else {
-        CHECK(S == MtkUfsPlatformIoError && P.State == MtkUfsPlatformFault);
-      }
-    }
-  }
 }
 
+static unsigned SramCalls(unsigned Start, unsigned On) {
+  unsigned I, Count = 0;
+  for (I = Start; I < M.TraceCount; I++)
+    if (M.Trace[I].Kind == 'S' && M.Trace[I].Args[1] == 32 && M.Trace[I].Args[2] == On) Count++;
+  return Count;
+}
+/* The stock secure monitor answers 0 to commands 2, 8 and 32, and -1 to one
+ * it does not know (verify-ufs-binary.py --tee-firmware): only 0 is success. */
 static void TestSmcReturnContracts(void) {
-  static const int64_t OtherResults[] = { -3, 1, 7 };
-  static const int64_t NonzeroResults[] = { -1, -3, 1, 7 };
-  unsigned Enable, Stage, At, I;
+  static const int64_t Results[] = { -1, -3, 1, 7, INT64_MIN, INT64_MAX };
+  unsigned Enable, At, I, Start, Exits;
 
-  for (Enable = 0; Enable <= 1; Enable++) {
-    for (Stage = 0; Stage <= 1; Stage++) {
-      unsigned Start, FirstSmc = 0, SecondSmc = 0, Seen = 0, J;
-      Reset(0x10450000);
-      if (!Enable) RefOn();
-      Start = M.TraceCount;
-      M.FailSmcAt = M.SmcCalls + (Stage ? 2 : 1);
-      M.SmcResult = -1;
-      CHECK(MtkUfsPlatformSetRefClock(&P, (int)Enable) == MtkUfsPlatformOk);
-      CHECK(P.RefClock == (Enable ? MtkUfsRefClockOn : MtkUfsRefClockOff));
-      CHECK(M.Reg[0x144 / 4] == (Enable ? 3U : 0U));
-      for (J = Start; J < M.TraceCount; J++) if (M.Trace[J].Kind == 'S') {
-        if (Seen++ == 0) FirstSmc = J; else if (Seen == 2) SecondSmc = J;
+  for (I = 0; I < sizeof(Results) / sizeof(Results[0]); I++) {
+    for (At = 1; At <= 2; At++) {
+      for (Enable = 0; Enable <= 1; Enable++) {
+        Reset(0x10450000);
+        if (!Enable) RefOn();
+        M.FailSmcAt = M.SmcCalls + At; M.SmcResult = Results[I];
+        CHECK(MtkUfsPlatformSetRefClock(&P, (int)Enable) == MtkUfsPlatformIoError);
+        CHECK(P.State == MtkUfsPlatformFault);
       }
-      CHECK(Seen == 2);
-      CHECK(M.Trace[FirstSmc].Args[1] == 8 && M.Trace[FirstSmc].Args[2] == Enable &&
-            M.Trace[FirstSmc].Args[3] == 0);
-      CHECK(M.Trace[SecondSmc].Args[1] == 8 && M.Trace[SecondSmc].Args[2] == Enable &&
-            M.Trace[SecondSmc].Args[3] == 1);
-      CHECK(P.LastSmcResult == (Stage ? -1 : 0));
-    }
-  }
-
-  for (At = 1; At <= 2; At++) {
-    for (I = 0; I < sizeof(OtherResults) / sizeof(OtherResults[0]); I++) {
       Reset(0x10450000);
-      M.FailSmcAt = At;
-      M.SmcResult = OtherResults[I];
-      CHECK(MtkUfsPlatformSetRefClock(&P, 1) == MtkUfsPlatformIoError);
+      M.FailSmcAt = At; M.SmcResult = Results[I];
+      CHECK(MtkUfsPlatformResetDevice(&P) == MtkUfsPlatformIoError);
       CHECK(P.State == MtkUfsPlatformFault);
     }
+
+    /* SRAM-off refused: SRAM-on, then the link comes back. */
+    Reset(0x10450000); Full();
+    M.FailSmcAt = M.SmcCalls + 1; M.SmcResult = Results[I]; Start = M.TraceCount;
+    CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformIoError);
+    CHECK(P.State == MtkUfsPlatformLinkReady && P.RefClock == MtkUfsRefClockOn &&
+          P.SramResume == MtkUfsSramNoRestore && P.RecoveryStatus == MtkUfsPlatformOk);
+    CHECK(M.Attr[0xD0A8] == 0 && (M.Reg[0x22C8 / 4] >> 28) == 2 && M.HibernateCalls == 2);
+    CHECK(SramCalls(Start, 0) == 1 && SramCalls(Start, 1) == 1);
+
+    /* SRAM-on refused as well, in the recovery or in Resume: no DME or Hibern8
+     * exit may hide it. */
+    Reset(0x10450000); Full();
+    M.RejectSmcCommand = 32; M.RejectSmcResult = Results[I]; Start = M.TraceCount;
+    CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformIoError);
+    CHECK(P.State == MtkUfsPlatformFault && P.RefClock == MtkUfsRefClockOn &&
+          P.SramResume == MtkUfsSramPowerOnRequired && P.LastSmcResult == Results[I]);
+    CHECK(M.Attr[0xD0A8] == 1 && M.HibernateCalls == 1);
+    CHECK(SramCalls(Start, 0) == 1 && SramCalls(Start, 1) == 1);
+    Reset(0x10450000); Full();
+    CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformOk);
+    M.RejectSmcCommand = 32; M.RejectSmcResult = Results[I]; Exits = M.HibernateCalls;
+    CHECK(MtkUfsPlatformResume(&P) == MtkUfsPlatformIoError);
+    CHECK(P.State == MtkUfsPlatformFault && P.RefClock == MtkUfsRefClockOn &&
+          P.SramResume == MtkUfsSramPowerOnRequired);
+    CHECK(M.HibernateCalls == Exits && M.Attr[0xD0A8] == 1 && (M.Reg[0x22C8 / 4] >> 28) == 3);
   }
 
-  /* Callback/transport failure wins even if the callback captured -1. */
+  /* A call that did not complete fails, whatever answer it left. */
   Reset(0x10450000);
-  M.FailAt = 4;
-  M.FailSmcAt = 1;
-  M.SmcResult = -1;
+  M.FailAt = 4; M.FailSmcAt = 1; M.SmcResult = -1;
   CHECK(MtkUfsPlatformSetRefClock(&P, 1) == MtkUfsPlatformIoError);
   CHECK(P.State == MtkUfsPlatformFault && P.LastSmcResult == -1);
-
-  for (At = 1; At <= 2; At++) {
-    Reset(0x10450000);
-    M.FailSmcAt = At;
-    M.SmcResult = -1;
-    CHECK(MtkUfsPlatformResetDevice(&P) == MtkUfsPlatformIoError);
-    CHECK(P.State == MtkUfsPlatformFault);
-  }
-
-  for (I = 0; I < sizeof(NonzeroResults) / sizeof(NonzeroResults[0]); I++) {
-    unsigned J, HibernateExits = 0, SawSramOff = 0, SawSramOn = 0;
-    Reset(0x10450000);
-    Full();
-    M.RejectSmcCommand = 32;
-    M.RejectSmcResult = NonzeroResults[I];
-    CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformIoError);
-    CHECK(P.RefClock == MtkUfsRefClockOn && P.LastSmcResult == NonzeroResults[I]);
-    if (NonzeroResults[I] == -1) {
-      CHECK(P.State == MtkUfsPlatformLinkReady && P.RecoveryStatus == MtkUfsPlatformOk);
-      CHECK(M.Attr[0xD0A8] == 0 && (M.Reg[0x22C8 / 4] >> 28) == 2);
-    } else {
-      CHECK(P.State == MtkUfsPlatformFault && M.Attr[0xD0A8] == 1);
-    }
-    for (J = 0; J < M.TraceCount; J++) {
-      if (M.Trace[J].Kind == 'H' && M.Trace[J].Value == 0) HibernateExits++;
-      if (M.Trace[J].Kind == 'S' && M.Trace[J].Args[1] == 32 && M.Trace[J].Args[2] == 0) SawSramOff = 1;
-      if (M.Trace[J].Kind == 'S' && M.Trace[J].Args[1] == 32 && M.Trace[J].Args[2] == 1) SawSramOn = 1;
-    }
-    CHECK(SawSramOff);
-    if (NonzeroResults[I] == -1) CHECK(HibernateExits == 1 && !SawSramOn);
-    else CHECK(HibernateExits == 0 && SawSramOn);
-  }
-
-  // A failed callback plus -1 leaves SRAM state uncertain: still attempt
-  // SRAM-on and preserve failure if the same mandatory service is unsupported.
   Reset(0x10450000); Full();
-  M.RejectSmcCommand = 32; M.RejectSmcResult = -1;
-  M.SmcTransportFailAt = M.SmcCalls + 1;
-  CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformIoError);
-  CHECK(P.State == MtkUfsPlatformFault && M.Attr[0xD0A8] == 1);
-  CHECK(M.SmcCalls == M.SmcTransportFailAt + 1);
-  CHECK(M.Trace[M.TraceCount-1].Kind == 'S' && M.Trace[M.TraceCount-1].Args[2] == 1);
+  M.SmcTransportFailAt = M.SmcCalls + 1; Start = M.TraceCount;
+  CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformIoError && P.State == MtkUfsPlatformLinkReady);
+  CHECK(SramCalls(Start, 1) == 1 && M.Attr[0xD0A8] == 0);
 
-  // Before SRAM-off was attempted, recovery must not introduce an unsupported
-  // SRAM-on operation that prevents a successful Hibern8/DME restoration.
+  /* Before SRAM-off was sent, recovery sends no SRAM-on. */
   Reset(0x10450000); Full();
-  M.RejectSmcCommand = 32; M.RejectSmcResult = -1; M.HibernateFailAt = 1;
-  At = M.SmcCalls;
+  M.RejectSmcCommand = 32; M.RejectSmcResult = -1; M.HibernateFailAt = 1; At = M.SmcCalls;
   CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformIoError);
   CHECK(P.State == MtkUfsPlatformLinkReady && P.RecoveryStatus == MtkUfsPlatformOk);
   CHECK(M.Attr[0xD0A8] == 0 && M.HibernateCalls == 2 && M.SmcCalls == At);
 
   Reset(0x10450000); Full();
-  M.RejectSmcCommand = 32; M.RejectSmcResult = -1; M.HibernateFailAt = 2;
+  M.FailSmcAt = M.SmcCalls + 1; M.SmcResult = -1; M.HibernateFailAt = 2;
   CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformIoError);
   CHECK(P.State == MtkUfsPlatformFault && P.RecoveryStatus == MtkUfsPlatformIoError);
-
-  Reset(0x10450000);
-  Full();
-  CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformOk);
-  M.RejectSmcCommand = 32;
-  M.RejectSmcResult = -1;
-  CHECK(MtkUfsPlatformResume(&P) == MtkUfsPlatformIoError);
-  CHECK(P.State == MtkUfsPlatformFault && P.RefClock == MtkUfsRefClockOn);
-  CHECK(M.Attr[0xD0A8] == 1 && (M.Reg[0x22C8 / 4] >> 28) == 3);
 }
 
 static void TestTimeoutsAndGuards(void) {
@@ -394,33 +345,15 @@ static void TestSuspendResume(void) {
 }
 
 
-static void ResetRetained(uint32_t Version) {
-  MTK_UFS_PLATFORM_CONFIG C = Config;
-  Reset(Version);
-  C.AllowSramRetention = 1;
-  CHECK(MtkUfsPlatformInitialize(&P, &Io, &C) == MtkUfsPlatformOk);
-}
-static unsigned SramCalls(unsigned Start, unsigned On) {
-  unsigned I, Count = 0;
-  for (I = Start; I < M.TraceCount; I++)
-    if (M.Trace[I].Kind == 'S' && M.Trace[I].Args[1] == 32 && M.Trace[I].Args[2] == On) Count++;
-  return Count;
-}
-static void TestRetainedSram(void) {
+static void TestSramPower(void) {
   static const uint32_t Versions[] = { 0x10380000, 0x20160706, 0x10440000, 0x10450000, 0x10450100, 0x10460000 };
-  static const int64_t Errors[] = { -3, 1, 7, INT64_MIN, INT64_MAX };
   unsigned I, Start, Before, Calls, At;
-  MTK_UFS_PLATFORM_CONFIG C = Config;
-  C.AllowSramRetention = 2;
-  Reset(0x10450000);
-  CHECK(MtkUfsPlatformInitialize(&P, &Io, &C) == MtkUfsPlatformInvalid && M.TraceCount == 0);
 
   for (I = 0; I < sizeof(Versions) / sizeof(Versions[0]); I++) {
-    ResetRetained(Versions[I]); Full();
-    M.RejectSmcCommand = 32; M.RejectSmcResult = -1; Start = M.TraceCount;
+    Reset(Versions[I]); Full(); Start = M.TraceCount;
     CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformOk);
     CHECK(P.State == MtkUfsPlatformLinkSuspended && P.RefClock == MtkUfsRefClockOff &&
-          P.SramResume == MtkUfsSramRetained);
+          P.SramResume == MtkUfsSramPowerOnRequired);
     CHECK(M.Attr[0xD0A8] == 1 && (M.Reg[0x22C8 / 4] >> 28) == 3 && M.Reg[0x34 / 4] == 1);
     CHECK(SramCalls(Start, 0) == 1 && SramCalls(Start, 1) == 0);
     Before = M.TraceCount;
@@ -431,52 +364,15 @@ static void TestRetainedSram(void) {
     CHECK(SramCalls(Before, 0) == 0 && SramCalls(Before, 1) == 1);
   }
 
-  /* A supported SRAM-off cannot be paired with unsupported SRAM-on, even
-   * with the retention opt-in. No DME/Hibern8 exit may hide that failure. */
-  ResetRetained(0x10450000); Full();
-  CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformOk && P.SramResume == MtkUfsSramPowerOnRequired);
-  M.RejectSmcCommand = 32; M.RejectSmcResult = -1; Start = M.HibernateCalls;
-  CHECK(MtkUfsPlatformResume(&P) == MtkUfsPlatformIoError && P.State == MtkUfsPlatformFault);
-  CHECK(M.HibernateCalls == Start && M.Attr[0xD0A8] == 1 && P.SramResume == MtkUfsSramPowerOnRequired);
-
-  for (I = 0; I < sizeof(Errors) / sizeof(Errors[0]); I++) {
-    ResetRetained(0x10450000); Full();
-    M.RejectSmcCommand = 32; M.RejectSmcResult = Errors[I];
-    CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformIoError);
-    CHECK(P.State == MtkUfsPlatformFault && P.SramResume == MtkUfsSramPowerOnRequired);
-    CHECK(M.Attr[0xD0A8] == 1 && M.HibernateCalls == 1);
-    ResetRetained(0x10450000); Full();
-    M.RejectSmcCommand = 32; M.RejectSmcResult = -1;
-    CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformOk);
-    M.RejectSmcResult = Errors[I]; Start = M.HibernateCalls;
-    CHECK(MtkUfsPlatformResume(&P) == MtkUfsPlatformIoError && P.State == MtkUfsPlatformFault);
-    CHECK(M.HibernateCalls == Start && M.Attr[0xD0A8] == 1 && P.SramResume == MtkUfsSramRetained);
-  }
-
-  /* Capturing -1 in a failed callback is not an unsupported-service proof. */
-  ResetRetained(0x10450000); Full();
-  M.RejectSmcCommand = 32; M.RejectSmcResult = -1;
-  M.SmcTransportFailAt = M.SmcCalls + 1; Start = M.TraceCount;
-  CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformIoError && P.State == MtkUfsPlatformFault);
-  CHECK(P.SramResume == MtkUfsSramPowerOnRequired && SramCalls(Start, 1) == 1 && M.Attr[0xD0A8] == 1);
-  ResetRetained(0x10450000); Full();
-  M.RejectSmcCommand = 32; M.RejectSmcResult = -1;
-  CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformOk);
-  M.SmcTransportFailAt = M.SmcCalls + 3; /* refclk PRE, POST, then SRAM-on */
-  CHECK(MtkUfsPlatformResume(&P) == MtkUfsPlatformIoError && P.State == MtkUfsPlatformFault);
-  CHECK(P.SramResume == MtkUfsSramRetained && M.Attr[0xD0A8] == 1 && M.HibernateCalls == 1);
-
-  /* Refclock failure restores the retained link with a matching cmd32-on. */
-  ResetRetained(0x10450000); Full();
-  M.RejectSmcCommand = 32; M.RejectSmcResult = -1; M.AckOff = 0; Start = M.TraceCount;
+  /* A refclock that does not go off brings the link back with SRAM-on. */
+  Reset(0x10450000); Full(); M.AckOff = 0; Start = M.TraceCount;
   CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformTimeout && P.State == MtkUfsPlatformLinkReady);
   CHECK(P.SramResume == MtkUfsSramNoRestore && P.RefClock == MtkUfsRefClockOn && M.Attr[0xD0A8] == 0);
   CHECK(P.RecoveryStatus == MtkUfsPlatformOk && SramCalls(Start, 0) == 1 && SramCalls(Start, 1) == 1);
 
-  /* New requests or lost host state cannot be repaired by this retained path. */
+  /* Resume keeps the host: new requests or lost host state fail it. */
   for (I = 0; I < 4; I++) {
-    ResetRetained(0x10450000); Full();
-    M.RejectSmcCommand = 32; M.RejectSmcResult = -1;
+    Reset(0x10450000); Full();
     CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformOk);
     if (I < 2) M.Reg[0x34 / 4] = I ? UINT32_MAX : 0;
     else M.Reg[(I == 2 ? 0x58 : 0x78) / 4] = 1;
@@ -485,31 +381,25 @@ static void TestRetainedSram(void) {
     CHECK(M.TraceCount == Start && M.SmcCalls == Before && M.Attr[0xD0A8] == 1 && M.HibernateCalls == 1);
     CHECK(MtkUfsPlatformResume(&P) == MtkUfsPlatformWrongState && M.TraceCount == Start);
   }
-  ResetRetained(0x10450000); M.RejectSmcCommand = 2; M.RejectSmcResult = -1;
-  CHECK(MtkUfsPlatformResetDevice(&P) == MtkUfsPlatformIoError && P.State == MtkUfsPlatformFault);
 
-  /* Every production MMIO/DME/SMC step in both retained directions fails
-   * closed and retains a recoverable ready state or an explicit fault. */
-  ResetRetained(0x10450000); Full();
-  M.RejectSmcCommand = 32; M.RejectSmcResult = -1; Before = M.Calls;
+  /* Every MMIO, DME and SMC step of both directions that fails leaves a
+   * ready link or an explicit fault. */
+  Reset(0x10450000); Full(); Before = M.Calls;
   CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformOk);
   Calls = M.Calls - Before;
   for (At = 1; At <= Calls; At++) {
-    ResetRetained(0x10450000); Full();
-    M.RejectSmcCommand = 32; M.RejectSmcResult = -1; M.FailAt = M.Calls + At;
+    Reset(0x10450000); Full(); M.FailAt = M.Calls + At;
     CHECK(MtkUfsPlatformSuspend(&P) != MtkUfsPlatformOk);
     CHECK(P.State == MtkUfsPlatformLinkReady || P.State == MtkUfsPlatformFault);
     if (P.State == MtkUfsPlatformLinkReady)
       CHECK(P.RefClock == MtkUfsRefClockOn && P.SramResume == MtkUfsSramNoRestore &&
             M.Attr[0xD0A8] == 0 && (M.Reg[0x22C8 / 4] >> 28) == 2);
   }
-  ResetRetained(0x10450000); Full();
-  M.RejectSmcCommand = 32; M.RejectSmcResult = -1;
+  Reset(0x10450000); Full();
   CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformOk); Before = M.Calls;
   CHECK(MtkUfsPlatformResume(&P) == MtkUfsPlatformOk); Calls = M.Calls - Before;
   for (At = 1; At <= Calls; At++) {
-    ResetRetained(0x10450000); Full();
-    M.RejectSmcCommand = 32; M.RejectSmcResult = -1;
+    Reset(0x10450000); Full();
     CHECK(MtkUfsPlatformSuspend(&P) == MtkUfsPlatformOk); M.FailAt = M.Calls + At;
     CHECK(MtkUfsPlatformResume(&P) != MtkUfsPlatformOk && P.State == MtkUfsPlatformFault);
   }
@@ -556,7 +446,7 @@ static void TestStoppedRestart(void) {
 
   Reset(0x10450000); Full(); M.Reg[0x34 / 4] = 0; M.Reg[0x144 / 4] = 0;
   ConfirmRefClockOff();
-  P.Config.RefClockGatingWaitUs = 30; P.Config.AllowSramRetention = 1;
+  P.Config.RefClockGatingWaitUs = 30;
   Before = P; Start = M.Calls;
   CHECK(MtkUfsPlatformRestartStopped(&P) == MtkUfsPlatformOk);
   Calls = M.Calls - Start;
@@ -584,13 +474,12 @@ static void TestStoppedRestart(void) {
         CHECK(memcmp(&P, &Before, sizeof(P)) == 0 && M.TraceCount == Start);
       }
 
-  for (I = 0; I < 4; I++) {
+  for (I = 0; I < 3; I++) {
     Reset(0x10450000); Full(); M.Reg[0x34 / 4] = 0; M.Reg[0x144 / 4] = 0;
     ConfirmRefClockOff();
     if (I == 0) P.State = MtkUfsPlatformIdle;
     if (I == 1) P.State = MtkUfsPlatformLinkSuspended;
     if (I == 2) P.SramResume = MtkUfsSramPowerOnRequired;
-    if (I == 3) P.SramResume = MtkUfsSramRetained;
     Before = P; Start = M.Calls;
     CHECK(MtkUfsPlatformRestartStopped(&P) == MtkUfsPlatformWrongState);
     CHECK(memcmp(&P, &Before, sizeof(P)) == 0 && M.Calls == Start);
@@ -937,7 +826,7 @@ static void TestPowerMode(void) {
 }
 
 int main(void) {
-  TestTraceAndVersions(); TestFailures(); TestSmcReturnContracts(); TestTimeoutsAndGuards(); TestRecoveryFailures(); TestSuspendResume(); TestRetainedSram(); TestStoppedRestart(); TestFullStop();
+  TestTraceAndVersions(); TestFailures(); TestSmcReturnContracts(); TestTimeoutsAndGuards(); TestRecoveryFailures(); TestSuspendResume(); TestSramPower(); TestStoppedRestart(); TestFullStop();
   TestPowerMode();
   printf("UFS platform sequence: %u checks passed (fake MMIO/SMC/UIC; no device)\n", Checks);
   return 0;

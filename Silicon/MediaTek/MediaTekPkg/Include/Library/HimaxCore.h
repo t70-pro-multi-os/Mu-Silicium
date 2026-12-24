@@ -104,16 +104,13 @@ typedef struct {
   signed char TiltX, TiltY;
   unsigned char Present, Hover, Barrel, Barrel2, IdFrame, IdPart, Data[2];
 } HM_PEN;
-/* Decodes a 68-byte event: the finger report and the pen block. The stock
- * driver sums all 68 bytes when its stylus flag is set and the first 56 when
- * it is not, so the finger report is accepted under either sum and the pen
- * block only under the 68-byte sum. An all-zero finger report is HmEmpty
- * unless the pen block makes a valid 68-byte event, in which case it is a
- * report without fingers. The return value is the finger status (as
- * HmDecode); PenStatus is HmOk with *Pen filled, HmEmpty for an all-zero
- * pen block, HmChecksum when the 68-byte sum fails, or the finger status when
- * the arguments or the length are wrong. Frame changes only when the return
- * value is HmOk, Pen only when PenStatus is HmOk. */
+/* Decodes the 68-byte event of firmware with the stylus on: the finger report
+ * and the pen block. himax_checksum_cal sums touch_info_size, which counts the
+ * pen block, so a wrong 68-byte sum, an all-zero event or another mode drops
+ * both parts. The return value is the event's status (as HmDecode). PenStatus
+ * is HmOk with *Pen filled, HmEmpty for an all-zero pen block of a good event,
+ * else the same status. Frame changes only when the return value is HmOk, Pen
+ * only when PenStatus is HmOk. */
 HM_STATUS HmDecodeEvent(const unsigned char *Data, unsigned Length, unsigned Slots,
                         unsigned XMax, unsigned YMax, HM_FRAME *Frame,
                         HM_PEN *Pen, HM_STATUS *PenStatus);

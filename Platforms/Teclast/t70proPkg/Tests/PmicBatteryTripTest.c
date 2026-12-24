@@ -110,18 +110,28 @@ static EFI_STATUS Write(VOID *Context, UINT16 Address, UINT16 Value)
   return Fail ? EFI_DEVICE_ERROR : EFI_SUCCESS;
 }
 
-static VOID Delay(VOID)
+UINTN EFIAPI MicroSecondDelay(UINTN MicroSeconds)
 {
   ++ActiveMock->Delays;
+  CHECK(MicroSeconds >= 1000);
   ActiveMock->Settled = TRUE;
+  return MicroSeconds;
 }
+UINT64 EFIAPI GetPerformanceCounter(VOID) { return 0; }
+UINT64 EFIAPI GetPerformanceCounterProperties(UINT64 *Start, UINT64 *End)
+{
+  *Start = 0;
+  *End = MAX_UINT64;
+  return 1000000000U;
+}
+UINT64 EFIAPI GetTimeInNanoSecond(UINT64 Ticks) { return Ticks; }
 
 static EFI_STATUS Call(MTK_PMIC_BATTERY_TRIP_CORE *Core, PMIC_MOCK *Mock,
                        UINT32 Command, MTK_PMIC_BATTERY_TRIP *Data)
 {
   const MTK_RTC_IO Io = {Mock, Read, Write};
   ActiveMock = Mock;
-  return MtkPmicBatteryTripControl(Core, &Io, Command, Data, Delay);
+  return MtkPmicBatteryTripControl(Core, &Io, Command, Data);
 }
 
 static PMIC_MOCK NewMock(VOID)
@@ -166,6 +176,7 @@ static VOID ServiceAndReplay(VOID)
    * status now hides the masked cause. Retry preserves the captured mask
    * and also drains any later trip on the other owned comparator. */
   Mock.Pending |= LOW;
+  Mock.Acks = 0;
   Mock.FailAddress = STATUS;
   Mock.FailWrites = 1;
   Mock.ApplyBeforeError = TRUE;
@@ -217,6 +228,7 @@ static VOID LateTripAfterService(VOID)
   CHECK(Call(&Core, &Mock, MtkPmicBatteryTripProgram, &Data) == EFI_SUCCESS);
   Token = Data.Program.Token;
   Mock.Pending |= LOW;
+  Mock.Acks = 0;
   Data = (MTK_PMIC_BATTERY_TRIP){0};
   CHECK(Call(&Core, &Mock, MtkPmicBatteryTripService, &Data) == EFI_SUCCESS);
   First = Data.Event.Generation;
@@ -250,6 +262,7 @@ static VOID CrossingOnDisarm(VOID)
 
   CHECK(Call(&Core, &Mock, MtkPmicBatteryTripProgram, &Data) == EFI_SUCCESS);
   Mock.CrossingOnDisable = LOW;
+  Mock.Acks = 0;
   Data = (MTK_PMIC_BATTERY_TRIP){.Event={.Token=Data.Program.Token}};
   CHECK(Call(&Core, &Mock, MtkPmicBatteryTripRelease, &Data) == EFI_NOT_READY);
   CHECK(!(Mock.Enable & LOW) && Mock.Pending == (PEER | LOW) && Mock.Acks == 0);
@@ -260,20 +273,31 @@ static VOID CrossingOnDisarm(VOID)
   CheckRestored(&Mock);
 }
 
-static VOID RefusalAndRecovery(VOID)
+/* LK or another OS can leave both comparators on and one of them tripped. The
+ * stock setters turn an interrupt off before they program it and refuse
+ * nothing. A trip of the old threshold is no event of the new lease. */
+static VOID InheritedComparators(VOID)
+{
+  MTK_PMIC_BATTERY_TRIP_CORE Core = {0};
+  PMIC_MOCK Mock = NewMock();
+  MTK_PMIC_BATTERY_TRIP Data = {.Program={0, 1, 0, 0}};
+
+  Mock.Enable |= LOW | HIGH;
+  Mock.Pending |= LOW;
+  CHECK(Call(&Core, &Mock, MtkPmicBatteryTripProgram, &Data) == EFI_SUCCESS);
+  CHECK(Mock.Enable == (PEER | LOW) && Mock.Pending == PEER);
+  Data = (MTK_PMIC_BATTERY_TRIP){.Event={.Token=Data.Program.Token}};
+  CHECK(Call(&Core, &Mock, MtkPmicBatteryTripService, &Data) == EFI_SUCCESS && !Data.Event.Generation);
+  CHECK(Call(&Core, &Mock, MtkPmicBatteryTripRelease, &Data) == EFI_SUCCESS);
+  CheckRestored(&Mock);
+}
+
+static VOID FailureAndRecovery(VOID)
 {
   MTK_PMIC_BATTERY_TRIP_CORE Core = {0};
   PMIC_MOCK Mock = NewMock();
   MTK_PMIC_BATTERY_TRIP Data = {.Program={0, 1, 0, 0}};
   UINT32 Token;
-
-  Mock.Enable |= HIGH;
-  CHECK(Call(&Core, &Mock, MtkPmicBatteryTripProgram, &Data) == EFI_ACCESS_DENIED);
-  Mock.Enable = PEER;
-  Mock.Pending |= HIGH;
-  CHECK(Call(&Core, &Mock, MtkPmicBatteryTripProgram, &Data) == EFI_ACCESS_DENIED);
-  CHECK(Mock.Writes == 0 && Core.Token == 0);
-  Mock.Pending = PEER;
 
   Mock.NoLatch = TRUE;
   CHECK(Call(&Core, &Mock, MtkPmicBatteryTripProgram, &Data) == EFI_TIMEOUT);
@@ -316,7 +340,8 @@ int main(void)
   ServiceAndReplay();
   LateTripAfterService();
   CrossingOnDisarm();
-  RefusalAndRecovery();
+  InheritedComparators();
+  FailureAndRecovery();
   printf("MT6366 BAT1 comparator: %u checks passed\n", Checks);
   return 0;
 }

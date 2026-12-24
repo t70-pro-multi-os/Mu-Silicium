@@ -67,24 +67,16 @@ static MTK_UFS_PLATFORM_STATUS Modify(MTK_UFS_PLATFORM *P, uint32_t Offset, uint
   return Write(P, MtkUfsControllerBank, Offset, (Value & ~Clear) | Set);
 }
 
-static MTK_UFS_PLATFORM_STATUS CallSmc(MTK_UFS_PLATFORM *P, uint32_t Command, uint32_t Value, uint32_t Stage, int *Completed)
+static MTK_UFS_PLATFORM_STATUS Smc(MTK_UFS_PLATFORM *P, uint32_t Command, uint32_t Value, uint32_t Stage)
 {
   uint64_t Args[8] = { MTK_UFS_SMC_FUNCTION, Command, Value, Stage, 0, 0, 0, 0 };
   MTK_UFS_PLATFORM_STATUS Status;
   Args[4] = P->Config.ControllerId;
-  if (Completed != NULL) *Completed = 0;
   P->LastSmcResult = 0;
   Status = P->Io.Smc(P->Io.Context, Args, &P->LastSmcResult);
   if (Status != MtkUfsPlatformOk) return Status;
-  if (Completed != NULL) *Completed = 1;
-  /* T70's secure handler omits ref-clock notifications; the HCI ACK remains authoritative. */
-  if (P->LastSmcResult == 0 || (Command == 8U && P->LastSmcResult == -1)) return MtkUfsPlatformOk;
-  return MtkUfsPlatformIoError;
-}
-
-static MTK_UFS_PLATFORM_STATUS Smc(MTK_UFS_PLATFORM *P, uint32_t Command, uint32_t Value, uint32_t Stage)
-{
-  return CallSmc(P, Command, Value, Stage, NULL);
+  /* T70's secure monitor answers 0 to commands 2, 8 and 32 (verify-ufs-binary.py --tee-firmware). */
+  return P->LastSmcResult == 0 ? MtkUfsPlatformOk : MtkUfsPlatformIoError;
 }
 
 static MTK_UFS_PLATFORM_STATUS Poll(MTK_UFS_PLATFORM *P, uint32_t Offset, uint32_t Mask, uint32_t Expected, uint32_t Timeout)
@@ -146,8 +138,7 @@ MTK_UFS_PLATFORM_STATUS MtkUfsPlatformInitialize(MTK_UFS_PLATFORM *P, const MTK_
   if (P == NULL || Io == NULL || Config == NULL || Io->Read32 == NULL || Io->Write32 == NULL ||
       Io->DelayUs == NULL || Io->Smc == NULL || Io->Dme == NULL || Io->Hibernate == NULL ||
       !Fits(Config->ControllerLength, REG_IP_VERSION) ||
-      Config->RefClockGatingWaitUs > 10000U || Config->RefClockUngatingWaitUs > 10000U ||
-      Config->AllowSramRetention > 1U) return MtkUfsPlatformInvalid;
+      Config->RefClockGatingWaitUs > 10000U || Config->RefClockUngatingWaitUs > 10000U) return MtkUfsPlatformInvalid;
   for (I = 0; I < 3; I++) {
     const MTK_UFS_RESET_LINE *R = &Config->Reset[I];
     if (!Fits(Config->ResetLength, R->AssertOffset) || !Fits(Config->ResetLength, R->DeassertOffset) ||
@@ -672,20 +663,15 @@ static MTK_UFS_PLATFORM_STATUS WaitLinkIdle(MTK_UFS_PLATFORM *P, uint32_t Timeou
   }
 }
 
-static MTK_UFS_PLATFORM_STATUS ResumeLink(MTK_UFS_PLATFORM *P, MTK_UFS_SRAM_RESUME SramResume)
+static MTK_UFS_PLATFORM_STATUS ResumeLink(MTK_UFS_PLATFORM *P)
 {
   MTK_UFS_PLATFORM_STATUS Status;
-  int Completed;
   if (P->RefClock != MtkUfsRefClockOn) {
     Status = RefClockTransition(P, 1, 0);
     if (Status != MtkUfsPlatformOk) return Status;
   }
   Status = MtkUfsPlatformOk;
-  if (SramResume != MtkUfsSramNoRestore) {
-    Status = CallSmc(P, 32U, 1U, 0U, &Completed);
-    if (Completed && P->LastSmcResult == -1 && P->Config.AllowSramRetention &&
-        SramResume == MtkUfsSramRetained) Status = MtkUfsPlatformOk;
-  }
+  if (P->SramResume != MtkUfsSramNoRestore) Status = Smc(P, 32U, 1U, 0U);
   if (Status == MtkUfsPlatformOk) Status = DmeSet(P, DME_POWERDOWN, 0U);
   if (Status == MtkUfsPlatformOk) Status = P->Io.Hibernate(P->Io.Context, 0);
   if (Status == MtkUfsPlatformOk) Status = WaitLinkIdle(P, 5000U);
@@ -697,8 +683,6 @@ MTK_UFS_PLATFORM_STATUS MtkUfsPlatformSuspend(MTK_UFS_PLATFORM *P)
 {
   MTK_UFS_PLATFORM_STATUS Status, RecoveryStatus;
   uint32_t Hce;
-  MTK_UFS_SRAM_RESUME SramResume = MtkUfsSramNoRestore;
-  int Completed;
   if (!Valid(P)) return MtkUfsPlatformInvalid;
   if (P->State != MtkUfsPlatformLinkReady || P->RefClock != MtkUfsRefClockOn) return MtkUfsPlatformWrongState;
   Status = Quiescent(P, 0);
@@ -716,15 +700,8 @@ MTK_UFS_PLATFORM_STATUS MtkUfsPlatformSuspend(MTK_UFS_PLATFORM *P)
   if (Status == MtkUfsPlatformOk) Status = WaitLinkState(P, UFS_LINK_HIBERN8, 15000U);
   if (Status == MtkUfsPlatformOk) Status = DmeSet(P, DME_POWERDOWN, 1U);
   if (Status == MtkUfsPlatformOk) {
-    SramResume = MtkUfsSramPowerOnRequired;
-    Status = CallSmc(P, 32U, 0U, 0U, &Completed);
-    /* Only a completed, exact T70 unsupported reply proves no SRAM change.
-     * Keep the strict default; the board may explicitly retain VCC/domain power. */
-    if (Completed && P->LastSmcResult == -1) {
-      SramResume = P->Config.AllowSramRetention ? MtkUfsSramRetained : MtkUfsSramNoRestore;
-      if (P->Config.AllowSramRetention) Status = MtkUfsPlatformOk;
-    }
-    P->SramResume = SramResume;
+    P->SramResume = MtkUfsSramPowerOnRequired;
+    Status = Smc(P, 32U, 0U, 0U);
   }
   if (Status == MtkUfsPlatformOk) Status = RefClockTransition(P, 0, 0);
   if (Status == MtkUfsPlatformOk) {
@@ -732,7 +709,7 @@ MTK_UFS_PLATFORM_STATUS MtkUfsPlatformSuspend(MTK_UFS_PLATFORM *P)
     return MtkUfsPlatformOk;
   }
 
-  RecoveryStatus = ResumeLink(P, SramResume);
+  RecoveryStatus = ResumeLink(P);
   Recovery(P, RecoveryStatus);
   if (RecoveryStatus == MtkUfsPlatformOk) {
     P->SramResume = MtkUfsSramNoRestore;
@@ -755,7 +732,7 @@ MTK_UFS_PLATFORM_STATUS MtkUfsPlatformResume(MTK_UFS_PLATFORM *P)
   Status = Read(P, REG_HCE, &Hce);
   if (Status != MtkUfsPlatformOk) return Fault(P, Status);
   if (Hce == UINT32_MAX || (Hce & 1U) == 0) return Fault(P, MtkUfsPlatformIoError);
-  Status = ResumeLink(P, P->SramResume);
+  Status = ResumeLink(P);
   if (Status != MtkUfsPlatformOk) return Fault(P, Status);
   P->SramResume = MtkUfsSramNoRestore;
   P->State = MtkUfsPlatformLinkReady;

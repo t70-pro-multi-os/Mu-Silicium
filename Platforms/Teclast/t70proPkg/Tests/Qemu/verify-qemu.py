@@ -244,6 +244,8 @@ def main():
     ap.add_argument("--usb-exit",choices=["ready","id-changed"],
                     help="exit Boot Services after USB boot and verify the OS handoff record")
     ap.add_argument("--sd",action="store_true")
+    ap.add_argument("--sd-write-test", action="store_true",
+                    help="exercise the T70_WINDOWS_SD firmware on a disposable SD/SDHC image")
     ap.add_argument("--conn-board",action="store_true",help="expose the opt-in physical-address CONN/BTIF control fixture; does not emulate RF")
     ap.add_argument("--lk-boot-mode",type=int,choices=[0,2,8,9],help="add LK\'s /chosen atag,boot. Modes 8 and 9 hold BDS in power-off charging")
     ap.add_argument("--charging-input-fixture",action="store_true",
@@ -297,6 +299,8 @@ def main():
     if args.usb_exit == "id-changed":
         assert not args.usb_board_cold_attach, "the ID change test starts on the retained low-ID route"
     args.sd=args.sd or args.sdhc
+    if args.sd_write_test and not args.sd:
+        ap.error("--sd-write-test requires the virtual --sd or --sdhc card")
     assert not args.ufs_boot_lus or args.ufs, "Synthetic boot LUs require the populated --ufs main LU2"
     assert not (args.ufs and args.ufs_no_lu), "Choose either a populated UFS LU or an unbound UFS host"
     ufs_host = args.ufs or args.ufs_no_lu
@@ -341,6 +345,14 @@ def main():
     socket_dir=tempfile.TemporaryDirectory(prefix="run-",dir=p/"tools/t70-qemu")
     gdb=Path(socket_dir.name)/"gdb.sock";qmp=Path(socket_dir.name)/"qmp.sock"
     machine="t70-test"
+    if args.sd:
+        # The UHS card model samples VMC at CMD11. Connect the PMIC model
+        # so the card sees the same 1.8 V switch and power cycles as MSDC1.
+        options = subprocess.check_output([qemu, "-machine", "t70-test,help"], text=True)
+        if "platform-board" in options:
+            machine += ",platform-board=on"
+        elif args.sd_write_test:
+            ap.error("prepare-qemu.py must build the SD and PMIC models for --sd-write-test")
     if args.conn_board:machine+=",conn-board=on"
     if ufs_host:machine+=",ufs=on"
     if board_usb:machine+=",usb-board=on,usb-board-active="+("on" if args.usb_board_active else "off")
@@ -383,7 +395,7 @@ def main():
                 f.truncate(capacity);f.seek(capacity-512);f.write(tail)
             media_metadata.update(bytes=capacity,sha256=file_sha256(media),card_type="SDHC",last_sector_hex=tail.hex())
         else:media_metadata["card_type"]="SDSC"
-        media_metadata.update(qemu_readonly=False,firmware_readonly_policy=True)
+        media_metadata.update(qemu_readonly=False,firmware_readonly_policy=not args.sd_write_test)
         cmd+=["-blockdev",json.dumps({"driver":"file","node-name":"sd-file","filename":str(media)}),
               "-blockdev",json.dumps({"driver":"raw","node-name":"sdmedium","file":"sd-file"}),
               "-device","sd-card,id=sd,drive=sdmedium,bus=sd-bus",
@@ -531,7 +543,7 @@ def main():
         assert len(report["timer_interrupts"]["hits"])==3
         if args.usb in ("storage","hub") or args.sd:
             media_after=file_sha256(media)
-            assert media_after==report["media_fixture"]["sha256"],"virtual read-only disk changed"
+            assert media_after==report["media_fixture"]["sha256"],"virtual disk differs after the boot checks"
             report["media_fixture"]["after_sha256"]=media_after
         if args.ufs:
             from ufs_fixture import media_digest

@@ -134,12 +134,15 @@ def main():
     assert diag.tc_value(0x07, 0x05040c2f) == "0x07"
     assert diag.tc_value(0xffff) == "0xffff"
 
-    counts = diag.parse_values("TcRxRetry=3\nTcRxOk=2\nTcRxStatus=0xc00000b5\n"
+    counts = diag.parse_values("TcI2cRetry=3\nTcI2cStatus=0xc00000b5\nTcChipFault=0x202\n"
+                               "TcOwnerErrors=1\nTcPdRecoveryRun=5\n"
                                "TcRaWait=6\nTcRaTimeout=4\nTcRaAttach=1\n")
     lines = "\n".join(diag.decode_driver(counts))
-    assert "TcRxRetry: 3 attach probes retried a RECEIVE_DETECT read" in lines
-    assert "TcRxOk: 2 retry reads completed" in lines
-    assert "TcRxStatus: 0xc00000b5 STATUS_IO_TIMEOUT" in lines
+    assert "TcI2cRetry: 3 repeated HUSB311 transfers" in lines
+    assert "TcI2cStatus: 0xc00000b5 STATUS_IO_TIMEOUT (last failed attempt)" in lines
+    assert "TcChipFault: 0x00000202 FAULT_STATUS cleared 2 times: VCONN over-current" in lines
+    assert "TcOwnerErrors: 1 failed charger queries, port served without them" in lines
+    assert "TcPdRecoveryRun: 5 error recoveries with this partner (Type-C only)" in lines
     assert "TcRaWait: 6 probes waited for Rd after Ra alone" in lines
     assert "TcRaTimeout: 4 probes timed out after Ra alone" in lines
     assert "TcRaAttach: 1 sources enabled after Ra alone then stable Rd" in lines
@@ -211,11 +214,11 @@ def main():
     assert "TcOwnerDefers: 37 steps answered PD as a sink without calling BAT0" in other
     assert "TcOwnerBusy: 5 steps went on while a BAT0 charger poll held the owner" in other
     assert "TcPdHrAt: 0 (none)" in "\n".join(diag.decode_driver({"TcPdHrAt": 0}))
-    # The longest PIO transfer and where the last pipe fault was.
+    # The longest transfer and where the last pipe fault was.
     other = "\n".join(diag.decode_driver({
         "MaxXferUs": 4120, "MaxXferEp": 0x05070103, "PeakXferEp": 0x00020002,
         "LastPipeFault": 0x37078103, "PrevStage": 0}))
-    assert "MaxXferUs: 4120 us longest single PIO transfer in the window" in other
+    assert "MaxXferUs: 4120 us longest control or EP1 PIO transfer in the window" in other
     assert "MaxXferEp: 0x05070103 device 7, EP1 OUT interrupt, 5 timeout" in other
     assert "PeakXferEp: 0x00020002 device 2, EP0 OUT bulk, 0 ok" in other
     assert "LastPipeFault: 0x37078103 a pipe receive, device 7, EP1 IN interrupt, 7 protocol error" in other

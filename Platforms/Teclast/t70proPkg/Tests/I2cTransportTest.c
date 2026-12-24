@@ -36,14 +36,13 @@ VOID EFIAPI MemoryFence(VOID) {}
 UINT8 EFIAPI MmioRead8(UINTN A) {
   CHECK(A==BASE);Complete();CHECK(RxOffset<RxCount);return RxFifo[RxOffset++];
 }
-/* Shipped i2c-mt65xx.c: 16-bit controller registers, 8-bit FIFO, 32-bit APDMA. */
-UINT16 EFIAPI MmioRead16(UINTN A) {
-  Complete();
-  CHECK(A>BASE&&A<BASE+0x1000U&&!(A&3U));return (UINT16)Registers[(A-BASE)/4];
-}
+/* Shipped i2c-mt65xx.c: 32-bit controller registers and APDMA, 8-bit FIFO. */
+UINT16 EFIAPI MmioRead16(UINTN A) {(void)A;CHECK(0);return 0;}
 UINT32 EFIAPI MmioRead32(UINTN A) {
   Complete();
-  CHECK(A>=DMA&&A<DMA+0x80U&&!(A&3U));
+  CHECK(!(A&3U));
+  if(A>BASE&&A<BASE+0x1000U) return Registers[(A-BASE)/4];
+  CHECK(A>=DMA&&A<DMA+0x80U);
   UINTN I=(A-DMA)/4;
   if(I==3U)DmaRegisters[I]&=~1U;
   return DmaRegisters[I];
@@ -51,11 +50,11 @@ UINT32 EFIAPI MmioRead32(UINTN A) {
 UINT8 EFIAPI MmioWrite8(UINTN A,UINT8 V) {
   CHECK(A==BASE&&TxCount<sizeof(TxFifo));TxFifo[TxCount++]=V;return V;
 }
+UINT16 EFIAPI MmioWrite16(UINTN A,UINT16 V) {(void)A;CHECK(0);return V;}
 UINT32 EFIAPI MmioWrite32(UINTN A,UINT32 V) {
-  CHECK(A>=DMA&&A<DMA+0x80U&&!(A&3U));DmaRegisters[(A-DMA)/4]=V;return V;
-}
-UINT16 EFIAPI MmioWrite16(UINTN A,UINT16 V) {
-  CHECK(A>BASE&&A<BASE+0x1000U&&!(A&3U));UINTN O=A-BASE;
+  CHECK(!(A&3U));
+  if(A>=DMA&&A<DMA+0x80U) {DmaRegisters[(A-DMA)/4]=V;return V;}
+  CHECK(A>BASE&&A<BASE+0x1000U);UINTN O=A-BASE;
   if(O==0x0cU) {Registers[O/4]&=~V;return V;}
   Registers[O/4]=V;
   if(O==0x38U) {TxCount=0;RxCount=RxOffset=0;}
@@ -131,7 +130,7 @@ int main(void) {
   Fault=0;CHECK(Read(0x1c,&Live,1)==EFI_SUCCESS&&Live==1U);
   Init(1U);Fault=2;
   CHECK(Write(0x1c,0)==EFI_TIMEOUT&&AppliedWrites==0U&&Target[0x1c]==1U);
-  CHECK(TimeNs<100000000ULL&&Resets==2U);
+  CHECK(TimeNs<2100000000ULL&&Resets==2U);
   Fault=0;CHECK(Read(0x1c,&Live,1)==EFI_SUCCESS&&Live==1U);
   Init(1U);Registers[0x0c/4]=0x201U;
   UINT64 Started=TimeNs;

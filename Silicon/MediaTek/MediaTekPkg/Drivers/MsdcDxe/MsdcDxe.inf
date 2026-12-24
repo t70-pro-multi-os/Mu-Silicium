@@ -29,11 +29,13 @@
 
 [Guids]
   gEfiEventExitBootServicesGuid
+  gEfiEventReadyToBootGuid
 
 [Protocols]
   gEfiBlockIoProtocolGuid
   gEfiDevicePathProtocolGuid
   gEfiSdMmcPassThruProtocolGuid
+  gEfiSmbiosProtocolGuid
   gMediaTekMsdcDiagnosticsProtocolGuid
   gMediaTekGpioProtocolGuid
   gMediaTekClockProtocolGuid

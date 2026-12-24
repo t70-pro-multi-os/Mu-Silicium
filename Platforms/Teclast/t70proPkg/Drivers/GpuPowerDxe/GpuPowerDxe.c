@@ -17,7 +17,8 @@
 // clk-pll.c, clk-mux.c, mt6358-regulator.c) and the T70 stock device tree.
 // Where they differ the T70 module wins: it enables VGPU before VSRAM_GPU,
 // writes no infra way enable, and its 390 MHz point is 675 mV, not 625 mV.
-// ACPI shows GPU0 only when the record says the GPU answered with a Mali-G57.
+// ACPI shows GPU0 for every result written here: after a survey or a failed
+// step the Windows driver powers the GPU and checks its ID itself.
 //
 #include <Uefi.h>
 #include <Library/BaseLib.h>
@@ -90,12 +91,10 @@
 #define PCW_CHG             BIT31
 
 // clk-mt6789.c: CLK_CFG_4 holds mfg_ref_sel [17:16] gate 23, mfg_pll_sel [18].
-#define CLK_CFG_UPDATE      (TOPCKGEN + 0x04)
 #define CLK_CFG_4           (TOPCKGEN + 0x50)
 #define CLK_CFG_4_SET       (TOPCKGEN + 0x54)
 #define CLK_CFG_4_CLR       (TOPCKGEN + 0x58)
 #define MFG_REF_PDN         BIT23
-#define MFG_REF_UPD         BIT18
 #define MFG_PLL_SEL_MFGPLL  BIT18
 
 // clk-mt6789-mfgcfg.c and __gpufreq_external_cg_control.
@@ -259,7 +258,7 @@ PowerOn (MTK_PMIC_PROTOCOL *Pmic)
   if (EFI_ERROR (Rail (Pmic, VSRAM_NAME, &On, &Uv)) || !On || Uv != VSRAM_UV) return 3;
 
   // Steps 4 to 8: MFG0, MFG1 and its bus protection, the mfg_ref_sel gate
-  // (clk_ref_mux), MFG2, MFG3.
+  // (clk_ref_mux, one CLR write as in mtk_clk_mux_enable_setclr), MFG2, MFG3.
   if (!MfgOn (0)) return 4;
   if (!MfgOn (1)) return 5;
   MmioWrite32 (PROTECTEN_2_CLR, MFG1_PROT_STEP2_1);
@@ -267,7 +266,6 @@ PowerOn (MTK_PMIC_PROTOCOL *Pmic)
   MmioWrite32 (PROTECTEN_2_CLR, MFG1_PROT_STEP1_1);
   MmioWrite32 (PROTECTEN_1_CLR, MFG1_PROT_STEP1_0);
   MmioWrite32 (CLK_CFG_4_CLR, MFG_REF_PDN);
-  MmioWrite32 (CLK_CFG_UPDATE, MFG_REF_UPD);
   if (!MfgOn (2)) return 6;
   if (!MfgOn (3)) return 7;
   if ((MmioRead32 (PWR_STATUS) & MFG_ALL_STA) != MFG_ALL_STA ||

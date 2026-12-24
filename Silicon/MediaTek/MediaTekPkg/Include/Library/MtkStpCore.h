@@ -40,10 +40,12 @@ typedef struct {
 MTK_STP_STATUS MtkStpDecoderInit(MTK_STP_DECODER *Decoder, unsigned Mode);
 /* Consume up to one complete frame, preserving partial header/payload/tail and
  * SDIO receive padding. Frame is unchanged unless FrameReady is returned; its
- * data remains valid until the next Receive/Init call. On malformed input the
- * decoder latches failure instead of searching payload bytes for a new sync.
- * Header byte 3 and the two mandatory-mode tail bytes must be zero. The stock
- * parser only logs a nonzero tail; this port intentionally rejects it. */
+ * data remains valid until the next Receive/Init call. Like stp_core.c
+ * stp_parser_data_in_mand_mode, a byte that starts no frame or a length of
+ * 2000 or more drops the rest of Data, an empty frame ends with its header,
+ * and header byte 3 and the two tail bytes are not checked. The header of the
+ * firmware's assert text (channel 5 or 6) faults the decoder: Payload then has
+ * the first Used of its Length bytes, those that came with the header. */
 MTK_STP_STATUS MtkStpReceive(MTK_STP_DECODER *Decoder,
   const unsigned char *Data, unsigned Length, unsigned *Consumed,
   MTK_STP_FRAME *Frame);

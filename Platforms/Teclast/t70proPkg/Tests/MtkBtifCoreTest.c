@@ -9,8 +9,8 @@ typedef struct {
   unsigned Reg,Width,Value;
 } WRITE;
 typedef struct {
-  unsigned Words[28],Dma[2],Operations,Fail,Ignore,WriteCount,Barriers,ByteFail;
-  unsigned SentCount,RxCount,RxOffset,RxKind,Bad,PendingWrite,Waits,WaitFail;
+  unsigned Words[28],Dma[2],Operations,Fail,WriteCount,Barriers,ByteFail;
+  unsigned SentCount,RxCount,RxOffset,RxKind,Bad,PendingWrite;
   unsigned char Sent[8192],Rx[8192];
   WRITE Writes[16384];
 } FAKE;
@@ -43,7 +43,7 @@ static int FakeWrite(void *Context,unsigned Region,unsigned Offset,unsigned Widt
   if (Region || A->WriteCount>=16384) { ++A->Bad; return 1; }
   A->Writes[A->WriteCount++]=(WRITE){Offset,Width,V};
   if (Width==4 && !(Offset&3U) && Offset<sizeof(A->Words)) {
-    if (A->WriteCount!=A->Ignore && Offset!=8) A->Words[Offset/4]=V;
+    if (Offset!=8) A->Words[Offset/4]=V;
   } else if (Width==1 && Offset==0 && V<=255 && A->SentCount<sizeof(A->Sent)) {
     A->Sent[A->SentCount++]=(unsigned char)V;
     if (A->SentCount==A->ByteFail) Failed=1;
@@ -69,111 +69,75 @@ static int Start(void) {
   CHECK(F.WriteCount==13 && F.Barriers==13 && !F.Bad);
   return 0;
 }
-static int Baseline(void) {
-  CHECK(F.Words[3]==0x37 && F.Words[0x6c/4]==0x80000002U && F.Words[0x60/4]==0x135a);
-  CHECK(F.Words[0x4c/4]==0x80 && F.Words[1]==0xa0);
-  CHECK(F.Words[0x64/4]==0xa4 && !B.WakeOwned);
-  CHECK(!B.Owned && !B.Running && !B.Faulted && !F.Bad && F.Barriers>=F.WriteCount && !F.PendingWrite);
+/* Stock btif_close (mtk_btif.c:1587) leaves the controller configured. */
+static int Stopped(unsigned Before,const unsigned *Words) {
+  unsigned I;
+  CHECK(!B.Owned && !B.Running && !B.Faulted && !B.Count && !B.Head && !B.Tail && !F.Bad && !F.PendingWrite);
+  CHECK(F.WriteCount==Before+1 && F.Barriers>=F.WriteCount && F.Writes[Before].Reg==4);
+  for (I=0;I<sizeof(F.Words)/sizeof(*F.Words);I++) CHECK(F.Words[I]==(I==1?Words[1]&~3U:Words[I]));
   return 0;
+}
+static int Stop(void) {
+  unsigned I,Before=F.WriteCount,Words[sizeof(F.Words)/sizeof(*F.Words)];
+  for (I=0;I<sizeof(Words)/sizeof(*Words);I++) Words[I]=F.Words[I];
+  CHECK(MtkBtifStop(&B)==MtkBtifOk);
+  return Stopped(Before,Words);
 }
 static unsigned Make(unsigned N);
-static int Wait(void *Context,unsigned Minimum,unsigned Maximum) {
-  FAKE *A=Context;
-  if (Minimum!=128 || Maximum!=160 || A->PendingWrite || (A->Words[0x64/4]&1U)) {
-    ++A->Bad; return 1;
-  }
-  ++A->Waits; return A->WaitFail!=0;
-}
-static int Wake(void) {
-  unsigned I,N,Before,W;
-  int R=Start(); if (R) return R;
-  CHECK(MtkBtifRaiseWake(&B,0)==MtkBtifInvalid);
-  F.Operations=0; CHECK(MtkBtifRaiseWake(&B,Wait)==MtkBtifOk); N=F.Operations;
-  CHECK(F.Waits==1 && F.Words[0x64/4]==0xa5 && B.WakeOwned && B.SavedWake==0xa4);
-  CHECK(MtkBtifRaiseWake(&B,Wait)==MtkBtifOk && B.SavedWake==0xa4 && F.Waits==2);
-  CHECK(MtkBtifStop(&B)==MtkBtifOk); R=Baseline(); if (R) return R;
-  for (I=1;I<=N;I++) {
-    R=Start(); if (R) return R; F.Operations=0; F.Fail=I;
-    CHECK(MtkBtifRaiseWake(&B,Wait)==MtkBtifIoError && B.Faulted && B.Owned);
-    Before=F.Operations; F.Fail=0;
-    CHECK(MtkBtifRaiseWake(&B,Wait)==MtkBtifFaulted && F.Operations==Before);
-    CHECK(MtkBtifStop(&B)==MtkBtifOk); R=Baseline(); if (R) return R;
-  }
-  R=Start(); if (R) return R; F.WaitFail=1;
-  CHECK(MtkBtifRaiseWake(&B,Wait)==MtkBtifIoError && B.Faulted && B.WakeOwned && F.Words[0x64/4]==0xa4);
-  CHECK(MtkBtifStop(&B)==MtkBtifOk); R=Baseline(); if (R) return R;
-  R=Start(); if (R) return R; F.Ignore=F.WriteCount+2;
-  CHECK(MtkBtifRaiseWake(&B,Wait)==MtkBtifIoError && B.Faulted && B.WakeOwned);
-  F.Ignore=0; CHECK(MtkBtifStop(&B)==MtkBtifOk); R=Baseline(); if (R) return R;
-  R=Start(); if (R) return R; CHECK(MtkBtifRaiseWake(&B,Wait)==MtkBtifOk);
-  F.Operations=0; CHECK(MtkBtifStop(&B)==MtkBtifOk); N=F.Operations;
-  for (I=1;I<=N;I++) {
-    R=Start(); if (R) return R; CHECK(MtkBtifRaiseWake(&B,Wait)==MtkBtifOk);
-    F.Operations=0; F.Fail=I;
-    CHECK(MtkBtifStop(&B)==MtkBtifIoError && B.Owned && B.Faulted && B.WakeOwned);
-    F.Fail=0; CHECK(MtkBtifStop(&B)==MtkBtifOk); R=Baseline(); if (R) return R;
-  }
-  R=Start(); if (R) return R;
-  I=Make(1); CHECK(MtkBtifStpWrite(&B,Wire,I,&W)==MtkStpOk);
-  Before=F.Operations;
-  CHECK(MtkBtifRaiseWake(&B,Wait)==MtkBtifBusy && F.Operations==Before && !F.Waits);
-  return 0;
-}
 static int StartStop(void) {
-  unsigned N,I,Before;
+  static WRITE First[13];
+  unsigned N,I,J,Before,Dirty;
   int R=Fresh(); if (R) return R;
   CHECK(MtkBtifStart(&B,16,1)==MtkBtifInvalid && !F.Operations);
   CHECK(MtkBtifStart(&B,8,8)==MtkBtifInvalid && !F.Operations);
-  for (I=0;I<7;I++) {
-    R=Fresh(); if (R) return R;
-    if (I<2) F.Dma[I]=1;
-    if (I==2) F.Words[0x4c/4]|=1;
-    if (I==3) F.Words[1]|=1;
-    if (I==4) F.Words[1]|=2;
-    if (I==5) F.Words[0x14/4]=0x20;
-    if (I==6) { F.RxCount=1; F.Rx[0]=0x80; }
-    CHECK(MtkBtifStart(&B,8,1)==MtkBtifBusy && !F.WriteCount && !B.Owned && !F.RxOffset);
-  }
-  R=Start(); if (R) return R;
-  Before=F.Operations;
-  CHECK(MtkBtifStart(&B,8,1)==MtkBtifBusy && F.Operations==Before);
-  CHECK(MtkBtifStop(&B)==MtkBtifOk);
-  R=Baseline(); if (R) return R;
-  Before=F.Operations; CHECK(MtkBtifStop(&B)==MtkBtifOk && F.Operations==Before);
   R=Start(); if (R) return R; N=F.Operations;
+  for (I=0;I<13;I++) First[I]=F.Writes[I];
+  CHECK(First[0].Reg==0x0c && !First[0].Value && First[12].Reg==4 && (First[12].Value&3U)==1);
+  R=Stop(); if (R) return R;
+  Before=F.Operations; CHECK(MtkBtifStop(&B)==MtkBtifOk && F.Operations==Before);
+  /* hal_btif_hw_init (btif_plat.c:488) has no precondition: enabled DMA and
+   * interrupts, bytes on the line and an earlier session's queue or fault all
+   * give the same sequence. */
+  for (Dirty=0;Dirty<1024;Dirty++) {
+    R=Fresh(); if (R) return R;
+    F.Dma[0]=Dirty&1U; F.Dma[1]=(Dirty>>1)&1U;
+    F.Words[0x4c/4]|=(Dirty>>2)&7U; F.Words[1]|=(Dirty>>5)&3U;
+    if (Dirty&128U) F.Words[0x14/4]=0x20;
+    if (Dirty&256U) { F.RxCount=1; F.Rx[0]=0x80; }
+    if (Dirty&512U) {
+      CHECK(MtkBtifStart(&B,8,1)==MtkBtifOk);
+      I=Make(9); CHECK(MtkBtifStpWrite(&B,Wire,I,&J)==MtkStpOk && B.Count==I);
+      F.Fail=F.Operations+1; CHECK(MtkBtifService(&B,Rx,16,&Result)==MtkBtifIoError && B.Faulted);
+      F.Fail=F.Operations=F.WriteCount=F.Barriers=0;
+    }
+    CHECK(MtkBtifStart(&B,8,1)==MtkBtifOk && F.Operations==N && F.WriteCount==13 && F.Barriers==13 && !F.Bad);
+    CHECK(B.Running && B.Owned && !B.Faulted && !B.Uncertain && !B.Count && !F.RxOffset);
+    for (I=0;I<13;I++) CHECK(F.Writes[I].Reg==First[I].Reg && F.Writes[I].Width==4);
+    CHECK(!F.Words[3] && (F.Words[0x6c/4]&1U) && F.Words[0x60/4]==0x18);
+    CHECK((F.Words[0x4c/4]&7U)==4 && (F.Words[1]&3U)==1);
+    CHECK(MtkBtifService(&B,Rx,16,&Result)==((Dirty&256U)?MtkBtifOk:MtkBtifNotOurs) && Result.Received==((Dirty>>8)&1U));
+    R=Stop(); if (R) return R;
+  }
   /* Every fallible operation in Start, including a write that took effect. */
   for (I=1;I<=N;I++) {
     R=Fresh(); if (R) return R;
-    F.Fail=I; CHECK(MtkBtifStart(&B,8,1)==MtkBtifIoError && !B.Running);
+    F.Fail=I; CHECK(MtkBtifStart(&B,8,1)==MtkBtifIoError && !B.Running && B.Owned && B.Faulted);
+    CHECK(MtkBtifStpWrite(&B,Wire,Make(1),&J)==MtkStpFaulted && !J);
     F.Fail=0;
-    if (B.Owned) {
-      CHECK(B.Faulted && MtkBtifStart(&B,8,1)==MtkBtifFaulted);
-      CHECK(MtkBtifStop(&B)==MtkBtifOk);
-      R=Baseline(); if (R) return R;
-    } else CHECK(!B.Faulted && !F.WriteCount);
-  }
-  /* Ignored stable-register writes are detected when they change a value;
-   * FCR is a write-only alias of IIR and cannot be checked this way. */
-  for (I=1;I<=13;I++) {
-    R=Fresh(); if (R) return R; F.Ignore=I;
-    CHECK(MtkBtifStart(&B,8,1)==((I==1 || I==2 || I==7 || I==11 || I==13)?MtkBtifIoError:MtkBtifOk));
-    F.Ignore=0; CHECK(MtkBtifStop(&B)==MtkBtifOk);
-    R=Baseline(); if (R) return R;
+    if (I&1U) { R=Stop(); if (R) return R; }
+    CHECK(MtkBtifStart(&B,8,1)==MtkBtifOk && B.Running && !B.Faulted && !F.Bad);
   }
   R=Start(); if (R) return R; F.Operations=0;
-  CHECK(MtkBtifStop(&B)==MtkBtifOk); N=F.Operations;
+  CHECK(MtkBtifStop(&B)==MtkBtifOk); N=F.Operations; CHECK(N==2);
   for (I=1;I<=N;I++) {
     R=Start(); if (R) return R; F.Operations=0; F.Fail=I;
-    CHECK(MtkBtifStop(&B)==MtkBtifIoError && B.Owned && B.Faulted);
-    Before=F.Operations; CHECK(MtkBtifStart(&B,8,1)==MtkBtifFaulted && F.Operations==Before);
-    F.Fail=0; CHECK(MtkBtifStop(&B)==MtkBtifOk);
-    R=Baseline(); if (R) return R;
+    CHECK(MtkBtifStop(&B)==MtkBtifIoError && !B.Owned && !B.Running);
+    F.Fail=0; CHECK(MtkBtifStart(&B,8,1)==MtkBtifOk && B.Running && !F.Bad);
   }
   R=Start(); if (R) return R;
-  F.Words[0x14/4]=0x20; Before=F.WriteCount;
-  CHECK(MtkBtifStop(&B)==MtkBtifBusy && F.WriteCount==Before && B.Running);
-  F.Words[0x14/4]=0x60; F.RxCount=1;
-  CHECK(MtkBtifStop(&B)==MtkBtifBusy && F.WriteCount==Before && !F.RxOffset);
+  F.Words[0x14/4]=0x20; F.RxCount=1; I=Make(300);
+  CHECK(MtkBtifStpWrite(&B,Wire,I,&J)==MtkStpOk && B.Count==I);
+  R=Stop(); if (R) return R; CHECK(!F.RxOffset && !F.SentCount);
   return 0;
 }
 static unsigned Make(unsigned N) {
@@ -202,13 +166,12 @@ static int Transmit(void) {
   for (J=0;J<2;J++) for (I=0;I<sizeof(Lengths)/sizeof(*Lengths);I++) {
     R=Start(); if (R) return R; N=Make(Lengths[I]);
     CHECK(N==Lengths[I]+6 && MtkBtifStpWrite(&B,Wire,N,&W)==MtkStpOk && W==N && B.Count==N);
-    CHECK(!F.SentCount && (F.Words[1]&2U)); Before=F.Operations;
-    CHECK(MtkBtifStop(&B)==MtkBtifBusy && F.Operations==Before);
+    CHECK(!F.SentCount && (F.Words[1]&2U));
     F.Words[0x14/4]=0;
     CHECK(MtkBtifService(&B,Rx,sizeof(Rx),&Result)==MtkBtifMore && !Result.Transmitted && B.Count==N);
     R=Drain(N,J?16:8); if (R) return R;
     CHECK(Equal(F.Sent,Wire,N)); F.Words[0x14/4]=0x60;
-    CHECK(MtkBtifStop(&B)==MtkBtifOk); R=Baseline(); if (R) return R;
+    R=Stop(); if (R) return R;
   }
   R=Start(); if (R) return R; N=Make(1996);
   /* Two whole frames plus a small frame fit; a further one accepts no prefix. */
@@ -246,7 +209,8 @@ static int Failures(void) {
     Before=F.Operations; Sent=F.SentCount; F.Fail=0;
     CHECK(MtkBtifService(&B,Rx,256,&Result)==MtkBtifFaulted);
     CHECK(MtkBtifStpWrite(&B,Wire,N,&W)==MtkStpFaulted && !W);
-    CHECK(MtkBtifStop(&B)==MtkBtifBusy && F.Operations==Before && F.SentCount==Sent);
+    CHECK(F.Operations==Before && F.SentCount==Sent);
+    R=Stop(); if (R) return R;
   }
   R=Start(); if (R) return R; N=Make(1);
   F.Operations=0; CHECK(MtkBtifStpWrite(&B,Wire,N,&W)==MtkStpOk); Accepted=F.Operations;
@@ -272,7 +236,7 @@ static int Receive(void) {
       Off+=N; CHECK(F.RxOffset==Off);
     }
     CHECK(MtkBtifService(&B,Rx,256,&Result)==MtkBtifNotOurs && !Result.Received && !Result.Handled);
-    CHECK(MtkBtifStop(&B)==MtkBtifOk); R=Baseline(); if (R) return R;
+    R=Stop(); if (R) return R;
   }
   R=Start(); if (R) return R; F.RxCount=4; F.Operations=0;
   CHECK(MtkBtifService(&B,Rx,256,&Result)==MtkBtifOk); N=F.Operations;
@@ -298,7 +262,7 @@ static int Duplex(void) {
     CHECK(Result.Received<=17 && Equal(Rx,F.Rx+Off,Result.Received)); Off+=Result.Received;
   }
   CHECK(Off==600 && !B.Count && F.SentCount==N && Equal(F.Sent,Wire,N));
-  CHECK(MtkBtifStop(&B)==MtkBtifOk); R=Baseline(); if (R) return R;
+  R=Stop(); if (R) return R;
   return 0;
 }
 static MTK_STP_TRANSMITTER T;
@@ -323,7 +287,6 @@ static int Integration(void) {
   unsigned I,W,N,Read;
   static const unsigned char Reply[]={0x80,0x40,5,0,2,6,1,0,0,0,0};
   int R=Start(); if (R) return R;
-  CHECK(MtkBtifRaiseWake(&B,Wait)==MtkBtifOk && F.Waits==1);
   CHECK(MtkStpTransmitterInit(&T,8,&B,MtkBtifStpWrite)==MtkStpOk);
   CHECK(MtkStpDecoderInit(&Decoder,8)==MtkStpOk && MtkStpQueueInit(&Gps,2)==MtkStpOk);
   CHECK(MtkWmtControlInit(&Wmt,&T)==MtkWmtOk);
@@ -381,7 +344,7 @@ static int Integration(void) {
   CHECK(Wmt.Confirmed && Wmt.ReplyLength==3 && Wmt.Reply[1]==7 && Gps.Count==600);
   CHECK(MtkStpQueueRead(&Gps,Gps.Epoch,Body,sizeof(Body),&Read)==MtkStpOk && Read==600 && Equal(Body,Wire+4,600));
   F.Words[0x14/4]=0x60;
-  CHECK(MtkBtifStop(&B)==MtkBtifOk); R=Baseline(); if (R) return R;
+  R=Stop(); if (R) return R;
   return 0;
 }
 static unsigned PressureCalls,PressureBytes;
@@ -450,7 +413,7 @@ static int Backpressure(void) {
 }
 int TestMain(void) {
   int R;
-  if ((R=StartStop()) || (R=Wake()) || (R=Transmit()) || (R=Failures()) || (R=Receive()) || (R=Duplex()) || (R=Integration()) || (R=Backpressure()) || (R=UncertainPressure())) return R;
+  if ((R=StartStop()) || (R=Transmit()) || (R=Failures()) || (R=Receive()) || (R=Duplex()) || (R=Integration()) || (R=Backpressure()) || (R=UncertainPressure())) return R;
   return 0;
 }
 #ifdef STP_TEST_NATIVE

@@ -286,16 +286,16 @@ static bool t70_usb_board_write(T70Test *s, hwaddr off, uint64_t value,
             }
             return true;
         }
-        /* MtkI2cCoreLib uses writew for controller registers, writeb
-         * for the FIFO and writel only for the separate APDMA block. */
-        if (off == T70_I2C || size != 2 || (off & 3)) {
+        /* MtkI2cCoreLib uses writel for controller registers and APDMA,
+         * writeb for the FIFO. */
+        if (off == T70_I2C || size != 4 || (off & 3)) {
             s->bad_i2c_width++;
             return true;
         }
         if (off == T70_I2C + 0x0c) {
-            stw_le_p(s->registers + off, t70_reg(s, off) & ~value); /* W1C */
+            stl_le_p(s->registers + off, t70_reg(s, off) & ~value); /* W1C */
         } else {
-            stw_le_p(s->registers + off, value);
+            stl_le_p(s->registers + off, value);
         }
         if (off == T70_I2C + 0x38 && (value & 1)) {
             s->fifo_n = s->fifo_pos = 0;

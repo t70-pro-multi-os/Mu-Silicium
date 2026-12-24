@@ -191,7 +191,7 @@ def test(path):
         tcpc = bytes.fromhex("8E 19 00 02 00 01 06 00 00 01 06 00 80 1A 06 00 4E 00")
         tcpc += b"\\_SB.I2C6\x00"
 
-        charger = bytes.fromhex("8E 19 00 02 00 01 06 00 00 01 06 00 A0 86 01 00 6A 00")
+        charger = bytes.fromhex("8E 19 00 02 00 01 06 00 00 01 06 00 80 1A 06 00 6A 00")
         charger += b"\\_SB.I2C6\x00"
         def pin(n):
             return (bytes.fromhex("8c20000101010003000000000000170000190023000000") +
@@ -210,7 +210,7 @@ def test(path):
         assert [int(value, 16) for value in re.findall(r"\[Integer\] = ([0-9A-F]+)", identity)] == [15, 15], identity
         assert "HANA679B" not in source
         # Read the full USB0 resource list for every route.
-        usb_scope = source.split("Device (USB0)", 1)[1].split("Device (DISP)", 1)[0]
+        usb_scope = source.split("Device (USB0)", 1)[1].split("Device (UFS0)", 1)[0]
         assert not re.search(r"\b(?:Name|Method)\s*\(\s*_DEP\b", usb_scope)
         for revision, path, i2c_ready in [
             (1, 0, False), (2, 1, False), (2, 2, False), (2, 2, True), (2, 3, False)

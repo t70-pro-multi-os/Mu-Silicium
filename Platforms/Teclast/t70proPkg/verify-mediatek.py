@@ -39,7 +39,7 @@ usb_keyboard_support = [usb_keyboard_dir / name for name in ("KeyBoard.c", "EfiK
     repo / "Mu_Basecore/MdePkg/Library/BaseLib/LinkedList.c"]
 usb_storage_dir = repo / "Mu_Basecore/MdeModulePkg/Bus/Usb/UsbMassStorageDxe"
 usb_storage_support = [usb_storage_dir / name for name in ("UsbMassBot.c", "UsbMassBoot.c")]
-tests = ("WatchdogModePreservationTest", "UnavailableRtcTest", "DeviceBootManagerTest", "ChargerCoreTest", "ChargerModeTest", "DvfsrcStartupTest", "KeypadDeviceTest", "KeypadDxeTest", "GpioTest", "Gpio6768Test", "PmicWrapperTest", "PmicTest", "ClockTest", "MsdcPlatformTest", "MsdcPlatform6768Test", "MsdcTest", "SdDxeMediaTest", "RuntimeMemoryTest", "I2cCoreTest", "I2cDxeTest", "I2cTransportTest", "HimaxCoreTest", "HimaxDxeTest", "MtkStpCoreTest", "MtkBtifCoreTest", "MtkVcn28CoreTest", "MtkGnssCoreTest", "StockPowerCoreTest", "MtkGaugeCoreTest", "MtkThermalCoreTest", "MtkSc8989xOtgCoreTest", "MtkHusb311TypecCoreTest", "StockPowerReadOnlyDxeTest", "BootStatusDxeTest", "LinuxBootTest", "LinuxLidTest", "I2cPlatformTest", "GpioPlatformTest", "MusbHostCoreTest", "MusbHostDxeTest", "MusbKeyboardPathTest", "MusbStoragePathTest", "MtkMusbPlatformCoreTest", "MusbHandoffDxeTest", "AudioPowerDxeTest", "GpuPowerDxeTest", "DevinfoAcpiDxeTest", "ScpBootDxeTest", "MtkUsbHubCoreTest", "MtkUsbPhyCoreTest", "MtkUsbPhyPlatformTest", "MtkUfsCoreTest", "MtkUfsTransportTest", "MtkUfsPlatformTest", "MtkUfsPowerCoreTest", "MtkPmicBrokerTest", "DisplayCoreTest", "MtkPanelCoreTest", "MtkDsiCoreTest", "MtkDsiDxeTest", "FramebufferGopDxeTest", "MtkUfsDxeTest", "MtkUfsHandoffDxeTest", "UfsPassThruTest")
+tests = ("WatchdogModePreservationTest", "UnavailableRtcTest", "DeviceBootManagerTest", "ChargerCoreTest", "ChargerModeTest", "DvfsrcStartupTest", "KeypadDeviceTest", "KeypadDxeTest", "GpioTest", "Gpio6768Test", "PmicWrapperTest", "PmicTest", "ClockTest", "MsdcPlatformTest", "MsdcPlatform6768Test", "MsdcTest", "SdDxeMediaTest", "RuntimeMemoryTest", "I2cCoreTest", "I2cDxeTest", "I2cTransportTest", "HimaxCoreTest", "HimaxDxeTest", "MtkStpCoreTest", "MtkBtifCoreTest", "MtkVcn28CoreTest", "MtkGnssCoreTest", "StockPowerCoreTest", "MtkGaugeCoreTest", "MtkThermalCoreTest", "MtkSc8989xOtgCoreTest", "MtkHusb311TypecCoreTest", "StockPowerReadOnlyDxeTest", "BootStatusDxeTest", "LinuxBootTest", "LinuxLidTest", "I2cPlatformTest", "GpioPlatformTest", "MusbHostCoreTest", "MusbHostDxeTest", "MusbKeyboardPathTest", "MusbStoragePathTest", "MtkMusbPlatformCoreTest", "MusbHandoffDxeTest", "AudioPowerDxeTest", "GpuPowerDxeTest", "DevinfoAcpiDxeTest", "ResetReasonDxeTest", "ScpBootDxeTest", "MtkUsbHubCoreTest", "MtkUsbPhyCoreTest", "MtkUsbPhyPlatformTest", "MtkUfsCoreTest", "MtkUfsTransportTest", "MtkUfsPlatformTest", "MtkUfsPowerCoreTest", "MtkPmicBrokerTest", "DisplayCoreTest", "MtkPanelCoreTest", "MtkDsiCoreTest", "MtkDsiDxeTest", "FramebufferGopDxeTest", "MtkUfsDxeTest", "MtkUfsHandoffDxeTest", "UfsPassThruTest")
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--tests", nargs="+", choices=tests, help="run only selected programs; do not replace the full-suite report")
 parser.add_argument("--output", type=Path, help="write this selected run to its purpose-specific analysis report")
@@ -49,8 +49,12 @@ parser.add_argument("--macos-low32-x86", action="store_true",
 args = parser.parse_args()
 if args.output and not args.tests:
     parser.error("--output requires a selected --tests run")
-if args.output and args.output.resolve().parent != (repo.parent / "analysis").resolve():
-    parser.error("--output must be a file in this project analysis directory")
+build_output = Path(os.environ["T70_BUILD_OUTPUT"]).resolve() if os.environ.get("T70_BUILD_OUTPUT") else None
+report_dir = build_output or (repo.parent / "analysis").resolve()
+if args.output and args.output.resolve().parent != report_dir:
+    parser.error("--output must be a file in T70_BUILD_OUTPUT or the default analysis directory")
+if build_output:
+    build_output.mkdir(parents=True, exist_ok=True)
 if args.macos_low32_x86 and (not Darwin or (args.tests is not None and "MtkUfsDxeTest" not in args.tests)):
     parser.error("--macos-low32-x86 requires macOS and MtkUfsDxeTest")
 
@@ -117,7 +121,7 @@ frozen_source_sha256 = source_hashes()
 frozen_runner_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 frozen_stock_dtb_sha256 = hashlib.sha256((repo.parent/"analysis/stock-fdt/effective.dtb").read_bytes()).hexdigest()
 try:
-    with tempfile.TemporaryDirectory(prefix="mediatek-test-", dir=None if Darwin else repo / "Build") as temp:
+    with tempfile.TemporaryDirectory(prefix="mediatek-test-", dir=build_output or (None if Darwin else repo / "Build")) as temp:
         for name in (args.tests or tests):
             exe = Path(temp) / name
             cmd = [Compiler, "-std=gnu11", "-O1", "-g", "-fshort-wchar", "-DMDEPKG_NDEBUG",
@@ -259,7 +263,9 @@ try:
                                check=True, capture_output=True, text=True,
                                env=dict(os.environ, PYTHONPATH=str(basetools)))
                 cmd += ["-Wall", "-Wextra", "-Werror", str(template) + ".c"]
-            if name in ("UnavailableRtcTest", "MtkDsiDxeTest", "RuntimeMemoryTest", "BootStatusDxeTest", "DevinfoAcpiDxeTest", "LinuxLidTest", "I2cPlatformTest", "GpioPlatformTest", "DisplayCoreTest", "FramebufferGopDxeTest", "MtkUfsHandoffDxeTest", "MtkUsbPhyPlatformTest", "MusbHandoffDxeTest"):
+            if name == "ResetReasonDxeTest":
+                cmd += ["-Wall", "-Wextra", "-Werror"]
+            if name in ("UnavailableRtcTest", "MtkDsiDxeTest", "RuntimeMemoryTest", "BootStatusDxeTest", "DevinfoAcpiDxeTest", "ResetReasonDxeTest", "LinuxLidTest", "I2cPlatformTest", "GpioPlatformTest", "DisplayCoreTest", "FramebufferGopDxeTest", "MtkUfsHandoffDxeTest", "MtkUsbPhyPlatformTest", "MusbHandoffDxeTest"):
                 # Host LP64 uint64_t is unsigned long; UEFI UINT64 is unsigned
                 # long long. Both are 64 bits; match firmware no-strict-aliasing.
                 cmd += ["-fno-strict-aliasing"]
@@ -269,7 +275,7 @@ try:
                 libfdt = fdt / "libfdt/libfdt"
                 cmd += ["-idirafter", str(fdt), "-I" + str(libfdt), str(fdt / "FdtLib.c")]
                 cmd += [str(libfdt / n) for n in ("fdt.c", "fdt_ro.c", "fdt_check.c", "fdt_addresses.c")]
-                if name in ("DisplayCoreTest", "FramebufferGopDxeTest", "RuntimeMemoryTest", "GpioPlatformTest", "LinuxLidTest", "MtkUfsHandoffDxeTest", "MtkUsbPhyPlatformTest", "MusbHandoffDxeTest", "DevinfoAcpiDxeTest"):
+                if name in ("DisplayCoreTest", "FramebufferGopDxeTest", "RuntimeMemoryTest", "GpioPlatformTest", "LinuxLidTest", "MtkUfsHandoffDxeTest", "MtkUsbPhyPlatformTest", "MusbHandoffDxeTest", "DevinfoAcpiDxeTest", "ResetReasonDxeTest"):
                     cmd += [str(libfdt/n) for n in ("fdt_empty_tree.c", "fdt_rw.c", "fdt_sw.c")]
                 if name in ("LinuxLidTest", "DisplayCoreTest", "DevinfoAcpiDxeTest"):
                     cmd += [str(libfdt / "fdt_wip.c")]
@@ -290,7 +296,7 @@ try:
                 if name == "BootStatusDxeTest":
                     subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", str(fixture)],
                                    input=dts, check=True, capture_output=True)
-                arguments = [str(repo.parent/"analysis/stock-fdt/effective.dtb") if name in ("MtkDsiDxeTest","I2cPlatformTest","LinuxLidTest","GpioPlatformTest","DisplayCoreTest", "MtkUfsHandoffDxeTest", "MtkUsbPhyPlatformTest", "MusbHandoffDxeTest", "DevinfoAcpiDxeTest") else str(fixture)]
+                arguments = [str(repo.parent/"analysis/stock-fdt/effective.dtb") if name in ("MtkDsiDxeTest","I2cPlatformTest","LinuxLidTest","GpioPlatformTest","DisplayCoreTest", "MtkUfsHandoffDxeTest", "MtkUsbPhyPlatformTest", "MusbHandoffDxeTest", "DevinfoAcpiDxeTest", "ResetReasonDxeTest") else str(fixture)]
                 if name in ("UnavailableRtcTest", "FramebufferGopDxeTest", "RuntimeMemoryTest"): arguments = []
             if name == "MtkThermalCoreTest":
                 arguments = [str(repo.parent/"analysis/stock-fdt/effective.dtb")]
@@ -358,7 +364,7 @@ try:
         raise RuntimeError("Test runner changed during execution")
     if hashlib.sha256((repo.parent/"analysis/stock-fdt/effective.dtb").read_bytes()).hexdigest() != frozen_stock_dtb_sha256:
         raise RuntimeError("Stock DTB changed during execution")
-    report_path = args.output or (repo.parent / ("analysis/mediatek-driver-selected-tests.json" if args.tests else "analysis/mediatek-driver-tests.json"))
+    report_path = args.output or report_dir / ("mediatek-driver-selected-tests.json" if args.tests else "mediatek-driver-tests.json")
     report_path.write_text(json.dumps({
         "scope": ("production C, host " + platform.system() + " " + platform.machine() +
                   ("; MtkUfsDxeTest is an explicitly requested x86_64 Rosetta process" if args.macos_low32_x86 else "") +

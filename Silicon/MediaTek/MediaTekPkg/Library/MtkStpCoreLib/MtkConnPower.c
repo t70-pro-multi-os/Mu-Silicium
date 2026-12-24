@@ -22,23 +22,30 @@
 #define CCIF_GATE (1U << 28)
 #define REMAP_MASK 0xfffffU
 #define PERIPHERAL_REMAP 0x1000U
+#define DIRECT_REMAP_SHIFT 16U
 #define POLL_INTERVAL_US 10U
 #define POLL_RETRIES 100000U
+#define SECOND_SWITCH_US 50U
 
 typedef struct {
   unsigned Set, Clear, Enable, Ack, Mask;
 } CONN_PROTECTION;
 
 static const CONN_PROTECTION Protection[] = {
-  {0x2a0, 0x2a4, 0x220, 0x228, 0x42000},
+  {0x2a0, 0x2a4, 0x220, 0x228, 0x42000}, // BUS_PROT_IGN: a clear has no ACK
   {0x2a0, 0x2a4, 0x220, 0x228, 0x04000},
   {0x2a8, 0x2ac, 0x250, 0x258, 0x00400}
 };
 #define PROTECTION_COUNT (sizeof(Protection) / sizeof(Protection[0]))
 
 // INFRACFG firmware EMI and peripherals, from consys_emi_set_remapping_reg.
-static const unsigned RemapOffset[] = {0x380U, 0x388U};
-#define REMAP_COUNT (sizeof(RemapOffset) / sizeof(RemapOffset[0]))
+static const unsigned RemapOffset[] = {0x380U, 0x388U, 0x39cU};
+#define FIXED_REMAP_COUNT 2U
+#define DIRECT_REMAP_COUNT 3U
+
+static unsigned RemapCount(const MTK_CONN_POWER *Power) {
+  return Power->Io.MdDirectBase ? DIRECT_REMAP_COUNT : FIXED_REMAP_COUNT;
+}
 
 static int ValidIo(const MTK_CONN_POWER_IO *Io) {
   return Io && Io->Read && Io->Write && Io->WaitUs && Io->Barrier;
@@ -85,6 +92,13 @@ static MTK_CONN_POWER_STATUS WaitBits(const MTK_CONN_POWER_IO *Io, MTK_CONN_REGI
   return MtkConnPowerTimeout;
 }
 
+// scpsys_power_on/off: each switch has its own status register.
+static MTK_CONN_POWER_STATUS Switch(const MTK_CONN_POWER_IO *Io, unsigned Bit, int On) {
+  if (!UpdateControl(Io, On ? 0 : Bit, On ? Bit : 0)) return MtkConnPowerIoError;
+  return WaitBits(Io, MtkConnSpm, Bit == POWER_ON ? POWER_STATUS : POWER_STATUS_SECOND, 0,
+                  CONN_STATUS, On ? CONN_STATUS : 0);
+}
+
 static MTK_CONN_POWER_STATUS CheckPowerState(const MTK_CONN_POWER_IO *Io, int On) {
   MTK_CONN_POWER_STATUS Status = CheckBits(Io, MtkConnSpm, POWER_STATUS, POWER_STATUS_SECOND,
                                            CONN_STATUS, On ? CONN_STATUS : 0);
@@ -99,7 +113,6 @@ static MTK_CONN_POWER_STATUS CheckIsland(const MTK_CONN_POWER_IO *Io, int On) {
   if (Status != MtkConnPowerOk) return Status;
   for (Index = 0; Index < PROTECTION_COUNT; ++Index) {
     const CONN_PROTECTION *Entry = &Protection[Index];
-    // Stock CONN ignores clear ACKs. Read enable bits for live admission.
     Status = CheckBits(Io, MtkConnInfra, Entry->Enable, On ? 0 : Entry->Ack,
                        Entry->Mask, On ? 0 : Entry->Mask);
     if (Status != MtkConnPowerOk) return Status;
@@ -107,22 +120,9 @@ static MTK_CONN_POWER_STATUS CheckIsland(const MTK_CONN_POWER_IO *Io, int On) {
   return MtkConnPowerOk;
 }
 
-static MTK_CONN_POWER_STATUS DriveProtection(const MTK_CONN_POWER_IO *Io,
-                                            const CONN_PROTECTION *Entry, int Enable) {
-  if (!Write(Io, MtkConnInfra, Enable ? Entry->Set : Entry->Clear, Entry->Mask))
-    return MtkConnPowerIoError;
-  return WaitBits(Io, MtkConnInfra, Entry->Enable, Enable ? Entry->Ack : 0,
-                  Entry->Mask, Enable ? Entry->Mask : 0);
-}
-
-static MTK_CONN_POWER_STATUS SetProtection(const MTK_CONN_POWER_IO *Io, int Enable) {
-  unsigned Index;
-  for (Index = 0; Index < PROTECTION_COUNT; ++Index) {
-    const CONN_PROTECTION *Entry = &Protection[Enable ? Index : PROTECTION_COUNT - Index - 1];
-    MTK_CONN_POWER_STATUS Status = DriveProtection(Io, Entry, Enable);
-    if (Status != MtkConnPowerOk) return Status;
-  }
-  return MtkConnPowerOk;
+static MTK_CONN_POWER_STATUS Protect(const MTK_CONN_POWER_IO *Io, const CONN_PROTECTION *Entry) {
+  if (!Write(Io, MtkConnInfra, Entry->Set, Entry->Mask)) return MtkConnPowerIoError;
+  return WaitBits(Io, MtkConnInfra, Entry->Enable, Entry->Ack, Entry->Mask, Entry->Mask);
 }
 
 MTK_CONN_POWER_STATUS MtkConnPowerPrepareOff(const MTK_CONN_POWER_IO *Io) {
@@ -138,7 +138,7 @@ MTK_CONN_POWER_STATUS MtkConnPowerPrepareOff(const MTK_CONN_POWER_IO *Io) {
     if (Status == MtkConnPowerNotReady) {
       Status = CheckPowerState(Io, 0);
       if (Status != MtkConnPowerOk) return Status;
-      Status = DriveProtection(Io, Entry, 1);
+      Status = Protect(Io, Entry);
     }
     if (Status != MtkConnPowerOk) return Status;
   }
@@ -147,7 +147,7 @@ MTK_CONN_POWER_STATUS MtkConnPowerPrepareOff(const MTK_CONN_POWER_IO *Io) {
 
 static MTK_CONN_POWER_STATUS CheckRemap(const MTK_CONN_POWER *Power) {
   unsigned Index;
-  for (Index = 0; Index < REMAP_COUNT; ++Index) {
+  for (Index = 0; Index < RemapCount(Power); ++Index) {
     MTK_CONN_POWER_STATUS Status = CheckBits(&Power->Io, MtkConnInfra, RemapOffset[Index], 0,
                                            REMAP_MASK, Power->TargetRemap[Index]);
     if (Status != MtkConnPowerOk) return Status;
@@ -191,7 +191,10 @@ MTK_CONN_POWER_STATUS MtkConnPowerCanStart(const MTK_CONN_POWER *Power,
                                          unsigned long long EmiBase, unsigned EmiSize) {
   if (!Power || !ValidIo(&Power->Io) || EmiSize != MTK_CONN_EMI_SIZE ||
       !EmiBase || (EmiBase & (MTK_CONN_EMI_ALIGN - 1U)) ||
-      EmiBase > MTK_CONN_EMI_LIMIT - MTK_CONN_EMI_SIZE)
+      EmiBase > MTK_CONN_EMI_LIMIT - MTK_CONN_EMI_SIZE ||
+      (Power->Io.MdDirectBase &&
+       ((Power->Io.MdDirectBase & (MTK_CONN_DIRECT_ALIGN - 1U)) ||
+        Power->Io.MdDirectBase >= MTK_CONN_DIRECT_LIMIT)))
     return MtkConnPowerInvalid;
   if (Power->State != MtkConnOff) return MtkConnPowerBusy;
   return CheckIsland(&Power->Io, 0);
@@ -206,15 +209,17 @@ MTK_CONN_POWER_STATUS MtkConnPowerStart(MTK_CONN_POWER *Power,
   if (Status != MtkConnPowerOk) return Status;
   Io = &Power->Io;
   if (!Read(Io, MtkConnInfra, CCIF_STATUS, &Clock)) return MtkConnPowerIoError;
-  for (Index = 0; Index < REMAP_COUNT; ++Index) {
+  for (Index = 0; Index < RemapCount(Power); ++Index) {
     if (!Read(Io, MtkConnInfra, RemapOffset[Index], &Value)) return MtkConnPowerIoError;
     Power->SavedRemap[Index] = Value & REMAP_MASK;
   }
   Power->TargetRemap[0] = (unsigned)(EmiBase >> 16);
   Power->TargetRemap[1] = PERIPHERAL_REMAP;
+  if (Io->MdDirectBase)
+    Power->TargetRemap[2] = (unsigned)(Io->MdDirectBase >> DIRECT_REMAP_SHIFT);
 
   Power->State = MtkConnFault;
-  for (Index = 0; Index < REMAP_COUNT; ++Index) {
+  for (Index = 0; Index < RemapCount(Power); ++Index) {
     if (Power->SavedRemap[Index] == Power->TargetRemap[Index]) continue;
     Power->RemapOwned |= 1U << Index;
     Status = WriteRemap(Io, Index, Power->TargetRemap[Index]);
@@ -229,12 +234,10 @@ MTK_CONN_POWER_STATUS MtkConnPowerStart(MTK_CONN_POWER *Power,
     Status = WaitBits(Io, MtkConnInfra, CCIF_STATUS, 0, CCIF_GATE, 0);
     if (Status != MtkConnPowerOk) return Status;
   }
-  if (!UpdateControl(Io, 0, POWER_ON) || !UpdateControl(Io, 0, POWER_ON_SECOND))
-    return MtkConnPowerIoError;
-  Status = WaitBits(Io, MtkConnSpm, POWER_STATUS, POWER_STATUS_SECOND, CONN_STATUS, CONN_STATUS);
+  Status = Switch(Io, POWER_ON, 1);
   if (Status != MtkConnPowerOk) return Status;
-  if (Io->WaitUs(Io->Context, 100)) return MtkConnPowerIoError;
-  Status = CheckRemap(Power);
+  if (Io->WaitUs(Io->Context, SECOND_SWITCH_US)) return MtkConnPowerIoError;
+  Status = Switch(Io, POWER_ON_SECOND, 1);
   if (Status != MtkConnPowerOk) return Status;
   if (!UpdateControl(Io, DISABLE_CLOCK, 0) ||
       !UpdateControl(Io, ISOLATE, 0) || !UpdateControl(Io, 0, RESET_RELEASE))
@@ -246,8 +249,8 @@ MTK_CONN_POWER_STATUS MtkConnPowerStart(MTK_CONN_POWER *Power,
   if (Status != MtkConnPowerOk) return Status;
   Status = CheckRemap(Power);
   if (Status != MtkConnPowerOk) return Status;
-  Status = SetProtection(Io, 0);
-  if (Status != MtkConnPowerOk) return Status;
+  for (Index = PROTECTION_COUNT; Index--;)
+    if (!Write(Io, MtkConnInfra, Protection[Index].Clear, Protection[Index].Mask)) return MtkConnPowerIoError;
   Power->State = MtkConnOn;
   Status = MtkConnPowerCheck(Power);
   if (Status != MtkConnPowerOk) Power->State = MtkConnFault;
@@ -257,17 +260,20 @@ MTK_CONN_POWER_STATUS MtkConnPowerStart(MTK_CONN_POWER *Power,
 static MTK_CONN_POWER_STATUS StopIsland(MTK_CONN_POWER *Power) {
   const MTK_CONN_POWER_IO *Io = &Power->Io;
   MTK_CONN_POWER_STATUS Status;
-  Status = SetProtection(Io, 1);
-  if (Status != MtkConnPowerOk) return Status;
+  unsigned Index;
+  for (Index = 0; Index < PROTECTION_COUNT; ++Index) {
+    Status = Protect(Io, &Protection[Index]);
+    if (Status != MtkConnPowerOk) return Status;
+  }
   if (!UpdateControl(Io, 0, ISOLATE) || !UpdateControl(Io, RESET_RELEASE, 0) ||
       !UpdateControl(Io, 0, DISABLE_CLOCK))
     return MtkConnPowerIoError;
   Status = CheckBits(Io, MtkConnSpm, CONN_CONTROL, 0, ISOLATE | RESET_RELEASE | DISABLE_CLOCK,
                      ISOLATE | DISABLE_CLOCK);
   if (Status != MtkConnPowerOk) return Status;
-  if (!UpdateControl(Io, POWER_ON, 0) || !UpdateControl(Io, POWER_ON_SECOND, 0))
-    return MtkConnPowerIoError;
-  Status = WaitBits(Io, MtkConnSpm, POWER_STATUS, POWER_STATUS_SECOND, CONN_STATUS, 0);
+  Status = Switch(Io, POWER_ON, 0);
+  if (Status != MtkConnPowerOk) return Status;
+  Status = Switch(Io, POWER_ON_SECOND, 0);
   if (Status != MtkConnPowerOk) return Status;
   Status = CheckIsland(Io, 0);
   if (Status != MtkConnPowerOk) return Status;
@@ -290,7 +296,7 @@ MTK_CONN_POWER_STATUS MtkConnPowerStop(MTK_CONN_POWER *Power) {
   Status = Power->IslandOwned ? StopIsland(Power) : CheckIsland(&Power->Io, 0);
   if (Status != MtkConnPowerOk) return Status;
 
-  for (Remaining = REMAP_COUNT; Remaining != 0; --Remaining) {
+  for (Remaining = RemapCount(Power); Remaining != 0; --Remaining) {
     unsigned Index = Remaining - 1;
     unsigned Bit = 1U << Index;
     if (!(Power->RemapOwned & Bit)) continue;

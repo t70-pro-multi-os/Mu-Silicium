@@ -6,57 +6,78 @@
 
 unsigned T70WmtModeAssertions;
 #define CHECK(Condition) do { ++T70WmtModeAssertions; if (!(Condition)) return __LINE__; } while (0)
+#define FATAL MtkWmtModeReady + 1
 
-static const unsigned char Query[] = {1, 4, 1, 0, 4};
-static const unsigned char Set[] = {1, 4, 5, 0, 3, 0xdb, 0x0e, 0x68, 1};
-static const unsigned char Initial[] = {2, 4, 6, 0, 0, 4, 0x11, 0, 0, 0};
-static const unsigned char Changed[] = {2, 4, 2, 0, 0, 3};
-static const unsigned char Verified[] = {2, 4, 6, 0, 0, 4, 0xdb, 0x0e, 0x68, 1};
-static const unsigned char SetChipId[] = {1, 2, 5, 0, 0x11, 0x89, 0x67, 0, 0};
-static const unsigned char ChipReply[] = {2, 2, 1, 0, 0};
-static const unsigned char QueryAdie[] = {1, 2, 1, 0, 0x12};
-static const unsigned char AdieReply[] = {2, 2, 5, 0, 0};
-static const unsigned char Ack[] = {0x80, 0, 0, 0x80};
+/* The stock power-on: command, compared event, then the stage a failure goes
+ * on with, delay before the command and attempts. wmt-mode-binary.py checks
+ * the byte strings against the shipped wmt_drv.ko. */
+static const struct {
+  MTK_WMT_MODE_STAGE Stage;
+  const char *Command, *Event;
+  unsigned OnFail, DelayMs, Attempts;
+} Script[] = {
+  {MtkWmtModeQueryMandatory, "0104010004", "02040600000411000000", FATAL, 0, 1},
+  {MtkWmtModeSetFull, "0104050003db0e6801", "020402000003", FATAL, 0, 1},
+  {MtkWmtModeQueryFull, "0104010004", "020406000004db0e6801", FATAL, 10, 1},
+  {MtkWmtModeSetChipId, "010205001189670000", "0202010000", MtkWmtModeQueryAdie, 0, 1},
+  {MtkWmtModeQueryAdie, "0102010012", "0202050000", FATAL, 0, 2},
+  {MtkWmtModeBtTssi, "010204001003c00e", "0202010000", MtkWmtModeAntennaSwap, 0, 1},
+  {MtkWmtModeAntennaSwap, "0114040007020002", "021402000007", MtkWmtModeCalibration, 0, 1},
+  {MtkWmtModeCalibration, "0114010001", "021402000001", FATAL, 0, 1},
+  {MtkWmtModeCoexBtCtrl, "011004001e000000", "0210010000", MtkWmtModeFmStrap, 0, 1},
+  {MtkWmtModeCoexOppRatio, "011004001f000000", "0210010000", MtkWmtModeFmStrap, 0, 1},
+  {MtkWmtModeCoexScanRatio, "0110040020000000", "0210010000", MtkWmtModeFmStrap, 0, 1},
+  {MtkWmtModeFmStrap, "010502000202", "020502000002", FATAL, 0, 1},
+  {MtkWmtModeUtcSync, "01f009000269e4480947940300", "02f002000200", MtkWmtModeBlankStatus, 0, 1},
+  {MtkWmtModeBlankStatus, "01f002000301", "02f002000300", MtkWmtModeReady, 0, 1},
+};
+#define STEPS (sizeof(Script) / sizeof(Script[0]))
+/* 155772008 s and 1234567 us, less the 10 ms since Init. */
+#define UTC_US(Elapsed) (155772008ULL * 1000000U + 1234567U - (Elapsed) * 1000ULL)
 
 static MTK_WMT_MODE Mode;
 static MTK_STP_FULL_LINK Peer;
-static unsigned char Inbound[128], Outbound[128];
-static unsigned Bytes, LastFull, Writes, Block, Short;
+static MTK_STP_DECODER PeerDecoder;
+static unsigned char Inbound[128], Outbound[256], Command[64], Event[64];
+static unsigned InboundBytes, OutboundBytes, CommandBytes, Block, Short;
+static uint64_t Now;
 
-static MTK_STP_STATUS Capture(unsigned Full, const unsigned char *Data, unsigned Length, unsigned *Written)
+static MTK_STP_STATUS Capture(void *Context, const unsigned char *Data, unsigned Length, unsigned *Written)
 {
-  if (Block) {
-    *Written = 0;
-    return MtkStpFull;
-  }
-  if (Length > sizeof(Outbound)) return MtkStpInvalid;
-  for (unsigned I = 0; I < Length; ++I) Outbound[I] = Data[I];
-  Bytes = Length;
-  LastFull = Full;
-  ++Writes;
+  if (Context != &Mode || Length > sizeof(Outbound) - OutboundBytes) return MtkStpInvalid;
+  *Written = 0;
+  if (Block) return MtkStpFull;
+  for (unsigned I = 0; I < Length; ++I) Outbound[OutboundBytes++] = Data[I];
   *Written = Short ? Length - 1 : Length;
   return MtkStpOk;
 }
 
 static MTK_STP_STATUS MandatoryWrite(void *Context, const unsigned char *Data, unsigned Length, unsigned *Written)
 {
-  if (Context != &Mode) return MtkStpInvalid;
-  return Capture(0, Data, Length, Written);
+  return Mode.Stage < MtkWmtModeQueryFull ? Capture(Context, Data, Length, Written) : MtkStpInvalid;
 }
 
 static MTK_STP_STATUS FullWrite(void *Context, const unsigned char *Data, unsigned Length, unsigned *Written)
 {
-  if (Context != &Mode) return MtkStpInvalid;
-  return Capture(1, Data, Length, Written);
+  return Mode.Stage >= MtkWmtModeQueryFull ? Capture(Context, Data, Length, Written) : MtkStpInvalid;
 }
 
 static MTK_STP_STATUS PeerWrite(void *Context, const unsigned char *Data, unsigned Length, unsigned *Written)
 {
-  unsigned char *Output = Context;
-  if (Length > 64) return MtkStpInvalid;
-  for (unsigned I = 0; I < Length; ++I) Output[I] = Data[I];
+  (void)Context;
+  if (Length > sizeof(Inbound) - InboundBytes) return MtkStpInvalid;
+  for (unsigned I = 0; I < Length; ++I) Inbound[InboundBytes++] = Data[I];
   *Written = Length;
   return MtkStpOk;
+}
+
+static unsigned Hex(const char *Text, unsigned char *Data)
+{
+  unsigned Length = 0;
+  for (; Text[0]; Text += 2, ++Length)
+    Data[Length] = (unsigned char)(((Text[0] <= '9' ? Text[0] - '0' : Text[0] - 'a' + 10) << 4) |
+                                   (Text[1] <= '9' ? Text[1] - '0' : Text[1] - 'a' + 10));
+  return Length;
 }
 
 static int Equals(const unsigned char *A, const unsigned char *B, unsigned Length)
@@ -66,291 +87,261 @@ static int Equals(const unsigned char *A, const unsigned char *B, unsigned Lengt
   return 1;
 }
 
-static int Mandatory(unsigned Channel, const unsigned char *Reply, unsigned Length, unsigned Split, uint64_t Now)
+/* The chip reads what the driver wrote; the last WMT payload is kept. */
+static int PeerReceive(void)
 {
-  unsigned Encoded;
-  CHECK(MtkStpEncode(MTK_STP_BTIF_MANDATORY, Channel, Reply, Length, Inbound,
-                     sizeof(Inbound), &Encoded) == MtkStpOk && Split <= Encoded);
-  CHECK(MtkWmtModeReceive(&Mode, Inbound, Split, Now) == MtkWmtPending);
-  CHECK(MtkWmtModeReceive(&Mode, Inbound + Split, Encoded - Split, Now) == MtkWmtPending);
+  CommandBytes = 0;
+  for (unsigned Position = 0; Position < OutboundBytes;) {
+    unsigned Used;
+    MTK_STP_FRAME Frame;
+    int Full = Mode.Stage >= MtkWmtModeQueryFull;
+    MTK_STP_STATUS Status = Full ?
+      MtkStpFullReceive(&Peer, Outbound + Position, OutboundBytes - Position, &Used, &Frame) :
+      MtkStpReceive(&PeerDecoder, Outbound + Position, OutboundBytes - Position, &Used, &Frame);
+    CHECK(Status == MtkStpFrameReady || Status == MtkStpNeedMore);
+    Position += Used;
+    if (Status != MtkStpFrameReady) continue;
+    CHECK(Frame.Channel == 4 && Frame.Length <= sizeof(Command));
+    for (CommandBytes = 0; CommandBytes < Frame.Length; ++CommandBytes)
+      Command[CommandBytes] = Frame.Data[CommandBytes];
+    if (Full) CHECK(MtkStpFullAccept(&Peer) == MtkStpOk);
+  }
+  OutboundBytes = 0;
   return 0;
 }
 
-static int Start(unsigned Split)
+/* One chip frame reaches the driver cut in two at Split. */
+static int Answer(unsigned Channel, const unsigned char *Data, unsigned Length, unsigned Split,
+                  MTK_WMT_STATUS Expected)
 {
-  Bytes = LastFull = Writes = Block = Short = 0;
-  CHECK(MtkWmtModeInit(&Mode, &Mode, MandatoryWrite, FullWrite, 0) == MtkWmtPending);
-  Block = 1;
-  CHECK(MtkWmtModeService(&Mode, 0) == MtkWmtPending && Writes == 0);
-  Block = 0;
-  /* GEN_HCR, GEN_HVR and GEN_FVR come before the STP mode exchange. */
-  const unsigned char Addresses[] = {8, 0, 4};
-  const uint32_t Values[] = {0x6789, 0x8a00, 0x1234};
+  InboundBytes = 0;
+  if (Mode.Stage < MtkWmtModeQueryFull)
+    CHECK(MtkStpEncode(MTK_STP_BTIF_MANDATORY, Channel, Data, Length, Inbound,
+                       sizeof(Inbound), &InboundBytes) == MtkStpOk);
+  else
+    CHECK(MtkStpFullTransmit(&Peer, Channel, Data, Length, Now) == MtkStpOk);
+  if (Split > InboundBytes) Split = InboundBytes;
+  MTK_WMT_STATUS Status = MtkWmtModeReceive(&Mode, Inbound, Split, Now);
+  if (Status == MtkWmtPending) Status = MtkWmtModeReceive(&Mode, Inbound + Split, InboundBytes - Split, Now);
+  CHECK(Status == Expected);
+  return 0;
+}
+
+static int Begin(unsigned Split)
+{
+  static const uint32_t Values[] = {0x6789, 0x8a00, 0x1234};
+  static const unsigned char Offsets[] = {8, 0, 4};
+  Block = Short = OutboundBytes = 0;
+  MtkStpDecoderInit(&PeerDecoder, MTK_STP_BTIF_MANDATORY);
+  CHECK(MtkWmtModeInit(&Mode, &Mode, MandatoryWrite, FullWrite, Now, UTC_US(10)) == MtkWmtPending);
   for (unsigned I = 0; I < 3; ++I) {
-    unsigned char Command[20] = {1, 8, 16, 0, 2, 1, 0, 1};
-    unsigned char Reply[16] = {2, 8, 4, 0, 0, 0, 0, 1};
-    Command[8] = Reply[8] = Addresses[I];
-    Command[11] = Reply[11] = 0x80;
-    Command[16] = Command[17] = 0xff;
+    unsigned char Read[20], Reply[16];
+    CHECK(Hex("0108100002010001" "00000080" "00000000" "ffff0000", Read) == sizeof(Read));
+    CHECK(Hex("0208040000000001" "00000080" "00000000", Reply) == sizeof(Reply));
+    Read[8] = Reply[8] = Offsets[I];
     Reply[12] = (unsigned char)Values[I];
     Reply[13] = (unsigned char)(Values[I] >> 8);
-    CHECK(MtkWmtModeService(&Mode, 1) == MtkWmtPending && Writes == I + 1 && !LastFull);
-    CHECK(Bytes == sizeof(Command) + 6 && Equals(Outbound + 4, Command, sizeof(Command)));
-    CHECK(!Mandatory(4, Reply, 5, 3, 1));
-    CHECK(!Mandatory(4, Reply + 5, sizeof(Reply) - 5, Split, 1));
+    CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtPending && !PeerReceive());
+    CHECK(CommandBytes == sizeof(Read) && Equals(Command, Read, sizeof(Read)));
+    CHECK(!Answer(4, Reply, 5, 3, MtkWmtPending) && (unsigned)Mode.Stage == I);
+    CHECK(!Answer(4, Reply + 5, sizeof(Reply) - 5, Split, MtkWmtPending));
   }
-  CHECK(Mode.ChipId == Values[0] && Mode.HardwareVersion == Values[1] &&
-        Mode.FirmwareVersion == Values[2]);
-  CHECK(MtkWmtModeService(&Mode, 1) == MtkWmtPending && Writes == 4 && !LastFull);
-  CHECK(Bytes == sizeof(Query) + 6 && Equals(Outbound + 4, Query, sizeof(Query)));
-  CHECK(MtkWmtModeService(&Mode, 2) == MtkWmtPending && Writes == 4);
-  CHECK(!Mandatory(0, Initial, 3, 1, 2));
-  CHECK(!Mandatory(4, Initial, 3, 2, 2));
-  CHECK(Mode.Stage == MtkWmtModeQueryMandatory);
-  CHECK(!Mandatory(4, Initial + 3, sizeof(Initial) - 3, Split, 3));
-  CHECK(MtkWmtModeService(&Mode, 4) == MtkWmtPending);
-  CHECK(Writes == 5 && !LastFull && Bytes == sizeof(Set) + 6 &&
-        Equals(Outbound + 4, Set, sizeof(Set)));
+  CHECK(Mode.ChipId == Values[0] && Mode.HardwareVersion == Values[1] && Mode.FirmwareVersion == Values[2]);
   return 0;
 }
 
-static int Switch(unsigned Split)
+/* The driver sends the step's command once, after its delay. */
+static int Expect(unsigned Index)
 {
-  CHECK(!Start(Split));
-  unsigned Encoded;
-  // A full-mode frame may follow the mandatory ACK in one FIFO service pass.
-  const unsigned char Noise = 0x11;
-  CHECK(MtkStpEncode(MTK_STP_BTIF_MANDATORY, 4, Changed, sizeof(Changed),
-                     Inbound, sizeof(Inbound), &Encoded) == MtkStpOk);
-  CHECK(MtkStpFullInit(&Peer, Inbound + Encoded, PeerWrite) == MtkStpOk);
-  CHECK(MtkStpFullTransmit(&Peer, 0, &Noise, 1, 5) == MtkStpOk);
-  CHECK(MtkWmtModeReceive(&Mode, Inbound, Encoded + Peer.TxLength, 5) == MtkWmtPending);
-  CHECK(Mode.Stage == MtkWmtModeQueryFull && Mode.Link.RxNext == 1 && Mode.Link.AckPending);
-  CHECK(MtkWmtModeService(&Mode, 5) == MtkWmtPending && Writes == 6 && LastFull);
-  CHECK(Bytes == sizeof(Ack) && Equals(Outbound, Ack, sizeof(Ack)));
-  CHECK(MtkStpFullReceive(&Peer, Outbound, Bytes, &Encoded, &(MTK_STP_FRAME){0}) == MtkStpNeedMore);
-  CHECK(Peer.TxLength == 0);
-  CHECK(MtkWmtModeService(&Mode, 14) == MtkWmtPending && Writes == 6);
+  CHECK(Mode.Stage == Script[Index].Stage);
+  if (Script[Index].DelayMs) {
+    Now += Script[Index].DelayMs - 1U;
+    CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtPending && !PeerReceive() && !CommandBytes);
+    ++Now;
+  }
+  unsigned char Bytes[64];
+  unsigned Length = Hex(Script[Index].Command, Bytes);
+  CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtPending && !PeerReceive());
+  CHECK(CommandBytes == Length && Equals(Command, Bytes, Length));
+  CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtPending && !PeerReceive() && !CommandBytes);
+  return 0;
+}
+
+static int Reply(unsigned Index, unsigned Split)
+{
+  unsigned Length = Hex(Script[Index].Event, Event);
+  /* The header length of the A-die event announces nine bytes. */
+  while (Length < 4U + Event[2]) Event[Length++] = 0x31;
+  if (Script[Index].Stage == MtkWmtModeSetFull) {
+    CHECK(MtkStpFullInit(&Peer, 0, PeerWrite) == MtkStpOk);
+    /* A full-mode frame may follow the mandatory event in one FIFO pass. */
+    CHECK(MtkStpEncode(MTK_STP_BTIF_MANDATORY, 4, Event, Length, Inbound,
+                       sizeof(Inbound), &InboundBytes) == MtkStpOk);
+    CHECK(MtkStpFullTransmit(&Peer, 0, Event, 1, Now) == MtkStpOk);
+    CHECK(MtkWmtModeReceive(&Mode, Inbound, InboundBytes, Now) == MtkWmtPending);
+    CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtPending && !PeerReceive() && !CommandBytes && !Peer.TxLength);
+    return 0;
+  }
+  return Answer(4, Event, Length, Split, MtkWmtPending);
+}
+
+static int Finish(unsigned Index, unsigned Split)
+{
+  for (; Index < STEPS; ++Index) {
+    int Line = Expect(Index);
+    if (!Line) Line = Reply(Index, Split);
+    if (Line) return Line;
+  }
+  CHECK(Mode.Stage == MtkWmtModeReady);
+  CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtOk && !PeerReceive() && !Peer.TxLength);
+  CHECK(MtkWmtModeService(&Mode, Now + 60000) == MtkWmtOk);
+  return 0;
+}
+
+static int Until(unsigned Index)
+{
+  int Line = Begin(4);
+  for (unsigned I = 0; !Line && I < Index; ++I)
+    if (!(Line = Expect(I))) Line = Reply(I, 0);
+  return Line ? Line : Expect(Index);
+}
+
+static unsigned StepOf(unsigned Stage)
+{
+  for (unsigned I = 0; I < STEPS; ++I)
+    if ((unsigned)Script[I].Stage == Stage) return I;
+  return STEPS;
+}
+
+/* Every step with a wrong status, and with no event at all. */
+static int Failures(unsigned Index, unsigned Silent)
+{
+  unsigned Compared = Hex(Script[Index].Event, Event) && Event[1] != 0x14;
+  MTK_WMT_STATUS Reason = Silent ? MtkWmtUncertain : MtkWmtRejected;
+  int Line = Until(Index);
+  if (Line) return Line;
+  for (unsigned Attempt = 1; ; ++Attempt) {
+    int Last = Attempt == Script[Index].Attempts;
+    MTK_WMT_STATUS Expected = Last && Script[Index].OnFail == FATAL && (Silent || Compared) ? Reason : MtkWmtPending;
+    if (Silent) {
+      /* The chip takes the frame but does not answer the command. */
+      if (Mode.Stage >= MtkWmtModeQueryFull) {
+        InboundBytes = 0;
+        CHECK(MtkStpFullService(&Peer, Now) == MtkStpOk);
+        CHECK(MtkWmtModeReceive(&Mode, Inbound, InboundBytes, Now) == MtkWmtPending && !Mode.Link.TxLength);
+      }
+      Now += MTK_WMT_MODE_TIMEOUT_MS - 1U;
+      CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtPending && Mode.Stage == Script[Index].Stage && Mode.Sent);
+      ++Now;
+      CHECK(MtkWmtModeService(&Mode, Now) == Expected);
+    } else {
+      unsigned Length = Hex(Script[Index].Event, Event);
+      Event[4] ^= 1;
+      CHECK(!Answer(4, Event, Length, 0, Expected));
+    }
+    CHECK(Mode.Attempts <= Attempt);
+    if (Expected != MtkWmtPending) {
+      CHECK(Mode.Failure == Reason && MtkWmtModeService(&Mode, Now) == Reason && !Mode.FailedSteps);
+      CHECK(MtkWmtModeReceive(&Mode, Inbound, 1, Now) == Reason && !OutboundBytes);
+      return 0;
+    }
+    if (Last) break;
+    CHECK(!Expect(Index));
+  }
+  if (!Silent && !Compared) {
+    CHECK(!Mode.FailedSteps && Mode.Stage == Script[Index].Stage + 1);
+    return Finish(Index + 1, 0);
+  }
+  CHECK(Mode.FailedSteps == 1U << Script[Index].Stage && (unsigned)Mode.Stage == Script[Index].OnFail);
+  /* UTC in the script counts from Begin; a timeout shifts it. */
+  Mode.UtcUs -= Silent ? MTK_WMT_MODE_TIMEOUT_MS * 1000ULL : 0;
+  for (unsigned I = Index + 1; I < StepOf(Script[Index].OnFail); ++I)
+    Mode.UtcUs += Script[I].DelayMs * 1000ULL;
+  return Finish(StepOf(Script[Index].OnFail), 0);
+}
+
+static int Transport(void)
+{
+  /* A second A-die attempt is enough. */
+  unsigned Adie = StepOf(MtkWmtModeQueryAdie);
+  int Line = Until(Adie);
+  if (Line) return Line;
+  CHECK(!Answer(4, (const unsigned char[]){2, 2, 5, 0, 1}, 5, 0, MtkWmtPending));
+  CHECK(!Mode.Sent && Mode.Stage == MtkWmtModeQueryAdie);
+  CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtPending && !PeerReceive() && CommandBytes == 5);
+  /* Another task's payload does not answer the command. */
+  CHECK(!Answer(0, Event, 1, 0, MtkWmtPending) && Mode.Stage == MtkWmtModeQueryAdie);
+  CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtPending && !PeerReceive() && !CommandBytes);
+  /* wmt_parser_data keeps LTE coexistence messages out of the reply. */
+  static const unsigned char Coex[] = {2, 0x16, 1, 0, 0};
+  static const unsigned char Mixed[] = {2, 0x16, 1, 0, 0, 2, 2, 5, 0, 0, 0x31, 0x31, 0x31, 0x31};
+  CHECK(!Answer(4, Coex, sizeof(Coex), 0, MtkWmtPending) && Mode.Sent && !Mode.ReplyBytes);
+  CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtPending && !PeerReceive() && !CommandBytes);
+  CHECK(!Answer(4, Mixed, sizeof(Mixed), 7, MtkWmtPending) && Mode.Stage == MtkWmtModeBtTssi);
+  if ((Line = Finish(Adie + 1, 3))) return Line;
+  CHECK(!Mode.FailedSteps);
+
+  /* The header of the firmware's assert text ends the start at once. */
+  for (unsigned Full = 0; Full < 2; ++Full) {
+    unsigned char Assert[] = {0x80, 0x50, 0x10, 0};
+    Assert[3] = Full ? 0xe0 : 0;
+    if ((Line = Until(StepOf(Full ? MtkWmtModeQueryAdie : MtkWmtModeQueryMandatory)))) return Line;
+    CHECK(MtkWmtModeReceive(&Mode, Assert, sizeof(Assert), Now) == MtkWmtMalformed);
+    CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtMalformed);
+  }
+
+  /* Stock flushes what arrives between two commands. */
+  unsigned Set = StepOf(MtkWmtModeSetFull);
+  if ((Line = Until(Set)) || (Line = Reply(Set, 0))) return Line;
+  CHECK(!Answer(4, Event, 4, 0, MtkWmtPending) && !Mode.Sent && !Mode.ReplyBytes);
+  if ((Line = Finish(Set + 1, 0))) return Line;
+
+  /* The register read compares the echoed address. */
+  Now += 100;
+  Block = Short = OutboundBytes = 0;
+  CHECK(MtkWmtModeInit(&Mode, &Mode, MandatoryWrite, FullWrite, Now, 0) == MtkWmtPending);
   Block = 1;
-  CHECK(MtkWmtModeService(&Mode, 15) == MtkWmtPending && Writes == 6);
+  CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtPending && !Mode.Sent);
   Block = 0;
-  CHECK(MtkWmtModeService(&Mode, 16) == MtkWmtPending && Writes == 7 && LastFull);
-  CHECK(Bytes == sizeof(Query) + 6 && Equals(Outbound + 4, Query, sizeof(Query)));
-  CHECK(Outbound[0] == 0x80 && Outbound[1] == 0x40 && Outbound[2] == 5 && Outbound[3] == 0xc5);
-  return 0;
-}
-
-/* Finish the mode switch and deliver the chip-ID command to the peer. */
-static int SetupChip(unsigned Split, int CommandAckFirst, int ChipAck)
-{
-  CHECK(!Switch(Split));
-  unsigned Used;
-  MTK_STP_FRAME Request;
-  CHECK(MtkStpFullReceive(&Peer, Outbound, Bytes, &Used, &Request) == MtkStpFrameReady);
-  CHECK(Used == Bytes && Request.Channel == 4 && Request.Length == sizeof(Query));
-  if (CommandAckFirst) {
-    CHECK(MtkStpFullAccept(&Peer) == MtkStpOk);
-    CHECK(MtkStpFullService(&Peer, 17) == MtkStpOk);
-    CHECK(MtkWmtModeReceive(&Mode, Peer.Context, sizeof(Ack), 17) == MtkWmtPending);
-    CHECK(Mode.Link.TxLength == 0 && MtkWmtModeService(&Mode, 17) == MtkWmtPending);
-  }
-  CHECK(MtkStpFullTransmit(&Peer, 4, Verified, sizeof(Verified), 17) == MtkStpOk);
-  const unsigned char *Data = Peer.Context;
-  CHECK(MtkWmtModeReceive(&Mode, Data, Split, 17) == MtkWmtPending);
-  CHECK(MtkWmtModeReceive(&Mode, Data + Split, Peer.TxLength - Split, 17) == MtkWmtPending);
-  CHECK(Mode.Stage == MtkWmtModeSetChipId && Mode.Link.AckPending);
-  if (!CommandAckFirst) {
-    Block = 1;
-    CHECK(MtkWmtModeService(&Mode, 17) == MtkWmtPending && Mode.Link.TxLength != 0);
-    CHECK(MtkStpFullAccept(&Peer) == MtkStpOk);
-    CHECK(MtkStpFullService(&Peer, 18) == MtkStpOk);
-    CHECK(MtkWmtModeReceive(&Mode, Peer.Context, sizeof(Ack), 18) == MtkWmtPending);
-  }
+  CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtPending && Mode.Sent);
+  CHECK(!Answer(4, (const unsigned char[]){2, 8, 4, 0, 0, 0, 0, 1, 4, 0, 0, 0x80, 0, 0, 0, 0}, 16, 0,
+                MtkWmtMalformed));
+  /* An unacknowledged full-mode frame is sent again, then faults the link. */
+  Line = Until(StepOf(MtkWmtModeSetChipId));
+  if (Line) return Line;
+  Now += MTK_STP_FULL_ACK_MS;
+  CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtPending && !PeerReceive() && !CommandBytes);
+  Now += MTK_STP_FULL_ACK_MS * MTK_STP_FULL_RETRIES;
+  CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtUncertain && Mode.Failure == MtkWmtUncertain);
+  /* A FIFO that never takes the command, and a partial write. */
+  CHECK(MtkWmtModeInit(&Mode, &Mode, MandatoryWrite, FullWrite, Now, 0) == MtkWmtPending);
   Block = 1;
-  CHECK(MtkWmtModeService(&Mode, 19) == MtkWmtPending && Mode.Link.AckPending);
+  Now += MTK_WMT_MODE_TIMEOUT_MS;
+  CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtUncertain);
   Block = 0;
-  CHECK(MtkWmtModeService(&Mode, 20) == MtkWmtPending && Mode.Link.RxNext == 2);
-  CHECK(Bytes == sizeof(SetChipId) + 6 && Equals(Outbound + 4, SetChipId, sizeof(SetChipId)));
-  CHECK(MtkStpFullReceive(&Peer, Outbound, Bytes, &Used, &Request) == MtkStpFrameReady);
-  CHECK(Used == Bytes && Request.Channel == 4 && Request.Length == sizeof(SetChipId) &&
-        Equals(Request.Data, SetChipId, sizeof(SetChipId)) && Peer.TxLength == 0);
-  CHECK(MtkStpFullAccept(&Peer) == MtkStpOk);
-  CHECK(MtkStpFullService(&Peer, 21) == MtkStpOk);
-  if (ChipAck) {
-    CHECK(MtkWmtModeReceive(&Mode, Peer.Context, sizeof(Ack), 21) == MtkWmtPending);
-    CHECK(!Mode.Link.TxLength);
-  } else {
-    CHECK(Mode.Link.TxLength != 0);
-  }
-  return 0;
-}
-
-/* Complete chip-ID setup and deliver the first A-die query. */
-static int SetupAdie(unsigned Split, int CommandAckFirst, int AdieAck)
-{
-  CHECK(!SetupChip(Split, CommandAckFirst, 1));
-  CHECK(MtkStpFullTransmit(&Peer, 4, ChipReply, sizeof(ChipReply), 21) == MtkStpOk);
-  const unsigned char *Data = Peer.Context;
-  unsigned Cut = Split % (Peer.TxLength + 1U);
-  CHECK(MtkWmtModeReceive(&Mode, Data, Cut, 21) == MtkWmtPending);
-  CHECK(MtkWmtModeReceive(&Mode, Data + Cut, Peer.TxLength - Cut, 21) == MtkWmtPending);
-  CHECK(Mode.Stage == MtkWmtModeQueryAdie && Mode.ChipSetupStatus == MtkWmtOk && Mode.Link.AckPending);
-  CHECK(MtkWmtModeService(&Mode, 22) == MtkWmtPending && Mode.AdieAttempts == 1);
-  CHECK(Bytes == sizeof(QueryAdie) + 6 && Equals(Outbound + 4, QueryAdie, sizeof(QueryAdie)));
-  unsigned Used;
-  MTK_STP_FRAME Request;
-  CHECK(MtkStpFullReceive(&Peer, Outbound, Bytes, &Used, &Request) == MtkStpFrameReady);
-  CHECK(Used == Bytes && Request.Channel == 4 && Request.Length == sizeof(QueryAdie) &&
-        Equals(Request.Data, QueryAdie, sizeof(QueryAdie)) && Peer.TxLength == 0);
-  CHECK(MtkStpFullAccept(&Peer) == MtkStpOk);
-  CHECK(MtkStpFullService(&Peer, 23) == MtkStpOk);
-  if (AdieAck) {
-    CHECK(MtkWmtModeReceive(&Mode, Peer.Context, sizeof(Ack), 23) == MtkWmtPending);
-    CHECK(!Mode.Link.TxLength);
-  } else {
-    CHECK(Mode.Link.TxLength != 0);
-  }
-  return 0;
-}
-
-/* The next attempt sends the same read-only A-die query. */
-static int RetryQuery(uint64_t Now)
-{
-  unsigned Used;
-  MTK_STP_FRAME Request;
-  CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtPending && Mode.AdieAttempts == 2);
-  CHECK(Bytes == sizeof(QueryAdie) + 6 && Equals(Outbound + 4, QueryAdie, sizeof(QueryAdie)));
-  CHECK(MtkStpFullReceive(&Peer, Outbound, Bytes, &Used, &Request) == MtkStpFrameReady);
-  CHECK(Used == Bytes && Request.Channel == 4 && Request.Length == sizeof(QueryAdie) &&
-        Equals(Request.Data, QueryAdie, sizeof(QueryAdie)) && Peer.TxLength == 0);
-  CHECK(MtkStpFullAccept(&Peer) == MtkStpOk);
-  CHECK(MtkStpFullService(&Peer, Now + 1) == MtkStpOk);
-  CHECK(MtkWmtModeReceive(&Mode, Peer.Context, sizeof(Ack), Now + 1) == MtkWmtPending);
-  CHECK(!Mode.Link.TxLength);
-  return 0;
-}
-
-static int Confirm(unsigned Split, int CommandAckFirst)
-{
-  CHECK(!SetupAdie(Split, CommandAckFirst, 1));
-  CHECK(MtkStpFullTransmit(&Peer, 4, AdieReply, sizeof(AdieReply), 23) == MtkStpOk);
-  const unsigned char *Data = Peer.Context;
-  unsigned Cut = Split % (Peer.TxLength + 1U);
-  CHECK(MtkWmtModeReceive(&Mode, Data, Cut, 23) == MtkWmtPending);
-  CHECK(MtkWmtModeReceive(&Mode, Data + Cut, Peer.TxLength - Cut, 23) == MtkWmtPending);
-  CHECK(Mode.Stage == MtkWmtModeReady && Mode.AdieReplyStatus == MtkWmtOk && Mode.Link.AckPending);
-  CHECK(MtkWmtModeService(&Mode, 24) == MtkWmtOk && Mode.Link.RxNext == 4 && Mode.Link.TxNext == 3);
-  return 0;
-}
-
-static int Failures(void)
-{
-  unsigned Encoded;
-  /* A failed set-chip-ID response is logged, then A-die is queried. */
-  const unsigned char ChipDenied[] = {2, 2, 1, 0, 1};
-  CHECK(!SetupChip(0, 1, 1));
-  CHECK(MtkStpFullTransmit(&Peer, 4, ChipDenied, sizeof(ChipDenied), 21) == MtkStpOk);
-  CHECK(MtkWmtModeReceive(&Mode, Peer.Context, Peer.TxLength, 21) == MtkWmtPending);
-  CHECK(Mode.Stage == MtkWmtModeQueryAdie && Mode.ChipSetupStatus == MtkWmtRejected);
-  CHECK(MtkWmtModeService(&Mode, 22) == MtkWmtPending && Mode.AdieAttempts == 1);
-  CHECK(!SetupChip(0, 1, 1));
-  CHECK(MtkWmtModeService(&Mode, 20 + MTK_WMT_MODE_TIMEOUT_MS - 1) == MtkWmtPending);
-  CHECK(MtkWmtModeService(&Mode, 20 + MTK_WMT_MODE_TIMEOUT_MS) == MtkWmtPending &&
-        Mode.Stage == MtkWmtModeQueryAdie && Mode.ChipSetupStatus == MtkWmtUncertain);
-  /* A late reply can reach receive before the timer processes expiry. */
-  CHECK(!SetupChip(0, 1, 1));
-  CHECK(MtkStpFullTransmit(&Peer, 4, ChipReply, sizeof(ChipReply), 21) == MtkStpOk);
-  CHECK(MtkWmtModeReceive(&Mode, Peer.Context, Peer.TxLength,
-                          20 + MTK_WMT_MODE_TIMEOUT_MS) == MtkWmtPending);
-  CHECK(Mode.Stage == MtkWmtModeQueryAdie && Mode.ChipSetupStatus == MtkWmtUncertain &&
-        MtkWmtModeService(&Mode, 20 + MTK_WMT_MODE_TIMEOUT_MS) == MtkWmtPending);
-  const unsigned char ChipMalformed[] = {2, 3, 1, 0, 0};
-  CHECK(!SetupChip(0, 1, 1));
-  CHECK(MtkStpFullTransmit(&Peer, 4, ChipMalformed, sizeof(ChipMalformed), 21) == MtkStpOk);
-  CHECK(MtkWmtModeReceive(&Mode, Peer.Context, Peer.TxLength, 21) == MtkWmtPending);
-  CHECK(Mode.Stage == MtkWmtModeQueryAdie && Mode.ChipSetupStatus == MtkWmtMalformed);
-  CHECK(MtkWmtModeService(&Mode, 22) == MtkWmtPending && Mode.AdieAttempts == 1);
-  /* An unacknowledged STP frame faults rather than being replayed as a new command. */
-  CHECK(!SetupChip(0, 1, 0));
-  CHECK(MtkWmtModeService(&Mode, 20 + MTK_STP_FULL_ACK_MS * (MTK_STP_FULL_RETRIES + 1U)) == MtkWmtUncertain &&
-        Mode.Failure == MtkWmtUncertain);
-
-  /* Stock retries a rejected A-die query once and requires success. */
-  const unsigned char AdieDenied[] = {2, 2, 5, 0, 1};
-  CHECK(!SetupAdie(0, 1, 1));
-  CHECK(MtkStpFullTransmit(&Peer, 4, AdieDenied, sizeof(AdieDenied), 23) == MtkStpOk);
-  CHECK(MtkWmtModeReceive(&Mode, Peer.Context, Peer.TxLength, 23) == MtkWmtPending);
-  CHECK(Mode.Stage == MtkWmtModeQueryAdie && !Mode.Sent && Mode.AdieAttempts == 1);
-  CHECK(!RetryQuery(24));
-  CHECK(MtkStpFullTransmit(&Peer, 4, AdieReply, sizeof(AdieReply), 25) == MtkStpOk);
-  CHECK(MtkWmtModeReceive(&Mode, Peer.Context, Peer.TxLength, 25) == MtkWmtPending);
-  CHECK(Mode.Stage == MtkWmtModeReady && Mode.AdieReplyStatus == MtkWmtOk && Mode.AdieAttempts == 2);
-  CHECK(MtkWmtModeService(&Mode, 26) == MtkWmtOk);
-
-  CHECK(!SetupAdie(0, 1, 1));
-  CHECK(MtkStpFullTransmit(&Peer, 4, AdieDenied, sizeof(AdieDenied), 23) == MtkStpOk);
-  CHECK(MtkWmtModeReceive(&Mode, Peer.Context, Peer.TxLength, 23) == MtkWmtPending);
-  CHECK(!RetryQuery(24));
-  CHECK(MtkStpFullTransmit(&Peer, 4, AdieDenied, sizeof(AdieDenied), 25) == MtkStpOk);
-  CHECK(MtkWmtModeReceive(&Mode, Peer.Context, Peer.TxLength, 25) == MtkWmtRejected &&
-        Mode.Failure == MtkWmtRejected && Mode.AdieAttempts == 2);
-
-  /* A missing reply gets one more query; a second timeout is fatal. */
-  CHECK(!SetupAdie(0, 1, 1));
-  CHECK(MtkWmtModeService(&Mode, 22 + MTK_WMT_MODE_TIMEOUT_MS) == MtkWmtPending &&
-        !Mode.Sent && Mode.AdieAttempts == 1);
-  CHECK(!RetryQuery(23 + MTK_WMT_MODE_TIMEOUT_MS));
-  CHECK(MtkWmtModeService(&Mode, 23 + 2 * MTK_WMT_MODE_TIMEOUT_MS) == MtkWmtUncertain &&
-        Mode.Failure == MtkWmtUncertain && Mode.AdieAttempts == 2);
-  CHECK(!SetupAdie(0, 1, 0));
-  CHECK(MtkWmtModeService(&Mode, 22 + MTK_STP_FULL_ACK_MS * (MTK_STP_FULL_RETRIES + 1U)) == MtkWmtUncertain &&
-        Mode.AdieAttempts == 1);
-  const unsigned char Denied[] = {2, 4, 2, 0, 1, 3};
-  const unsigned char Wrong[] = {2, 4, 2, 0, 0, 4};
-  CHECK(MtkWmtModeInit(&Mode, &Mode, MandatoryWrite, FullWrite, 0) == MtkWmtPending);
-  CHECK(MtkWmtModeService(&Mode, 1) == MtkWmtPending);
-  const unsigned char BadAddress[16] = {2, 8, 4, 0, 0, 0, 0, 1, 4, 0, 0, 0x80};
-  CHECK(MtkStpEncode(MTK_STP_BTIF_MANDATORY, 4, BadAddress, sizeof(BadAddress),
-                     Inbound, sizeof(Inbound), &Encoded) == MtkStpOk);
-  CHECK(MtkWmtModeReceive(&Mode, Inbound, Encoded, 2) == MtkWmtMalformed);
-  CHECK(!Start(4));
-  CHECK(MtkStpEncode(MTK_STP_BTIF_MANDATORY, 4, Denied, sizeof(Denied),
-                     Inbound, sizeof(Inbound), &Encoded) == MtkStpOk);
-  CHECK(MtkWmtModeReceive(&Mode, Inbound, Encoded, 6) == MtkWmtRejected);
-  CHECK(MtkWmtModeService(&Mode, 7) == MtkWmtRejected && Writes == 5);
-  CHECK(!Start(5));
-  CHECK(MtkStpEncode(MTK_STP_BTIF_MANDATORY, 4, Wrong, sizeof(Wrong),
-                     Inbound, sizeof(Inbound), &Encoded) == MtkStpOk);
-  CHECK(MtkWmtModeReceive(&Mode, Inbound, Encoded, 6) == MtkWmtMalformed);
-  CHECK(MtkWmtModeService(&Mode, 7) == MtkWmtMalformed && Writes == 5);
-  CHECK(!Start(6));
-  CHECK(MtkWmtModeService(&Mode, 4 + MTK_WMT_MODE_TIMEOUT_MS - 1) == MtkWmtPending);
-  CHECK(MtkWmtModeService(&Mode, 4 + MTK_WMT_MODE_TIMEOUT_MS) == MtkWmtUncertain);
-  CHECK(MtkWmtModeReceive(&Mode, Inbound, Encoded, 5 + MTK_WMT_MODE_TIMEOUT_MS) == MtkWmtUncertain);
-  CHECK(Writes == 5);
-  CHECK(!Switch(7));
-  CHECK(MtkWmtModeService(&Mode, 16 + MTK_STP_FULL_ACK_MS) == MtkWmtPending);
-  CHECK(Writes == 8 && Bytes == sizeof(Query) + 10 &&
-        Equals(Outbound, (const unsigned char[]){0x7f, 0x7f, 0x7f, 0x7f}, 4));
-  CHECK(MtkWmtModeService(&Mode, 16 + MTK_WMT_MODE_TIMEOUT_MS) == MtkWmtUncertain);
-  CHECK(Writes == 8);
-  CHECK(MtkWmtModeInit(&Mode, &Mode, MandatoryWrite, FullWrite, 0) == MtkWmtPending);
+  CHECK(MtkWmtModeInit(&Mode, &Mode, MandatoryWrite, FullWrite, Now, 0) == MtkWmtPending);
   Short = 1;
-  CHECK(MtkWmtModeService(&Mode, 1) == MtkWmtUncertain);
+  CHECK(MtkWmtModeService(&Mode, Now) == MtkWmtUncertain);
   Short = 0;
-  CHECK(MtkWmtModeService(&Mode, 2) == MtkWmtUncertain && Writes == 9);
+  CHECK(MtkWmtModeInit(&Mode, 0, 0, FullWrite, Now, 0) == MtkWmtInvalid);
   return 0;
 }
 
 int TestMain(void)
 {
-  for (unsigned Split = 0; Split <= 13; ++Split) {
-    int Line = Confirm(Split, 0);
+  Now = 1000;
+  for (unsigned Split = 0; Split <= 20; ++Split) {
+    int Line = Begin(Split);
+    if (!Line) Line = Finish(0, Split);
     if (Line) return Line;
-    Line = Confirm(Split, 1);
-    if (Line) return Line;
+    CHECK(!Mode.FailedSteps);
   }
-  return Failures();
+  for (unsigned Index = 0; Index < STEPS; ++Index)
+    for (unsigned Silent = 0; Silent < 2; ++Silent) {
+      int Line = Failures(Index, Silent);
+      if (Line) return Line;
+    }
+  return Transport();
 }
 
 #ifdef STP_TEST_NATIVE
@@ -358,7 +349,7 @@ int main(void)
 {
   int Line = TestMain();
   if (Line) fprintf(stderr, "MtkWmtModeTest.c:%d\n", Line);
-  else printf("WMT mode switch passed %u assertions\n", T70WmtModeAssertions);
+  else printf("WMT power-on passed %u assertions\n", T70WmtModeAssertions);
   return !!Line;
 }
 #endif

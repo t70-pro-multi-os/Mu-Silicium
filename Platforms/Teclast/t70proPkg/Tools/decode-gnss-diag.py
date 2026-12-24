@@ -50,7 +50,8 @@ DETAILS = {0: "none", 1: "supplier offers no GPS function", 2: "CONN channel not
            3: "engine lock wait expired", 4: "engine host not built in",
            5: "L5 open failed; L1 only until ResetEngine", 6: "libmnl aborted; restarting in a new host",
            7: "engine reported a channel reset", 8: "CONN channel reset",
-           9: "engine asked for a CONN assert", 10: "engine asked to be restarted"}
+           9: "engine asked for a CONN assert", 10: "engine asked to be restarted",
+           11: "engine silent for 10 s; restarted"}
 MNL = {0: "MNL_OK", -1: "MNL_E_INVALID", -2: "MNL_E_IMAGE", -3: "MNL_E_MEMORY", -4: "MNL_E_EXEC",
        -5: "MNL_E_SYMBOL", -6: "MNL_E_TIMEOUT", -7: "MNL_E_LOWER", -8: "MNL_E_RESET",
        -9: "MNL_E_ENGINE", -10: "MNL_E_POISONED"}

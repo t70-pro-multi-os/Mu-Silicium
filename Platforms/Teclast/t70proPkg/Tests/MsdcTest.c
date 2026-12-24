@@ -1,28 +1,112 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "MediaTekTest.h"
 #include <Library/MsdcImplLib.h>
-MSDC_PLATFORM_INFO gPlatformInfo={.HostMask=2,.ReadOnly=TRUE,.MaxClockHz=25000000};
+MSDC_PLATFORM_INFO gPlatformInfo={.HostMask=2,.ReadOnly=TRUE,.MaxClockHz=25000000,.MsdcPadTuneReg=0xf0,.Sd18V=TRUE};
 static BOOLEAN Present = TRUE;
 static EFI_STATUS DetectStatus;
 static unsigned DetectCalls, RemoveOnSample, FailOnSample, GpioInits, PowerOns;
+static BOOLEAN RemoveOnce; // the detect pin bounces
 EFI_STATUS GetSourceClockRate(UINT32 i,UINTN *hz) { *hz=200000000; return EFI_SUCCESS; }
 static BOOLEAN SourceClockOn, TrackClockGating;
 EFI_STATUS SourceClockControl(UINT32 i,BOOLEAN on) { SourceClockOn=on; return EFI_SUCCESS; }
 EFI_STATUS ClockControl(UINT32 i,BOOLEAN on) { return EFI_SUCCESS; }
-EFI_STATUS PowerControl(UINT32 i,BOOLEAN on) { CHECK(on); PowerOns++; return EFI_SUCCESS; }
 EFI_STATUS InitGpio(UINT32 i) { GpioInits++; return EFI_SUCCESS; }
 EFI_STATUS GetCardPresent(UINT32 i,BOOLEAN *p) {
   DetectCalls++;
   *p=FALSE;
   if (DetectStatus != EFI_SUCCESS) return DetectStatus;
   if (FailOnSample && DetectCalls>=FailOnSample) return EFI_DEVICE_ERROR;
-  *p=Present && !(RemoveOnSample && DetectCalls>=RemoveOnSample);
+  *p=Present && !(RemoveOnSample && (RemoveOnce?DetectCalls==RemoveOnSample:DetectCalls>=RemoveOnSample));
   return EFI_SUCCESS;
 }
 #include "../../../../Silicon/MediaTek/MediaTekPkg/Drivers/MsdcDxe/MsdcDxe.c"
 #include "../../../../Silicon/MediaTek/MediaTekPkg/Drivers/MsdcDxe/MsdcUtils.c"
 static UINT32 Regs[256], LastCommand, TxWord, TxCompletionStatus;
+// The card behind AutoIdentify. Its supply, signal voltage and bus width follow the
+// SD rules that Linux states in core.c:1182-1268 (CMD11), core.c:1332-1394 (power)
+// and sd.c:863-893 (S18R, S18A).
+enum {
+  FaultCmd11NoReply=BIT0, FaultCmd11Crc=BIT1, FaultCmd11Error=BIT2, FaultDat0StaysHigh=BIT3,
+  FaultVmc=BIT4, FaultDat0StaysLow=BIT5,
+  FaultWidthApp=BIT6, FaultWidthNoReply=BIT7, FaultWidthCrc=BIT8, FaultWidthError=BIT9,
+  FaultDataLow=BIT10, FaultDataFour=BIT11, // broken blocks at 1.8 V, on four lines
+  FaultScrNoReply=BIT12
+};
+static struct {
+  UINT32 Faults;
+  BOOLEAN Uhs;             // offers S18A
+  BOOLEAN Low;             // signals at 1.8 V, until it loses power
+  BOOLEAN Switching;       // took CMD11 and has not seen the clock at 1.8 V yet
+  BOOLEAN App, S18a, Illegal, Selected;
+  BOOLEAN Fresh;           // no command since the power-on
+  unsigned Width;          // data lines in use, until CMD0 or a power-on
+  UINT32 Vmc;
+  UINT64 PowerNs, SwitchNs, ClockOffNs, ClockOnNs;
+} Card;
+static BOOLEAN FailOnlyLow;
+static unsigned IoSwitches, FailPowerOn, RemoveAtCommand;
+static unsigned HostWidth(void) {
+  return ((Regs[SDC_CFG/4]>>SDC_CFG_BUS_WIDTH_SHIFT)&3U)==MSDC_BUS_WIDTH_4?4:1;
+}
+static void CardReset0(void) { Card.Width=1; Card.App=Card.S18a=Card.Illegal=Card.Selected=FALSE; }
+// With Sd18V every power-on of the card is a power cycle, and a failed one leaves
+// the card off (MsdcPlatformTest.c).
+EFI_STATUS PowerControl(UINT32 i,BOOLEAN on) {
+  CHECK(i<=1 && on);
+  PowerOns++;
+  if (i==0) return EFI_SUCCESS;
+  CHECK(!(Regs[MSDC_CFG/4]&MSDC_CFG_CCKPD));
+  if (gPlatformInfo.Sd18V) { CardReset0(); Card.Low=Card.Switching=FALSE; Card.Vmc=3300000; }
+  if (PowerOns==FailPowerOn) { Card.Vmc=0; return EFI_DEVICE_ERROR; }
+  Card.Fresh=TRUE; Card.PowerNs=TimeNs;
+  return EFI_SUCCESS;
+}
+EFI_STATUS SetIoVoltage(UINT32 i,UINT32 uv) {
+  CHECK(i==1 && uv==1800000 && Card.Switching && !(Regs[MSDC_CFG/4]&MSDC_CFG_CCKPD));
+  IoSwitches++;
+  if (Card.Faults&FaultVmc) return EFI_DEVICE_ERROR;
+  Card.Vmc=uv;
+  return EFI_SUCCESS;
+}
+static void CardClock(BOOLEAN was,BOOLEAN on) {
+  if (was && !on) Card.ClockOffNs=TimeNs;
+  if (!was && on) {
+    if (Card.Fresh) CHECK(TimeNs-Card.PowerNs>=1000000);
+    Card.ClockOnNs=TimeNs;
+  }
+}
+// The card finishes the switch up to 1 ms after the clock is back, if the clock
+// was off for 5 ms or more and the lines are at 1.8 V.
+static void CardSettle(void) {
+  if (Card.Switching && Card.ClockOnNs>Card.ClockOffNs && Card.ClockOffNs>Card.SwitchNs &&
+      Card.Vmc==1800000 && Card.ClockOnNs-Card.ClockOffNs>=5000000 && TimeNs-Card.ClockOnNs>=900000 &&
+      !(Card.Faults&(FaultDat0StaysLow|FaultDat0StaysHigh))) {
+    Card.Switching=FALSE; Card.Low=TRUE;
+  }
+}
+// It pulls DAT0 low up to 1 ms after the reply to CMD11 and holds it until then.
+static BOOLEAN CardHoldsDat0(void) {
+  CardSettle();
+  return Card.Switching && !(Card.Faults&FaultDat0StaysHigh) && TimeNs-Card.SwitchNs>=900000;
+}
 static unsigned Writes, Commands, AutoClear, AutoCommand, AutoIdentify, FifoBytes, FifoReads;
+#define HOST_ERRORS (MSDC_INT_CMDTMO|MSDC_INT_CMDCRCERR|MSDC_INT_ACMDTMO|MSDC_INT_ACMDCRCERR|\
+                     MSDC_INT_DATTMO|MSDC_INT_DATCRCERR)
+// The host reported an error. Stock resets it before the next command
+// (mtk-mmc.c:1643, 2146).
+static BOOLEAN HostFailed;
+// Block reads over a failing bus. The host of a failed read stays busy until it is
+// reset. The card goes on sending until CMD12 or has finished by itself, and then it
+// does not answer CMD12.
+static struct {
+  BOOLEAN On, Busy, Sending;
+  BOOLEAN KeepsSending;
+  unsigned Faults;         // reads that will still fail
+  UINT32 With;             // the interrupt of a failed read, 0: none at all
+  BOOLEAN ThenStalls;      // none from the second failed read on
+  unsigned After;          // FIFO words before it
+  unsigned Resets;
+} Bus;
 // Separate deterministic TX FIFO model; RX and legacy direct-word tests unchanged.
 #ifndef MSDC_TEST_TX_CAPACITY
 #define MSDC_TEST_TX_CAPACITY 1024
@@ -81,7 +165,11 @@ UINT32 EFIAPI MmioRead32(UINTN a) {
   if (off==MSDC_INT && StreamStarted && StreamEmptyComplete && !(Regs[off/4]&MSDC_INT_CMDRDY))
     return Regs[off/4] | MSDC_INT_XFER_COMPL | StreamError;
   if (off==MSDC_INT && StreamStarted && StreamRemaining && !(Regs[off/4]&MSDC_INT_CMDRDY)) {
-    if (StreamError && FifoReads>=StreamErrorAfterReads) { Regs[off/4] |= StreamError; return Regs[off/4]; }
+    if (StreamError && FifoReads>=StreamErrorAfterReads) {
+      HostFailed=TRUE; Regs[off/4] |= StreamError;
+      if (Bus.On) FifoBytes=MSDC_FIFO_SIZE; // of the broken block
+      return Regs[off/4];
+    }
     if (StreamStall) { TimeNs+=1000000ULL; }
     else if (!FifoBytes) {
       FifoBytes=MIN(StreamRemaining,MSDC_FIFO_SIZE);
@@ -93,9 +181,11 @@ UINT32 EFIAPI MmioRead32(UINTN a) {
   }
   if (off==MSDC_INT && StreamStarted && StreamNoComplete && !StreamRemaining && !FifoBytes)
     TimeNs+=1000000ULL;
+  if (off==MSDC_PS && CardHoldsDat0()) return Regs[off/4]&~BIT16;
   if (off==SDC_STS) {
     BusyReads++;
     if (BusyClearAfter && BusyReads>=BusyClearAfter) Regs[off/4]&=~BusyClearMask;
+    if (Bus.Busy) return Regs[off/4]|SDC_STS_BUSY;
   }
   if (off==MSDC_RXDATA) { FifoReads++; CHECK(FifoBytes>=4); FifoBytes-=4;
     if(RxSource){UINT32 V=0;for(unsigned N=0;N<4;N++)V|=(UINT32)RxByte()<<(N*8);return V;}
@@ -109,23 +199,105 @@ UINT32 EFIAPI MmioRead32(UINTN a) {
   }
   return Regs[off/4];
 }
+// What the card makes of a command. Returns the interrupt the host raises.
+static UINT32 CardCommand(UINT32 cmd,UINT32 raw,UINT32 arg) {
+  BOOLEAN App=Card.App;
+  if (Card.Fresh) {
+    // CMD0, 74 clocks or 1 ms after the clock starts (core.c:1359-1363).
+    CHECK(cmd==0 && Card.ClockOnNs>=Card.PowerNs && TimeNs-Card.ClockOnNs>=1000000);
+    Card.Fresh=FALSE;
+  }
+  CHECK(PowerOns==0 || (Regs[MSDC_CFG/4]&MSDC_CFG_CCKPD));
+  CardSettle();
+  if (Card.Switching || Card.Vmc!=(Card.Low?1800000U:3300000U)) return cmd==0?MSDC_INT_CMDRDY:MSDC_INT_CMDTMO;
+  Card.App=FALSE;
+  if (cmd==0) CardReset0();
+  if (cmd==8 && (IfCondInterrupt&MSDC_INT_CMDTMO)) Card.Illegal=TRUE;
+  if (cmd==55) {
+    // Error bits here are about the command before.
+    if (Card.Illegal) Regs[SDC_RESP0/4]|=BIT22;
+    Card.Illegal=FALSE;
+    if (Card.Selected && (Card.Faults&FaultWidthApp)) Regs[SDC_RESP0/4]&=~BIT5;
+    Card.App=(Regs[SDC_RESP0/4]&BIT5)!=0;
+  }
+  if (cmd==41) {
+    CHECK(App);
+    // S18A counts only with the ready bit. A card at 1.8 V does not offer it again.
+    if (!(Regs[SDC_RESP0/4]&BIT31)) Regs[SDC_RESP0/4]|=BIT24;
+    else if ((arg&BIT24) && Card.Uhs && !Card.Low) { Regs[SDC_RESP0/4]|=BIT24; Card.S18a=TRUE; }
+  }
+  if (cmd==2) Card.S18a=FALSE;
+  if (cmd==7) Card.Selected=arg!=0;
+  if (cmd==11) {
+    CHECK(Card.S18a && raw==0x4000008bU && arg==0);
+    if (Card.Faults&FaultCmd11NoReply) return MSDC_INT_CMDTMO;
+    Regs[SDC_RESP0/4]=BIT8|(1U<<9);
+    if (Card.Faults&FaultCmd11Error) { Regs[SDC_RESP0/4]|=BIT19; return MSDC_INT_CMDRDY; }
+    Card.Switching=TRUE; Card.SwitchNs=TimeNs;
+    if (Card.Faults&FaultCmd11Crc) return MSDC_INT_CMDCRCERR;
+  }
+  if (cmd==6 && App) {
+    CHECK(Card.Selected && arg==2 && !(raw&(SDC_CMD_SINGLE_BLK|SDC_CMD_MULTIPLE_BLK)));
+    if (Card.Faults&FaultWidthNoReply) { Card.Illegal=TRUE; return MSDC_INT_CMDTMO; }
+    Regs[SDC_RESP0/4]=BIT8|(4U<<9)|BIT5|((Card.Faults&FaultWidthError)?BIT19:0);
+    if (Card.Faults&FaultWidthError) return MSDC_INT_CMDRDY;
+    Card.Width=4;
+    if (Card.Faults&FaultWidthCrc) return MSDC_INT_CMDCRCERR;
+  }
+  // A host on another bus width sees broken blocks, too.
+  BOOLEAN Broken=Card.Width!=HostWidth() || ((Card.Faults&FaultDataLow) && Card.Low) ||
+                 ((Card.Faults&FaultDataFour) && Card.Width==4);
+  if ((cmd==17 || cmd==18) && Broken) StreamError=MSDC_INT_DATCRCERR;
+  if (cmd==51) {
+    CHECK(App && Card.Selected && arg==0 && raw==(51U|(1U<<7)|SDC_CMD_SINGLE_BLK|(8U<<16)));
+    CHECK(Regs[SDC_BLK_NUM/4]==1);
+    if (Card.Faults&FaultScrNoReply) { Card.Illegal=TRUE; return MSDC_INT_CMDTMO; }
+    FifoBytes=8;
+    if (Broken) return MSDC_INT_CMDRDY|MSDC_INT_DATCRCERR;
+  }
+  return cmd==8?IfCondInterrupt:0;
+}
+static UINT32 BusCommand(UINT32 cmd,UINT32 raw) {
+  CHECK(!Bus.Busy && !FifoBytes && !(RemoveOnSample && DetectCalls>=RemoveOnSample));
+  StreamRemaining=0; StreamStarted=StreamStall=FALSE; StreamError=0;
+  if (cmd==12) {
+    BOOLEAN answers=Bus.Sending;
+    CHECK(raw==(12U|(1U<<7)|SDC_CMD_STOP_CMD) && Regs[SDC_ARG/4]==0);
+    Bus.Sending=FALSE;
+    return answers?MSDC_INT_CMDRDY:MSDC_INT_CMDTMO;
+  }
+  if (Bus.Sending) return MSDC_INT_CMDTMO;
+  if (cmd!=17 && cmd!=18) return Bus.With?Bus.With:MSDC_INT_CMDRDY;
+  StreamRemaining=Regs[SDC_BLK_NUM/4]*512; StreamStarted=TRUE; RxSourcePosition=0;
+  if (!Bus.Faults) return MSDC_INT_CMDRDY;
+  Bus.Faults--; Bus.Busy=TRUE; Bus.Sending=Bus.KeepsSending;
+  StreamError=Bus.With; StreamErrorAfterReads=FifoReads+Bus.After; StreamStall=Bus.With==0;
+  if (Bus.ThenStalls) Bus.With=0;
+  return (StreamError&(MSDC_INT_CMDTMO|MSDC_INT_CMDCRCERR))?StreamError:MSDC_INT_CMDRDY;
+}
 UINT32 EFIAPI MmioWrite32(UINTN a,UINT32 v) {
   CHECK(a>=0x100000 && a<0x100400); Writes++;
   UINT32 off=a-0x100000;
   if (off==MSDC_CFG && TrackClockGating && (v&MSDC_CFG_CCKPD))
     CHECK(SourceClockOn && (Regs[off/4]&MSDC_CFG_CCKSB));
+  if (off==MSDC_CFG) CardClock((Regs[off/4]&MSDC_CFG_CCKPD)!=0,(v&MSDC_CFG_CCKPD)!=0);
   if (off==MSDC_INT) { Regs[off/4]&=~v; return v; }
   Regs[off/4]=v;
+  if (off==MSDC_CFG && (v&MSDC_CFG_RST)) { HostFailed=Bus.Busy=StreamStarted=FALSE; Bus.Resets++; }
+  if (Bus.On && off==MSDC_FIFOCS && (v&MSDC_FIFOCS_CLR)) FifoBytes=0;
   if (AutoClear && off==MSDC_CFG) Regs[off/4]=(v & ~MSDC_CFG_RST) | MSDC_CFG_CCKSB;
   if (AutoClear && off==MSDC_FIFOCS) Regs[off/4]=v & ~MSDC_FIFOCS_CLR;
   if (off==SDC_CMD) {
+    CHECK(!HostFailed);
     Commands++; LastCommand=v;
+    if (Commands==RemoveAtCommand) Present=FALSE;
     if (CommandHistoryCount<sizeof(CommandHistory)/sizeof(CommandHistory[0])) {
       CommandArguments[CommandHistoryCount]=Regs[SDC_ARG/4];
       CommandHistory[CommandHistoryCount++]=v&63;
     }
-    if (AutoCommand) { Regs[MSDC_INT/4]=MSDC_INT_CMDRDY | MSDC_INT_XFER_COMPL; FifoBytes=64; }
-    if (StreamRemaining) { StreamStarted=TRUE; Regs[MSDC_INT/4]=MSDC_INT_CMDRDY; FifoBytes=0; }
+    if (Bus.On) Regs[MSDC_INT/4]=BusCommand(v&63,v);
+    else if (AutoCommand) { Regs[MSDC_INT/4]=MSDC_INT_CMDRDY | MSDC_INT_XFER_COMPL; FifoBytes=(v&63)==12?0:64; }
+    if (StreamRemaining && !Bus.On && (v&63)!=12) { StreamStarted=TRUE; Regs[MSDC_INT/4]=MSDC_INT_CMDRDY; FifoBytes=0; }
     if (TxStreaming) {
       CHECK((v&63)==24 || (v&63)==25);
       CHECK(TxQueued==0 && TxPending==0 && TxDrained==0);
@@ -134,11 +306,10 @@ UINT32 EFIAPI MmioWrite32(UINTN a,UINT32 v) {
     if (AutoIdentify) {
       UINT32 cmd=v&63;
       Regs[SDC_RESP0/4]=cmd==8?IfCondReply:
-        cmd==41?(BIT31|((TestCsdStructure==1)?BIT30:0)|0xff8000):
+        cmd==41 || cmd==1?(BIT31|((TestCsdStructure==1)?BIT30:0)|0xff8000):
         cmd==3?RcaReply:cmd==55?AppCmdReply:cmd==7?SelectReply:cmd==13?StatusReply:0;
       if (cmd==13 && ++StatusCalls<=StatusBusyReplies) Regs[SDC_RESP0/4]=StatusPendingReply;
       if (cmd==7 && SelectBusyForever) Regs[MSDC_PS/4]&=~BIT16;
-      if (cmd==8) Regs[MSDC_INT/4]=IfCondInterrupt;
       if (cmd==41) {
         LastOpCondArg=Regs[SDC_ARG/4];
         OpCondCount++;
@@ -175,10 +346,13 @@ UINT32 EFIAPI MmioWrite32(UINTN a,UINT32 v) {
         CopyMem (Raw+1, ((UINT8 *)&Csd)+1, 15);
         CopyMem (&Regs[SDC_RESP0/4], Raw, sizeof (Raw));
       }
+      UINT32 Raised=CardCommand(cmd,v,Regs[SDC_ARG/4]);
+      if (Raised) Regs[MSDC_INT/4]=Raised;
     }
   }
-  if (off==SDC_CMD && AutoIdentify && ((v&63)==FailIdentifyCommand))
+  if (off==SDC_CMD && AutoIdentify && ((v&63)==FailIdentifyCommand) && (!FailOnlyLow || Card.Low))
     Regs[MSDC_INT/4]=FailIdentifyInterrupt;
+  if (off==SDC_CMD) HostFailed=(Regs[MSDC_INT/4]&HOST_ERRORS)!=0;
   if (off==MSDC_TXDATA) {
     TxWord=v;
     if(TxStreaming) {
@@ -198,15 +372,17 @@ static void Reset(MSDC_PRIVATE_DATA *p) {
   TxStreaming=TxStarted=TxNoComplete=TxEarlyComplete=FALSE;
   TxExpected=TxQueued=TxPending=TxDrained=TxPolls=TxBusyPolls=0;
   memset(TxPayload,0,sizeof(TxPayload));
-  StreamErrorAfterReads=0;
+  StreamErrorAfterReads=0; HostFailed=FALSE; memset(&Bus,0,sizeof(Bus));
   SourceClockOn=TRUE; TrackClockGating=FALSE; gPlatformInfo.AsyncFifo=FALSE;
   StreamRemaining=StreamError=FifoDelayPolls=0; StreamStall=StreamStarted=StreamNoComplete=StreamEmptyComplete=FALSE;
   BusyReads=BusyClearAfter=BusyClearMask=0;
   FailIdentifyCommand=MAX_UINT32; FailIdentifyInterrupt=0;
   CommandHistoryCount=0; memset(CommandHistory,0,sizeof(CommandHistory));
+  memset(&Card,0,sizeof(Card)); Card.Uhs=TRUE; Card.Width=1; Card.Vmc=3300000;
+  gPlatformInfo.Sd18V=TRUE; FailOnlyLow=FALSE; IoSwitches=FailPowerOn=RemoveAtCommand=0;
   *p=gMSDCPrivateDataTemplate; p->Index=1; p->MsdcMmioReg=0x100000; p->TimeoutNs=1000000;
   p->SdInfo.CardType=SdCard; p->MediaReady=TRUE;
-  Present=TRUE; DetectStatus=EFI_SUCCESS;
+  Present=TRUE; RemoveOnce=FALSE; DetectStatus=EFI_SUCCESS;
   DetectCalls=RemoveOnSample=FailOnSample=AutoIdentify=GpioInits=PowerOns=FifoReads=0;
 }
 static void PioWriteAutoCommandTests(void) {
@@ -225,7 +401,7 @@ static void PioWriteAutoCommandTests(void) {
   Reset(&p); TxCompletionStatus=MSDC_INT_XFER_COMPL;
   CHECK(MsdcPioWrite(&p,&buffer,sizeof(buffer))==EFI_SUCCESS);
   CHECK(!(Regs[MSDC_INT/4]&MSDC_INT_XFER_COMPL));
-  // T70 remains read-only: this shared-core fix must not expose writes.
+  // A read-only profile must reject writes before touching the controller.
   EFI_SD_MMC_COMMAND_BLOCK cmd={.CommandIndex=25,.CommandType=SdMmcCommandTypeAdtc,
                                 .ResponseType=SdMmcResponseTypeR1};
   EFI_SD_MMC_STATUS_BLOCK response;
@@ -266,6 +442,41 @@ static void StreamingWriteCommandTests(void) {
     CHECK(TxPolls>=TxDrained/32);
     CHECK(gPlatformInfo.ReadOnly && PowerOns==0 && GpioInits==0);
   }
+}
+
+static void SdBootWriteTests(void) {
+  MSDC_PRIVATE_DATA p;
+  UINT32 words[256] = {0x7024};
+  EFI_SD_MMC_COMMAND_BLOCK cmd={.CommandType=SdMmcCommandTypeAdtc,.ResponseType=SdMmcResponseTypeR1};
+  EFI_SD_MMC_STATUS_BLOCK response;
+  EFI_SD_MMC_PASS_THRU_COMMAND_PACKET packet={.SdMmcCmdBlk=&cmd,.SdMmcStatusBlk=&response,
+    .OutDataBuffer=words,.Timeout=1000};
+  gPlatformInfo.SdBlockWritesOnly=TRUE;
+  for (unsigned blocks=1; blocks<=2; ++blocks) {
+    Reset(&p);
+    cmd.CommandIndex=blocks==1 ? SD_WRITE_SINGLE_BLOCK : SD_WRITE_MULTIPLE_BLOCK;
+    packet.OutTransferLength=blocks*512;
+    gPlatformInfo.ReadOnly=TRUE;
+    CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_WRITE_PROTECTED && !Commands);
+    gPlatformInfo.ReadOnly=FALSE;
+    p.Initializing=TRUE;
+    CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_WRITE_PROTECTED && !Commands);
+    p.Initializing=FALSE;
+    packet.OutTransferLength--;
+    CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_WRITE_PROTECTED && !Commands);
+    packet.OutTransferLength++;
+    AutoClear=AutoCommand=1;TxStreaming=TRUE;TxExpected=packet.OutTransferLength;
+    CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_SUCCESS && Commands==1);
+    CHECK(TxDrained==TxExpected && !memcmp(words,TxPayload,TxDrained));
+  }
+  Reset(&p);
+  for (unsigned n=0; n<=63; ++n) {
+    if (n==SD_WRITE_SINGLE_BLOCK || n==SD_WRITE_MULTIPLE_BLOCK) continue;
+    cmd.CommandIndex=n;
+    CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_WRITE_PROTECTED && !Commands);
+  }
+  gPlatformInfo.ReadOnly=TRUE;
+  gPlatformInfo.SdBlockWritesOnly=FALSE;
 }
 
 static void FifoAlignmentTailTests(void) {
@@ -325,15 +536,15 @@ static void ShortFifoCompletionTests(void) {
     if(Case==8) Expected=EFI_CRC_ERROR;
     CHECK(MsdcPassThru(&p.PassThru,0,&Packet,NULL)==Expected);
     CHECK(Packet.TransactionStatus==Expected && !p.CommandActive && p.MediaReady);
-    CHECK(Commands==1);
+    unsigned Sent=(Expected==EFI_SUCCESS)?1:(Expected==EFI_CRC_ERROR)?10:2;
+    CHECK(Commands==Sent);
     for(UINTN i=0;i<4;i++) CHECK(Buffer[i]==0xa5);
     for(UINTN i=4+Count;i<sizeof(Buffer);i++) CHECK(Buffer[i]==0xa5);
     if(Count) CHECK(Buffer[4]==0x11 && Buffer[3+Count]!=0xa5);
-    // A subsequent clean read is a separate command, not an implicit retry.
     StreamRemaining=512; StreamError=0; StreamStarted=StreamStall=StreamEmptyComplete=FALSE;
     FifoBytes=0;
     CHECK(MsdcPassThru(&p.PassThru,0,&Packet,NULL)==EFI_SUCCESS);
-    CHECK(Commands==2 && Packet.TransactionStatus==EFI_SUCCESS && !p.CommandActive);
+    CHECK(Commands==Sent+1 && Packet.TransactionStatus==EFI_SUCCESS && !p.CommandActive);
     CHECK(Buffer[512]==0x11 && Buffer[513]==0x22 && Buffer[514]==0x33 && Buffer[515]==0x44);
     for(UINTN i=516;i<sizeof(Buffer);i++) CHECK(Buffer[i]==0xa5);
   }
@@ -362,7 +573,7 @@ static void PartialReadErrorTests(void) {
     EFI_STATUS expected=(i==0)?EFI_CRC_ERROR:EFI_TIMEOUT;
     CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==expected);
     CHECK(packet.TransactionStatus==expected && !p.CommandActive && p.MediaReady);
-    CHECK(Commands==1 && FifoReads==MSDC_FIFO_SIZE/4);
+    CHECK(Commands==(i==0?10U:2U) && FifoReads==MSDC_FIFO_SIZE/4);
     CHECK(buffer[0]==0x11 && buffer[1]==0x22 && buffer[2]==0x33 && buffer[3]==0x44);
     for(unsigned n=MSDC_FIFO_SIZE;n<sizeof(buffer);n++) CHECK(buffer[n]==0xa5);
     CHECK((Regs[MSDC_INT/4]&errors[i])==0 && !p.ChildWithdrawalPending);
@@ -395,37 +606,80 @@ static void RemovalDuringReadTests(void) {
   }
 }
 
-static void ReadRetryStateTests(void) {
+static void ReadRecoveryTests(void) {
+  static const struct { UINT32 With; EFI_STATUS Status; } Kinds[]={
+    {MSDC_INT_DATCRCERR,EFI_CRC_ERROR}, {MSDC_INT_ACMDCRCERR,EFI_CRC_ERROR}, {MSDC_INT_CMDCRCERR,EFI_CRC_ERROR},
+    {MSDC_INT_DATTMO,EFI_TIMEOUT}, {MSDC_INT_ACMDTMO,EFI_TIMEOUT}, {MSDC_INT_CMDTMO,EFI_TIMEOUT}, {0,EFI_TIMEOUT}};
+  static const unsigned Kept[]={MSDC_CFG,MSDC_IOCON,SDC_CFG,MSDC_PATCH_BIT0,MSDC_PATCH_BIT1,MSDC_PATCH_BIT2};
+  static UINT8 data[8*512], buffer[sizeof(data)];
   MSDC_PRIVATE_DATA p;
-  UINT8 buffer[1024];
-  EFI_SD_MMC_COMMAND_BLOCK cmd={.CommandIndex=18,.CommandType=SdMmcCommandTypeAdtc,
-                                .ResponseType=SdMmcResponseTypeR1};
+  EFI_SD_MMC_COMMAND_BLOCK cmd={.CommandType=SdMmcCommandTypeAdtc,.ResponseType=SdMmcResponseTypeR1};
   EFI_SD_MMC_STATUS_BLOCK response;
   EFI_SD_MMC_PASS_THRU_COMMAND_PACKET packet={.SdMmcCmdBlk=&cmd,.SdMmcStatusBlk=&response,
-    .InDataBuffer=buffer,.InTransferLength=sizeof(buffer),.Timeout=1000};
-  const UINT32 errors[]={MSDC_INT_ACMDTMO,MSDC_INT_ACMDCRCERR,MSDC_INT_DATTMO,0};
-  for(unsigned i=0;i<ARRAY_SIZE(errors);i++) {
-    Reset(&p); AutoClear=AutoCommand=1; StreamRemaining=sizeof(buffer);
-    StreamError=errors[i]; StreamStall=(errors[i]==0);
-    EFI_STATUS expected=(errors[i]==MSDC_INT_ACMDCRCERR)?EFI_CRC_ERROR:EFI_TIMEOUT;
-    CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==expected);
-    CHECK(packet.TransactionStatus==expected && !p.CommandActive && p.MediaReady);
-    CHECK(Commands==1 && (LastCommand&SDC_CMD_AUTO12)!=0);
-    CHECK((Regs[MSDC_INT/4]&errors[i])==0);
-    CHECK(GpioInits==0 && PowerOns==0);
-
-    // A host retaining BUSY cannot be recovered by merely submitting again.
-    StreamError=0; StreamStall=FALSE; StreamRemaining=sizeof(buffer);
-    Regs[SDC_STS/4]=SDC_STS_BUSY;
-    CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_TIMEOUT);
-    CHECK(Commands==1 && !p.CommandActive);
-
-    // If hardware releases BUSY, the next transaction retires status/FIFO.
-    Regs[SDC_STS/4]=0; Regs[MSDC_INT/4]=MSDC_INT_ACMDTMO;
-    StreamRemaining=sizeof(buffer); StreamStarted=FALSE; FifoBytes=0;
-    CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_SUCCESS);
-    CHECK(packet.TransactionStatus==EFI_SUCCESS && Commands==2 && !p.CommandActive);
-    CHECK(FifoBytes==0 && StreamRemaining==0 && GpioInits==0 && PowerOns==0);
+    .InDataBuffer=buffer,.Timeout=5000};
+  for(unsigned n=0;n<sizeof(data);n++) data[n]=(UINT8)(n*37U+n/256U+11U);
+  for(unsigned k=0;k<ARRAY_SIZE(Kinds);k++) for(unsigned blocks=1;blocks<=8;blocks*=2) for(unsigned at=0;at<3;at++)
+  for(unsigned faults=0;faults<=6;faults++) for(unsigned variant=0;variant<4;variant++) {
+    BOOLEAN emmc=(variant&2)!=0, repeats=Kinds[k].Status==EFI_CRC_ERROR && !emmc;
+    unsigned reads=repeats?MIN(faults+1,5U):1, failed=MIN(faults,reads);
+    Reset(&p); AutoClear=AutoCommand=1; RxSource=data; RxSourceSize=sizeof(data);
+    if(emmc) { p.Index=0; p.SdInfo.CardType=EmmcCard; }
+    Bus.On=TRUE; Bus.Faults=faults; Bus.With=Kinds[k].With; Bus.KeepsSending=variant&1;
+    Bus.After=at==0?0:at==1?32:blocks*128-32;
+    for(unsigned n=0;n<ARRAY_SIZE(Kept);n++) Regs[Kept[n]/4]=0x5a5a0000U+n*0x1111U;
+    Regs[MSDC_CFG/4]=MSDC_CFG_MODE|MSDC_CFG_PIO|MSDC_CFG_CCKPD|MSDC_CFG_CCKSB|(2U<<8);
+    UINT32 before[ARRAY_SIZE(Kept)]; for(unsigned n=0;n<ARRAY_SIZE(Kept);n++) before[n]=Regs[Kept[n]/4];
+    cmd.CommandIndex=blocks==1?17:18; packet.InTransferLength=blocks*512; memset(buffer,0xa5,sizeof(buffer));
+    EFI_STATUS expected=failed==reads?Kinds[k].Status:EFI_SUCCESS;
+    CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==expected && packet.TransactionStatus==expected);
+    CHECK(CommandHistoryCount==reads+failed && Bus.Faults==faults-failed);
+    for(unsigned n=0;n<CommandHistoryCount;n++) CHECK(CommandHistory[n]==(n%2?12U:cmd.CommandIndex));
+    CHECK(Bus.Resets==failed+((variant&1)?0:failed) && !Bus.Busy && !Bus.Sending);
+    if(expected==EFI_SUCCESS) CHECK(!memcmp(buffer,data,blocks*512));
+    for(unsigned n=blocks*512;n<sizeof(buffer);n++) CHECK(buffer[n]==0xa5);
+    CHECK(Kinds[k].With || !faults || TimeNs<packet.Timeout*1000ULL+2000000ULL);
+    // The caller's next read finds the host, the card and the bus mode as before.
+    Bus.Faults=0;
+    for(unsigned next=1;next<=2;next++) {
+      unsigned sent=Commands;
+      cmd.CommandIndex=16+next; packet.InTransferLength=next*512; memset(buffer,0,sizeof(buffer));
+      CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_SUCCESS && Commands==sent+1 && !memcmp(buffer,data,next*512));
+    }
+    for(unsigned n=0;n<ARRAY_SIZE(Kept);n++) CHECK(Regs[Kept[n]/4]==before[n]);
+    CHECK(p.MediaReady && !p.ChildWithdrawalPending && !p.CommandActive && GpioInits==0 && PowerOns==0);
+  }
+  // A host that is found busy is reset, too.
+  Reset(&p); AutoClear=AutoCommand=1; RxSource=data; RxSourceSize=sizeof(data);
+  Bus.On=Bus.Busy=Bus.Sending=TRUE; packet.Timeout=1000;
+  CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_TIMEOUT && Commands==1 && CommandHistory[0]==12 && Bus.Resets==1);
+  CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_SUCCESS && Commands==2);
+  // Other commands: a reset, no CMD12 and no second try.
+  cmd.CommandIndex=13; cmd.CommandType=SdMmcCommandTypeAc; packet.InTransferLength=0;
+  for(unsigned k=0;k<ARRAY_SIZE(Kinds);k++) if(Kinds[k].With&(MSDC_INT_CMDTMO|MSDC_INT_CMDCRCERR)) {
+    Reset(&p); AutoClear=AutoCommand=1; Bus.On=TRUE; Bus.With=Kinds[k].With;
+    CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==Kinds[k].Status && Commands==1 && Bus.Resets==1);
+  }
+  // A packet that cannot be sent leaves the host alone.
+  cmd.CommandIndex=18; cmd.CommandType=SdMmcCommandTypeAdtc; packet.InTransferLength=513;
+  Reset(&p); CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_BAD_BUFFER_SIZE && Writes==0);
+  cmd.ResponseType=SdMmcResponseTypeR5b; packet.InTransferLength=512;
+  CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_INVALID_PARAMETER && Writes==0);
+  cmd.ResponseType=SdMmcResponseTypeR1; packet.InTransferLength=1024;
+  // Every try has the caller's time budget, not that of CMD12 before it.
+  Reset(&p); AutoClear=AutoCommand=1; RxSource=data; RxSourceSize=sizeof(data);
+  Bus.On=Bus.ThenStalls=TRUE; Bus.Faults=2; Bus.With=MSDC_INT_DATCRCERR; packet.Timeout=5000;
+  CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_TIMEOUT && Commands==4 && TimeNs>=5000000 && TimeNs<8000000);
+  // Removal, for good or for one sample, at every sample of a failing read. BusCommand
+  // sees that nothing is sent after it.
+  for(unsigned k=0;k<2*ARRAY_SIZE(Kinds);k++) for(unsigned sample=1;;sample++) {
+    Reset(&p); AutoClear=AutoCommand=1; RxSource=data; RxSourceSize=sizeof(data);
+    EFI_STATUS expected=Kinds[k/2].Status==EFI_CRC_ERROR?EFI_SUCCESS:Kinds[k/2].Status;
+    Bus.On=Bus.KeepsSending=TRUE; Bus.Faults=2; Bus.With=Kinds[k/2].With; Bus.After=32;
+    RemoveOnSample=sample; RemoveOnce=k&1;
+    EFI_STATUS status=MsdcPassThru(&p.PassThru,0,&packet,NULL);
+    CHECK(packet.TransactionStatus==status && !p.CommandActive);
+    if(DetectCalls<sample) { CHECK(p.MediaReady && status==expected); break; }
+    CHECK(status==EFI_NO_MEDIA && !p.MediaReady && p.ChildWithdrawalPending);
   }
 }
 
@@ -473,7 +727,10 @@ static EFI_TPL EFIAPI Raise(EFI_TPL next) { TplCalls++; EFI_TPL old=CurrentTpl; 
 static VOID EFIAPI Restore(EFI_TPL old) { TplCalls++; CHECK(old<=CurrentTpl); CurrentTpl=old; }
 static void HotplugTests(void);
 static void SdIdentificationTests(void);
+static void SdVoltageAndWidthTests(void);
+static void EmmcTests(void);
 static void CardReplacementIdentityTests(void);
+static CHAR8 InitialReport[sizeof(mSdSwitch.Text)];
 static void DiagnosticsTests(void);
 static MSDC_DIAGNOSTICS_RECORD ReadDiagnostics(void);
 static void TransferTimeoutTests(void) {
@@ -522,11 +779,12 @@ int main(void) {
   Services.RaiseTPL=Raise; Services.RestoreTPL=Restore;
   PioWriteAutoCommandTests();
   StreamingWriteCommandTests();
+  SdBootWriteTests();
   FifoAlignmentTailTests();
   PartialReadErrorTests();
   ShortFifoCompletionTests();
   RemovalDuringReadTests();
-  ReadRetryStateTests();
+  ReadRecoveryTests();
   CommandReadinessTests();
   TransferTimeoutTests();
   MSDC_PRIVATE_DATA p;
@@ -550,7 +808,7 @@ int main(void) {
   Reset(&p);
   packet.InTransferLength=512; packet.InDataBuffer=NULL;
   CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_INVALID_PARAMETER && Writes==0);
-  packet.InDataBuffer=buffer; packet.InTransferLength=0;
+  packet.InDataBuffer=buffer; packet.InTransferLength=0; cmd.CommandIndex=13; AutoClear=1;
   CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_TIMEOUT && TimeNs<=1100000);
   Reset(&p); CHECK(MsdcReset(&p)==EFI_TIMEOUT && TimeNs==100000000);
   Reset(&p); CHECK(MsdcClearFifo(&p)==EFI_TIMEOUT && TimeNs==100000000);
@@ -591,20 +849,32 @@ int main(void) {
   CHECK(((LastCommand>>SDC_CMD_BLK_SIZE_SHIFT)&0xfff)==64 && Regs[SDC_BLK_NUM/4]==1 && FifoBytes==0);
   CHECK(buffer[0]==0x11 && buffer[1]==0x22 && buffer[2]==0x33 && buffer[3]==0x44);
   Reset(&p); p.Index=0; CHECK(!MsdcReadOnlyCommand(&p,&packet));
+  // CMD11 belongs to SdSwitchTo18V, on the card slot only.
+  packet.InTransferLength=0; cmd.CommandIndex=11;
+  for (unsigned n=0;n<4;n++) {
+    p.Index=n&1; p.VoltageSwitch=(BOOLEAN)(n>>1); CHECK(MsdcReadOnlyCommand(&p,&packet)==(n==3));
+  }
+  cmd.CommandIndex=6;
   Reset(&p); packet.InTransferLength=513; CHECK(MsdcSendCmd(&p,&packet)==EFI_BAD_BUFFER_SIZE && Commands==0);
   Reset(&p); AutoClear=AutoCommand=1; Regs[MSDC_PS/4]=BIT16;
   Regs[SDC_RESP0/4]=BIT8|(4U<<9); // CMD13 ready transfer state.
-  CHECK(CardSetBusMode(&p,1)==EFI_SUCCESS && Commands==2 && (LastCommand&63)==13);
+  CHECK(CardSetBusMode(&p,1,FALSE)==EFI_SUCCESS && Commands==2 && (LastCommand&63)==13 && HostWidth()==1);
+  Commands=0; CHECK(CardSetBusMode(&p,1,TRUE)==EFI_DEVICE_ERROR && Commands==2 && (LastCommand&63)==55 && HostWidth()==1);
+  Commands=0; Regs[SDC_RESP0/4]|=BIT5; // APP_CMD
+  CHECK(CardSetBusMode(&p,1,TRUE)==EFI_SUCCESS && Commands==4 && (LastCommand&63)==13 && HostWidth()==4);
   Reset(&p); AutoClear=AutoCommand=1; packet.InTransferLength=0; cmd.CommandIndex=7;
   cmd.CommandType=SdMmcCommandTypeAc; cmd.ResponseType=SdMmcResponseTypeR1b;
   CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_TIMEOUT && TimeNs<=1010000);
   Reset(&p); AutoClear=AutoCommand=1; Regs[MSDC_PS/4]=BIT16;
   CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_SUCCESS);
+  CopyMem(InitialReport,mSdSwitch.Text,sizeof(InitialReport));
   HotplugTests();
   SdIdentificationTests();
+  SdVoltageAndWidthTests();
+  EmmcTests();
   CardReplacementIdentityTests();
   DiagnosticsTests();
-  printf("MSDC CORE: %u checks passed (CSD geometry, child connection/withdrawal, retry, media safety, EBS)\n",Checks);
+  printf("MSDC CORE: %u checks passed (CSD geometry, 1.8 V switch, bus width, child connection/withdrawal, retry, media safety, EBS)\n",Checks);
 }
 
 UINTN EFIAPI DevicePathNodeLength(CONST VOID *node) { const UINT8 *b=node; return b[2] | ((UINTN)b[3]<<8); }
@@ -626,7 +896,13 @@ static EFI_STATUS DiagnosticInstallStatus;
 static VOID *InstalledPath;
 EFI_GUID gEfiEventExitBootServicesGuid={11}, gEfiDevicePathProtocolGuid={12},
          gEfiSdMmcPassThruProtocolGuid={13}, gEfiBlockIoProtocolGuid={14},
-         gMediaTekMsdcDiagnosticsProtocolGuid={15};
+         gMediaTekMsdcDiagnosticsProtocolGuid={15}, gEfiEventReadyToBootGuid={16},
+         gEfiSmbiosProtocolGuid={17};
+static MOCK_EVENT ReadyToBoot;
+static EFI_STATUS ReadyToBootStatus, SmbiosStatus;
+static EFI_SMBIOS_PROTOCOL Smbios;
+static unsigned SmbiosAdds;
+static CHAR8 SmbiosText[SMBIOS_STRING_MAX_LENGTH+1];
 
 UINTN EFIAPI GetDevicePathSize(CONST EFI_DEVICE_PATH_PROTOCOL *Path) {
   UINTN Size=0;
@@ -791,8 +1067,31 @@ static EFI_STATUS EFIAPI EventCreate(UINT32 type,EFI_TPL tpl,EFI_EVENT_NOTIFY cb
 }
 static EFI_STATUS EFIAPI EventEx(UINT32 type,EFI_TPL tpl,EFI_EVENT_NOTIFY cb,
                                 CONST VOID *ctx,CONST EFI_GUID *group,EFI_EVENT *out) {
+  if (group==&gEfiEventReadyToBootGuid) {
+    CHECK(type==EVT_NOTIFY_SIGNAL && tpl==TPL_CALLBACK && cb==MsdcReadyToBoot);
+    CHECK(Installed!=NULL && ReadyToBoot.Notify==NULL);
+    if (EFI_ERROR(ReadyToBootStatus)) return ReadyToBootStatus;
+    ReadyToBoot=(MOCK_EVENT){type,tpl,cb,(VOID *)ctx,FALSE}; *out=&ReadyToBoot; return EFI_SUCCESS;
+  }
   CHECK(group==&gEfiEventExitBootServicesGuid && tpl==TPL_NOTIFY);
   return EventCreate(type,tpl,cb,(VOID *)ctx,out);
+}
+static EFI_STATUS EFIAPI MockLocateProtocol(EFI_GUID *Guid,VOID *Registration,VOID **Interface) {
+  CHECK(Guid==&gEfiSmbiosProtocolGuid && Registration==NULL);
+  if (EFI_ERROR(SmbiosStatus)) return SmbiosStatus;
+  *Interface=&Smbios;
+  return EFI_SUCCESS;
+}
+// SMBIOS chapters 6.1.3 and 7.12: one string, closed by an empty one.
+static EFI_STATUS EFIAPI SmbiosAdd(CONST EFI_SMBIOS_PROTOCOL *This,EFI_HANDLE Producer,
+                                 EFI_SMBIOS_HANDLE *Handle,EFI_SMBIOS_TABLE_HEADER *Record) {
+  CONST CHAR8 *Text=(CONST CHAR8 *)Record+Record->Length;
+  CHECK(This==&Smbios && Producer==NULL && *Handle==SMBIOS_HANDLE_PI_RESERVED);
+  CHECK(Record->Type==SMBIOS_TYPE_OEM_STRINGS && Record->Length==5);
+  CHECK(((SMBIOS_TABLE_TYPE11 *)Record)->StringCount==1);
+  CHECK(strlen(Text)>0 && strlen(Text)<=SMBIOS_STRING_MAX_LENGTH && Text[strlen(Text)+1]==0);
+  strcpy(SmbiosText,Text); SmbiosAdds++;
+  return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI Timer(EFI_EVENT event,EFI_TIMER_DELAY type,UINT64 period) {
   MOCK_EVENT *e=event;
@@ -858,6 +1157,8 @@ static void Setup(void) {
   mMsdcDiagnostics.LastDriverStatus=EFI_NOT_READY;
   mMsdcDiagnostics.LastInitStatus=EFI_NOT_READY;
   mMsdcDiagnostics.DevicePathStatus=EFI_NOT_READY;
+  CopyMem(mSdSwitch.Text,InitialReport,sizeof(InitialReport));
+  memset(&ReadyToBoot,0,sizeof(ReadyToBoot)); ReadyToBootStatus=SmbiosStatus=EFI_SUCCESS; SmbiosAdds=0;
   ChildConnectSucceeds=TRUE;
   TestCsdStructure=1; OpCondCount=OpCondBusyResponses=0; FlipCcs=FALSE;
   IfCondReply=0x1aa; IfCondInterrupt=MSDC_INT_CMDRDY;
@@ -875,6 +1176,7 @@ static void Setup(void) {
   Services.HandleProtocol=MockHandleProtocol;
   Services.OpenProtocolInformation=MockOpenProtocolInformation;
   Services.LocateDevicePath=MockLocateDevicePath;
+  Services.LocateProtocol=MockLocateProtocol; Smbios.Add=SmbiosAdd;
 }
 static void Dispose(void) {
   if (Installed!=NULL) {
@@ -1156,9 +1458,27 @@ static void HotplugTests(void) {
   Dispose();
 }
 
+// The conversions of MsdcDxe with the status names of BasePrintLib (PrintLibInternal.c:33-75).
+static const char *StatusName(EFI_STATUS s) {
+  return s==EFI_SUCCESS?"Success":s==EFI_TIMEOUT?"Time out":s==EFI_CRC_ERROR?"CRC Error":
+         s==EFI_DEVICE_ERROR?"Device Error":s==EFI_NO_MEDIA?"No Media":s==EFI_UNSUPPORTED?"Unsupported":"?";
+}
 UINTN EFIAPI AsciiSPrint(CHAR8 *buf,UINTN n,CONST CHAR8 *fmt,...) {
-  va_list ap; va_start(ap,fmt); int result=vsnprintf(buf,n,fmt,ap); va_end(ap);
-  return result<0?0:(UINTN)result;
+  UINTN used=0;
+  va_list ap; va_start(ap,fmt);
+  for (;*fmt!=0;fmt++) {
+    char item[16]={*fmt};
+    const char *text=item;
+    if (*fmt=='%') {
+      fmt++; CHECK(*fmt=='a' || *fmt=='r' || *fmt=='u');
+      if (*fmt=='a') text=va_arg(ap,CONST CHAR8 *);
+      else if (*fmt=='r') text=StatusName(va_arg(ap,EFI_STATUS));
+      else snprintf(item,sizeof(item),"%u",va_arg(ap,UINT32));
+    }
+    while (*text!=0 && used+1<n) buf[used++]=*text++;
+  }
+  va_end(ap); buf[used]=0;
+  return used;
 }
 
 
@@ -1221,17 +1541,18 @@ static void SdIdentificationTests(void) {
     CHECK(!Installed->MediaReady && !ChildPathInstalled && Installed->SdInfo.LastBlock==0);
     CHECK(!Installed->Initializing && !Installed->CommandActive);
     CHECK(mMsdcDiagnostics.LastInitStatus==((i<4)?EFI_TIMEOUT:EFI_DEVICE_ERROR));
-    CHECK(StatusCalls==((i<4)?100U:1U));
+    CHECK(StatusCalls==((i<4)?300U:3U) && PowerOns==3); // 1.8 V, four data lines, one
     Dispose();
   }
-  const UINT32 busyStatusCounts[]={0,1,99,100};
+  const UINT32 busyStatusCounts[]={0,1,99,100,199,200,299,300};
   for(UINTN i=0;i<ARRAY_SIZE(busyStatusCounts);i++) {
     Setup(); Present=TRUE; AutoClear=AutoCommand=AutoIdentify=1;
     Regs[MSDC_PS/4]=BIT16; StatusBusyReplies=busyStatusCounts[i]; StatusPendingReply=7U<<9;
     CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && Installed!=NULL);
-    CHECK(Installed->MediaReady==(busyStatusCounts[i]<100));
-    CHECK(ChildPathInstalled==(busyStatusCounts[i]<100));
-    CHECK(StatusCalls==((busyStatusCounts[i]<100)?busyStatusCounts[i]+1:100));
+    CHECK(Installed->MediaReady==(busyStatusCounts[i]<300));
+    CHECK(ChildPathInstalled==(busyStatusCounts[i]<300));
+    CHECK(StatusCalls==((busyStatusCounts[i]<300)?busyStatusCounts[i]+1:300));
+    CHECK(PowerOns==MIN(3U,1U+busyStatusCounts[i]/100));
     Dispose();
   }
   // CMD7 transport success must not hide card-reported selection errors.
@@ -1255,7 +1576,8 @@ static void SdIdentificationTests(void) {
   CHECK(mMsdcDiagnostics.LastInitStatus==EFI_TIMEOUT && Installed->SdInfo.LastBlock==0);
   CHECK(!Installed->Initializing && !Installed->CommandActive);
   Dispose();
-  // R1 COM_CRC_ERROR must not authorize ACMD41 even with APP_CMD set.
+  // Only APP_CMD authorizes ACMD41. COM_CRC_ERROR and ILLEGAL_COMMAND in the reply to
+  // CMD55 are about the command before it (sd_ops.c:58-60, mmc.h:129-143).
   const UINT32 appReplies[]={0,BIT5,BIT22,BIT5|BIT22,BIT23,BIT5|BIT23,BIT5|BIT22|BIT23};
   const UINT32 transportFlags[]={MSDC_INT_CMDRDY,MSDC_INT_CMDCRCERR,
                                 MSDC_INT_CMDTMO,MSDC_INT_CMDTMO|MSDC_INT_CMDCRCERR};
@@ -1265,7 +1587,7 @@ static void SdIdentificationTests(void) {
     Reset(&p); AutoClear=AutoCommand=AutoIdentify=1;
     AppCmdReply=appReplies[r]; FailIdentifyCommand=55; FailIdentifyInterrupt=transportFlags[f];
     EFI_STATUS expected=(f==2)?EFI_TIMEOUT:(f!=0)?EFI_CRC_ERROR:
-                         (appReplies[r]==BIT5)?EFI_SUCCESS:EFI_DEVICE_ERROR;
+                         (appReplies[r]&BIT5)?EFI_SUCCESS:EFI_DEVICE_ERROR;
     CHECK(SdCardSendOpCond(&p.PassThru,0,0xff8000,FALSE,FALSE,TRUE,&ocr)==expected);
     CHECK(Commands==((expected==EFI_SUCCESS)?2U:1U));
     if(expected!=EFI_SUCCESS) CHECK(ocr==0x12345678);
@@ -1279,12 +1601,6 @@ static void SdIdentificationTests(void) {
           ((f==2)?EFI_TIMEOUT:EFI_CRC_ERROR));
     CHECK(Commands==2 && ocr==0x12345678);
   }
-  Setup(); Present=TRUE; AutoClear=AutoCommand=AutoIdentify=1;
-  Regs[MSDC_PS/4]=BIT16; AppCmdReply=BIT5|BIT23;
-  CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && !Installed->MediaReady &&
-        !ChildPathInstalled && !CommandWasSent(41));
-  CHECK(mMsdcDiagnostics.LastInitStatus==EFI_DEVICE_ERROR);
-  Dispose();
   // Mixed transport flags must not turn a CRC-corrupt CMD8 into legacy fallback.
   Setup(); Present=TRUE; AutoClear=AutoCommand=AutoIdentify=1;
   Regs[MSDC_PS/4]=BIT16;
@@ -1309,7 +1625,7 @@ static void SdIdentificationTests(void) {
     Present=TRUE; AutoClear=AutoCommand=AutoIdentify=1; Regs[MSDC_PS/4]=BIT16;
     IfCondInterrupt=MSDC_INT_CMDTMO;
     CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && Installed!=NULL);
-    CHECK((LastOpCondArg&(BIT30|BIT28))==0);
+    CHECK((LastOpCondArg&(BIT30|BIT28|BIT24))==0 && PowerOns==1);
     CHECK(Installed->MediaReady==(structure==0));
     CHECK(ChildPathInstalled==(structure==0));
     if(structure!=0) CHECK(mMsdcDiagnostics.LastInitStatus==EFI_UNSUPPORTED && !CommandWasSent(7));
@@ -1324,32 +1640,34 @@ static void SdIdentificationTests(void) {
     CHECK(mMsdcDiagnostics.LastInitStatus==EFI_UNSUPPORTED && !CommandWasSent(7));
     Dispose();
   }
-  const UINT32 busyCounts[]={0,1,100,101};
+  // An inquiry and up to 200 polls, 2 s (sd_ops.c:22-28), then the same after a power cycle.
+  const UINT32 busyCounts[]={0,1,2,200,201,401,402};
   for(UINTN i=0;i<ARRAY_SIZE(busyCounts);i++) {
     Setup(); OpCondBusyResponses=busyCounts[i];
     Present=TRUE; AutoClear=AutoCommand=AutoIdentify=1; Regs[MSDC_PS/4]=BIT16;
     CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && Installed!=NULL);
-    if(busyCounts[i]<=100) {
+    CHECK(PowerOns==((busyCounts[i]<=200)?1U:2U));
+    if(busyCounts[i]<402) {
+      UINT32 first=(PowerOns-1)*201; // ACMD41s of the attempt that timed out
       CHECK(Installed->MediaReady && ChildPathInstalled);
-      CHECK(OpCondCount==((busyCounts[i]<2)?2:busyCounts[i]+1));
+      CHECK(OpCondCount==first+MAX(2U,busyCounts[i]-first+1));
     } else {
       CHECK(!Installed->MediaReady && !ChildPathInstalled && !CommandWasSent(2));
-      CHECK(OpCondCount==101 && mMsdcDiagnostics.LastInitStatus==EFI_TIMEOUT);
-      CHECK(TimeNs>=1000000000ULL && TimeNs<2000000000ULL);
+      CHECK(OpCondCount==402 && mMsdcDiagnostics.LastInitStatus==EFI_TIMEOUT);
+      CHECK(TimeNs>=4000000000ULL && TimeNs<5000000000ULL);
     }
     Dispose();
   }
   // Transport failure at each identification stage must not publish media.
   const UINT32 failCommands[]={8,55,41,2,3,9,7,13};
-  const UINT32 successPrefix[]={0,8,55,41,55,41,2,3,9,7};
+  const UINT32 successHistory[]={0,8,55,41,55,41,11,2,3,9,7,55,6,13,55,51};
   Setup(); Present=TRUE; AutoClear=AutoCommand=AutoIdentify=1;
   Regs[MSDC_PS/4]=BIT16;
   CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && Installed->MediaReady && ChildPathInstalled);
-  // T70 stays on the reset-default one-bit bus; no ACMD6 transition exists.
-  CHECK(!CommandWasSent(6));
-  CHECK(((Regs[SDC_CFG/4]>>SDC_CFG_BUS_WIDTH_SHIFT)&3U)==MSDC_BUS_WIDTH_1);
-  CHECK(CommandHistoryCount>=ARRAY_SIZE(successPrefix));
-  for(UINTN n=0;n<ARRAY_SIZE(successPrefix);n++) CHECK(CommandHistory[n]==successPrefix[n]);
+  CHECK(CommandHistoryCount==ARRAY_SIZE(successHistory));
+  for(UINTN n=0;n<ARRAY_SIZE(successHistory);n++) CHECK(CommandHistory[n]==successHistory[n]);
+  // An inquiry without a voltage window first, then 3.3 V, HCS, XPC and S18R.
+  CHECK(CommandArguments[3]==0 && CommandArguments[5]==(0xff8000|BIT30|BIT28|BIT24));
   Dispose();
   for(UINTN i=0;i<ARRAY_SIZE(failCommands);i++) for(UINTN timeout=0;timeout<2;timeout++) {
     if(timeout && failCommands[i]==8) continue; // Existing legacy-card fallback test below.
@@ -1414,9 +1732,8 @@ static void SdIdentificationTests(void) {
         !ChildPathInstalled && !CommandWasSent(41));
   Dispose();
 
-  // CMD55 must acknowledge APP_CMD. An illegal-command response cannot
-  // authorize the following command even when the transport succeeded.
-  const UINT32 BadAppCmd[]={0,BIT5|BIT22};
+  // CMD55 must acknowledge APP_CMD.
+  const UINT32 BadAppCmd[]={0,BIT22};
   for (UINTN i=0;i<sizeof(BadAppCmd)/sizeof(BadAppCmd[0]);i++) {
     Setup(); Present=TRUE; AutoClear=AutoCommand=AutoIdentify=1;
     Regs[MSDC_PS/4]=BIT16; AppCmdReply=BadAppCmd[i];
@@ -1453,6 +1770,158 @@ static void SdIdentificationTests(void) {
     }
     Dispose();
   }
+}
+
+static void InsertCard(void) {
+  Setup(); Present=TRUE; AutoClear=AutoCommand=AutoIdentify=1; Regs[MSDC_PS/4]=BIT16;
+}
+static EFI_STATUS ReadCard(void) {
+  UINT8 buffer[512];
+  EFI_SD_MMC_COMMAND_BLOCK cmd={.CommandIndex=17,.CommandType=SdMmcCommandTypeAdtc,
+                              .ResponseType=SdMmcResponseTypeR1};
+  EFI_SD_MMC_STATUS_BLOCK response;
+  EFI_SD_MMC_PASS_THRU_COMMAND_PACKET packet={.SdMmcCmdBlk=&cmd,.SdMmcStatusBlk=&response,
+    .InDataBuffer=buffer,.InTransferLength=sizeof(buffer),.Timeout=1000};
+  StreamRemaining=sizeof(buffer); StreamError=0; StreamStarted=FALSE; FifoBytes=0;
+  EFI_STATUS status=MsdcPassThru(&Installed->PassThru,0,&packet,NULL);
+  StreamRemaining=0; StreamStarted=FALSE;
+  return status;
+}
+// What decode-smbios.py shows in Windows.
+static CONST CHAR8 *Report(void) {
+  EFI_TPL old=CurrentTpl;
+  CHECK(ReadyToBoot.Notify!=NULL && !ReadyToBoot.Closed && SmbiosAdds==0);
+  CurrentTpl=TPL_CALLBACK; ReadyToBoot.Notify(&ReadyToBoot,ReadyToBoot.Context); CurrentTpl=old;
+  CHECK(ReadyToBoot.Closed && SmbiosAdds==1);
+  return SmbiosText;
+}
+static void SdVoltageAndWidthTests(void) {
+  static const struct { UINT32 Fault; const char *Report; } Switch[]={
+    {0,NULL},
+    {FaultCmd11NoReply,"SdSwitch=CMD11,18,Time out"}, {FaultCmd11Crc,"SdSwitch=CMD11,18,CRC Error"},
+    {FaultCmd11Error,"SdSwitch=CMD11,18,Device Error"},
+    {FaultDat0StaysHigh,"SdSwitch=DAT0 low,18,Device Error"}, {FaultVmc,"SdSwitch=VMC,18,Device Error"},
+    {FaultDat0StaysLow,"SdSwitch=DAT0 high,18,Device Error"}, {FaultDataLow,NULL}
+  };
+  static const struct { UINT32 Fault; const char *Status; } Width[]={
+    {0,"Success"}, {FaultWidthApp,"Device Error"}, {FaultWidthNoReply,"Time out"},
+    {FaultWidthCrc,"CRC Error"}, {FaultWidthError,"Device Error"},
+    {FaultDataFour,"CRC Error"}, {FaultScrNoReply,"Time out"}
+  };
+  char expected[65];
+  // Each refusal alone and with each other, on a card with and without UHS-I, after a cold
+  // start and after a system that left the card at 1.8 V with four data lines.
+  for(unsigned s=0;s<ARRAY_SIZE(Switch);s++) for(unsigned w=0;w<ARRAY_SIZE(Width);w++)
+  for(unsigned uhs=(s!=0);uhs<2;uhs++) for(unsigned warm=0;warm<2;warm++) {
+    InsertCard();
+    Card.Uhs=(BOOLEAN)uhs; Card.Faults=Switch[s].Fault|Width[w].Fault;
+    if(warm) { Card.Low=Card.Selected=TRUE; Card.Vmc=1800000; Card.Width=4; }
+    CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && Installed->MediaReady && ChildPathInstalled);
+    BOOLEAN low=(uhs && s==0 && w==0);
+    // The first attempt, 3.3 V, one data line.
+    CHECK(PowerOns==1U+(s || w)+(w!=0) && GpioInits==PowerOns);
+    CHECK(Card.Low==low && !Card.Switching && Card.Vmc==(low?1800000U:3300000U));
+    CHECK(Card.Width==(w?1U:4U) && HostWidth()==Card.Width);
+    CHECK(Installed->HostData.Sclk==25000000 && !Installed->VoltageSwitch);
+    unsigned attempt=0, switches=0;
+    for(unsigned n=0;n<CommandHistoryCount;n++) {
+      UINT32 cmd=CommandHistory[n], arg=CommandArguments[n];
+      if(cmd==0) attempt++;
+      // S18R and CMD11 in the first attempt only; CMD2 right after the one or the other.
+      if(cmd==41 && arg!=0) CHECK(((arg&BIT24)!=0)==(attempt==1));
+      if(cmd==11) { switches++; CHECK(attempt==1 && CommandHistory[n-1]==41); }
+      if(cmd==2) CHECK(CommandHistory[n-1]==((attempt==1 && uhs)?11U:41U));
+      if(cmd==6 || cmd==51) CHECK(CommandHistory[n-1]==55 && CommandArguments[n-1]==RcaReply);
+    }
+    CHECK(attempt==PowerOns && switches==uhs);
+    // A block over four lines ends it. Nothing is left to try after one line.
+    CHECK(CommandHistory[CommandHistoryCount-1]==(w?13U:51U));
+    unsigned sent=Commands;
+    CHECK(ReadCard()==EFI_SUCCESS && Commands==sent+1);
+    snprintf(expected,sizeof(expected),"SdSwitch=%s,22,%s",uhs?"1.8V":"no S18A",
+      (w==0 && Switch[s].Fault==FaultDataLow)?"CRC Error":Width[w].Status);
+    CHECK(!strcmp(Report(),Switch[s].Report?Switch[s].Report:expected));
+    Dispose();
+  }
+  // The model: a host on another width, or on 3.3 V while the card signals at 1.8 V, reads nothing.
+  InsertCard(); CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && ReadCard()==EFI_SUCCESS);
+  MsdcSetBusWidth(Installed,1); CHECK(ReadCard()==EFI_CRC_ERROR);
+  MsdcSetBusWidth(Installed,4); CHECK(ReadCard()==EFI_SUCCESS);
+  Card.Vmc=3300000; CHECK(ReadCard()==EFI_TIMEOUT);
+  Dispose();
+
+  // Any other command that fails at 1.8 V: once more at 3.3 V, with four data lines.
+  const UINT32 failLow[]={2,3,9,7,55,6,13,51};
+  const UINT32 failStage[]={19,20,21,22,22,22,22,22};
+  for(unsigned i=0;i<ARRAY_SIZE(failLow);i++) for(unsigned timeout=0;timeout<2;timeout++) {
+    InsertCard(); FailOnlyLow=TRUE; FailIdentifyCommand=failLow[i];
+    FailIdentifyInterrupt=timeout?MSDC_INT_CMDTMO:MSDC_INT_CMDCRCERR;
+    CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && Installed->MediaReady && ChildPathInstalled);
+    CHECK(PowerOns==2 && !Card.Low && Card.Width==4 && HostWidth()==4);
+    CHECK(ReadCard()==EFI_SUCCESS);
+    snprintf(expected,sizeof(expected),"SdSwitch=1.8V,%u,%s",failStage[i],timeout?"Time out":"CRC Error");
+    CHECK(!strcmp(Report(),expected));
+    Dispose();
+  }
+
+  // The power cycle after a failed switch fails too: no card now, a new try by the timer.
+  // The record is about the last switch.
+  for(unsigned again=0;again<2;again++) {
+    InsertCard(); Card.Faults=FaultDat0StaysLow; FailPowerOn=2;
+    CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && !Installed->MediaReady && PowerOns==2);
+    CHECK(mMsdcDiagnostics.LastInitStage==MsdcDiagStageCardPower &&
+          mMsdcDiagnostics.LastInitStatus==EFI_DEVICE_ERROR && Installed->IdentifyRetryCountdown>0);
+    if(!again) Card.Faults=0;
+    for(unsigned n=0;n<103 && !Installed->MediaReady;n++) Poll(Installed);
+    CHECK(Installed->MediaReady && PowerOns==3+again && Card.Low==!again && ReadCard()==EFI_SUCCESS);
+    CHECK(!strcmp(Report(),again?"SdSwitch=DAT0 high,18,Device Error":"SdSwitch=1.8V,22,Success"));
+    Dispose();
+  }
+
+  // Removal at each command of the identification: no further command and no power-on
+  // until a card is there again.
+  for(unsigned n=1;n<=16;n++) {
+    InsertCard(); RemoveAtCommand=n;
+    CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && !Installed->MediaReady);
+    for(unsigned i=0;i<5;i++) Poll(Installed);
+    CHECK(Commands==n && PowerOns==1 && !Installed->VoltageSwitch && !Installed->Initializing);
+    Present=TRUE;
+    for(unsigned i=0;i<5 && !Installed->MediaReady;i++) Poll(Installed);
+    CHECK(Installed->MediaReady && PowerOns==2 && Card.Low && Card.Width==4 && ReadCard()==EFI_SUCCESS);
+    Dispose();
+  }
+
+  // A platform that cannot switch: 3.3 V, no question about 1.8 V, no record, four data lines.
+  for(unsigned w=0;w<ARRAY_SIZE(Width);w++) {
+    InsertCard(); gPlatformInfo.Sd18V=FALSE; Card.Faults=Width[w].Fault;
+    CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && Installed->MediaReady && ReadyToBoot.Notify==NULL);
+    CHECK(PowerOns==1U+(w!=0) && IoSwitches==0 && !CommandWasSent(11) && !(LastOpCondArg&BIT24));
+    CHECK(Card.Width==(w?1U:4U) && HostWidth()==Card.Width && ReadCard()==EFI_SUCCESS);
+    Dispose();
+  }
+
+  // No card, no switch. Without the event or the SMBIOS protocol only the record is missing.
+  Setup(); Present=FALSE; CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS);
+  CHECK(!strcmp(Report(),"SdSwitch=not asked"));
+  Dispose();
+  InsertCard(); ReadyToBootStatus=EFI_OUT_OF_RESOURCES;
+  CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && Installed->MediaReady && ReadyToBoot.Notify==NULL);
+  Dispose();
+  InsertCard(); SmbiosStatus=EFI_NOT_FOUND; CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && Installed->MediaReady);
+  ReadyToBoot.Notify(&ReadyToBoot,NULL); CHECK(ReadyToBoot.Closed && SmbiosAdds==0);
+  Dispose();
+}
+
+// Slot 0 keeps its sequence: no SD command, one data line, no signal voltage.
+static void EmmcTests(void) {
+  const UINT32 history[]={0,1,2,3,7,6,13};
+  InsertCard(); gPlatformInfo.HostMask=1; gPlatformInfo.ReadOnly=FALSE; ChildConnectSucceeds=FALSE;
+  CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && Installed->MediaReady && Installed->SdInfo.CardType==EmmcCard);
+  CHECK(CommandHistoryCount==ARRAY_SIZE(history));
+  for(unsigned n=0;n<ARRAY_SIZE(history);n++) CHECK(CommandHistory[n]==history[n]);
+  CHECK(PowerOns==1 && IoSwitches==0 && HostWidth()==1 && EventCount==0 && ReadyToBoot.Notify==NULL);
+  gPlatformInfo.HostMask=2; gPlatformInfo.ReadOnly=TRUE;
+  FreePool(InstalledPath); FreePool(Installed); Installed=NULL; InstalledPath=NULL;
 }
 
 static MSDC_DIAGNOSTICS_RECORD ReadDiagnostics(void) {

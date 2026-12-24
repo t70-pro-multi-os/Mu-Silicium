@@ -20,6 +20,7 @@ typedef struct {
   uint64_t FirstSendMs, LastSendMs;
   unsigned TxNext, TxLength, RxNext, AckPending, Faulted;
   unsigned HeaderUsed, BodyUsed, Resync, SyncUsed, OfferedLength;
+  unsigned Repeating, RepeatNext, Misplaced; /* frames out of sequence */
   unsigned GpsL5;
   unsigned char Header[4];
   unsigned char Body[MTK_STP_FULL_RX_MAX+2U];
@@ -49,11 +50,20 @@ MTK_STP_STATUS MtkStpFullService(MTK_STP_FULL_LINK *Link,uint64_t NowMs);
 /* Advance through at most one offered payload. ACK frames and discarded
  * bytes are consumed internally. Accept only after the owner has taken the
  * payload; the view remains valid until Accept or Init. Receive while a
- * payload is offered returns Full with no bytes consumed. */
+ * payload is offered returns Full with no bytes consumed. The header of the
+ * firmware's assert text (channel 5, or 6 without GPS L5) faults the link:
+ * Header stays, and Body has the BodyUsed bytes that came with it. */
 MTK_STP_STATUS MtkStpFullReceive(MTK_STP_FULL_LINK *Link,
   const unsigned char *Data,unsigned Length,unsigned *Consumed,
   MTK_STP_FRAME *Frame);
 MTK_STP_STATUS MtkStpFullAccept(MTK_STP_FULL_LINK *Link);
+
+/* wmt_parser_data, stp_core.c: a WMT frame holds messages back to back, and
+ * those of LTE coexistence do not belong to the replies. Start at Position 0;
+ * returns 0 after the last message. */
+#define MTK_WMT_LTE_COEX_OPCODE 0x16U
+int MtkWmtNextMessage(const MTK_STP_FRAME *Frame,unsigned *Position,
+  MTK_STP_FRAME *Message);
 
 /* WMT function control over an already negotiated full-mode link. Opcode-6
  * replies have no transaction ID, so keep one outstanding command per link.

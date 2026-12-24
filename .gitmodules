@@ -12,7 +12,7 @@
 [submodule "Mu_Basecore"]
 	path = Mu_Basecore
 	url = https://github.com/t70-pro-multi-os/mu_basecore.git
-	branch = release/202608
+	branch = t70pro
 [submodule "Silicium-ACPI"]
 	path = Silicium-ACPI
 	url = https://github.com/t70-pro-multi-os/Silicium-ACPI.git

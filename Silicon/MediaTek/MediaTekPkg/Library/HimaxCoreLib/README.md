@@ -53,7 +53,8 @@ Hopper의 ET_REL 의사 코드에는 전역 변수·문자열을 잘못 연결�
 
 `hx83132_system_reset` (`.text+0xd39c`, 184바이트)의 `0x90000018 ← 0x00000055`도
 `HmSystemReset`으로 구현했다. 이는 단일 소프트웨어 리셋 명령이며, 전체 전원·안전 모드·펌웨어
-복구 절차가 아니다. 기존 EDK2/Windows 입력 시작 경로에서는 이 함수를 호출하지 않는다.
+복구 절차가 아니다. EDK2 시작 경로는 이 함수를 호출하지 않는다. Windows는 순정처럼 예외 이벤트를
+받았을 때와 D0 진입에서 펌웨어가 실행 중이 아닐 때 호출한다.
 
 REA Hopper 근거: 인터페이스 `ev_c6341531a834e9a941bf12029838776b9f5aee20ca83d342fb04d8b36d3c31e3`,
 SenseOn `ev_1b68fc56c030f55f52bd74c5221c786d2f631193c91d00f2274bae54f51557f7`.
@@ -62,12 +63,13 @@ ELF 재배치로 간접 함수 표 `hx_s_core_fp+0x18`이 인터페이스 함수
 
 EDK2 `Start`와 Windows `D0Entry`는 보드가 순정 펌웨어 실행 중과 독점 버스/핀 소유를
 확인한 다음 ID를 직접 읽고, 일치하면 리셋 없는 SenseOn 경로를 실행한다. ID 또는 전송 오류면
-입력 장치를 노출하지 않는다. 전원·GPIO 콜드 초기화 순서와 펌웨어 업로드·전원 손실 복구는 아직 구현하지 않았다. 실제 장치에서 ID·시작 명령·정상 보고가 성공했는지는 미확인이다. HmEnter는 최초 인계와 retained resume을 구분한다. 복귀는 새 보드 확인 뒤 ID를 읽으며 reset/SenseOn을 반복하지 않는다. ID 읽기에는 간접 I²C 주소 설정 쓰기가 포함된다.
+입력 장치를 노출하지 않는다. 전원·GPIO 콜드 초기화 순서와 펌웨어 업로드·전원 손실 복구는 아직 구현하지 않았다. 실제 장치에서 ID·시작 명령·정상 보고가 성공했는지는 미확인이다. HmEnter는 최초 인계와 retained resume을 구분한다. 복귀는 새 보드 확인 뒤 ID와 실행 상태를 읽으며, 실행 중이면 reset/SenseOn을 반복하지 않는다. ID 읽기에는 간접 I²C 주소 설정 쓰기가 포함된다.
 
 ## 실제 구현과 검사
 
-`HimaxCore.c`는 정상 프레임 해석과 OS 비종속 간접 I²C 명령·ID/sense-on 절차를 제공한다. 접점 수와 유효 좌표 수가
-모순되면 거부하는 방어 검사를 더했다. 오류 때 출력은 변경하지 않는다.
+`HimaxCore.c`는 정상 프레임 해석과 OS 비종속 간접 I²C 명령·ID/sense-on 절차를 제공한다. 접점 수는
+순정 `himax_parse_report_data`처럼 0인지만 보고, 0이 아니면 좌표가 범위 안인 슬롯을 모두 접점으로 쓴다.
+오류 때 출력은 변경하지 않는다.
 `HmPointerUpdate`는 UEFI의 한 포인터에 첫 접점을 유지하며, 해당 손가락을 떼면
 해제 상태를 먼저 전달한 뒤 다음 보고에서 다른 접점으로 옮긴다.
 
@@ -77,7 +79,7 @@ IRQ가 대기 중일 때만 읽고, 오류 3회 뒤 눌림을 해제한다. 보�
 연결된다. 칩 ID는 DXE가 직접 읽고 검증한다.
 MtkGpioPlatformDxe에 발행부를 구현했다. 정확한 DTB·GPIO9 입력/하강 에지·GPIO152 리셋 해제·모든 EINT mask/AP 도메인을 검사한다. 단독 I²C 사용권을 얻어 ID·정상 보고를 읽고 IRQ가 해제된 뒤 사용권을 반환해야 발행한다. revision 2의 State 콜백은 시작·유효 보고·오류·중단을 전달하며, 시작 뒤 유효 보고가 있어야 EBS 준비 값과 ACPI HMXR이 허용된다. 최대 3회만 통신 검증하며, 콜드 기동·펌웨어 복구·절전 복귀는 구현하지 않았다. 보드 공급자와 HimaxTouchDxe는 현재 FV에 포함되며, 실제 준비 조건을 통과해야 입력을 노출한다.
 
-ASan/UBSan 검사: `Tests/HimaxCoreTest.c`, `Tests/HimaxDxeTest.c`; 최신 181,120개와 6,788개 검사가 통과했다. 보드 공급자 `GpioPlatformTest.c`의 111,124개 검사도 통과했다. DXE 실행 검사는 타이머 해제, 이벤트 닫기, 프로토콜 제거·닫기 실패 때 콜백 문맥을 보존하고 재시도하는 경로도 확인한다. Windows 실제 드라이버의 초기화 경로도 ARM64 실행 검사에 추가했으며 ARM64 실행 검사 결과는 `Windows/Build/HimaxTouch-driver-tests.json`에 기록한다.
+ASan/UBSan 검사: `Tests/HimaxCoreTest.c`, `Tests/HimaxDxeTest.c`. 보드 공급자 검사는 `GpioPlatformTest.c`에 있다. DXE 실행 검사는 타이머 해제, 이벤트 닫기, 프로토콜 제거·닫기 실패 때 콜백 문맥을 보존하고 재시도하는 경로도 확인한다. Windows 실제 드라이버의 초기화 경로도 ARM64 실행 검사에 추가했으며 ARM64 실행 검사 결과는 `Windows/Build/HimaxTouch-driver-tests.json`에 기록한다.
 `Tests/verify-himax-binary.py`는 원본 함수에 ELF 재배치 135개를 적용해 Unicorn에서 실행하고,
 실제 포팅 C와 정상 프레임 1024개(0~10접점)의 활성 상태·좌표·압력을 비교했다.
 좌표 함수의 `_printk`는 결과 없는 호출로 가로챘다. 추가로 원본 인터페이스·리셋·SenseOn 함수와

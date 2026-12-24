@@ -11,14 +11,15 @@ static int HmDecodeArgumentsValid(const unsigned char *D,unsigned Slots,
   return D && Frame && Slots && Slots<=HM_MAX_CONTACTS && XMax && XMax<=65534 &&
          YMax && YMax<=65534;
 }
-/* Fields of a report that passed its checksum; Frame changes only on HmOk. */
+/* Fields of a report that passed its checksum; Frame changes only on HmOk.
+ * himax_checksum_cal skips an event of another mode (high nibble of the count).
+ * The count only tells no finger from some (himax_parse_report_data); every
+ * slot in range is then a contact (himax_parse_report_points). */
 static HM_STATUS HmDecodeFields(const unsigned char *D,unsigned Slots,
                                 unsigned XMax,unsigned YMax,HM_FRAME *Frame) {
-  HM_FRAME F={0}; unsigned I,Info=HmReportBytes(Slots),CountIndex,Declared,Mode;
-  CountIndex=Info-4; Mode=D[CountIndex]>>4;
+  HM_FRAME F={0}; unsigned I,Info=HmReportBytes(Slots),Declared=D[Info-4],Mode=Declared>>4;
   if (Mode!=0 && Mode!=15) return HmUnsupported;
-  Declared=D[CountIndex]==255?0:(D[CountIndex]&15);
-  if (Declared>Slots) return HmInvalid;
+  Declared=Declared==255?0:(Declared&15);
   F.DeclaredCount=(unsigned char)Declared;
   F.State[0]=D[Info-3]; F.State[1]=D[Info-2];
   for (I=0;I<Slots;I++) {
@@ -29,9 +30,6 @@ static HM_STATUS HmDecodeFields(const unsigned char *D,unsigned Slots,
     C->Active=(unsigned char)(Declared && C->X<=XMax && C->Y<=YMax);
     F.Count+=C->Active;
   }
-  /* Reject contradictory frames instead of manufacturing extra contacts.
-   * Stock counts in-range slots too but does not reject this inconsistency. */
-  if (F.Count!=Declared) return HmInvalid;
   *Frame=F; return HmOk;
 }
 HM_STATUS HmDecode(const unsigned char *D,unsigned Length,unsigned Slots,
@@ -67,6 +65,8 @@ HM_STATUS HmDecodeEvent(const unsigned char *D,unsigned Length,unsigned Slots,
   for (I=0;I<HM_PEN_BYTES;I++) { Sum+=T[I]; PenNonzero|=T[I]; }
   if (!(Nonzero|PenNonzero)) { *PenStatus=HmEmpty; return HmEmpty; }
   if (Sum&255U) { *PenStatus=HmChecksum; return HmChecksum; }
+  S=HmDecodeFields(D,Slots,XMax,YMax,Frame);
+  if (S!=HmOk) { *PenStatus=S; return S; }
   if (!PenNonzero) *PenStatus=HmEmpty;
   else {
     HM_PEN P;
@@ -84,9 +84,7 @@ HM_STATUS HmDecodeEvent(const unsigned char *D,unsigned Length,unsigned Slots,
                               P.Y<=(YMax+1)*HM_PEN_RATIO-1);
     *Pen=P; *PenStatus=HmOk;
   }
-  /* A valid pen-only event contains a zero finger count. */
-  S=HmDecodeFields(D,Slots,XMax,YMax,Frame);
-  return S;
+  return HmOk;
 }
 
 /* wgp_pen_id_crc: the 64-bit shift and the 8-bit dividend truncate as stock. */

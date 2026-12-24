@@ -2160,13 +2160,12 @@ static VOID CheckColdStoppedRestart(CONST CHAR8 *StockPath)
   CHECK(mContext.ColdHost.Platform.State == MtkUfsPlatformHostPrepared && ResourceTraceCount == Trace);
 
   /* A cold restart is not an escape from an unfinished sleep transaction. */
-  for (I = 0; I < 5; I++) {
+  for (I = 0; I < 4; I++) {
     StartColdUfsLink(Tree, 0, &Interface); HceValue = 0;
     if (I == 0) mContext.ColdHost.Suspended = TRUE;
     else if (I == 1) mContext.ColdHost.CleanupPending = TRUE;
     else if (I == 2) mContext.ColdHost.CleanupVccOffConfirmed = TRUE;
-    else if (I == 3) mContext.ColdHost.Platform.SramResume = MtkUfsSramPowerOnRequired;
-    else mContext.ColdHost.Platform.SramResume = MtkUfsSramRetained;
+    else mContext.ColdHost.Platform.SramResume = MtkUfsSramPowerOnRequired;
     Reads = MmioReadCalls; Writes = MmioWriteCalls; Smcs = SmcCalls; Trace = ResourceTraceCount;
     CHECK(mContext.Platform.Callback(SEED_HANDLE, EdkiiUfsHcPreHce, &Interface) == EFI_NOT_READY);
     CHECK(Reads == MmioReadCalls && Writes == MmioWriteCalls && Smcs == SmcCalls && Trace == ResourceTraceCount);
@@ -2282,19 +2281,24 @@ static VOID CheckColdSuspendResourceChecks(CONST CHAR8 *StockPath)
         UfsMmioReadsWithResourcesOff == 0);
   for (UINTN I = 0; I < 5; I++) CHECK(ClockState[I] && mContext.ColdHost.ClockOwned[I]);
 
+  /* SRAM off and on once each; a refused call fails the suspend with all
+   * clocks still on. */
   StartColdUfsLink(Tree, 0, &Interface);
-  CHECK(mContext.ColdHost.Platform.Config.AllowSramRetention == 1U);
-  SmcError = -1;
   Smcs = Smc32OffCalls;
   CHECK(MtkUfsColdHostSuspend(&mContext.ColdHost, &Interface) == EFI_SUCCESS);
   CHECK(mContext.ColdHost.Platform.State == MtkUfsPlatformLinkSuspended &&
-        mContext.ColdHost.Platform.SramResume == MtkUfsSramRetained &&
+        mContext.ColdHost.Platform.SramResume == MtkUfsSramPowerOnRequired &&
         Smc32OffCalls == Smcs + 1U);
   Smcs = Smc32OnCalls;
   CHECK(MtkUfsColdHostResume(&mContext.ColdHost, &Interface) == EFI_SUCCESS);
   CHECK(Smc32OnCalls == Smcs + 1U && !mContext.ColdHost.Suspended &&
         mContext.ColdHost.Platform.State == MtkUfsPlatformLinkReady &&
         mContext.ColdHost.Platform.SramResume == MtkUfsSramNoRestore);
+  SmcError = -1;
+  CHECK(MtkUfsColdHostSuspend(&mContext.ColdHost, &Interface) == EFI_DEVICE_ERROR);
+  CHECK(!mContext.ColdHost.Suspended && mContext.ColdHost.Interface == NULL &&
+        mContext.ColdHost.Platform.State == MtkUfsPlatformFault);
+  for (UINTN I = 0; I < 5; I++) CHECK(ClockState[I] && mContext.ColdHost.ClockOwned[I]);
   free(Tree);
 }
 

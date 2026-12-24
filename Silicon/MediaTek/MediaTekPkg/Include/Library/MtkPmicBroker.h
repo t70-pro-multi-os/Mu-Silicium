@@ -30,6 +30,11 @@
  * union, plus MICBIAS1 bit 0 on for wired capture; v10 retains VREF/low-power
  * ownership. Reads return the physical register image. */
 #define MTK_PMIC_BROKER_VERSION_AUDIO_DUPLEX 12U
+/* v13 requests the fixed T70 Pro modem boot voltages as one broker job.
+ * The request and replies use zero address/value. The caller cannot select
+ * a register or voltage. VMODEM is applied first, then VSRAM_CORE after
+ * the 2 ms interval used by the MT6789 Linux modem platform driver. */
+#define MTK_PMIC_BROKER_VERSION_MODEM_BOOT_RAILS 13U
 #define MTK_PMIC_ACCDET_ENABLE_ADDRESS 0x250AU
 #define MTK_PMIC_ACCDET_IRQ_ADDRESS 0x2520U
 #define MTK_PMIC_ACCDET_AB_ADDRESS 0x2524U
@@ -47,6 +52,8 @@
 #define MTK_PMIC_BROKER_CAP_ACCDET_ADC (1U << 6)
 #define MTK_PMIC_BROKER_CAP_HEADPHONE (1U << 10)
 #define MTK_PMIC_BROKER_CAP_AUDIO_DUPLEX (1U << 11)
+#define MTK_PMIC_BROKER_CAP_MODEM_BOOT_RAILS (1U << 12)
+#define MTK_PMIC_BROKER_CAP_SD_POWER_CUT (1U << 13)
 #define MTK_PMIC_BROKER_CAP_ACCDET_CONFIG (1U << 9)
 #define MTK_PMIC_BROKER_CAP_ACCDET_STATE (1U << 8)
 #define MTK_PMIC_BROKER_CAP_ACCDET_TRIM (1U << 7)
@@ -66,7 +73,8 @@ typedef enum {
   MtkPmicBrokerAcquireAudioLease, MtkPmicBrokerReleaseAudioLease,
   MtkPmicBrokerBeginAudioRead, MtkPmicBrokerBeginAudioWrite,
   /* Re-arms the deadline of the owner job after a timeout. */
-  MtkPmicBrokerResume
+  MtkPmicBrokerResume,
+  MtkPmicBrokerBeginModemBootRails
 } MTK_PMIC_BROKER_OPERATION;
 typedef enum {
   MtkPmicBrokerStateIdle=0, MtkPmicBrokerStatePending,
@@ -77,7 +85,8 @@ typedef enum {
   MtkPmicBrokerResultInvalid, MtkPmicBrokerResultBusy,
   MtkPmicBrokerResultWrongState, MtkPmicBrokerResultIoError,
   MtkPmicBrokerResultTimeout, MtkPmicBrokerResultStaleGeneration,
-  MtkPmicBrokerResultExhausted, MtkPmicBrokerResultSiblingPending
+  MtkPmicBrokerResultExhausted,
+  MtkPmicBrokerResultSiblingPending /* no longer returned, see AckKeySnapshot */
 } MTK_PMIC_BROKER_RESULT;
 
 /* Fixed 64-byte kernel/PRM wire. Version 1 and operations 0..5 retain their
@@ -90,12 +99,12 @@ typedef enum {
  * snapshot returns address 0x91c/value zero; Done returns group-status in
  * Value[31:16] plus TOPSTATUS in Value[15:0]. Version 2 AckKeySnapshot uses
  * the retained snapshot token as input generation and zero address/value;
- * accepted jobs return a fresh job generation for Step/metadata Ack. If home
- * or another sibling status bit is pending, it returns Done/SiblingPending,
- * preserves the packed captured value and retains the snapshot for a later
- * fresh check after metadata Ack. It issues no W1C in that case. A successful
- * op8 writes only the captured 0x91c power bits 0/2 and retires the retained
- * capture only after metadata Ack. Version 2 ReleaseKeyLease uses the lease
+ * accepted jobs return a fresh job generation for Step/metadata Ack. It reads
+ * 0x91c and writes back the captured power bits 0/2 and every other bit read
+ * there: no other client serves a PSC source. It retires the retained capture
+ * only after metadata Ack. Firmware up to 2026-12-22 returned
+ * Done/SiblingPending without a write while such another bit was set, and kept
+ * the snapshot for a later attempt. Version 2 ReleaseKeyLease uses the lease
  * token as input generation and zero address/value; it restores only bits the
  * broker enabled and preserves current unrelated bits. All input
  * flags/reserved/state/result fields are zero. Firmware ResultBusy means the
@@ -109,13 +118,14 @@ typedef enum {
  * the captured W1C while that bit is set; this wire cannot promise edge counts.
  * Version 3 supports Query, AcquireSdPower, ReleaseSdPower, Step and Ack.
  * Acquire takes zero generation, address and value. After job completion and
- * metadata Ack, its generation is the lease token. Release takes that token
- * and zero address/value. Both operations return the job generation for
- * Step and Ack. An acquire finished by takeover and never acknowledged
- * leaves its rails on: the next Acquire returns Idle/Success with that token
- * as generation and Value 1, without MMIO. Finish power-up settling before
- * starting the host; quiesce the slot and gate its card clock before
- * releasing power.
+ * metadata Ack, its generation is the lease token. Release takes that token,
+ * zero address, and value 0 to restore the rails as found or, with the CUT
+ * capability, 1 to switch both off for a power cycle. Both operations return
+ * the job generation for Step and Ack. An acquire finished by takeover and
+ * never acknowledged leaves its rails on: the next Acquire returns
+ * Idle/Success with that token as generation and Value 1, without MMIO.
+ * Finish power-up settling before starting the host; quiesce the slot and
+ * gate its card clock before releasing power.
  * Version 4 adds a lease for the MT6789 CONN power fields. Acquire uses zero
  * generation/address/value and returns Done with the lease generation. Read
  * and Write use the lease generation, an allowed address, and zero for reads
@@ -223,19 +233,19 @@ typedef struct {
  * that needed no PMIC access is withdrawn instead. */
 typedef struct {
   uint32_t Signature,State,Phase,Operation,Address,RequestedValue,Value;
-  uint32_t Mask,ReadValue,PollCount,FinalResult,WriteCallbackActive;
+  uint32_t Mask,ReadValue,FinalResult,WriteCallbackActive;
   uint32_t SnapshotStage,SnapshotGroupStatus;
   uint64_t Generation,LastAckGeneration,StartedUs;
-  uint32_t ProtocolVersion,RetainKeySnapshot;
+  uint32_t ProtocolVersion;
   uint32_t KeyLeaseState,KeyLeaseBaselineBits,KeyLeaseOwnedMask;
   uint32_t KeySnapshotValid,KeySnapshotStatus,KeySnapshotTopStatus;
   uint32_t KeySnapshotAckState,KeySnapshotAckMask,KeyAckWriteMayHaveEffect;
-  uint32_t KeySnapshotSiblingStatus,LastKeyAckValue;
+  uint32_t LastKeyAckValue;
   uint64_t KeyLeaseToken,KeySnapshotToken,KeySnapshotLeaseToken;
   uint64_t LastReleasedLeaseToken,LastReleasedJobGeneration;
   uint64_t LastAckedSnapshotToken,LastKeyAckJobGeneration;
   uint64_t SdPowerToken,SdReleasedToken,SdReleaseGeneration;
-  uint32_t SdPowerFault,SdStage,SdBaseline[5];
+  uint32_t SdPowerFault,SdStage,SdBaseline[5],SdCut;
   uint64_t ConnLeaseToken,ConnReleasedToken;
   uint32_t ConnCaptured,ConnDirty;
   uint64_t GaugeLeaseToken,GaugeReleasedToken;
@@ -260,6 +270,8 @@ typedef struct {
    * has not acknowledged: the next AcquireSdPower is given that token. */
   uint32_t SdTokenOrphaned;
   uint32_t OrphanNext;
+  /* A selector of the current modem boot job did not read back. */
+  uint32_t ModemRailFailed;
   MTK_PMIC_BROKER_ORPHAN Orphan[MTK_PMIC_BROKER_ORPHANS];
 } MTK_PMIC_BROKER;
 #define MTK_PMIC_BROKER_MAX_RESUMES 8U
@@ -275,8 +287,6 @@ MTK_PMIC_BROKER_RESULT MtkPmicBrokerHandle(
 /* Runtime PRM uses this as the final WACS write gate. It is deliberately
  * operation/state specific; no raw PMIC register write interface is exposed. */
 int MtkPmicBrokerWacsWriteAllowed(const MTK_PMIC_BROKER *,uint32_t Offset,uint32_t Value);
-int MtkPmicBrokerConnAddressAllowed(uint32_t Address);
-int MtkPmicBrokerGaugeAddressAllowed(uint32_t Address);
 int MtkPmicBrokerAccdetConfigAddressAllowed(uint32_t Address);
 int MtkPmicBrokerAccdetStateAddressAllowed(uint32_t Address);
 int MtkPmicBrokerHeadphoneAddressAllowed(uint32_t Address);

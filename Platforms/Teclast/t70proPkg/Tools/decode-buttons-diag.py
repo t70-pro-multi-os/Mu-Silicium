@@ -37,20 +37,21 @@ REASONS = {1: "Prepare", 2: "PrepareFailed", 3: "D0Entry", 4: "Event", 5: "Heart
            6: "D0Exit", 7: "Release", 8: "Target", 9: "DeviceAdd"}
 FLAGS = ["prepared", "in D0", "KPD interrupt assigned", "injection target open",
          "PMIC key lease held", "PMIC events trusted", "PMIC acknowledgement pending",
-         "interrupt disabled (storm), polling only", "inbox resynchronization pending",
-         "PMIC power-key reads failing", "KPD sample invalid"]
+         "reserved", "inbox resynchronization pending",
+         "PMIC power-key reads failing", "KPD sample invalid",
+         "power key from the PMIC interrupt (not polled)"]
 STAGES = ["DeviceAdd", "Resources", "Mapped", "Interrupt", "Prepared", "D0Entry",
           "KpdProgrammed", "Polling", "KpdSample", "PmicSample", "TargetOpen", "Write",
           "KeyEvent", "PmicQuery", "PmicLease"]
 BUTTONS = {0: "power", 1: "windows", 2: "volume up", 3: "volume down", 4: "rotation lock",
            0xFF: "-"}
 KEYS = ["power", "volume up", "volume down"]
-EVENT_KINDS = {1: "key", 2: "write", 3: "dropped", 4: "hold limit", 5: "power tap",
-               6: "target", 7: "KPD reprogram", 8: "IRQ storm", 9: "PMIC"}
+EVENT_KINDS = {1: "key", 2: "write", 3: "dropped", 4: "reserved", 5: "power tap",
+               6: "target", 7: "reserved", 8: "reserved", 9: "PMIC"}
 TARGET = {1: "opened", 2: "open failed", 3: "closed after failed write", 4: "query remove",
           5: "removed", 6: "remove cancelled", 7: "no interface", 8: "several interfaces"}
 PMIC_OP = {1: "query", 2: "lease", 3: "snapshot", 4: "acknowledge", 5: "TOPSTATUS read",
-           6: "lease release"}
+           6: "lease release", 7: "power key path"}
 PMIC_MODE = {0: "not decided", 1: "TOPSTATUS reads", 2: "captured key events"}
 SOURCE = {0: "none", 1: "TOPSTATUS", 2: "snapshot"}
 MALI = ["Ok", "Invalid", "Unsupported", "Busy", "Timeout", "Fault", "Offline"]
@@ -111,7 +112,7 @@ def decode(data):
     for name, o in (("PmicFirst", 0xB0), ("PmicLastEvent", 0xC0), ("PmicLatest", 0xD0)):
         r[name] = pmic(o)
     r.update(words(0xE0, ["IsrCalls", "DpcCalls", "TimerTicks", "WorkRuns", "KpdSamples",
-                          "KpdInvalid", "KpdReprograms", "IrqStormDisables", "PmicReads",
+                          "KpdInvalid", "KeyDrains", "KeyDrainStatus", "PmicReads",
                           "PmicFailures", "PmicLastFailure", "PmicMode", "SnapshotAcks",
                           "SnapshotAckBusy", "SnapshotAckFailures", "LeaseAcquires",
                           "LeaseReleaseResult", "PowerTaps"]))
@@ -123,7 +124,7 @@ def decode(data):
                            "TargetOpens", "TargetOpenLastStatus", "TargetCloses",
                            "TargetRemovals", "Writes", "WriteFailures", "LastWriteStatus",
                            "LastWrite", "QueueOverflows", "StaleDropped", "Resyncs",
-                           "HoldLimitReleases", "SuppressedAtBaseline", "D0ExitDelivered",
+                           "Reserved2", "SuppressedAtBaseline", "D0ExitDelivered",
                            "D0ExitUndelivered", "State", "State2", "EventCount"]))
     count = r["EventCount"]
     kept = min(count, EVENTS)
@@ -192,16 +193,12 @@ def event_line(e):
                 + (" resync" if d & 1 else "") + (" at D0 exit" if d & 2 else "") + f": {st(s)}")
     elif e["Kind"] == 3:
         text = f"{d} queued writes dropped (too old)"
-    elif e["Kind"] == 4:
-        text = f"volume released at the hold limit (keys {d:#x})"
     elif e["Kind"] == 5:
         text = f"power tap captured between samples (PSC {d:#x})"
     elif e["Kind"] == 6:
         text = f"target {TARGET.get(d, d)}: {st(s)}"
-    elif e["Kind"] == 7:
-        text = f"KP_DEBOUNCE/KP_EN rewritten (found EN {s & 0xFFFF:#x}, DEBOUNCE {s >> 16:#x})"
-    elif e["Kind"] == 8:
-        text = f"interrupt disabled after {s} interrupts in one second"
+    elif e["Kind"] == 9 and d == 7:
+        text = "power key path: " + ("PMIC interrupt" if s else "polled")
     elif e["Kind"] == 9:
         text = f"PMIC {PMIC_OP.get(d, d)}: {mali(s)}"
     else:
@@ -221,8 +218,6 @@ def hints(r):
     if r["Flags"] & 2:
         if r["KpdProgrammed"]["Valid"] and not r["KpdProgrammed"]["Enable"] & 1:
             out.append("KP_EN reads 0 right after it was written: KPD clock or reset not released.")
-        if r["KpdReprograms"]:
-            out.append(f"KPD lost its programming {r['KpdReprograms']} times in D0.")
         if r["Flags"] & 0x400:
             out.append("Matrix status reads all zero: volume keys cannot be read.")
         if not r["TargetOpens"]:
@@ -234,8 +229,13 @@ def hints(r):
                            f"{st(r['TargetOpenLastStatus'])}).")
         if r["Flags"] & 0x200:
             out.append("PMIC power-key reads are failing: power key cannot be read.")
-        if r["IrqStormDisables"]:
-            out.append("KPD interrupt stormed and was disabled; keys are polled.")
+        if r["PmicMode"] & 0xFF == 2 and not r["Flags"] & 0x800:
+            out.append("Power key is polled: "
+                       + ("the firmware refuses the key acknowledgement."
+                          if r["Flags"] & 0x40 else
+                          "no PMIC interrupt driver holds the key interface, or no lease."))
+        if not r["Flags"] & 4:
+            out.append("No KPD interrupt resource: the volume keys are polled.")
     if r["WriteFailures"]:
         out.append(f"{r['WriteFailures']} inbox writes failed (last {st(r['LastWriteStatus'])}).")
     if r["DiagWriteStatus"]:
@@ -271,12 +271,13 @@ def report(r, out):
     p("KPD (10010000)")
     for name in ("KpdFound", "KpdProgrammed", "KpdLastEvent", "KpdLatest"):
         p(f"  {name[3:]:<11} {kpd_line(r[name])}")
-    p(f"  samples {r['KpdSamples']}, invalid {r['KpdInvalid']}, reprogrammed "
-      f"{r['KpdReprograms']}")
+    p(f"  samples {r['KpdSamples']}, invalid {r['KpdInvalid']}")
     p()
     mode = r["PmicMode"]
     p(f"PMIC power key: {PMIC_MODE.get(mode & 0xFF, mode & 0xFF)} (query {mali(mode >> 8 & 0xFF)}, "
-      f"lease {mali(mode >> 16 & 0xFF)})")
+      f"lease {mali(mode >> 16 & 0xFF)}); path now: "
+      f"{'PMIC interrupt' if r['Flags'] & 0x800 else 'polled'}; calls of the PMIC interrupt "
+      f"driver {r['KeyDrains']}" + (f" (last {st(r['KeyDrainStatus'])})" if r["KeyDrains"] else ""))
     for name in ("PmicFirst", "PmicLastEvent", "PmicLatest"):
         p(f"  {name[4:]:<11} {pmic_line(r[name])}")
     last = r["PmicLastFailure"]
@@ -286,8 +287,8 @@ def report(r, out):
       f"{r['SnapshotAckFailures']}; leases {r['LeaseAcquires']}, last release "
       f"{mali(r['LeaseReleaseResult'])}; captured taps {r['PowerTaps']}")
     p()
-    p(f"interrupt: ISR {r['IsrCalls']}, DPC {r['DpcCalls']}, storm disables "
-      f"{r['IrqStormDisables']}; timer {r['TimerTicks']}, work passes {r['WorkRuns']}")
+    p(f"KPD interrupt: ISR {r['IsrCalls']}, DPC {r['DpcCalls']}; timer {r['TimerTicks']}, "
+      f"work passes {r['WorkRuns']}")
     p("keys:            presses  releases  delivered  write failures")
     for name, k in zip(KEYS, r["Keys"]):
         p(f"  {name:<14} {k['Presses']:>8} {k['Releases']:>9} {k['Delivered']:>10} "
@@ -303,7 +304,7 @@ def report(r, out):
          f"{'press' if lw >> 8 & 1 else 'release'}{', resync' if lw >> 16 & 1 else ''}, "
          f"{lw >> 24} byte)" if r["Writes"] else ""))
     p(f"  queue overflows {r['QueueOverflows']}, dropped too old {r['StaleDropped']}, "
-      f"resyncs {r['Resyncs']}, hold-limit releases {r['HoldLimitReleases']}, ignored at "
+      f"resyncs {r['Resyncs']}, ignored at "
       f"start {r['SuppressedAtBaseline']}; at D0 exit delivered {r['D0ExitDelivered']}, "
       f"undelivered {r['D0ExitUndelivered']}")
     s, s2 = r["State"], r["State2"]

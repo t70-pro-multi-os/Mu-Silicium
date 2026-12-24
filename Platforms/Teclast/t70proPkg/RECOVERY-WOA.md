@@ -9,6 +9,8 @@
 |---|---|---|
 | Mu-Silicium | `https://github.com/t70-pro-multi-os/Mu-Silicium` 갈래 `t70pro` | UEFI 펌웨어, ACPI(하위 모듈 Silicium-ACPI), Windows 드라이버(하위 모듈 `Windows/`), 이 안내 |
 | windows-t70pro | `https://github.com/t70-pro-multi-os/windows-t70pro` 갈래 `main` | Windows 드라이버, 설치 키트, 서명·시험 스크립트 (Mu-Silicium 하위 모듈 `Windows/`, 2026-12-20에 이력째로 분리) |
+| wddm-mali-g52 | `https://github.com/t70-pro-multi-os/wddm-mali-g52` 갈래 `t70pro` | Mali-G57 화면·GPU 드라이버와 mtkvcu, 진단 기록 해석기 |
+| mu_basecore | `https://github.com/t70-pro-multi-os/mu_basecore` 갈래 `t70pro` | UiApp 펌웨어 설정 화면 (하위 모듈 `Mu_Basecore/`) |
 | Silicium-ACPI | `https://github.com/t70-pro-multi-os/Silicium-ACPI` | T70 DSDT 등 (Mu-Silicium 하위 모듈) |
 | t70pro-boot-switch | `git@git.hanast.dev:lexia/t70pro-boot-switch.git` (비공개) | 부팅 선택·ESP·GPT·DSDT 오프라인 검사 도구 |
 
@@ -18,6 +20,20 @@ Mu-Silicium은 `git push` 하지 않는다. 로컬에서 커밋한 뒤
 Windows 드라이버는 `Windows/`(windows-t70pro)에 커밋해 맥에서 그 저장소의 `main`에 바로
 `git push`한 뒤, Mu-Silicium에서 `Windows`가 가리키는 커밋을 커밋하고 위 스크립트로 올린다.
 스크립트는 그 커밋이 원격에 있는지, 그 트리에 맥 홈 폴더 이름이 없는지 확인한다.
+
+## 장비에서 Windows 소스 대조
+
+기존 Mu-Silicium 작업 폴더에서 `t70pro`를 갱신한 뒤 다음 명령으로 공개 커밋에 고정된 소스를 받는다.
+
+```sh
+git submodule sync -- Windows Silicium-ACPI Mu_Basecore
+git submodule update --init -- Windows Silicium-ACPI Mu_Basecore
+```
+
+GPU는 위 표의 별도 저장소에 있다. 설치 세트의 `Set.txt`에 적힌 GPU 커밋과 실제로 로드된
+`maliwddm` 버전을 먼저 대조한다. 빌드 96의 GPU 소스는 `121cbf6`, 빌드 97은
+`0ac9761`이다. `tools/mt6789-record.py`로 두 버전의 기록을 해석할 수 있다.
+빌드 97부터 `SCAN_VISIBILITY`와 `SCAN_PAINT`로 화면 표시 요청과 표시되지 않는 버퍼의 갱신을 구분한다.
 
 ## 1. builder 가상머신
 
@@ -41,7 +57,34 @@ T70_BUILD_OUTPUT="$HOME/out/t70pro-firmware" bash Platforms/Teclast/t70proPkg/bu
 T70_BUILD_OUTPUT="$HOME/out/t70pro-firmware" bash Platforms/Teclast/t70proPkg/build.sh firmware-trial   # QEMU 시험판
 ~/teclast-t70pro/.venv/bin/python Platforms/Teclast/t70proPkg/verify-mediatek.py            # 펌웨어 단위 시험
 ~/teclast-t70pro/.venv/bin/python Platforms/Teclast/t70proPkg/Tests/Qemu/verify-qemu.py --output O --build-dir B --ufs
+~/teclast-t70pro/.venv/bin/python Platforms/Teclast/t70proPkg/Tests/verify-s4-memory-map.py --output O --build-dir B   # 시험판 빌드로 여덟 번 부팅
+~/teclast-t70pro/.venv/bin/python Platforms/Teclast/t70proPkg/Tests/verify-ufs-binary.py --tee-firmware <순정 RAR 또는 tee.img>
 ```
+
+`verify-s4-memory-map.py`는 펌웨어가 가진 메모리 구간이 부팅마다 같은 자리에 있는지 본다.
+OS 물리 메모리와 EFI_MEMORY_RUNTIME 구간도 함께 비교한다. 최종 펌웨어를 만든 뒤
+다시 돌린다. 다른 드라이버가 예약한 양을 넘기면 여기서 실패한다.
+[Microsoft S4 요구사항](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/uefi-firmware?view=windows-11)
+
+Windows가 microSD에서 부팅할 때 상태를 갱신할 수 있도록 하려면
+`T70_WINDOWS_SD=1`로 `firmware-trial`과 `firmware`를 모두 빌드한다. 이 프로필은
+MSDC1에서 512바이트 섹터 쓰기(CMD24·25)를 허용한다. 기본 프로필과
+`firmware-no-modem`은 읽기 전용이다. 카드 자체 쓰기 보호는 모든 프로필에서 적용된다.
+
+```sh
+export T70_BUILD_OUTPUT="$HOME/out/t70pro-firmware"
+pkg=Platforms/Teclast/t70proPkg
+python3 "$pkg/Tests/Qemu/prepare-qemu.py" --work-dir "$T70_BUILD_OUTPUT/qemu"
+T70_WINDOWS_SD=1 bash "$pkg/build.sh" firmware-trial
+T70_WINDOWS_SD=1 bash "$pkg/build.sh" firmware
+../.venv/bin/python -B "$pkg/Tests/verify-s4-memory-map.py" --sd-write-test \
+  --build-dir "$T70_BUILD_OUTPUT/RELEASE_CLANGPDB" --qemu "$T70_BUILD_OUTPUT/qemu/build/qemu-system-aarch64" \
+  --output "$T70_BUILD_OUTPUT/s4-tests"
+```
+
+가상 카드에서 쓰기, 재읽기, 원상 복구와 전체 해시를 검사한다. 실기에서는 같은
+펌웨어로 Windows를 시작하고 최대 절전에 들어갔다가 이전 세션이 이어지는지 확인한다.
+`AttemptResume`을 지우면 저장된 세션을 건너뛰므로 복귀 성공을 검증할 수 없다.
 
 에뮬레이션 TPM 엔진 원본(ms-tpm-20-ref)은 저장소에 없다.
 `build.sh`가 `EmuTpmPkg/Library/TpmRefLib/prepare-source.py --locked`로 고정 커밋을
@@ -126,8 +169,18 @@ problems" 부분)을 출력 폴더의 report.txt 하나로 모은다. 이벤트 
 
 ## 8. 저장소 밖 입력 (환경)
 
-- 순정 펌웨어: 맥 `~/Downloads`의 Teclast T70 Pro V1.08 RAR. 순정 DT 대조용
-  `merged.dts`는 그 안 dtb/dtbo를 `dtc`로 풀어 만든다.
+- 순정 펌웨어: Teclast T70 Pro V1.08 공식 RAR. 소유자가 보관하며 도구에는 `--rar <경로>`로
+  넘긴다. 순정 DT 대조용 `merged.dts`는 그 안 dtb/dtbo를 `dtc`로 풀어 만든다.
+- 순정 vendor 이미지: `Windows/Setup/build-signed-update.py`가 GNSS 꾸러미에 넣을 `libmnl.so`와
+  `MNL_Config.xml`을 순정 vendor_a의 erofs 이미지에서 꺼낸다. 기본값은 Halium 트리의
+  `~/work/halium-16/vendor/teclast/t70pro/images/vendor.img`이고, 다른 곳에 있으면
+  `--stock-vendor <경로>`로 넘긴다. 두 파일은 SHA-256으로 확인한다(`stage-gnss-package.py`).
+  이미지가 없으면 같은 RAR의 super에서 vendor_a를 다시 꺼낸다.
+- 순정 LK 본문 `~/teclast-t70pro/analysis/lk/lk.bin`: `verify-boot.py`의 마지막 경우와
+  `Tests/verify-display-binary.py`, `Tools/prepare-ram-boot.py`가 읽는다. 같은 RAR의 lk 이미지에서
+  첫 부분(lk)만 꺼낸 것으로 805888바이트, SHA-256
+  `05e0155f32c46109cad92b46e65d4943852b91c84d19c99d2e52d49443cf33b4`이다. t70pro-lk 저장소가
+  순정 이미지를 풀어 만드는 `out/stock/00-lk.bin`과 같은 파일이므로 그 파일을 가리키는 링크로 둔다.
 - 순정 모듈·펌웨어 모음(`analysis/stock-binaries`)도 같은 공식 RAR에서 만든다.
   `prepare-stock-binaries.py --rar <RAR 경로>`가 RAR 안의 super/vendor_boot/boot를
   임시 작업 폴더에 풀고(simg2img), super의 LP 표를 검증한 뒤 vendor_a의 /firmware,

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Compare the full-mode STP link with the stock ARM64 send, RX and retry code."""
+"""Compare the full-mode STP link with the stock ARM64 send, RX and retry code,
+and both receivers with the stock parser on broken streams."""
 import ctypes as C
 import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import struct
 import subprocess
@@ -25,9 +27,15 @@ class Link(C.Structure):
                 ("first", C.c_uint64), ("last", C.c_uint64)]
     _fields_ += [(n, C.c_uint) for n in ("tx_next", "tx_length", "rx_next", "ack",
                                         "fault", "header_used", "body_used",
-                                        "resync", "sync_used", "offered_length")]
+                                        "resync", "sync_used", "offered_length",
+                                        "repeating", "repeat_next", "misplaced", "gps_l5")]
     _fields_ += [("header", C.c_ubyte * 4), ("body", C.c_ubyte * 2050),
                  ("tx", C.c_ubyte * 2006)]
+
+
+class Decoder(C.Structure):
+    _fields_ = [(n, C.c_uint) for n in ("mode", "state", "length", "used", "channel", "padding", "fault")]
+    _fields_ += [("payload", C.c_ubyte * 1999)]
 
 
 class Frame(C.Structure):
@@ -51,7 +59,7 @@ def compare(lib, stock, sha, isolated_module):
     data, stack = 0x30000000, 0x40000000
     uc.mem_map(data, 0x10000)
     uc.mem_map(stack, 0x10000)
-    bss = next(bases[i] for i, s in enumerate(sections) if s[1] == 8 and s[5] > 0x30068)
+    bss, bss_size = next((bases[i], s[5]) for i, s in enumerate(sections) if s[1] == 8 and s[5] > 0x30068)
     traps = {pointer: name for name, pointer in external.items()}
     traps.update({tx: "tx", notify: "notify", status: "status", counter: "traffic_counter"})
     noops = {
@@ -62,12 +70,13 @@ def compare(lib, stock, sha, isolated_module):
         "stp_psm_thread_lock_release", "stp_psm_is_to_block_traffic", "stp_psm_has_pending_data",
         "stp_psm_is_quick_ps_support", "stp_dbg_pkt_log", "stp_dbg_log_pkt",
         "mtk_wcn_consys_stp_btif_logger_ctrl", "stp_dbg_poll_cpupcr", "notify", "traffic_counter",
+        "wmt_lib_trigger_assert",
     }
     for name in noops | {"osal_memcpy", "osal_memset", "osal_timer_start", "wmt_plat_get_comm_if_type",
                          "stp_add_to_rx_queue", "wmt_parser_data"}:
         if name in symbols and symbols[name][1]:
             traps[address(symbols[name])] = name
-    sent, received, ported, timers = [], [], [], []
+    sent, received, ported, timers, asserted = [], [], [], [], []
     executed = set()
 
     def hook(u, pc, _size, _context):
@@ -101,6 +110,8 @@ def compare(lib, stock, sha, isolated_module):
             timers.append(b)
         elif name == "status":
             result = 0x1f
+        elif name == "wmt_lib_trigger_assert":
+            asserted.append(b)
         elif name == "wmt_plat_get_comm_if_type":
             result = 2
         else:
@@ -138,8 +149,17 @@ def compare(lib, stock, sha, isolated_module):
                                      C.POINTER(Frame)]
     lib.MtkStpFullService.argtypes = [C.POINTER(Link), C.c_uint64]
     lib.MtkStpFullAccept.argtypes = [C.POINTER(Link)]
+    lib.MtkStpDecoderInit.argtypes = [C.POINTER(Decoder), C.c_uint]
+    lib.MtkStpReceive.argtypes = [C.POINTER(Decoder), C.c_void_p, C.c_uint, C.POINTER(C.c_uint),
+                                  C.POINTER(Frame)]
 
     def reset():
+        # prev_state of the parser is an initialized variable.
+        for i, base in bases.items():
+            if sections[i][1] == 1 and sections[i][2] & 1:
+                uc.mem_write(base, raw[sections[i][4]:sections[i][4]+sections[i][5]])
+        uc.mem_write(bss, bytes(bss_size))
+        asserted.clear()
         for offset, pointer in ((0x7e38, counter), (0x7e40, counter), (0x7e48, tx),
                                 (0x7e58, notify), (0x7e60, notify), (0x7e68, status)):
             uc.mem_write(bss + offset, struct.pack("<Q", pointer))
@@ -226,7 +246,112 @@ def compare(lib, stock, sha, isolated_module):
     assert b"".join(sent) == b"".join(ported) == b"\x7f"*4 + peer(0, 0, 4, payload)
     rx_pair(peer(0, 0), 180, 1, [])
     assert not link.tx_length
-    return {"module_sha256": sha, "relocations": relocations, "tx_cases": len(lengths),
+
+    decoded = 0
+
+    def stream(chunks, mandatory=None):
+        """One FIFO batch after another. Returns False once the session ended."""
+        nonlocal decoded
+        for part in chunks:
+            for log in (sent, ported, received):
+                log.clear()
+            invoke("mtk_wcn_stp_parser_data", part)
+            got, offset, response = [], 0, 3
+            while offset < len(part) and response in (3, 4):
+                rest = part[offset:]
+                response = (lib.MtkStpReceive(C.byref(mandatory), rest, len(rest), C.byref(used), C.byref(frame))
+                            if mandatory else
+                            lib.MtkStpFullReceive(C.byref(link), rest, len(rest), C.byref(used), C.byref(frame)))
+                offset += used.value
+                if response == 4:
+                    got.append((frame.channel, C.string_at(frame.data, frame.length)))
+                    if not mandatory:
+                        assert lib.MtkStpFullAccept(C.byref(link)) == 0
+                if not mandatory and response in (3, 4):
+                    assert lib.MtkStpFullService(C.byref(link), 0) == 0
+            assert received == got, (part.hex(), received, got)
+            decoded += len(got)
+            ended = response not in (3, 4)
+            assert ended == bool(asserted), (part.hex(), response, asserted)
+            if ended:
+                assert asserted == [43] and link.misplaced == 11
+                return False
+            # ACKs are cumulative: the link folds those of one batch, stock sends each.
+            stock_acks = iter(sent)
+            assert sent[-1:] == ported[-1:] and all(ack in stock_acks for ack in ported), (part.hex(), sent, ported)
+        return True
+
+    marker, reply = b"\x7f" * 4, b"\x02\x06\x01\0\0"
+    good = lambda seq, channel=4, payload=reply: peer(seq & 7, 7, channel, payload)
+    flip = lambda wire, index: wire[:index] + bytes([wire[index] ^ 1]) + wire[index+1:]
+    directed = {
+        "marker, more of it and delimiters": [marker + b"\x7f\x7f", b"\x55\x7f\x55" + good(0)],
+        "wrong first byte drops its batch": [b"\0" + good(0), good(0)],
+        "header sum": [flip(good(0), 3), good(0), marker + good(0)],
+        "length above 2048": [b"\x87\x48\x01", good(0), marker + good(0)],
+        "CRC drops the batch": [flip(good(0), -1 % len(good(0))) + good(0), good(0)],
+        "header without payload on WMT": [peer(0, 7, 4) + good(0)],
+        "broken marker": [b"\x7f\x7f\0\x7f\x7f\x7f" + good(0), marker + good(0)],
+        "marker inside a header": [good(0)[:2] + marker, good(0), marker + good(0)],
+        "resent window": [good(i) for i in range(7)] + [marker + b"".join(good(i) for i in range(7))] * 4 + [good(7)],
+        "ten misplaced frames": [good(3)] * 10 + [good(0)] + [good(4)] * 10 + [good(1)],
+    }
+    for name, chunks in directed.items():
+        reset()
+        assert stream(chunks), name
+    reset()
+    assert not stream([good(3)] * 11) and link.fault, "eleven misplaced frames"
+
+    rng, sessions, ended, decoded = random.Random(20261222), 400, 0, 0
+    for session in range(sessions):
+        reset()
+        lost = session % 4 == 3
+        steps = (3, 4, 5, 6) if lost else (0, 0, 0, 0, 1, 5, 6, 7)
+        for _ in range(rng.randrange(4, 30)):
+            wire = b""
+            for _ in range(rng.randrange(1, 5)):
+                # Payload bytes below 0x80 do not look like the header of an assert text.
+                payload = bytes(rng.randrange(128) for _ in range(rng.choice((1, 2, 5, 40))))
+                seq = link.rx_next + rng.choice(steps)
+                full = good(seq, rng.choice((0, 2, 4, 7)), payload)
+                if lost and rng.randrange(20):
+                    wire += rng.choice((full, marker + full))
+                    continue
+                wire += rng.choice((full, full, full, marker + full, b"\x55" + full, peer(0, 7, rng.choice((0, 4))),
+                                    marker, b"\x7f" * rng.randrange(1, 7), full[:rng.randrange(1, len(full))],
+                                    flip(full, 3), flip(full, len(full)-1), bytes((rng.randrange(0x55),)) + full))
+            chunks = []
+            while wire:
+                size = rng.choice((1, 3, 17, len(wire)))
+                chunks.append(wire[:size])
+                wire = wire[size:]
+            if not stream(chunks):
+                ended += 1
+                break
+    frames, decoded = decoded, 0
+    assert ended > sessions // 20 and frames > 2 * sessions, (ended, frames)
+
+    decoder, mandatory_batches = Decoder(), 0
+    for _ in range(sessions):
+        reset()
+        original("mtk_wcn_stp_set_mode", 8)
+        assert lib.MtkStpDecoderInit(C.byref(decoder), 8) == 0
+        for _ in range(rng.randrange(4, 30)):
+            payload = bytes(rng.randrange(128) for _ in range(rng.choice((1, 2, 5, 40))))
+            head = bytes((0x80, rng.choice((0, 2, 4, 7)) << 4 | rng.choice((0, 0, 0, 0x80)), len(payload),
+                          rng.choice((0, 0, 1))))
+            full = head + payload + bytes((rng.choice((0, 0, 7)), 0))
+            wire = rng.choice((full, full + full, full[:rng.randrange(1, len(full))], b"\0\0" + full,
+                               b"\x80\x47\xd0" + full, b"\x80\x40\0\0" + full))
+            cut = rng.randrange(len(wire) + 1)
+            chunks = [part for part in (wire[:cut], wire[cut:]) if part]
+            assert stream(chunks, decoder)
+            mandatory_batches += len(chunks)
+    assert decoded > 4 * sessions, decoded
+    return {"broken_streams": [*directed, "eleven misplaced frames"], "random_sessions": sessions,
+            "random_frames": frames, "random_sessions_ended": ended, "mandatory_batches": mandatory_batches,
+            "mandatory_frames": decoded,
+            "module_sha256": sha, "relocations": relocations, "tx_cases": len(lengths),
             "rx_cases": rx_cases, "standalone_acks": len(lengths)+1, "retry_cases": 1,
             "original_functions": {n: symbols[n][2:] for n in selected},
             "virtual_services_called": sorted(executed)}
@@ -239,8 +364,9 @@ def verify(root, out, stock, sha, isolated_module, arm64_test):
     include = silicon / "Include"
     core = silicon / "Library/MtkStpCoreLib"
     sources = [core / (stem+".c") for stem in ("MtkStpFull", "MtkBtifCore")]
+    decoder = core / "MtkStpCore.c"
     fixture = Path(__file__).with_name("MtkStpFullTest.c")
-    inputs = [*sources, fixture, include/"Library/MtkStpFull.h", include/"Library/MtkBtifCore.h",
+    inputs = [*sources, decoder, fixture, include/"Library/MtkStpFull.h", include/"Library/MtkBtifCore.h",
               include/"Library/MtkStpCore.h", Path(__file__), Path(__file__).with_name("verify-stp-binary.py")]
 
     def hashes():
@@ -258,7 +384,7 @@ def verify(root, out, stock, sha, isolated_module, arm64_test):
             "-DSTP_TEST_NATIVE", *sources, fixture, "-o", native)
         run(native)
         run(*clang, "-dynamiclib" if sys.platform == "darwin" else "-shared", "-fPIC", "-O2",
-            sources[0], "-o", shared)
+            sources[0], decoder, "-o", shared)
         original = compare(C.CDLL(str(shared)), stock, sha, isolated_module)
         flags = ["--target=arm64-pc-windows-msvc", "-O2", "-ffreestanding", "-fno-builtin",
                  "-fno-stack-protector", "-mstack-probe-size=65536", "-fstack-usage", "-c"]
@@ -281,5 +407,7 @@ def verify(root, out, stock, sha, isolated_module, arm64_test):
         shutil.copyfile(image, out / image.name)
         (out / "verification.json").write_text(json.dumps(report, indent=2)+"\n")
         print(f"STP mode 4 matched {original['tx_cases']} stock TX frames, "
-              f"{original['rx_cases']} RX cases, {original['standalone_acks']} ACKs and a timed retry")
+              f"{original['rx_cases']} RX cases, {original['standalone_acks']} ACKs and a timed retry; "
+              f"{len(original['broken_streams'])} broken streams, {original['random_sessions']} random sessions and "
+              f"{original['mandatory_batches']} mandatory batches decode alike")
         print(f"ARM64 STP full-mode test passed {arm['assertions']} assertions: {out}")

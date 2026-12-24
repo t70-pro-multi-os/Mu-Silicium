@@ -444,8 +444,9 @@ int main(void) {
        State.CurrentX==320 && State.CurrentY==640 && State.CurrentZ==128);
  Report[64]=1;Report[67]--;Tick(T);
  CHECK(GetState(Installed,&State)==EFI_SUCCESS && !State.ActiveButtons && State.CurrentX==320);
- MakeReport();Report[56]=1; /* corrupt tail cannot suppress a valid finger */
- Tick(T);CHECK(GetState(Installed,&State)==EFI_SUCCESS && State.ActiveButtons && State.CurrentX==123);
+ MakeReport();Report[56]=1; /* a bad 68-byte sum drops the whole event, as in stock */
+ Tick(T);CHECK(GetState(Installed,&State)==EFI_NOT_READY);
+ MakeReport();Tick(T);CHECK(GetState(Installed,&State)==EFI_SUCCESS && State.ActiveButtons && State.CurrentX==123);
  MakeReport();
  Report[3]^=1;Tick(T);Tick(T);CHECK(Signals==1);Tick(T);
  CHECK(Signals==1);Wait(Installed->WaitForInput,T);CHECK(Signals==2);

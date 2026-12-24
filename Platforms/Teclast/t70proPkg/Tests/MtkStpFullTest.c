@@ -112,15 +112,136 @@ static unsigned Fragmentation(void) {
   for (unsigned Cut=0;Cut<=4;Cut++) {
     static const unsigned char Truncated[]={0x87,0x20};
     CHECK(MtkStpFullInit(&Link,Output,Write)==MtkStpOk);
+    /* The marker completes the broken header, so stock loses this copy and
+     * takes the next one. */
     CHECK(MtkStpFullReceive(&Link,Truncated,2,&Used,&Rx)==MtkStpNeedMore && Used==2);
     CHECK(MtkStpFullReceive(&Link,Wire,Cut,&Used,&Rx)==MtkStpNeedMore && Used==Cut);
-    CHECK(MtkStpFullReceive(&Link,Wire+Cut,N+4-Cut,&Used,&Rx)==MtkStpFrameReady);
-    CHECK(Used==N+4-Cut && Rx.Channel==0 && Rx.Length==1 && Rx.Data[0]==0x7f);
+    CHECK(MtkStpFullReceive(&Link,Wire+Cut,N+4-Cut,&Used,&Rx)==MtkStpNeedMore && Used==N+4-Cut);
+    CHECK(Link.Resync && !Link.Faulted);
+    CHECK(MtkStpFullReceive(&Link,Wire,N+4,&Used,&Rx)==MtkStpFrameReady);
+    CHECK(Used==N+4 && Rx.Channel==0 && Rx.Length==1 && Rx.Data[0]==0x7f);
   }
   N=Frame(Wire,0,7,6,1);
   CHECK(MtkStpFullInit(&Link,Output,Write)==MtkStpOk);
-  CHECK(MtkStpFullReceive(&Link,Wire,N,&Used,&Rx)==MtkStpFaulted && Used==4);
-  CHECK(MtkStpFullReceive(&Link,Wire,N,&Used,&Rx)==MtkStpFaulted && Used==0);
+  CHECK(MtkStpFullReceive(&Link,Wire,4,&Used,&Rx)==MtkStpFaulted && Used==4 && !Link.BodyUsed);
+  CHECK(MtkStpFullReceive(&Link,Wire+4,N-4,&Used,&Rx)==MtkStpFaulted && Used==0 && !Link.BodyUsed);
+  /* Of the firmware's assert text, the link keeps what the same read brought. */
+  for (unsigned I=0;I<300;I++) Body[I]=(unsigned char)(I*41U);
+  N=Frame(Wire,3,7,5,300);
+  for (unsigned Cut=250;Cut<=N;Cut+=N-250U) {
+    CHECK(MtkStpFullInit(&Link,Output,Write)==MtkStpOk);
+    CHECK(MtkStpFullReceive(&Link,Wire,2,&Used,&Rx)==MtkStpNeedMore && Used==2);
+    CHECK(MtkStpFullReceive(&Link,Wire+2,Cut-2,&Used,&Rx)==MtkStpFaulted);
+    CHECK(Used==(Cut<304U?Cut:304U)-2U && Link.HeaderUsed==4 && Equal(Link.Header,Wire,4));
+    CHECK(Link.BodyUsed==Used-2U && Equal(Link.Body,Body,Link.BodyUsed));
+  }
+  return 0;
+}
+
+static unsigned Get(const unsigned char *Data,unsigned N,MTK_STP_STATUS Expected) {
+  MTK_STP_FRAME Rx;
+  unsigned Used;
+  CHECK(MtkStpFullReceive(&Link,Data,N,&Used,&Rx)==Expected && Used==N);
+  if (Expected==MtkStpFrameReady) CHECK(MtkStpFullAccept(&Link)==MtkStpOk);
+  return 0;
+}
+
+static unsigned Fresh(void) {
+  CHECK(MtkStpFullInit(&Link,Output,Write)==MtkStpOk);
+  return 0;
+}
+
+/* stp_parser_data_in_full_mode and stp_process_packet; stp-full-binary.py runs
+ * the same streams through the shipped module. */
+static unsigned Resynchronize(void) {
+  static const unsigned char Marker[]={0x7f,0x7f,0x7f,0x7f}, Delimiter[]={0x55,0x55};
+  unsigned N;
+  for (unsigned I=0;I<sizeof(Body);I++) Body[I]=(unsigned char)(I*41U);
+  /* Bytes of the marker beyond four, and delimiters, are skipped. */
+  N=Frame(Wire,0,7,0,3);
+  RUN(Fresh());
+  RUN(Get(Marker,4,MtkStpNeedMore));
+  RUN(Get(Marker,3,MtkStpNeedMore));
+  RUN(Get(Delimiter,2,MtkStpNeedMore));
+  RUN(Get(Wire,N,MtkStpFrameReady));
+  /* A wrong first byte drops its batch, and the next batch starts anew. */
+  RUN(Fresh());
+  Wire[0]=0;
+  N=1U+Frame(Wire+1,0,7,0,3);
+  RUN(Get(Wire,N,MtkStpNeedMore));
+  CHECK(!Link.Resync);
+  RUN(Get(Wire+1,N-1U,MtkStpFrameReady));
+  /* A wrong header sum, or a length above 2048, needs the marker. */
+  for (unsigned Case=0;Case<2;Case++) {
+    RUN(Fresh());
+    N=Frame(Wire,0,7,0,3);
+    if (Case) { Wire[1]=8; Wire[2]=1; } else Wire[3]^=1U;
+    RUN(Get(Wire,N,MtkStpNeedMore));
+    CHECK(Link.Resync);
+    N=Frame(Wire,0,7,0,3);
+    RUN(Get(Wire,N,MtkStpNeedMore));
+    RUN(Get(Marker,4,MtkStpNeedMore));
+    RUN(Get(Wire,N,MtkStpFrameReady));
+  }
+  /* A frame with a wrong CRC takes the rest of its batch with it. */
+  RUN(Fresh());
+  N=Frame(Wire,0,7,0,3);
+  Wire[N-1U]^=1U;
+  Frame(Wire+N,0,7,0,3);
+  RUN(Get(Wire,2U*N,MtkStpNeedMore));
+  CHECK(!Link.Resync && !Link.AckPending);
+  RUN(Get(Wire+N,N,MtkStpFrameReady));
+  /* A header without payload acknowledges on any channel. */
+  RUN(Fresh());
+  CHECK(MtkStpFullTransmit(&Link,0,Body,3,0)==MtkStpOk);
+  N=Frame(Wire,0,0,4,0);
+  RUN(Get(Wire,N,MtkStpNeedMore));
+  CHECK(!Link.TxLength);
+  return 0;
+}
+
+static unsigned Misplaced(void) {
+  static const unsigned char Marker[]={0x7f,0x7f,0x7f,0x7f};
+  MTK_STP_FRAME Rx;
+  unsigned N,Used;
+  /* The peer sends its window of seven again after the marker, any number of times. */
+  RUN(Fresh());
+  for (unsigned I=0;I<7;I++) RUN(Get(Wire,Frame(Wire,I,7,0,3),MtkStpFrameReady));
+  for (unsigned Round=0;Round<4;Round++) {
+    RUN(Get(Marker,4,MtkStpNeedMore));
+    for (unsigned I=0;I<7;I++) {
+      Link.AckPending=0;
+      RUN(Get(Wire,Frame(Wire,I,7,0,3),MtkStpNeedMore));
+      CHECK(Link.AckPending && !Link.Misplaced);
+    }
+  }
+  RUN(Get(Wire,Frame(Wire,7,7,0,3),MtkStpFrameReady));
+  /* Ten misplaced frames in a row are tolerated, the eleventh ends the session. */
+  for (unsigned Round=0;Round<2;Round++) {
+    for (unsigned I=0;I<MTK_STP_FULL_RETRIES;I++)
+      RUN(Get(Wire,Frame(Wire,(Link.RxNext+4U)&7U,7,0,3),MtkStpNeedMore));
+    CHECK(Link.Misplaced==MTK_STP_FULL_RETRIES);
+    if (!Round) RUN(Get(Wire,Frame(Wire,Link.RxNext,7,0,3),MtkStpFrameReady));
+  }
+  N=Frame(Wire,(Link.RxNext+4U)&7U,7,0,3);
+  CHECK(MtkStpFullReceive(&Link,Wire,N,&Used,&Rx)==MtkStpFaulted && Used==N && Link.Faulted);
+  return 0;
+}
+
+static unsigned Messages(void) {
+  /* wmt_parser_data: a coex message before, between and after two replies. */
+  static const unsigned char Data[]={2,0x16,2,0,9,9, 2,6,1,0,0, 2,0x16,0,0, 2,2,5,0,0, 1,2};
+  MTK_STP_FRAME Whole={4,sizeof(Data)-2U,Data},Message;
+  unsigned Position=0;
+  CHECK(MtkWmtNextMessage(&Whole,&Position,&Message)==1 && Message.Data==Data+6 && Message.Length==5);
+  CHECK(Message.Channel==4);
+  /* The announced length is longer than the frame. */
+  CHECK(MtkWmtNextMessage(&Whole,&Position,&Message)==1 && Message.Data==Data+15 && Message.Length==5);
+  CHECK(MtkWmtNextMessage(&Whole,&Position,&Message)==0 && Position==Whole.Length);
+  Whole.Data=Data+20; Whole.Length=2; Position=0;
+  CHECK(MtkWmtNextMessage(&Whole,&Position,&Message)==1 && Message.Length==2 && Position==2);
+  Whole.Data=Data; Whole.Length=6; Position=0;
+  CHECK(MtkWmtNextMessage(&Whole,&Position,&Message)==0 && Position==6);
   return 0;
 }
 
@@ -221,6 +342,9 @@ unsigned TestMain(void) {
   for (unsigned I=0;I<sizeof(Body);I++) Body[I]=(unsigned char)(I*37U);
   RUN(Transfers());
   RUN(Fragmentation());
+  RUN(Resynchronize());
+  RUN(Misplaced());
+  RUN(Messages());
   RUN(Timers());
   RUN(FifoTransfer());
   return 0;

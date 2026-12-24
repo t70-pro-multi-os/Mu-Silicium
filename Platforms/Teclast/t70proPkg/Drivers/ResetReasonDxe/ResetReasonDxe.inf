@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# LK's boot reason and the TOPRGU reset status as SMBIOS OEM strings.
+[Defines]
+  INF_VERSION                    = 0x00010019
+  BASE_NAME                      = ResetReasonDxe
+  FILE_GUID                      = 99F4AA1A-F91C-4F86-971C-15F49E55D216
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = ResetReasonDxeEntry
+
+[Sources]
+  ResetReasonDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  FdtLib
+  IoLib
+  PrintLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Guids]
+  gEfiEndOfDxeEventGroupGuid
+  gFdtTableGuid
+
+[Protocols]
+  gEfiSmbiosProtocolGuid
+
+[Depex]
+  TRUE

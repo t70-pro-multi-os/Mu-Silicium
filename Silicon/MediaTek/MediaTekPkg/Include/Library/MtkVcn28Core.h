@@ -7,6 +7,9 @@
  * This is not conninfra boot, RF calibration or a positioning engine. */
 #define MTK_VCN28_FM 1U
 #define MTK_VCN28_GPS 2U
+/* Co-clock power-on until the end of WMT software init (stock
+ * mtk_wcn_consys_hw.c:751,853 and wmt_ic_soc.c EFUSE_PALDO off). */
+#define MTK_VCN28_EFUSE 4U
 #define MTK_VCN28_ENABLE 0x1d88U
 #define MTK_VCN28_OP_ENABLE 0x1d8aU
 #define MTK_VCN28_OP_CONFIG 0x1d90U
@@ -35,12 +38,12 @@ typedef struct {
   unsigned SavedEnable,SavedOpEnable,SavedOpConfig;
 } MTK_VCN28;
 /* Zero-initialized software object only. Init performs no IO. One shared RF
- * arbiter owns both bits; repeated acquire of one bit is idempotent, not a new
+ * arbiter owns all bits; repeated acquire of one bit is idempotent, not a new
  * reference. The arbiter must also account for firmware auto-GPS/FM states and
  * other rail users before granting Authorized. Do not pass a guessed ADIE ID. */
 MTK_VCN28_STATUS_CODE MtkVcn28Initialize(MTK_VCN28 *Rail,
   const MTK_VCN28_IO *Io,unsigned AdieChipId);
-/* Acquire before GPS/FM pre-control and function-on. Release only after a
+/* Acquire before CONN power-on (efuse) or GPS/FM pre-control and function-on. Release only after a
  * confirmed function-off, quiesced data/firmware work and released LNA usage.
  * An uncertain WMT result must retain this bit. Other users keep the rail and
  * mode lease. The last release restores inherited mode/select; the DT's

@@ -19,8 +19,8 @@ static unsigned Checks;
 
 typedef struct {
   unsigned Window, Running, InReset, FirmwareVersion, IpDelay;
-  unsigned Hashes, PowerReads, VersionReads, Waits, Writes, Barriers, Reads;
-  unsigned HashFailure, WaitFailure, WriteFailure, ReadFailure, BadReadback;
+  unsigned Hashes, PowerReads, VersionReads, Waits, Writes, Barriers;
+  unsigned HashFailure, WaitFailure, WriteFailure;
   unsigned LoseResetAfter, LosePowerAfter, ResetBusError;
 } MODEL;
 
@@ -102,16 +102,6 @@ static int WriteEmi(void *Context, unsigned long long Address, const unsigned ch
   return Failed;
 }
 
-static int ReadEmi(void *Context, unsigned long long Address, unsigned char *Data, unsigned Size) {
-  MODEL *Model = Context;
-  CHECK(Model->Barriers == Model->Writes && Size <= 256 && Size);
-  CHECK(Address >= EMI_BASE && Address + Size <= EMI_BASE + sizeof(Emi));
-  if (++Model->Reads == Model->ReadFailure) return 1;
-  memcpy(Data, Emi + (Address - EMI_BASE), Size);
-  if (Model->Reads == Model->BadReadback) Data[Size - 1] ^= 1;
-  return 0;
-}
-
 static MTK_CONN_ROM_SET ReadImages(const char *Directory, const char *Variant) {
   MTK_CONN_ROM_SET Set;
   for (unsigned Index = 0; Index < MtkConnRomPartCount; ++Index) {
@@ -132,7 +122,7 @@ static MTK_CONN_ROM_SET ReadImages(const char *Directory, const char *Variant) {
 
 static void Reset(MODEL *Model, MTK_CONN_POWER *Power) {
   *Model = (MODEL){.Window = EMI_BASE >> 16, .Running = 1, .InReset = 1, .FirmwareVersion = 0x8a00};
-  const MTK_CONN_POWER_IO Io = {Model, ReadPower, WritePower, Wait, Barrier};
+  const MTK_CONN_POWER_IO Io = {Model, ReadPower, WritePower, Wait, Barrier, 0};
   CHECK(MtkConnPowerInit(Power, &Io) == MtkConnPowerOk);
   Power->IslandOwned = 1;
   Power->State = MtkConnOn;
@@ -166,7 +156,7 @@ typedef struct {
   unsigned Reg[BootBanks][0x1000 / sizeof(unsigned)];
   BOOT_WRITE Log[256];
   unsigned Writes, Fences, Copies, Hashes, Starts, StartsAtIdle;
-  unsigned PinWait, PowerWait, IdleWait, FinalWait, IdleAfter;
+  unsigned PinWait, PowerWait, IdleWait, FinalWait, IdleAfter, Efuses;
   unsigned FailWrite, DropWrite, FailWaitUs, StaleIdle, LoseRemapAtIdle;
   unsigned FailCleanup;
   unsigned Chip, IgnoreFirst, Rails, RailCalls, FailRailCall, ProbeAttempts, ProbeWaits;
@@ -190,11 +180,10 @@ static int BootReset(const BOOT_MODEL *Model) {
 }
 
 static int RuntimeRailsOn(const BOOT_MODEL *Model) {
-  if (Model->LoseVcn18 || !(PMIC(Model, 0x1c58) & 1U) ||
-      (PMIC(Model, 0x1e8c) & 0xf0fU) != 0xc00U || Model->RailTime < Model->RailReadyAt)
+  if (Model->LoseVcn18 || !(PMIC(Model, 0x1c58) & 1U) || Model->RailTime < Model->RailReadyAt)
     return 0;
   if (Model->RuntimeAdie == 0x6631U)
-    return (PMIC(Model, 0x1d1c) & 1U) && (PMIC(Model, 0x1e28) & 0x30fU) == 0x100U;
+    return (PMIC(Model, 0x1d1c) & 1U) && (PMIC(Model, 0x1e28) & 0x300U) == 0x100U;
   return (PMIC(Model, 0x1724) & 0x10U) && (REG(Model, MtkConnGpio, 0x120) & 0x10U);
 }
 
@@ -308,7 +297,8 @@ static int BootWritePower(void *Context, MTK_CONN_REGION Region, unsigned Offset
     if ((Value & 0xc) == 4U && (REG(Model, Bank, Offset) & 0xc) == 0)
       CHECK(!Model->RuntimeAdie || RuntimeRailsOn(Model));
     REG(Model, Bank, Offset) = Value;
-    REG(Model, Bank, 0x16c) = REG(Model, Bank, 0x170) = (Value & 0xc) == 0xc ? 2U : 0;
+    REG(Model, Bank, 0x16c) = (Value & 4U) ? 2U : 0;
+    REG(Model, Bank, 0x170) = (Value & 8U) ? 2U : 0;
   } else {
     switch (Offset) {
     case 0x0c0: REG(Model, Bank, 0x0c8) |= Value; break;
@@ -317,7 +307,7 @@ static int BootWritePower(void *Context, MTK_CONN_REGION Region, unsigned Offset
     case 0x2a4: REG(Model, Bank, 0x220) &= ~Value; REG(Model, Bank, 0x228) &= ~Value; break;
     case 0x2a8: REG(Model, Bank, 0x250) |= Value; REG(Model, Bank, 0x258) |= Value; break;
     case 0x2ac: REG(Model, Bank, 0x250) &= ~Value; REG(Model, Bank, 0x258) &= ~Value; break;
-    case 0x380: case 0x388: CHECK(!BootOn(Model)); break;
+    case 0x380: case 0x388: case 0x39c: CHECK(!BootOn(Model)); break;
     case 0xc14: CHECK(BootOn(Model) && BootReset(Model) && Value == 0); break;
     default: CHECK(0);
     }
@@ -346,7 +336,7 @@ static int BootWait(void *Context, unsigned Us) {
     if (Model->RfTriggered) { ++Model->ReplyWaits; ++Model->TotalReplyWaits; }
     else { ++Model->LeadWaits; ++Model->TotalLeadWaits; }
     break;
-  case 100: case 10: CHECK(BootReset(Model)); break;
+  case 50: case 10: CHECK(BootReset(Model)); break;
   case 5000:
     CHECK(BootOn(Model));
     if (BootReset(Model)) ++Model->PowerWait;
@@ -383,12 +373,13 @@ static int BootWriteEmi(void *Context, unsigned long long Address, const unsigne
   return Model->Writes == Model->FailWrite;
 }
 
-static int BootReadEmi(void *Context, unsigned long long Address, unsigned char *Data, unsigned Size) {
+/* mtk_wcn_consys_hw_reg_ctrl: rails, pinmux, 150 us, efuse VCN28, MCU reset. */
+static void BootEfuse(void *Context) {
   BOOT_MODEL *Model = Context;
-  CHECK(BootOn(Model) && BootReset(Model) && Model->Writes == Model->Fences);
-  CHECK(Size && Size <= 256 && Address >= EMI_BASE && Address + Size <= EMI_BASE + sizeof(Emi));
-  memcpy(Data, Emi + (Address - EMI_BASE), Size);
-  return 0;
+  CHECK(!BootOn(Model) && !BootReset(Model) && !Model->Rails && Model->Writes == Model->Fences);
+  CHECK(REG(Model, MtkConnGpio, 0x460) == 0x9191111fU && Model->PinWait);
+  CHECK(!Model->RuntimeAdie || RuntimeRailsOn(Model));
+  ++Model->Efuses;
 }
 
 static void ResetBoot(BOOT_MODEL *Model, MTK_CONN_BOOT *Boot) {
@@ -417,9 +408,9 @@ static void ResetBoot(BOOT_MODEL *Model, MTK_CONN_BOOT *Boot) {
   REG(Model, MtkConnMcuMem, 0x284) = 0xa5a55a5a;
   REG(Model, MtkConnHostCsr, 0x1c) = 0xabcdef01 & ~0x80U;
   REG(Model, MtkConnSysram, 0x500) = 0x4a38;
-  const MTK_CONN_POWER_IO PowerIo = {Model, BootReadPower, BootWritePower, BootWait, BootFence};
+  const MTK_CONN_POWER_IO PowerIo = {Model, BootReadPower, BootWritePower, BootWait, BootFence, 0};
   const MTK_CONN_BOOT_IO Io = {
-    {Model, BootRead32, BootHash, BootWriteEmi, BootReadEmi}, BootWrite32
+    {Model, BootRead32, BootHash, BootWriteEmi}, BootWrite32, BootEfuse
   };
   CHECK(MtkConnBootInit(Boot, &PowerIo, &Io) == MtkConnPowerOk);
   CHECK(MtkConnBootCheck(Boot) == MtkConnPowerNotReady && !Model->Writes);
@@ -441,6 +432,13 @@ static void CheckClosed(BOOT_MODEL *Model, MTK_CONN_BOOT *Boot) {
   CHECK(MtkConnBootCheck(Boot) == MtkConnPowerNotReady);
   unsigned Writes = Model->Writes;
   CHECK(MtkConnBootStop(Boot) == MtkConnPowerOk && Model->Writes == Writes);
+}
+
+/* A failed start leaves CONN as it is; Stop undoes it. */
+static void CheckUndone(BOOT_MODEL *Model, MTK_CONN_BOOT *Boot) {
+  CHECK(MtkConnBootCheck(Boot) == MtkConnPowerNotReady);
+  CHECK(MtkConnBootStop(Boot) == MtkConnPowerOk);
+  CheckClosed(Model, Boot);
 }
 
 static void CheckStockTrace(const BOOT_MODEL *Model, unsigned Variant) {
@@ -495,6 +493,7 @@ static void TestBoot(const MTK_CONN_ROM_SET Set[2]) {
     CheckMemory(&Set[Variant]);
     CHECK(MtkConnBootCheck(&Boot) == MtkConnPowerOk && Model.Starts == 1 && Model.StartsAtIdle == 1);
     CHECK(Model.PinWait == 1 && Model.PowerWait == 1 && Model.IdleWait == Model.IdleAfter && Model.FinalWait == 1);
+    CHECK(Model.Efuses == 1);
     CHECK(REG(&Model, BootSpm, 0) == 0x5a51U && REG(&Model, BootInfra, 0xc14) == 0);
     CHECK((REG(&Model, MtkConnSysram, 0x168) & 1U) != 0);
     CHECK(REG(&Model, MtkConnSysram, 0x130) == (Variant ? 0xa4b0f085U : 0xa4b0f185U));
@@ -523,7 +522,9 @@ static void TestBoot(const MTK_CONN_ROM_SET Set[2]) {
     ResetBoot(&Model, &Boot);
     Model.FailWrite = Step;
     CHECK(MtkConnBootStart(&Boot, EMI_BASE, MTK_CONN_EMI_SIZE, 0x6635, &Set[1]) == MtkConnPowerIoError);
-    CheckClosed(&Model, &Boot);
+    CHECK(Model.Writes == Step);
+    CHECK(MtkConnBootStart(&Boot, EMI_BASE, MTK_CONN_EMI_SIZE, 0x6635, &Set[1]) == MtkConnPowerBusy);
+    CheckUndone(&Model, &Boot);
   }
   for (unsigned Step = StartWrites + 1; Step <= StopWrites; ++Step) {
     ResetBoot(&Model, &Boot);
@@ -545,43 +546,42 @@ static void TestBoot(const MTK_CONN_ROM_SET Set[2]) {
   ResetBoot(&Model, &Boot);
   CHECK(MtkConnBootStart(&Boot, EMI_BASE, MTK_CONN_EMI_SIZE, 0x6635, Set) == MtkConnPowerInvalid);
   CHECK(!Model.Starts && !Model.Copies);
-  CheckClosed(&Model, &Boot);
+  CheckUndone(&Model, &Boot);
 
   ResetBoot(&Model, &Boot);
   Model.StaleIdle = 1;
   CHECK(MtkConnBootStart(&Boot, EMI_BASE, MTK_CONN_EMI_SIZE, 0x6635, &Set[1]) == MtkConnPowerNotReady);
   CHECK(!Model.Starts && !Model.StartsAtIdle);
-  CheckClosed(&Model, &Boot);
+  CheckUndone(&Model, &Boot);
 
   ResetBoot(&Model, &Boot);
   Model.DropWrite = FirstEntry;
   CHECK(MtkConnBootStart(&Boot, EMI_BASE, MTK_CONN_EMI_SIZE, 0x6635, &Set[1]) == MtkConnPowerIoError);
   CHECK(!Model.Starts);
-  CheckClosed(&Model, &Boot);
+  CheckUndone(&Model, &Boot);
 
   ResetBoot(&Model, &Boot);
   Model.IdleAfter = UINT_MAX;
   CHECK(MtkConnBootStart(&Boot, EMI_BASE, MTK_CONN_EMI_SIZE, 0x6635, &Set[1]) == MtkConnPowerTimeout);
   CHECK(Model.IdleWait == 41 && Model.Starts == 1 && !Model.StartsAtIdle && !Model.FinalWait);
-  CheckClosed(&Model, &Boot);
+  CHECK(BootOn(&Model) && !BootReset(&Model));
+  CheckUndone(&Model, &Boot);
 
   ResetBoot(&Model, &Boot);
   Model.IdleAfter = 1;
   Model.LoseRemapAtIdle = 1;
   CHECK(MtkConnBootStart(&Boot, EMI_BASE, MTK_CONN_EMI_SIZE, 0x6635, &Set[1]) == MtkConnPowerNotReady);
   CHECK(Model.IdleWait == 1 && !Model.StartsAtIdle);
-  CheckClosed(&Model, &Boot);
+  CheckUndone(&Model, &Boot);
 
   ResetBoot(&Model, &Boot);
-  Model.IdleAfter = 1;
-  Model.FailWaitUs = 5000;
+  Model.IdleAfter = UINT_MAX;
   Model.FailCleanup = 1;
-  CHECK(MtkConnBootStart(&Boot, EMI_BASE, MTK_CONN_EMI_SIZE, 0x6635, &Set[1]) == MtkConnPowerIoError);
+  CHECK(MtkConnBootStart(&Boot, EMI_BASE, MTK_CONN_EMI_SIZE, 0x6635, &Set[1]) == MtkConnPowerTimeout);
+  CHECK(MtkConnBootStop(&Boot) == MtkConnPowerIoError);
   CHECK(!BootOn(&Model) && BootReset(&Model) && Boot.PinsOwned && Boot.ResetOwned);
-  CHECK(MtkConnBootCheck(&Boot) == MtkConnPowerNotReady);
   Model.FailCleanup = 0;
-  CHECK(MtkConnBootStop(&Boot) == MtkConnPowerOk);
-  CheckClosed(&Model, &Boot);
+  CheckUndone(&Model, &Boot);
 }
 
 static int ProbeRail(void *Context, MTK_CONN_PROBE_RAIL Rail, int Enable) {
@@ -686,12 +686,13 @@ static void TestManagedBoot(const MTK_CONN_ROM_SET Set[2]) {
     Model.Chip = Variant ? 0x6635U : 0x6631U;
     CHECK(MtkConnRailsInit(&Rails, &Io) == MtkConnPowerOk);
     CHECK(MtkConnBootProbeAdie(&Boot, EMI_BASE, MTK_CONN_EMI_SIZE, &ProbeIo, &Chip) == MtkConnPowerOk);
-    CHECK(Chip == Model.Chip && !PMIC(&Model, 0x1e8c));
+    CHECK(Chip == Model.Chip && !Model.Efuses);
     CheckClosed(&Model, &Boot);
     Model.RuntimeAdie = Chip;
     CHECK(MtkConnBootStartPowered(&Boot, EMI_BASE, MTK_CONN_EMI_SIZE, Chip, &Set[Variant], &Rails) ==
           MtkConnPowerOk);
     CHECK(Model.Starts == 1 && Model.Copies == 3 && MtkConnBootCheck(&Boot) == MtkConnPowerOk);
+    CHECK(Model.Efuses == 1 && !PMIC(&Model, 0x1e8c)); // VCN18 is fixed: no selector
     Model.LoseVcn18 = 1;
     CHECK(MtkConnBootCheck(&Boot) == MtkConnPowerNotReady);
     Model.FailVcn18Off = 1;
@@ -701,7 +702,7 @@ static void TestManagedBoot(const MTK_CONN_ROM_SET Set[2]) {
           MtkConnPowerBusy);
     Model.FailVcn18Off = 0;
     CHECK(MtkConnBootStop(&Boot) == MtkConnPowerOk);
-    CHECK(!Rails.RuntimeOwner && !PMIC(&Model, 0x1c58) && !PMIC(&Model, 0x1e8c));
+    CHECK(!Rails.RuntimeOwner && !PMIC(&Model, 0x1c58));
     CHECK(!PMIC(&Model, 0x1d1c) && !PMIC(&Model, 0x1e28) && !PMIC(&Model, 0x1724));
     CheckClosed(&Model, &Boot);
 
@@ -711,8 +712,9 @@ static void TestManagedBoot(const MTK_CONN_ROM_SET Set[2]) {
     Model.LoseVcn18AtCopy = 3;
     CHECK(MtkConnBootStartPowered(&Boot, EMI_BASE, MTK_CONN_EMI_SIZE, Chip, &Set[Variant], &Rails) ==
           MtkConnPowerNotReady);
-    CHECK(!Model.Starts && Model.Copies == 3 && !Rails.RuntimeOwner && !PMIC(&Model, 0x1c58));
-    CheckClosed(&Model, &Boot);
+    CHECK(!Model.Starts && Model.Copies == 3 && Rails.RuntimeOwner == &Boot);
+    CheckUndone(&Model, &Boot);
+    CHECK(!Rails.RuntimeOwner && !PMIC(&Model, 0x1c58));
   }
 }
 
@@ -810,7 +812,7 @@ int main(int Argc, char **Argv) {
   MTK_CONN_ROM_SET Set[] = {ReadImages(Argv[1], "1d"), ReadImages(Argv[1], "1e")};
   MODEL Model;
   MTK_CONN_POWER Power;
-  const MTK_CONN_ROM_IO Io = {&Model, ReadRom, Hash, WriteEmi, ReadEmi};
+  const MTK_CONN_ROM_IO Io = {&Model, ReadRom, Hash, WriteEmi};
   for (unsigned Variant = 0; Variant < 2; ++Variant) {
     Reset(&Model, &Power);
     Model.IpDelay = Variant ? 10 : 0;
@@ -892,13 +894,6 @@ int main(int Argc, char **Argv) {
     CHECK(MtkConnRomLoad(&Power, &Io, *Adie, Set) == MtkConnPowerOk);
     CheckMemory(Set);
   }
-
-  Reset(&Model, &Power);
-  Model.BadReadback = 2;
-  CHECK(MtkConnRomLoad(&Power, &Io, *Adie, Set) == MtkConnPowerIoError && Model.Writes == 1);
-  Reset(&Model, &Power);
-  Model.ReadFailure = 2;
-  CHECK(MtkConnRomLoad(&Power, &Io, *Adie, Set) == MtkConnPowerIoError && Model.Writes == 1);
 
   printf("CONN ROM: %u checks passed\n", Checks);
   Checks = 0;

@@ -314,6 +314,12 @@ InvalidateIsoPipes(MUSB_HOST *Host)
   }
 }
 
+enum {
+  PortDetectFromSample,
+  PortWaitForConnect,
+  PortConnectPending
+};
+
 static void
 SetDisconnected(MUSB_HOST *Host)
 {
@@ -341,6 +347,7 @@ SetPortUnpowered(MUSB_HOST *Host)
   }
   SetDisconnected(Host);
   Host->PortStatus = 0U;
+  Host->PortDetection = PortDetectFromSample;
 }
 
 static MUSB_STATUS
@@ -382,21 +389,36 @@ PollPortEvents(MUSB_HOST *Host, uint8_t *DevCtlOut)
     Host->PortStatus |= MUSB_PORT_POWER;
   }
   Speed = (uint8_t)(DevCtl & (DEVCTL_FSDEV | DEVCTL_LSDEV));
-  DetachPending = Host->PortPowerLost &&
-                  ((Host->PortStatus & MUSB_PORT_CONNECTION) == 0U) &&
+  DetachPending = ((Host->PortStatus & MUSB_PORT_CONNECTION) == 0U) &&
                   ((Host->PortChangeStatus & MUSB_PORT_CHANGE_CONNECTION) != 0U);
+  /* Follow the MUSB connect and disconnect interrupts. Sample DEVCTL
+   * when the session starts or after it has shown that the line is idle;
+   * it can still describe the detached device immediately after DISCONNECT.
+   * A real connect may arrive before the hub has reported
+   * the detach to its children, so keep that event until C_CONNECTION clears.
+   * musb_stage0_irq processes CONNECT before DISCONNECT when both are set. */
+  if ((Relevant & INTR_DISCONNECT) != 0U) {
+    Host->PortDetection = PortWaitForConnect;
+  } else if ((Relevant & INTR_CONNECT) != 0U) {
+    Host->PortDetection = PortConnectPending;
+  }
   if (!Powered) {
     SetPortUnpowered(Host);
   } else if (((Relevant & INTR_DISCONNECT) != 0U) ||
              ((Speed != DEVCTL_FSDEV) && (Speed != DEVCTL_LSDEV))) {
+    if (Speed == 0U && Host->PortDetection != PortConnectPending) {
+      Host->PortDetection = PortDetectFromSample;
+    }
     SetDisconnected(Host);
   } else if (!DetachPending &&
-             (((Relevant & INTR_CONNECT) != 0U) ||
-              ((Host->PortStatus & MUSB_PORT_CONNECTION) == 0U))) {
+             ((Host->PortDetection == PortConnectPending) ||
+              ((Host->PortDetection == PortDetectFromSample) &&
+               ((Host->PortStatus & MUSB_PORT_CONNECTION) == 0U)))) {
     if ((Host->PortStatus & MUSB_PORT_ENABLE) != 0U) {
       Host->PortChangeStatus |= MUSB_PORT_CHANGE_ENABLE;
     }
     InvalidateIsoPipes(Host);
+    Host->PortDetection = PortWaitForConnect;
     Host->PortStatus |= MUSB_PORT_CONNECTION;
     Host->PortStatus &= (uint16_t)~(MUSB_PORT_ENABLE |
                                     MUSB_PORT_LOW_SPEED |
@@ -877,129 +899,153 @@ ClearDataEndpointAfterError(MUSB_HOST *Host, int Receive)
   return Write8(Host, Offset, 0U);
 }
 
-static MUSB_STATUS
-WaitEp0Tx(MUSB_HOST *Host, const MUSB_DEADLINE *Deadline, uint16_t RetryCommand)
+static uint32_t
+ControlLength(const MUSB_HOST_CONTROL *Control)
 {
-  MUSB_STATUS Status;
-  uint16_t Csr;
-  uint32_t Polls;
-
-  Polls = 0U;
-  for (;;) {
-    Status = CheckCancelled(Host);
-    if (Status != MusbOk) {
-      // A cancellation can race with completion. Confirm an idle EP0 CSR once
-      // so the caller can account for a packet that completed before abort.
-      if ((Read16(Host, EpReg(0U, REG_TXCSR), &Csr) == MusbOk) &&
-          ((Csr & (CSR0_TXPKTRDY | CSR0_RXPKTRDY | CSR0_H_NAKTIMEOUT |
-                   CSR0_H_ERROR | CSR0_H_RXSTALL)) == 0U)) {
-        return MusbOk;
-      }
-      return MusbCancelled;
-    }
-    uint8_t DevCtl;
-    Status = PollPortEvents(Host, &DevCtl);
-    if (Status != MusbOk) {
-      return Status;
-    }
-    if (((DevCtl & (DEVCTL_HM | DEVCTL_SESSION)) !=
-         (DEVCTL_HM | DEVCTL_SESSION)) ||
-        ((Host->PortStatus & MUSB_PORT_ENABLE) == 0U)) {
-      return MusbDisconnected;
-    }
-    Status = Read16(Host, EpReg(0U, REG_TXCSR), &Csr);
-    if (Status != MusbOk) {
-      return Status;
-    }
-    if ((Csr & CSR0_H_RXSTALL) != 0U) {
-      return MusbStall;
-    }
-    if ((Csr & CSR0_H_ERROR) != 0U) {
-      return MusbProtocolError;
-    }
-    if ((Csr & CSR0_H_NAKTIMEOUT) != 0U) {
-      Status = CheckCancelled(Host);
-      if (Status != MusbOk) return Status;
-      Status = Write16(Host, EpReg(0U, REG_TXCSR), 0U);
-      if (Status != MusbOk) {
-        return Status;
-      }
-      Status = Write16(Host, EpReg(0U, REG_TXCSR), RetryCommand);
-      if (Status != MusbOk) {
-        return Status;
-      }
-    } else if ((Csr & CSR0_TXPKTRDY) == 0U) {
-      return MusbOk;
-    }
-    if (Expired(Host, Deadline, &Polls)) {
-      return MusbTimeout;
-    }
-    PollPause(Host, Polls);
-  }
+  return (uint32_t)Control->Setup[6] | ((uint32_t)Control->Setup[7] << 8);
 }
 
+/* Room for the data packet that is next or under way. */
+static uint32_t
+ControlPacket(const MUSB_HOST_CONTROL *Control)
+{
+  const uint32_t Left = ControlLength(Control) - Control->Actual;
+
+  return (Left < Control->MaximumPacketLength) ? Left :
+                                                 Control->MaximumPacketLength;
+}
+
+/* Load an OUT packet, if any, and give EP0 the token of the next stage. */
 static MUSB_STATUS
-WaitEp0Rx(MUSB_HOST *Host, const MUSB_DEADLINE *Deadline, uint16_t RetryCommand,
-          uint16_t *Count, int StatusStage)
+IssueEp0(MUSB_HOST *Host, MUSB_HOST_CONTROL *Control, uint16_t Token,
+         const uint8_t *Packet, uint32_t Length)
 {
   MUSB_STATUS Status;
-  uint16_t Csr;
-  uint32_t Polls;
 
-  Polls = 0U;
-  for (;;) {
+  Control->Token = Token;
+  Status = WriteFifo(Host, 0U, Packet, Length);
+  if (Status == MusbOk) {
     Status = CheckCancelled(Host);
-    if (Status != MusbOk) return Status;
-    uint8_t DevCtl;
-    Status = PollPortEvents(Host, &DevCtl);
-    if (Status != MusbOk) {
-      return Status;
-    }
-    if (((DevCtl & (DEVCTL_HM | DEVCTL_SESSION)) !=
-         (DEVCTL_HM | DEVCTL_SESSION)) ||
-        ((Host->PortStatus & MUSB_PORT_ENABLE) == 0U)) {
-      return MusbDisconnected;
-    }
-    Status = Read16(Host, EpReg(0U, REG_TXCSR), &Csr);
-    if (Status != MusbOk) {
-      return Status;
-    }
-    if ((Csr & CSR0_H_RXSTALL) != 0U) {
-      return MusbStall;
-    }
-    if ((Csr & CSR0_H_ERROR) != 0U) {
-      return MusbProtocolError;
-    }
-    if ((Csr & CSR0_H_NAKTIMEOUT) != 0U) {
-      Status = CheckCancelled(Host);
-      if (Status != MusbOk) return Status;
-      Status = Write16(Host, EpReg(0U, REG_TXCSR), 0U);
-      if (Status != MusbOk) {
-        return Status;
-      }
-      Status = Write16(Host, EpReg(0U, REG_TXCSR), RetryCommand);
-      if (Status != MusbOk) {
-        return Status;
-      }
-    } else if (((Csr & CSR0_RXPKTRDY) != 0U) ||
-               (StatusStage && ((Csr & CSR0_H_REQPKT) == 0U))) {
-      if ((Csr & CSR0_RXPKTRDY) != 0U) {
-        uint8_t ByteCount;
-        Status = Read8(Host, EpReg(0U, REG_COUNT0), &ByteCount);
-        if (Status != MusbOk) {
-          return Status;
-        }
-        *Count = ByteCount;
-      } else {
-        *Count = 0U;
-      }
-      return MusbOk;
-    }
-    if (Expired(Host, Deadline, &Polls)) {
-      return MusbTimeout;
-    }
-    PollPause(Host, Polls);
   }
+  if (Status == MusbOk) {
+    Status = Write16(Host, EpReg(0U, REG_TXCSR), Token);
+  }
+  return Status;
+}
+
+/* One look at EP0, as musb_h_ep0_irq and musb_h_ep0_continue do on its
+ * interrupt: take the answer to the token and issue the next one. MusbBusy
+ * means that a token is out; the controller repeats it while the device
+ * answers NAK. */
+static MUSB_STATUS
+StepEp0(MUSB_HOST *Host, MUSB_HOST_CONTROL *Control)
+{
+  const uint16_t Token = Control->Token;
+  const int In = (Control->Setup[0] & 0x80U) != 0U;
+  MUSB_STATUS Status;
+  uint16_t Csr;
+  uint8_t DevCtl;
+  uint8_t Count = 0U;
+  uint32_t Packet;
+
+  if (CheckCancelled(Host) != MusbOk) {
+    // A cancellation can race with completion. Confirm an idle EP0 CSR once
+    // to account for an OUT packet that completed before the abort.
+    if ((Token == CSR0_TXPKTRDY) &&
+        (Read16(Host, EpReg(0U, REG_TXCSR), &Csr) == MusbOk) &&
+        ((Csr & (CSR0_TXPKTRDY | CSR0_RXPKTRDY | CSR0_H_NAKTIMEOUT |
+                 CSR0_H_ERROR | CSR0_H_RXSTALL)) == 0U)) {
+      Control->Actual += ControlPacket(Control);
+    }
+    return MusbCancelled;
+  }
+  Status = PollPortEvents(Host, &DevCtl);
+  if (Status != MusbOk) {
+    return Status;
+  }
+  if (((DevCtl & (DEVCTL_HM | DEVCTL_SESSION)) !=
+       (DEVCTL_HM | DEVCTL_SESSION)) ||
+      ((Host->PortStatus & MUSB_PORT_ENABLE) == 0U)) {
+    return MusbDisconnected;
+  }
+  Status = Read16(Host, EpReg(0U, REG_TXCSR), &Csr);
+  if (Status != MusbOk) {
+    return Status;
+  }
+  if ((Csr & CSR0_H_RXSTALL) != 0U) {
+    return MusbStall;
+  }
+  if ((Csr & CSR0_H_ERROR) != 0U) {
+    return MusbProtocolError;
+  }
+  if ((Csr & CSR0_H_NAKTIMEOUT) != 0U) {
+    Status = CheckCancelled(Host);
+    if (Status == MusbOk) {
+      Status = Write16(Host, EpReg(0U, REG_TXCSR), 0U);
+    }
+    if (Status == MusbOk) {
+      Status = Write16(Host, EpReg(0U, REG_TXCSR), Token);
+    }
+    return (Status == MusbOk) ? MusbBusy : Status;
+  }
+  if ((Token & CSR0_H_REQPKT) == 0U) {
+    if ((Csr & CSR0_TXPKTRDY) != 0U) {
+      return MusbBusy;
+    }
+  } else if ((Csr & CSR0_RXPKTRDY) != 0U) {
+    Status = Read8(Host, EpReg(0U, REG_COUNT0), &Count);
+    if (Status != MusbOk) {
+      return Status;
+    }
+  } else if (((Token & CSR0_H_STATUSPKT) == 0U) ||
+             ((Csr & CSR0_H_REQPKT) != 0U)) {
+    return MusbBusy;
+  }
+
+  Control->Packets++;
+  if ((Token & CSR0_H_STATUSPKT) != 0U) {
+    if (Count != 0U) {
+      Status = FlushEp0(Host);
+      return (Status == MusbOk) ? MusbProtocolError : Status;
+    }
+    // TXPKTRDY may clear while the completed STATUSPKT selector remains set.
+    Status = Write16(Host, EpReg(0U, REG_TXCSR), 0U);
+    if (Status == MusbOk) {
+      Status = CheckCancelled(Host);
+    }
+    return (Status == MusbOk) ? ReadBusState(Host, &DevCtl) : Status;
+  }
+  if ((Token & CSR0_H_REQPKT) != 0U) {
+    if (Count > ControlPacket(Control)) {
+      Status = FlushEp0(Host);
+      return (Status != MusbOk) ? Status :
+             (Count > ControlLength(Control) - Control->Actual) ?
+               MusbBufferOverflow : MusbProtocolError;
+    }
+    Status = ReadFifo(Host, 0U, Control->Data + Control->Actual, Count);
+    if (Status != MusbOk) {
+      return Status;
+    }
+    Control->Actual += Count;
+  } else if ((Token & CSR0_H_SETUPPKT) == 0U) {
+    Control->Actual += ControlPacket(Control);
+  }
+
+  Packet = ControlPacket(Control);
+  if ((Packet == 0U) || (((Token & CSR0_H_REQPKT) != 0U) &&
+                         (Count < Control->MaximumPacketLength))) {
+    Status = IssueEp0(Host, Control,
+                      (uint16_t)(CSR0_H_STATUSPKT |
+                                 ((In && (ControlLength(Control) != 0U)) ?
+                                    CSR0_TXPKTRDY : CSR0_H_REQPKT)),
+                      NULL, 0U);
+  } else if (In) {
+    Status = IssueEp0(Host, Control, CSR0_H_REQPKT, NULL, 0U);
+  } else {
+    Status = IssueEp0(Host, Control, CSR0_TXPKTRDY,
+                      Control->Data + Control->Actual, Packet);
+  }
+  return (Status == MusbOk) ? MusbBusy : Status;
 }
 
 static MUSB_STATUS
@@ -1389,224 +1435,110 @@ PrepareRxEndpoint(MUSB_HOST *Host, uint8_t DeviceAddress, uint8_t Endpoint,
                              Interval, Toggle, Route);
 }
 
+/* Validate the transfer and issue its SETUP packet. */
 static MUSB_STATUS
-ControlTransferLocked(MUSB_HOST *Host, uint8_t DeviceAddress,
-                      uint8_t DeviceSpeed, uint8_t MaximumPacketLength,
-                      const uint8_t SetupPacket[8], uint8_t *Data,
-                      uint32_t DataCapacity, uint32_t TimeoutMilliseconds,
-                      const MUSB_HOST_ROUTE *Route, uint32_t *BytesTransferred)
+StartControlLocked(MUSB_HOST *Host, MUSB_HOST_CONTROL *Control)
+{
+  const uint32_t Length = ControlLength(Control);
+  const uint8_t Speed = Control->DeviceSpeed;
+  const uint8_t Packet = Control->MaximumPacketLength;
+  MUSB_STATUS Status;
+  uint8_t DevCtl;
+  uint8_t Type;
+
+  Control->Actual = 0U;
+  Control->Packets = 0U;
+  Status = CheckCancelled(Host);
+  if (Status != MusbOk) {
+    return Status;
+  }
+  if (Host->State != MUSB_HOST_STATE_OPERATIONAL) {
+    return MusbNotReady;
+  }
+  Status = ValidateRoute(Host, Speed, &Control->Route);
+  if (Status == MusbOk) {
+    Status = CheckCancelled(Host);
+  }
+  if (Status == MusbOk) {
+    Status = ReadBusState(Host, &DevCtl);
+  }
+  if (Status != MusbOk) {
+    return Status;
+  }
+  if ((Length > Control->DataCapacity) ||
+      ((Length != 0U) && (Control->Data == NULL)) ||
+      ((Packet != 64U) &&
+       ((Speed == MUSB_SPEED_HIGH) ||
+        ((Packet != 8U) && (Packet != 16U) && (Packet != 32U)))) ||
+      ((Speed == MUSB_SPEED_LOW) && (Packet != 8U))) {
+    return MusbInvalid;
+  }
+  Status = CheckConnected(Host);
+  if (Status == MusbOk) {
+    Status = FlushEp0(Host);
+  }
+  if (Status != MusbOk) {
+    return Status;
+  }
+
+  Type = (Speed == MUSB_SPEED_HIGH) ? 0x40U :
+         (Speed == MUSB_SPEED_FULL) ? 0x80U : 0xC0U;
+  Status = Write8(Host, EpReg(0U, REG_TYPE0), Type);
+  if (Status == MusbOk) {
+    Status = Write8(Host, EpReg(0U, REG_NAKLIMIT0), 0U);
+  }
+  if (Status == MusbOk) {
+    Status = SetTargetAddress(Host, 0U, Control->DeviceAddress, Speed, Type, 0,
+                              &Control->Route);
+  }
+  if (Status != MusbOk) {
+    return Status;
+  }
+
+  Status = IssueEp0(Host, Control,
+                    (uint16_t)(CSR0_H_DIS_PING | CSR0_H_SETUPPKT |
+                               CSR0_TXPKTRDY),
+                    Control->Setup, sizeof(Control->Setup));
+  if (Status != MusbOk) {
+    (void)ClearEp0AfterError(Host);
+  }
+  return Status;
+}
+
+static MUSB_STATUS
+ControlTransferLocked(MUSB_HOST *Host, MUSB_HOST_CONTROL *Control,
+                      uint32_t TimeoutMilliseconds)
 {
   MUSB_STATUS Status;
   MUSB_DEADLINE Deadline;
-  uint16_t RequestLength;
-  uint16_t Count;
-  uint16_t TypeValue;
-  uint32_t Actual;
-  uint32_t Remaining;
-  uint32_t Packet;
-  uint8_t DirectionIn;
-  uint8_t StatusDirectionIn;
-  uint8_t DevCtl;
-
-  *BytesTransferred = 0U;
-  Status = CheckCancelled(Host);
-  if (Status != MusbOk) return Status;
-  Actual = 0U;
-  RequestLength = (uint16_t)SetupPacket[6] |
-                  (uint16_t)((uint16_t)SetupPacket[7] << 8);
-  DirectionIn = (uint8_t)((SetupPacket[0] & 0x80U) != 0U);
-  StatusDirectionIn = (uint8_t)((RequestLength == 0U) || !DirectionIn);
-  if ((RequestLength > DataCapacity) ||
-      ((RequestLength != 0U) && (Data == NULL))) {
-    return MusbInvalid;
-  }
-  if ((MaximumPacketLength == 0U) ||
-      (MaximumPacketLength > MUSB_HOST_EP0_FIFO_BYTES) ||
-      ((DeviceSpeed == MUSB_SPEED_LOW) && (MaximumPacketLength != 8U)) ||
-      ((DeviceSpeed == MUSB_SPEED_HIGH) && (MaximumPacketLength != 64U)) ||
-      ((DeviceSpeed == MUSB_SPEED_FULL) &&
-       (MaximumPacketLength != 8U) && (MaximumPacketLength != 16U) &&
-       (MaximumPacketLength != 32U) && (MaximumPacketLength != 64U))) {
-    return MusbInvalid;
-  }
-  if ((DeviceSpeed != MUSB_SPEED_LOW) &&
-      (DeviceSpeed != MUSB_SPEED_FULL) &&
-      (DeviceSpeed != MUSB_SPEED_HIGH)) {
-    return MusbInvalid;
-  }
+  uint32_t Packets;
+  uint32_t Polls = 0U;
 
   Status = MakeDeadline(Host, TimeoutMilliseconds, &Deadline);
+  if (Status == MusbOk) {
+    Status = StartControlLocked(Host, Control);
+  }
   if (Status != MusbOk) {
     return Status;
   }
-  Status = CheckConnected(Host);
-  if (Status != MusbOk) {
-    return Status;
-  }
-  Status = SelectEndpoint(Host, 0U);
-  if (Status != MusbOk) {
-    return Status;
-  }
-  Status = FlushEp0(Host);
-  if (Status != MusbOk) {
-    return Status;
-  }
-
-  TypeValue = (DeviceSpeed == MUSB_SPEED_HIGH) ? 0x40U :
-              (DeviceSpeed == MUSB_SPEED_FULL) ? 0x80U : 0xC0U;
-  Status = Write8(Host, EpReg(0U, REG_TYPE0), (uint8_t)TypeValue);
-  if (Status != MusbOk) {
-    return Status;
-  }
-  Status = Write8(Host, EpReg(0U, REG_NAKLIMIT0), 0U);
-  if (Status != MusbOk) {
-    return Status;
-  }
-  Status = SetTargetAddress(Host, 0U, DeviceAddress, DeviceSpeed,
-                            (uint8_t)TypeValue, 0, Route);
-  if (Status != MusbOk) {
-    return Status;
-  }
-
-  Status = WriteFifo(Host, 0U, SetupPacket, 8U);
-  if (Status != MusbOk) {
-    goto Error;
-  }
-  Status = CheckCancelled(Host);
-  if (Status != MusbOk) goto Error;
-  Status = Write16(Host, EpReg(0U, REG_TXCSR),
-                   (uint16_t)(CSR0_H_DIS_PING | CSR0_H_SETUPPKT |
-                              CSR0_TXPKTRDY));
-  if (Status != MusbOk) {
-    goto Error;
-  }
-  Status = WaitEp0Tx(Host, &Deadline,
-                     (uint16_t)(CSR0_H_DIS_PING | CSR0_H_SETUPPKT |
-                                CSR0_TXPKTRDY));
-  if (Status != MusbOk) {
-    goto Error;
-  }
-
-  Actual = 0U;
-  if (RequestLength != 0U) {
-    if (DirectionIn) {
-      while (Actual < RequestLength) {
-        Status = CheckCancelled(Host);
-        if (Status != MusbOk) goto Error;
-        Status = Write16(Host, EpReg(0U, REG_TXCSR), CSR0_H_REQPKT);
-        if (Status != MusbOk) {
-          goto Error;
-        }
-        Status = WaitEp0Rx(Host, &Deadline, CSR0_H_REQPKT, &Count, 0);
-        if (Status != MusbOk) {
-          goto Error;
-        }
-        Remaining = RequestLength - Actual;
-        Packet = Count;
-        if ((Packet > Remaining) ||
-            (Packet > MaximumPacketLength) ||
-            (Packet > MUSB_HOST_EP0_FIFO_BYTES)) {
-          Status = FlushEp0(Host);
-          if (Status != MusbOk) {
-            goto Error;
-          }
-          Status = (Packet > Remaining) ? MusbBufferOverflow :
-                                          MusbProtocolError;
-          goto Error;
-        }
-        Status = ReadFifo(Host, 0U, Data + Actual, Packet);
-        if (Status != MusbOk) {
-          goto Error;
-        }
-        Actual += Packet;
-        if (Count < MaximumPacketLength) {
-          break;
-        }
-      }
+  for (;;) {
+    Packets = Control->Packets;
+    Status = StepEp0(Host, Control);
+    if (Status != MusbBusy) {
+      break;
+    }
+    if (Control->Packets != Packets) {
+      Polls = 0U;
+    } else if (Expired(Host, &Deadline, &Polls)) {
+      Status = MusbTimeout;
+      break;
     } else {
-      Remaining = RequestLength;
-      while (Remaining != 0U) {
-        Status = CheckCancelled(Host);
-        if (Status != MusbOk) goto Error;
-        Packet = Remaining > MaximumPacketLength ?
-                 MaximumPacketLength : Remaining;
-        Status = WriteFifo(Host, 0U, Data + Actual, Packet);
-        if (Status != MusbOk) {
-          goto Error;
-        }
-        Status = CheckCancelled(Host);
-        if (Status != MusbOk) goto Error;
-        Status = Write16(Host, EpReg(0U, REG_TXCSR), CSR0_TXPKTRDY);
-        if (Status != MusbOk) {
-          goto Error;
-        }
-        Status = WaitEp0Tx(Host, &Deadline, CSR0_TXPKTRDY);
-        if (Status != MusbOk) {
-          goto Error;
-        }
-        Actual += Packet;
-        Remaining -= Packet;
-      }
+      PollPause(Host, Polls);
     }
   }
-
-  if (StatusDirectionIn) {
-    Status = CheckCancelled(Host);
-    if (Status != MusbOk) goto Error;
-    Status = Write16(Host, EpReg(0U, REG_TXCSR),
-                     (uint16_t)(CSR0_H_STATUSPKT | CSR0_H_REQPKT));
-    if (Status != MusbOk) {
-      goto Error;
-    }
-    Count = 0U;
-    Status = WaitEp0Rx(Host, &Deadline,
-                       (uint16_t)(CSR0_H_STATUSPKT | CSR0_H_REQPKT),
-                       &Count, 1);
-    if (Status != MusbOk) {
-      goto Error;
-    }
-    if (Count != 0U) {
-      Status = FlushEp0(Host);
-      if (Status != MusbOk) {
-        goto Error;
-      }
-      Status = MusbProtocolError;
-      goto Error;
-    }
-  } else {
-    Status = CheckCancelled(Host);
-    if (Status != MusbOk) goto Error;
-    Status = Write16(Host, EpReg(0U, REG_TXCSR),
-                     (uint16_t)(CSR0_H_STATUSPKT | CSR0_TXPKTRDY));
-    if (Status != MusbOk) {
-      goto Error;
-    }
-    Status = WaitEp0Tx(Host, &Deadline,
-                       (uint16_t)(CSR0_H_STATUSPKT | CSR0_TXPKTRDY));
-    if (Status != MusbOk) {
-      goto Error;
-    }
-  }
-  // TXPKTRDY may clear while the completed STATUSPKT selector remains set.
-  Status = Write16(Host, EpReg(0U, REG_TXCSR), 0U);
   if (Status != MusbOk) {
-    goto Error;
+    (void)ClearEp0AfterError(Host);
   }
-
-  Status = CheckCancelled(Host);
-  if (Status != MusbOk) {
-    goto Error;
-  }
-  Status = ReadBusState(Host, &DevCtl);
-  if (Status != MusbOk) {
-    goto Error;
-  }
-  *BytesTransferred = Actual;
-  return MusbOk;
-
-Error:
-  *BytesTransferred = Actual;
-  (void)ClearEp0AfterError(Host);
   return Status;
 }
 
@@ -1885,6 +1817,7 @@ MusbHostInitialize(
   Host->PortStatus = MUSB_PORT_POWER;
   Host->PortChangeStatus = 0U;
   Host->PortPowerLost = 0U;
+  Host->PortDetection = PortDetectFromSample;
   Host->State = MUSB_HOST_STATE_HALTED;
   Host->Initialized = 0U;
   for (unsigned Index = 0U; Index < sizeof(Host->Iso) / sizeof(Host->Iso[0]); ++Index) {
@@ -1927,6 +1860,8 @@ MusbHostAdoptPortState(MUSB_HOST *Host, uint16_t PortStatus, uint16_t ChangeStat
   if (Status == MusbOk) {
     Host->PortStatus=PortStatus;
     Host->PortPowerLost=0U;
+    Host->PortDetection=(PortStatus & MUSB_PORT_CONNECTION) != 0U ?
+                        PortWaitForConnect : PortDetectFromSample;
     /* A new operating system first sees this connection now. The snapshot
      * comes from the previous owner's polled port, never a guessed presence. */
     Host->PortChangeStatus=ChangeStatus;
@@ -2366,8 +2301,8 @@ MusbHostControlTransferRouted(
   uint32_t *BytesTransferred
   )
 {
+  MUSB_HOST_CONTROL Control = {0};
   MUSB_STATUS Status;
-  uint8_t DevCtl;
 
   if ((BytesTransferred == NULL) || (SetupPacket == NULL) ||
       (DeviceAddress > 127U)) {
@@ -2377,34 +2312,87 @@ MusbHostControlTransferRouted(
   if ((Host == NULL) || !Host->Initialized) {
     return MusbNotReady;
   }
+  for (unsigned Index = 0U; Index < sizeof(Control.Setup); ++Index) {
+    Control.Setup[Index] = SetupPacket[Index];
+  }
+  Control.DeviceAddress = DeviceAddress;
+  Control.DeviceSpeed = DeviceSpeed;
+  Control.MaximumPacketLength = MaximumPacketLength;
+  if (Route != NULL) {
+    Control.Route = *Route;
+  }
+  Control.Data = (uint8_t *)Data;
+  Control.DataCapacity = DataCapacity;
 
   Status = CheckCancelled(Host);
-  if (Status != MusbOk) return Status;
+  if (Status == MusbOk) {
+    Status = TakeLock(Host);
+  }
+  if (Status != MusbOk) {
+    return Status;
+  }
+  Status = ControlTransferLocked(Host, &Control, TimeoutMilliseconds);
+  *BytesTransferred = Control.Actual;
+  DropLock(Host);
+  return Status;
+}
+
+MUSB_STATUS
+MusbHostControlStart(MUSB_HOST *Host, MUSB_HOST_CONTROL *Control)
+{
+  MUSB_STATUS Status;
+
+  if ((Control == NULL) || (Control->DeviceAddress > 127U)) {
+    return MusbInvalid;
+  }
+  Status = TakeLock(Host);
+  if (Status == MusbOk) {
+    Status = StartControlLocked(Host, Control);
+    DropLock(Host);
+  }
+  return Status;
+}
+
+MUSB_STATUS
+MusbHostControlContinue(MUSB_HOST *Host, MUSB_HOST_CONTROL *Control)
+{
+  MUSB_STATUS Status;
+  uint32_t Look;
+
+  if (Control == NULL) {
+    return MusbInvalid;
+  }
   Status = TakeLock(Host);
   if (Status != MusbOk) {
     return Status;
   }
-  Status = CheckCancelled(Host);
+  Status = SelectEndpoint(Host, 0U);
+  if (Status == MusbOk) {
+    Status = (Host->State == MUSB_HOST_STATE_OPERATIONAL) ? MusbBusy :
+                                                            MusbNotReady;
+  }
+  for (Look = 0U; (Status == MusbBusy) && (Look < MUSB_SPIN_POLLS); ++Look) {
+    Status = StepEp0(Host, Control);
+  }
+  if ((Status != MusbOk) && (Status != MusbBusy)) {
+    (void)ClearEp0AfterError(Host);
+  }
+  DropLock(Host);
+  return Status;
+}
+
+MUSB_STATUS
+MusbHostControlAbort(MUSB_HOST *Host)
+{
+  MUSB_STATUS Status;
+
+  Status = TakeLock(Host);
   if (Status != MusbOk) {
-    DropLock(Host);
     return Status;
   }
-  if (Host->State != MUSB_HOST_STATE_OPERATIONAL) {
-    DropLock(Host);
-    return MusbNotReady;
-  }
-  Status = ValidateRoute(Host, DeviceSpeed, Route);
+  Status = SelectEndpoint(Host, 0U);
   if (Status == MusbOk) {
-    Status = CheckCancelled(Host);
-  }
-  if (Status == MusbOk) {
-    Status = ReadBusState(Host, &DevCtl);
-  }
-  if (Status == MusbOk) {
-    Status = ControlTransferLocked(Host, DeviceAddress, DeviceSpeed,
-                                   MaximumPacketLength, SetupPacket,
-                                   (uint8_t *)Data, DataCapacity,
-                                   TimeoutMilliseconds, Route, BytesTransferred);
+    Status = ClearEp0AfterError(Host);
   }
   DropLock(Host);
   return Status;

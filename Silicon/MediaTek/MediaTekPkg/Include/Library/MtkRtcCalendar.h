@@ -19,10 +19,14 @@ typedef struct {
   // boot-time 1 ms. Runtime callers hold the PMIC lock shared with Windows
   // PRM clients while polling and use the stock rtc-mt6397 10 us interval.
   UINT32     PollUs;
+  // MtkRtcPoll and MtkRtcDelay of a caller that waits across calls. NULL
+  // waits in place.
+  EFI_STATUS (*Poll)(VOID *, UINT16 Address, UINT16 Mask, UINT16 Wanted, UINT32 Polls, UINT32 IntervalUs);
+  EFI_STATUS (*Delay)(VOID *, UINT32 Us);
 } MTK_RTC_IO;
 
 #define MTK_RTC_STOCK_POLL_US    10U
-#define MTK_RTC_COMMIT_TIMEOUT_NS 1000000000ULL
+#define MTK_RTC_COMMIT_TIMEOUT_US 1000000U
 
 static const UINT8 mMtkRtcMonthDays[] = {31,28,31,30,31,30,31,31,30,31,30,31};
 
@@ -93,28 +97,43 @@ static inline EFI_STATUS MtkRtcWriteReady(const MTK_RTC_IO *Io) {
   return (Busy&MTK_RTC_BUSY)?EFI_NOT_READY:EFI_SUCCESS;
 }
 
-static inline EFI_STATUS MtkRtcCommit(const MTK_RTC_IO *Io,BOOLEAN *WriteFault) {
+// Read until the Mask bits equal Wanted, at most Polls times. With an interval
+// between the reads, the time they span is the limit too.
+static inline EFI_STATUS MtkRtcPoll(const MTK_RTC_IO *Io,UINT16 Address,UINT16 Mask,UINT16 Wanted,
+  UINT32 Polls,UINT32 IntervalUs) {
+  UINT64 Start,Now,Low,High;
+  UINT16 Value;
   EFI_STATUS Status;
-  UINT16 Busy;
-  UINT32 PollUs=Io->PollUs?Io->PollUs:1000U;
-  UINT64 Index,Limit,Start,Now,Low,High,Delta;
 
-  // Stock rtc_write_trigger: poll CBUSY every 10 us for up to one second.
-  Status=Io->Write(Io->Context,MTK_RTC_TRIGGER,1);
-  if (EFI_ERROR(Status)) return Status;
-  Limit=MTK_RTC_COMMIT_TIMEOUT_NS/1000U/PollUs;
+  if (Io->Poll) return Io->Poll(Io->Context,Address,Mask,Wanted,Polls,IntervalUs);
   (VOID)GetPerformanceCounterProperties(&Low,&High);
   Start=GetPerformanceCounter();
-  for (Index=0;;Index++) {
-    Status=Io->Read(Io->Context,MTK_RTC_BBPU,&Busy);
+  for (UINT32 Index=1;;Index++) {
+    Status=Io->Read(Io->Context,Address,&Value);
     if (EFI_ERROR(Status)) return Status;
-    if (!(Busy&MTK_RTC_BUSY)) { *WriteFault=FALSE; return EFI_SUCCESS; }
+    if ((Value&Mask)==Wanted) return EFI_SUCCESS;
+    if (Index==Polls) return EFI_TIMEOUT;
+    if (!IntervalUs) continue;
     Now=GetPerformanceCounter();
-    Delta=High>Low?Now-Start:Start-Now;
-    if (GetTimeInNanoSecond(Delta)>=MTK_RTC_COMMIT_TIMEOUT_NS || Index>=Limit) break;
-    MicroSecondDelay(PollUs);
+    if (GetTimeInNanoSecond(High>Low?Now-Start:Start-Now)>=(UINT64)(Polls-1U)*IntervalUs*1000U) return EFI_TIMEOUT;
+    MicroSecondDelay(IntervalUs);
   }
-  return EFI_TIMEOUT;
+}
+
+static inline EFI_STATUS MtkRtcDelay(const MTK_RTC_IO *Io,UINT32 Us) {
+  if (Io->Delay) return Io->Delay(Io->Context,Us);
+  MicroSecondDelay(Us);
+  return EFI_SUCCESS;
+}
+
+static inline EFI_STATUS MtkRtcCommit(const MTK_RTC_IO *Io,BOOLEAN *WriteFault) {
+  UINT32 PollUs=Io->PollUs?Io->PollUs:1000U;
+  // Stock mtk_rtc_write_trigger: poll CBUSY every 10 us for up to one second.
+  EFI_STATUS Status=Io->Write(Io->Context,MTK_RTC_TRIGGER,1);
+  if (EFI_ERROR(Status)) return Status;
+  Status=MtkRtcPoll(Io,MTK_RTC_BBPU,MTK_RTC_BUSY,0,MTK_RTC_COMMIT_TIMEOUT_US/PollUs+1U,PollUs);
+  if (!EFI_ERROR(Status)) *WriteFault=FALSE;
+  return Status;
 }
 
 static inline EFI_STATUS MtkRtcWriteCalendar(const MTK_RTC_IO *Io,

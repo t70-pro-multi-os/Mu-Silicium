@@ -3,7 +3,6 @@
 #include <stdint.h>
 #define BTIF_INITIALIZED 0x42544946U
 #define TX_MASK (MTK_BTIF_TX_BYTES-1U)
-static const unsigned Controls[5]={0x0c,0x6c,0x60,0x4c,0x04};
 static int Valid(const MTK_BTIF_CORE *B) {
   return B && B->Initialized==BTIF_INITIALIZED && B->Io.Read &&
     B->Io.Write && B->Io.Barrier && B->Count<=MTK_BTIF_TX_BYTES &&
@@ -24,28 +23,17 @@ static MTK_BTIF_STATUS Error(MTK_BTIF_CORE *B) {
 static int Read(MTK_BTIF_CORE *B,unsigned Region,unsigned Reg,unsigned *V) {
   return !B->Io.Read(B->Io.Context,Region,Reg,4,V) && *V!=0xffffffffU;
 }
-static int Write(MTK_BTIF_CORE *B,unsigned Reg,unsigned V,unsigned Stable) {
-  unsigned Actual;
+static int Write(MTK_BTIF_CORE *B,unsigned Reg,unsigned V) {
   int Failed=B->Io.Write(B->Io.Context,0,Reg,4,V);
   B->Io.Barrier(B->Io.Context);
-  return !Failed && (!Stable || (Read(B,0,Reg,&Actual) && Actual==V));
+  return !Failed;
 }
-static int Modify(MTK_BTIF_CORE *B,unsigned Reg,unsigned Clear,unsigned Set,unsigned Stable) {
+static int Modify(MTK_BTIF_CORE *B,unsigned Reg,unsigned Clear,unsigned Set) {
   unsigned V;
-  return Read(B,0,Reg,&V) && Write(B,Reg,(V&~Clear)|Set,Stable);
+  return Read(B,0,Reg,&V) && Write(B,Reg,(V&~Clear)|Set);
 }
-static MTK_BTIF_STATUS Idle(MTK_BTIF_CORE *B) {
-  unsigned I,V;
-  for (I=1;I<=2;I++) {
-    if (!Read(B,I,8,&V)) return Error(B);
-    if (V&1U) return MtkBtifBusy;
-  }
-  if (!Read(B,0,0x4c,&V)) return Error(B);
-  if (V&3U) return MtkBtifBusy;
-  if (!Read(B,0,0x14,&V)) return Error(B);
-  if (!(V&0x40U) || (V&1U)) return MtkBtifBusy;
-  if (!Read(B,0,8,&V)) return Error(B);
-  return V&0x44U?MtkBtifBusy:MtkBtifOk;
+static void Forget(MTK_BTIF_CORE *B) {
+  B->Owned=B->Running=B->Faulted=B->Uncertain=B->Head=B->Tail=B->Count=0;
 }
 MTK_BTIF_STATUS MtkBtifInit(MTK_BTIF_CORE *B,const MTK_BTIF_IO *Io) {
   unsigned I;
@@ -53,45 +41,22 @@ MTK_BTIF_STATUS MtkBtifInit(MTK_BTIF_CORE *B,const MTK_BTIF_IO *Io) {
   if (!B || !Io || !Io->Read || !Io->Write || !Io->Barrier || Aliases(B,Io,sizeof(*Io)))
     return MtkBtifInvalid;
   B->Io=*Io; B->Initialized=BTIF_INITIALIZED;
-  B->Owned=B->Running=B->Faulted=B->Uncertain=0;
-  B->SavedWake=B->WakeOwned=B->Head=B->Tail=B->Count=0;
-  for (I=0;I<5;I++) B->Saved[I]=0;
+  Forget(B);
   P=B->Tx; for (I=0;I<MTK_BTIF_TX_BYTES;I++) P[I]=0;
   return MtkBtifOk;
 }
 MTK_BTIF_STATUS MtkBtifStart(MTK_BTIF_CORE *B,unsigned TxTrigger,unsigned RxTrigger) {
-  unsigned I;
-  MTK_BTIF_STATUS S;
   if (!Valid(B) || TxTrigger>15 || RxTrigger>7) return MtkBtifInvalid;
-  if (B->Faulted) return MtkBtifFaulted;
-  if (B->Owned || B->Running || B->Count) return MtkBtifBusy;
-  S=Idle(B); if (S!=MtkBtifOk) return S;
-  for (I=0;I<5;I++) if (!Read(B,0,Controls[I],&B->Saved[I])) return Error(B);
-  if (B->Saved[4]&3U) return MtkBtifBusy;
-  /* Ownership precedes the first write, including an ambiguously failed one. */
+  Forget(B);
   B->Owned=1;
-  if (!Write(B,0x0c,0,1) || !Modify(B,0x6c,0,1,1) ||
-      !Modify(B,8,0,2,0) || !Modify(B,8,2,0,0) ||
-      !Modify(B,8,0,4,0) || !Modify(B,8,4,0,0) ||
-      !Write(B,0x60,TxTrigger|(RxTrigger<<4),1) || !Modify(B,0x60,0x80,0,1) ||
-      !Modify(B,0x4c,2,0,1) || !Modify(B,0x4c,1,0,1) ||
-      !Modify(B,0x4c,0,4,1) || !Modify(B,4,2,0,1) || !Modify(B,4,0,1,1))
+  if (!Write(B,0x0c,0) || !Modify(B,0x6c,0,1) ||
+      !Modify(B,8,0,2) || !Modify(B,8,2,0) ||
+      !Modify(B,8,0,4) || !Modify(B,8,4,0) ||
+      !Write(B,0x60,TxTrigger|(RxTrigger<<4)) || !Modify(B,0x60,0x80,0) ||
+      !Modify(B,0x4c,2,0) || !Modify(B,0x4c,1,0) ||
+      !Modify(B,0x4c,0,4) || !Modify(B,4,2,0) || !Modify(B,4,0,1))
     return Error(B);
   B->Running=1; return MtkBtifOk;
-}
-MTK_BTIF_STATUS MtkBtifRaiseWake(MTK_BTIF_CORE *B,MTK_BTIF_WAIT_US Wait) {
-  unsigned V;
-  MTK_BTIF_STATUS S;
-  if (!Valid(B) || !Wait) return MtkBtifInvalid;
-  if (B->Faulted) return MtkBtifFaulted;
-  if (!B->Owned || !B->Running) return MtkBtifInvalid;
-  if (B->Count) return MtkBtifBusy;
-  S=Idle(B); if (S!=MtkBtifOk) return S;
-  if (!Read(B,0,0x64,&V)) return Error(B);
-  if (!B->WakeOwned) { B->SavedWake=V; B->WakeOwned=1; }
-  if (!Write(B,0x64,V&~1U,1) || Wait(B->Io.Context,128,160) ||
-      !Modify(B,0x64,0,1,1)) return Error(B);
-  return MtkBtifOk;
 }
 static int ValidTxBuffer(const MTK_BTIF_CORE *B,const unsigned char *Data,
   unsigned Length,unsigned *Written) {
@@ -109,7 +74,7 @@ static MTK_STP_STATUS Enqueue(MTK_BTIF_CORE *B,const unsigned char *Data,
   for (I=0;I<Length;I++) { B->Tx[B->Tail]=Data[I]; B->Tail=(B->Tail+1U)&TX_MASK; }
   B->Count+=Length; *Written=Length;
   B->Io.Barrier(B->Io.Context);
-  if (!Modify(B,4,0,2,1)) { Error(B); return MtkStpIoError; }
+  if (!Modify(B,4,0,2)) { Error(B); return MtkStpIoError; }
   return MtkStpOk;
 }
 MTK_STP_STATUS MtkBtifStpWrite(void *Context,const unsigned char *Data,
@@ -177,28 +142,15 @@ MTK_BTIF_STATUS MtkBtifService(MTK_BTIF_CORE *B,unsigned char *Rx,
       ((volatile unsigned char *)B->Tx)[B->Head]=0;
       B->Head=(B->Head+1U)&TX_MASK; --B->Count; --Room; ++R->Transmitted;
     }
-    if ((V&0x60U) && !B->Count && !Modify(B,4,2,0,1)) return Error(B);
+    if ((V&0x60U) && !B->Count && !Modify(B,4,2,0)) return Error(B);
   }
   R->More|=B->Count!=0;
   if (R->More) return MtkBtifMore;
   return R->Handled?MtkBtifOk:MtkBtifNotOurs;
 }
 MTK_BTIF_STATUS MtkBtifStop(MTK_BTIF_CORE *B) {
-  unsigned I,Live;
-  MTK_BTIF_STATUS S;
   if (!Valid(B)) return MtkBtifInvalid;
   if (!B->Owned) return MtkBtifOk;
-  if (B->Count || B->Uncertain) return MtkBtifBusy;
-  S=Idle(B); if (S!=MtkBtifOk) return S;
-  if (!Read(B,0,4,&Live) || !Write(B,4,Live&~3U,1)) return Error(B);
-  S=Idle(B);
-  if (S!=MtkBtifOk) {
-    if (!Write(B,4,Live,1)) return Error(B);
-    return S;
-  }
-  B->Running=0;
-  for (I=0;I<5;I++) if (!Write(B,Controls[I],B->Saved[I],1)) return Error(B);
-  if (B->WakeOwned && !Write(B,0x64,B->SavedWake,1)) return Error(B);
-  B->WakeOwned=B->Owned=B->Faulted=0;
-  return MtkBtifOk;
+  Forget(B);
+  return Modify(B,4,3,0)?MtkBtifOk:MtkBtifIoError;
 }

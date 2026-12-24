@@ -1,5 +1,6 @@
 #include "MsdcDxe.h"
 #include <Protocol/BlockIo.h>
+#include <Protocol/Smbios.h>
 
 STATIC MSDC_DIAGNOSTICS_RECORD mMsdcDiagnostics = {
   .Revision = MSDC_DIAGNOSTICS_REVISION,
@@ -49,6 +50,18 @@ MsdcGetDiagnosticsSnapshot (
 STATIC MSDC_DIAGNOSTICS_PROTOCOL mMsdcDiagnosticsProtocol = {
   MsdcGetDiagnosticsSnapshot
 };
+
+// The last 1.8 V switch for Windows, as an SMBIOS OEM string:
+// SdSwitch=<step reached>,<MSDC_DIAGNOSTIC_STAGE>,<status>. Any error means that
+// the card was power-cycled and runs at 3.3 V.
+STATIC struct {
+  SMBIOS_TABLE_TYPE11 Table;
+  CHAR8               Text[SMBIOS_STRING_MAX_LENGTH + 1];
+} mSdSwitch = {
+  { { SMBIOS_TYPE_OEM_STRINGS, sizeof (SMBIOS_TABLE_TYPE11), 0 }, 1 },
+  "SdSwitch=not asked"
+};
+STATIC CONST CHAR8 *mSdSwitchStep;
 
 STATIC
 VOID
@@ -182,6 +195,7 @@ SD_DEVICE_PATH gSDDevicePathTemplate = {
 
 #define MSDC_WAIT_US 100000
 #define MSDC_DEFAULT_TIMEOUT_NS 1000000000ULL
+#define MSDC_READ_ATTEMPTS 5
 
 STATIC
 BOOLEAN
@@ -479,6 +493,7 @@ MsdcReadOnlyCommand (MSDC_PRIVATE_DATA *Private, EFI_SD_MMC_PASS_THRU_COMMAND_PA
   if (Packet->OutTransferLength != 0) { return FALSE; }
   // CMD6 is safe here only for the SD function/bus-width commands, not eMMC EXT_CSD writes.
   if (Command == 6) { return Private->Index == 1; }
+  if (Command == SD_VOLTAGE_SWITCH) { return (Private->Index == 1) && Private->VoltageSwitch; }
   switch (Command) {
   case 0: case 1: case 2: case 3: case 7: case 8: case 9: case 10:
   case 12: case 13: case 16: case 17: case 18: case 41: case 51: case 55: case 58:
@@ -486,6 +501,25 @@ MsdcReadOnlyCommand (MSDC_PRIVATE_DATA *Private, EFI_SD_MMC_PASS_THRU_COMMAND_PA
   default:
     return FALSE;
   }
+}
+
+// SdDxe issues SD CMD24/CMD25 with 512-byte sectors and checks the card's
+// CSD write-protection bits. Keep other modifying commands (erase, lock,
+// CSD programming) out of the restricted SD pass-through path.
+STATIC
+BOOLEAN
+MsdcSdBlockWrite (MSDC_PRIVATE_DATA *Private, EFI_SD_MMC_PASS_THRU_COMMAND_PACKET *Packet)
+{
+  EFI_SD_MMC_COMMAND_BLOCK *Cmd = Packet->SdMmcCmdBlk;
+  UINT32 Bytes = Packet->OutTransferLength;
+
+  if (Private->Index != 1 || !Private->MediaReady || Private->Initializing ||
+      Private->SdInfo.CardType != SdCard || Cmd->CommandType != SdMmcCommandTypeAdtc ||
+      Cmd->ResponseType != SdMmcResponseTypeR1) {
+    return FALSE;
+  }
+  return (Cmd->CommandIndex == SD_WRITE_SINGLE_BLOCK && Bytes == BLOCK_SIZE) ||
+         (Cmd->CommandIndex == SD_WRITE_MULTIPLE_BLOCK && Bytes > BLOCK_SIZE && Bytes % BLOCK_SIZE == 0);
 }
 
 EFI_STATUS
@@ -526,7 +560,10 @@ MsdcPassThru (
     Packet->TransactionStatus = EFI_UNSUPPORTED;
     return EFI_UNSUPPORTED;
   }
-  if (gPlatformInfo.ReadOnly && !MsdcReadOnlyCommand (Private, Packet)) {
+  if ((gPlatformInfo.ReadOnly || (gPlatformInfo.SdBlockWritesOnly && Private->Index == 1)) &&
+      !MsdcReadOnlyCommand (Private, Packet) &&
+      (gPlatformInfo.ReadOnly || !MsdcSdBlockWrite (Private, Packet))) {
+    Packet->TransactionStatus = EFI_WRITE_PROTECTED;
     return EFI_WRITE_PROTECTED;
   }
   // The media timer runs at TPL_CALLBACK. Keep synchronous PIO and slot
@@ -541,13 +578,7 @@ MsdcPassThru (
       Status = EFI_NOT_READY;
     }
     if (!EFI_ERROR (Status)) {
-      Private->StartNs = GetTimeInNanoSecond (GetPerformanceCounter ());
-      // Honor the caller's microsecond transfer budget (large SD reads
-      // legitimately exceed five seconds). Zero still uses a bounded default;
-      // saturate the conversion rather than wrapping very large requests.
-      Private->TimeoutNs = Packet->Timeout == 0 ? MSDC_DEFAULT_TIMEOUT_NS :
-                          MIN (Packet->Timeout, MAX_UINT64 / 1000ULL) * 1000ULL;
-      Status = MsdcSendCmd (Private, Packet);
+      Status = MsdcExecute (Private, Packet);
       if (!EFI_ERROR (Status)) { Status = MsdcCheckMedia (Private); }
     }
     Private->CommandActive = FALSE;
@@ -1134,6 +1165,7 @@ MsdcSendCmd (
     return EFI_INVALID_PARAMETER;
   }
   if (CommandBlk->CommandIndex == SD_STOP_TRANSMISSION) { RawCmd |= SDC_CMD_STOP_CMD; }
+  if (CommandBlk->CommandIndex == SD_VOLTAGE_SWITCH) { RawCmd |= SDC_CMD_VOL_SWITCH; }
 
   do {
     Status = MsdcCheckMedia (Private);
@@ -1205,6 +1237,62 @@ MsdcSendCmd (
       MicroSecondDelay (10);
     } while (TRUE);
   }
+  return Status;
+}
+
+// Runs a command and brings the host and the card back after a failed one. Stock
+// resets the host after every failed command and transfer (msdc_reset_hw,
+// mtk-mmc.c:830-848, called at 1643 and 2146); clock and bus width stay. A card that
+// is still sending blocks stops with CMD12 (mmc_blk_fix_state, block.c:1796-1812); one
+// that has finished does not answer it. A read with a CRC error is repeated as in
+// SdMmcPassThruExecSyncTrb (SdMmcPciHcDxe.c), but not on eMMC, where every CMD18 needs
+// its own CMD23.
+EFI_STATUS
+MsdcExecute (
+  MSDC_PRIVATE_DATA* Private,
+  EFI_SD_MMC_PASS_THRU_COMMAND_PACKET *Packet)
+{
+  EFI_SD_MMC_COMMAND_BLOCK StopCmdBlk;
+  EFI_SD_MMC_STATUS_BLOCK StopStatusBlk;
+  EFI_SD_MMC_PASS_THRU_COMMAND_PACKET Stop;
+  EFI_STATUS Status;
+  EFI_STATUS StopStatus;
+  UINTN Attempts = 0;
+
+  do {
+    Private->StartNs = GetTimeInNanoSecond (GetPerformanceCounter ());
+    // Honor the caller's microsecond transfer budget (large SD reads
+    // legitimately exceed five seconds). Zero still uses a bounded default;
+    // saturate the conversion rather than wrapping very large requests.
+    Private->TimeoutNs = Packet->Timeout == 0 ? MSDC_DEFAULT_TIMEOUT_NS :
+                        MIN (Packet->Timeout, MAX_UINT64 / 1000ULL) * 1000ULL;
+    Status = MsdcSendCmd (Private, Packet);
+    if (!EFI_ERROR (Status) || (Status == EFI_INVALID_PARAMETER) || (Status == EFI_BAD_BUFFER_SIZE) ||
+        (!Private->MediaReady && !Private->Initializing)) {
+      // Done, or nothing was sent, or the card is gone.
+      return Status;
+    }
+
+    MsdcReset (Private);
+    MsdcClearFifo (Private);
+    if ((Packet->SdMmcCmdBlk->CommandIndex != SD_READ_SINGLE_BLOCK) &&
+        (Packet->SdMmcCmdBlk->CommandIndex != SD_READ_MULTIPLE_BLOCK)) {
+      return Status;
+    }
+
+    ZeroMem (&StopCmdBlk, sizeof (StopCmdBlk));
+    ZeroMem (&StopStatusBlk, sizeof (StopStatusBlk));
+    ZeroMem (&Stop, sizeof (Stop));
+    Stop.SdMmcCmdBlk = &StopCmdBlk;
+    Stop.SdMmcStatusBlk = &StopStatusBlk;
+    StopCmdBlk.CommandIndex = SD_STOP_TRANSMISSION;
+    StopCmdBlk.CommandType = SdMmcCommandTypeAc;
+    StopCmdBlk.ResponseType = SdMmcResponseTypeR1;
+    StopStatus = MsdcExecute (Private, &Stop);
+    if (!Private->MediaReady) { return StopStatus; }
+  } while ((Status == EFI_CRC_ERROR) && (Private->SdInfo.CardType == SdCard) &&
+           (++Attempts < MSDC_READ_ATTEMPTS));
+
   return Status;
 }
 
@@ -1369,23 +1457,16 @@ SdSendIfCond (
   return EFI_SUCCESS;
 }
 
+STATIC
 EFI_STATUS
-SdCardSendOpCond (
+SdAppCommand (
   EFI_SD_MMC_PASS_THRU_PROTOCOL *PassThru,
-  UINT16                         Rca,
-  UINT32                         VoltageWindow,
-  BOOLEAN                        S18R,
-  BOOLEAN                        Xpc,
-  BOOLEAN                        Hcs,
-  UINT32                        *Ocr)
+  UINT16                         Rca)
 {
   EFI_SD_MMC_COMMAND_BLOCK SdMmcCmdBlk;
   EFI_SD_MMC_STATUS_BLOCK SdMmcStatusBlk;
   EFI_SD_MMC_PASS_THRU_COMMAND_PACKET Packet;
   EFI_STATUS Status;
-  UINT32 Switch;
-  UINT32 MaxPower;
-  UINT32 HostCapacity;
 
   ZeroMem (&SdMmcCmdBlk, sizeof (SdMmcCmdBlk));
   ZeroMem (&SdMmcStatusBlk, sizeof (SdMmcStatusBlk));
@@ -1404,10 +1485,41 @@ SdCardSendOpCond (
     return Status;
   }
 
-  // APP_CMD cannot authorize ACMD41 with ILLEGAL_COMMAND or COM_CRC_ERROR.
-  if ((SdMmcStatusBlk.Resp0 & (BIT5 | BIT22 | BIT23)) != BIT5) {
-    return EFI_DEVICE_ERROR;
+  // Only APP_CMD counts (mmc_app_cmd, sd_ops.c:58-60). ILLEGAL_COMMAND and
+  // COM_CRC_ERROR are about the command before (mmc.h:129-143, clear condition
+  // b): a card older than version 2.0 reports CMD8 here.
+  return (SdMmcStatusBlk.Resp0 & BIT5) != 0 ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+}
+
+EFI_STATUS
+SdCardSendOpCond (
+  EFI_SD_MMC_PASS_THRU_PROTOCOL *PassThru,
+  UINT16                         Rca,
+  UINT32                         VoltageWindow,
+  BOOLEAN                        S18R,
+  BOOLEAN                        Xpc,
+  BOOLEAN                        Hcs,
+  UINT32                        *Ocr)
+{
+  EFI_SD_MMC_COMMAND_BLOCK SdMmcCmdBlk;
+  EFI_SD_MMC_STATUS_BLOCK SdMmcStatusBlk;
+  EFI_SD_MMC_PASS_THRU_COMMAND_PACKET Packet;
+  EFI_STATUS Status;
+  UINT32 Switch;
+  UINT32 MaxPower;
+  UINT32 HostCapacity;
+
+  Status = SdAppCommand (PassThru, Rca);
+  if (EFI_ERROR (Status)) {
+    return Status;
   }
+
+  ZeroMem (&SdMmcCmdBlk, sizeof (SdMmcCmdBlk));
+  ZeroMem (&SdMmcStatusBlk, sizeof (SdMmcStatusBlk));
+  ZeroMem (&Packet, sizeof (Packet));
+
+  Packet.SdMmcCmdBlk    = &SdMmcCmdBlk;
+  Packet.SdMmcStatusBlk = &SdMmcStatusBlk;
 
   SdMmcCmdBlk.CommandIndex = SD_SEND_OP_COND;
   SdMmcCmdBlk.CommandType  = SdMmcCommandTypeBcr;
@@ -1427,6 +1539,61 @@ SdCardSendOpCond (
   }
 
   return Status;
+}
+
+// mmc_set_uhs_voltage (core.c:1205-1268) with the CMD11 bit and the DAT0 bit of
+// mtk-mmc.c:1413-1414 and 2244-2251. After an error only a power cycle brings the
+// card back.
+STATIC
+EFI_STATUS
+SdSwitchTo18V (
+  MSDC_PRIVATE_DATA *Private)
+{
+  EFI_SD_MMC_COMMAND_BLOCK SdMmcCmdBlk;
+  EFI_SD_MMC_STATUS_BLOCK SdMmcStatusBlk;
+  EFI_SD_MMC_PASS_THRU_COMMAND_PACKET Packet;
+  EFI_STATUS Status;
+  UINT32 Pins;
+
+  ZeroMem (&SdMmcCmdBlk, sizeof (SdMmcCmdBlk));
+  ZeroMem (&SdMmcStatusBlk, sizeof (SdMmcStatusBlk));
+  ZeroMem (&Packet, sizeof (Packet));
+
+  Packet.SdMmcCmdBlk    = &SdMmcCmdBlk;
+  Packet.SdMmcStatusBlk = &SdMmcStatusBlk;
+
+  SdMmcCmdBlk.CommandIndex = SD_VOLTAGE_SWITCH;
+  SdMmcCmdBlk.CommandType  = SdMmcCommandTypeAc;
+  SdMmcCmdBlk.ResponseType = SdMmcResponseTypeR1;
+
+  mSdSwitchStep = "CMD11";
+  Private->VoltageSwitch = TRUE;
+  Status = MsdcPassThru (&Private->PassThru, 0, &Packet, NULL);
+  Private->VoltageSwitch = FALSE;
+  if (EFI_ERROR (Status)) { return Status; }
+  if ((SdMmcStatusBlk.Resp0 & BIT19) != 0) { return EFI_DEVICE_ERROR; }
+
+  // The card pulls DAT0 low after its reply and releases it when it sees the
+  // clock again at 1.8 V.
+  mSdSwitchStep = "DAT0 low";
+  MicroSecondDelay (1000);
+  MsdcRead (Private, MSDC_PS, &Pins);
+  if ((Pins & MSDC_PS_DAT0) != 0) { return EFI_DEVICE_ERROR; }
+
+  mSdSwitchStep = "VMC";
+  MsdcClrBits (Private, MSDC_CFG, MSDC_CFG_CCKPD);
+  Status = SetIoVoltage (Private->Index, 1800000);
+  if (EFI_ERROR (Status)) { return Status; }
+  MicroSecondDelay (10000);
+
+  mSdSwitchStep = "DAT0 high";
+  MsdcSetBits (Private, MSDC_CFG, MSDC_CFG_CCKPD);
+  MicroSecondDelay (2000);
+  MsdcRead (Private, MSDC_PS, &Pins);
+  if ((Pins & MSDC_PS_DAT0) == 0) { return EFI_DEVICE_ERROR; }
+
+  mSdSwitchStep = "1.8V";
+  return EFI_SUCCESS;
 }
 
 EFI_STATUS
@@ -1662,6 +1829,78 @@ SdCardSwitch (
   return Status;
 }
 
+// ACMD6 as in mmc_app_set_bus_width (sd_ops.c:111).
+STATIC
+EFI_STATUS
+SdCardSetFourBit (
+  EFI_SD_MMC_PASS_THRU_PROTOCOL *PassThru,
+  UINT16                         Rca)
+{
+  EFI_SD_MMC_COMMAND_BLOCK SdMmcCmdBlk;
+  EFI_SD_MMC_STATUS_BLOCK SdMmcStatusBlk;
+  EFI_SD_MMC_PASS_THRU_COMMAND_PACKET Packet;
+  EFI_STATUS Status;
+
+  Status = SdAppCommand (PassThru, Rca);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  ZeroMem (&SdMmcCmdBlk, sizeof (SdMmcCmdBlk));
+  ZeroMem (&SdMmcStatusBlk, sizeof (SdMmcStatusBlk));
+  ZeroMem (&Packet, sizeof (Packet));
+
+  Packet.SdMmcCmdBlk    = &SdMmcCmdBlk;
+  Packet.SdMmcStatusBlk = &SdMmcStatusBlk;
+
+  SdMmcCmdBlk.CommandIndex    = SD_SET_BUS_WIDTH;
+  SdMmcCmdBlk.CommandType     = SdMmcCommandTypeAc;
+  SdMmcCmdBlk.ResponseType    = SdMmcResponseTypeR1;
+  SdMmcCmdBlk.CommandArgument = 2;
+
+  Status = MsdcPassThru (PassThru, 0, &Packet, NULL);
+  if (!EFI_ERROR (Status) && ((SdMmcStatusBlk.Resp0 & (BIT31 | BIT19)) != 0)) {
+    // OUT_OF_RANGE or ERROR: the card keeps one data line.
+    return EFI_DEVICE_ERROR;
+  }
+
+  return Status;
+}
+
+// ACMD51 as in mmc_app_send_scr (sd_ops.c:285).
+STATIC
+EFI_STATUS
+SdReadScr (
+  EFI_SD_MMC_PASS_THRU_PROTOCOL *PassThru,
+  UINT16                         Rca)
+{
+  EFI_SD_MMC_COMMAND_BLOCK SdMmcCmdBlk;
+  EFI_SD_MMC_STATUS_BLOCK SdMmcStatusBlk;
+  EFI_SD_MMC_PASS_THRU_COMMAND_PACKET Packet;
+  EFI_STATUS Status;
+  SD_SCR Scr;
+
+  Status = SdAppCommand (PassThru, Rca);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  ZeroMem (&SdMmcCmdBlk, sizeof (SdMmcCmdBlk));
+  ZeroMem (&SdMmcStatusBlk, sizeof (SdMmcStatusBlk));
+  ZeroMem (&Packet, sizeof (Packet));
+
+  Packet.SdMmcCmdBlk      = &SdMmcCmdBlk;
+  Packet.SdMmcStatusBlk   = &SdMmcStatusBlk;
+  Packet.InDataBuffer     = &Scr;
+  Packet.InTransferLength = sizeof (Scr);
+
+  SdMmcCmdBlk.CommandIndex = SD_SEND_SCR;
+  SdMmcCmdBlk.CommandType  = SdMmcCommandTypeAdtc;
+  SdMmcCmdBlk.ResponseType = SdMmcResponseTypeR1;
+
+  return MsdcPassThru (PassThru, 0, &Packet, NULL);
+}
+
 EFI_STATUS
 EMMCSwitch (
   EFI_SD_MMC_PASS_THRU_PROTOCOL *PassThru,
@@ -1699,7 +1938,8 @@ EMMCSwitch (
 EFI_STATUS
 CardSetBusMode (
   MSDC_PRIVATE_DATA *Private,
-  UINT16             Rca)
+  UINT16             Rca,
+  BOOLEAN            FourBit)
 {
   EFI_STATUS Status;
   EFI_SD_MMC_PASS_THRU_PROTOCOL *PassThru;
@@ -1713,6 +1953,15 @@ CardSetBusMode (
   {
     DEBUG ((DEBUG_ERROR, "MsdcDxe: CardSelect failed with status %r\n", Status));
     return Status;
+  }
+
+  if (FourBit) {
+    Status = SdCardSetFourBit (PassThru, Rca);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "MsdcDxe: SdCardSetFourBit failed with status %r\n", Status));
+      return Status;
+    }
+    MsdcSetBusWidth (Private, 4);
   }
 
   if ((Private->SdInfo.CardType == SdCard) && (gPlatformInfo.MaxClockHz > 25000000))
@@ -1815,7 +2064,7 @@ EmmcIdentification (
   Private->SdInfo.CardType = EmmcCard;
   DEBUG ((DEBUG_ERROR, "MsdcDxe: Found EMMC device at controller with index %d\n", Private->Index));
 
-  Status = CardSetBusMode (Private, 1);
+  Status = CardSetBusMode (Private, 1, FALSE);
 
   return Status;
 }
@@ -1888,21 +2137,32 @@ MsdcReadSdLastBlock (
   return EFI_SUCCESS;
 }
 
+// One card power-on and identification. S18r (1.8 V) and FourBit: in, what the
+// card may be asked for; out, what it was asked for.
+STATIC
 EFI_STATUS
-SdCardIdentification (
-  MSDC_PRIVATE_DATA *Private)
+SdIdentify (
+  MSDC_PRIVATE_DATA *Private,
+  BOOLEAN           *S18r,
+  BOOLEAN           *FourBit)
 {
   EFI_STATUS Status;
   EFI_SD_MMC_PASS_THRU_PROTOCOL *PassThru;
   UINT32 Ocr;
   UINTN Attempts = 0;
   UINT16 Rca;
-  BOOLEAN S18r;
+  BOOLEAN MayAskS18r = *S18r;
+  BOOLEAN MayAskFourBit = *FourBit;
   BOOLEAN Xpc;
   BOOLEAN Hcs;
 
   PassThru = &Private->PassThru;
+  *S18r = FALSE;
+  *FourBit = FALSE;
 
+  // The card clock stays off until the supply is stable and then runs for 1 ms
+  // or more before the first command (mmc_power_up, core.c:1332-1364).
+  MsdcClrBits (Private, MSDC_CFG, MSDC_CFG_CCKPD);
   Status = PowerControl (Private->Index, TRUE);
   MsdcRecordInitStatus (MsdcDiagStageCardPower, Status);
   if (EFI_ERROR (Status)) { return Status; }
@@ -1910,6 +2170,7 @@ SdCardIdentification (
   Status = MsdcSetMclk (Private, 400000);
   MsdcRecordInitStatus (MsdcDiagStageIdentificationClock, Status);
   if (EFI_ERROR (Status)) { return Status; }
+  MicroSecondDelay (1000);
 
   Status = CardReset (PassThru);
   MsdcRecordInitStatus (MsdcDiagStageCardReset, Status);
@@ -1937,15 +2198,17 @@ SdCardIdentification (
     return Status;
   }
 
-  S18r = FALSE;
+  *S18r = MayAskS18r && Hcs;
   Xpc = Hcs;
+  mSdSwitchStep = "ACMD41";
 
   do {
-    if (++Attempts > 100) {
+    // 2 s as in sd_ops.c:27-28: after a power-on some cards need more than 1 s.
+    if (++Attempts > 200) {
       MsdcRecordInitStatus (MsdcDiagStageOperatingCondition, EFI_TIMEOUT);
       return EFI_TIMEOUT;
     }
-    Status = SdCardSendOpCond (PassThru, 0, Ocr, S18r, Xpc, Hcs, &Ocr);
+    Status = SdCardSendOpCond (PassThru, 0, Ocr, *S18r, Xpc, Hcs, &Ocr);
     MsdcRecordInitStatus (MsdcDiagStageOperatingCondition, Status);
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR, "MsdcDxe: SdCardSendOpCond failed with status %r\n", Status));
@@ -1953,6 +2216,16 @@ SdCardIdentification (
     }
     MicroSecondDelay(10000);
   } while ((Ocr & BIT31) == 0);
+
+  mSdSwitchStep = "no S18A";
+  if (*S18r && ((Ocr & BIT24) != 0)) {
+    Status = SdSwitchTo18V (Private);
+    MsdcRecordInitStatus (MsdcDiagStageOperatingCondition, Status);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "MsdcDxe: 1.8 V switch failed at %a with status %r\n", mSdSwitchStep, Status));
+      return Status;
+    }
+  }
 
   Status = CardAllSendCid (PassThru);
   MsdcRecordInitStatus (MsdcDiagStageCid, Status);
@@ -1978,10 +2251,44 @@ SdCardIdentification (
     return Status;
   }
 
-  Status = CardSetBusMode (Private, Rca);
+  *FourBit = MayAskFourBit;
+  Status = CardSetBusMode (Private, Rca, MayAskFourBit);
+  if (!EFI_ERROR (Status) && MayAskFourBit) {
+    // The first data block at this voltage and width. Stock gives the card up when
+    // it is broken (sd.c:948-950); here a slower mode is left to try.
+    Status = SdReadScr (PassThru, Rca);
+  }
   MsdcRecordInitStatus (MsdcDiagStageBusMode, Status);
 
   return Status;
+}
+
+EFI_STATUS
+SdCardIdentification (
+  MSDC_PRIVATE_DATA *Private)
+{
+  EFI_STATUS Status;
+  BOOLEAN S18r = gPlatformInfo.Sd18V;
+  BOOLEAN FourBit = TRUE;
+
+  while (TRUE) {
+    Status = SdIdentify (Private, &S18r, &FourBit);
+    if (S18r) {
+      ZeroMem (mSdSwitch.Text, sizeof (mSdSwitch.Text));
+      AsciiSPrint (mSdSwitch.Text, sizeof (mSdSwitch.Text) - 1, "SdSwitch=%a,%u,%r",
+        mSdSwitchStep, mMsdcDiagnostics.LastInitStage, Status);
+    }
+    if (!EFI_ERROR (Status) || (!S18r && !FourBit) || EFI_ERROR (MsdcCheckMedia (Private))) {
+      return Status;
+    }
+
+    // The card may be left at 1.8 V or on another bus width. Power-cycle it and ask
+    // for less: four data lines at 3.3 V, then one.
+    FourBit = S18r;
+    S18r = FALSE;
+    Status = MsdcInit (Private);
+    if (EFI_ERROR (Status)) { return Status; }
+  }
 }
 
 CARD_DETECT_ROUTINE CardDetectRoutineTable[] = {
@@ -2043,6 +2350,21 @@ MsdcExitBootServices (EFI_EVENT Event, VOID *Context)
   MSDC_PRIVATE_DATA *Private = Context;
   // Do not call boot services or modify rails/GPIO/controller state here.
   Private->Stopped = TRUE;
+}
+
+// Read in Windows with Windows/Tools/records/decode-smbios.py.
+STATIC
+VOID
+EFIAPI
+MsdcReadyToBoot (EFI_EVENT Event, VOID *Context)
+{
+  EFI_SMBIOS_PROTOCOL *Smbios;
+  EFI_SMBIOS_HANDLE Handle = SMBIOS_HANDLE_PI_RESERVED;
+
+  gBS->CloseEvent (Event);
+  if (!EFI_ERROR (gBS->LocateProtocol (&gEfiSmbiosProtocolGuid, NULL, (VOID **)&Smbios))) {
+    Smbios->Add (Smbios, NULL, &Handle, &mSdSwitch.Table.Hdr);
+  }
 }
 
 STATIC
@@ -2167,6 +2489,7 @@ InitMsdc (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
   MSDC_PRIVATE_DATA *Private;
   MSDC_DEVICE_PATH *DevicePath;
   EFI_MEMORY_REGION_DESCRIPTOR Region;
+  EFI_EVENT ReadyToBootEvent;
   CHAR8 Name[16];
   BOOLEAN Present;
   UINTN Index;
@@ -2258,6 +2581,11 @@ InitMsdc (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
     if (EFI_ERROR (Status)) { goto Failed; }
     Private->MediaAnnounced = Private->MediaReady;
     Private->ChildConnectionPending = Private->MediaReady;
+    if ((Index == 1) && gPlatformInfo.Sd18V) {
+      // Without this event only the record is missing.
+      gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, MsdcReadyToBoot, NULL,
+             &gEfiEventReadyToBootGuid, &ReadyToBootEvent);
+    }
     Result = EFI_SUCCESS;
     continue;
 Failed:

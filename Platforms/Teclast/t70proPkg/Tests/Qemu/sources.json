@@ -84,6 +84,37 @@
           "after_sha256": "3905bb5e0581189e98b3fc79ba60ccc48cf06a073c558f679729e933d981daed"
         }
       ]
+    },
+    {
+      "path": "board-v10.2.0.patch",
+      "sha256": "ce11fcc24874fa2039b1d28bb269fe509b656c6c9bc3e9e0a7ab806804733354",
+      "files": [
+        {
+          "path": "include/system/hvf_int.h",
+          "before_sha256": "a1c4e58c51885a30c75d481ebc1bd96640b16087192f70939ba87de065953977",
+          "after_sha256": "a3e5870915cc7ba8ba08c9e159cd4bc20a9a236c602757b0020d3f75b6a59312"
+        },
+        {
+          "path": "target/arm/cpu.c",
+          "before_sha256": "fba17218a70ec5767def6ef6cdbd9b0047028fe509714411f2dbdf39ece7805c",
+          "after_sha256": "a406df437cfc1c87b05898fa12864712ae0f04f00b8c9813c6a0c3c9e069607b"
+        },
+        {
+          "path": "target/arm/cpu.h",
+          "before_sha256": "fb19c187ea418c26d3d13acd996673ea5e2df92c639306bc0a7124fac923c91c",
+          "after_sha256": "2b405942535caac6683fec64d5445cf01386da4243e0e84eccab5d81e2735e2e"
+        },
+        {
+          "path": "target/arm/hvf/hvf.c",
+          "before_sha256": "79debb25d73f6487161f44ce77d87ef7d113c2e22d029c1c495514dd90bf8a2d",
+          "after_sha256": "32c48e4eef6a430ca7f403c8178435b67473bd7f8b2cedb61af0de4820815ea9"
+        },
+        {
+          "path": "target/arm/tcg/psci.c",
+          "before_sha256": "a975c875030a41b8840295cf2031da97b135269a44cc0ce0f1d5a683809393d0",
+          "after_sha256": "3c750487819efde458a908331fbe206f6d7d27d9d8879f08a1a0a0eef47d394c"
+        }
+      ]
     }
   ]
 }

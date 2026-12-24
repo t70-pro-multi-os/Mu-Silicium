@@ -420,7 +420,39 @@ class Probe:
         result=self.read64(s+0x520);assert result;return result
     def file_call(self,file,offset,name,*args):
         return self.call_address(self.read64(file+offset),"Fat",name,file,*args)
-    def storage_read(self,handle,expected):
+    def sd_write_readback(self, block, media_id, sector_size, last):
+        """Exercise SdDxe on the disposable card created by verify-qemu.py."""
+        assert sector_size == 512 and last >= 4095
+        scratch = self.scratch + 0x10000
+        read, write, flush = (self.read64(block + offset) for offset in (24, 32, 40))
+
+        def transfer(operation, lba, length):
+            name = "WriteBlocks" if operation == write else "ReadBlocks"
+            status = self.call_address(operation, "SdDxe", name, block, media_id, lba, length, scratch)
+            assert status == 0, (name, lba, length, hex(status))
+
+        def program(lba, data):
+            self.write(scratch, data)
+            transfer(write, lba, len(data))
+            assert self.call_address(flush, "SdDxe", "FlushBlocks", block) == 0
+            self.write(scratch, bytes(len(data)))
+            transfer(read, lba, len(data))
+            assert self.r.memory(scratch, len(data)) == data, ("SD readback mismatch", lba)
+
+        # Exercise CMD24 and CMD25, including the final sector, then restore
+        # the exact bytes. The harness checks the whole medium's hash too.
+        for count in (1, 2):
+            lba = last + 1 - count
+            length = sector_size * count
+            transfer(read, lba, length)
+            original = self.r.memory(scratch, length)
+            try:
+                program(lba, bytes(byte ^ 0x5a for byte in original))
+            finally:
+                program(lba, original)
+        return dict(sector_counts=[1, 2], readback=True, restored=True)
+
+    def storage_read(self,handle,expected,*,sd_write=False):
         s=self.scratch;fs=self.protocol(handle,"964e5b22-6459-11d2-8e39-00a0c969723b")
         assert self.call_address(self.read64(fs+8),"Fat","OpenVolume",fs,s+0x600)==0
         root=self.read64(s+0x600)
@@ -441,11 +473,19 @@ class Probe:
         block=self.protocol(handle,"964e5b21-6459-11d2-8e39-00a0c969723b")
         media=self.read64(block+8);raw=self.r.memory(media,48)
         media_id=struct.unpack_from("<I",raw)[0];block_size=struct.unpack_from("<I",raw,12)[0]
-        assert raw[7] == 1, "read-only SD/USB media advertised writable"
-        write_rc=self.call_address(self.read64(block+32),"BlockIo","WriteBlocks-readonly",block,media_id,0,block_size,s+0x10000)
-        assert write_rc==0x8000000000000008,("read-only media write accepted or wrong error",hex(write_rc))
-        return dict(bytes=size,sha256=hashlib.sha256(data).hexdigest(),exact_source_match=True,
-                    missing_file_status=hex(missing),media_readonly=bool(raw[7]),write_status=hex(write_rc))
+        result = dict(bytes=size, sha256=hashlib.sha256(data).hexdigest(), exact_source_match=True,
+                      missing_file_status=hex(missing), media_readonly=bool(raw[7]))
+        if sd_write:
+            assert not raw[7], "Windows SD profile still advertises read-only media"
+            last = struct.unpack_from("<Q", raw, 24)[0]
+            result["sd_write"] = self.sd_write_readback(block, media_id, block_size, last)
+            result["write_status"] = hex(0)
+        else:
+            assert raw[7] == 1, "read-only media advertised writable"
+            write_rc=self.call_address(self.read64(block+32),"BlockIo","WriteBlocks-readonly",block,media_id,0,block_size,s+0x10000)
+            assert write_rc==0x8000000000000008,("read-only media write accepted or wrong error",hex(write_rc))
+            result["write_status"] = hex(write_rc)
+        return result
     def boot_external(self,handle,report):
         s=self.scratch
         source_dp=self.protocol(handle,"09576e91-6d3f-11d2-8e39-00a0c969723b")
@@ -488,10 +528,16 @@ class Probe:
             launch="real CoreLoadImage from removable-media device path + CoreStartImage; no source buffer",
             kernel_booted=False)
 
+def diagnostic_rows(p):
+    # The optional LTE radio action comes after the six RAM rows. Count it
+    # in the built UiApp so the same check covers firmware without a modem.
+    ui = (p.b / "AARCH64/UiApp.efi").read_bytes()
+    return 6 + int("LTE radio: ".encode("utf-16le") in ui)
+
+
 def select_device_check(p):
-    # Six RAM diagnostics precede the language and boot options.
     # Device Check follows Reset. Require the firmware to repaint each move.
-    for i in range(12):
+    for i in range(diagnostic_rows(p) + 6):
         latency = p.key("down")
         assert latency is not None, ("no menu response", i)
 
@@ -506,8 +552,8 @@ def check_front_page_keys(p):
 
     assert formset()==front_page,"fixture should begin in the front page"
     keys=[]
-    # Boot Manager follows the six RAM snapshot rows, language and Device Manager.
-    for code in ("down",)*8+("ret","esc"):
+    # Boot Manager follows the diagnostic rows, language and Device Manager.
+    for code in ("down",) * (diagnostic_rows(p) + 2) + ("ret", "esc"):
         latency=p.key(code)
         current=formset()
         expected=boot_manager if code=="ret" else front_page
@@ -571,7 +617,8 @@ def exercise(remote,monitor,build,out,mode,report):
             (out/"sd-diagnostics.json").write_text(json.dumps(report,indent=2)+"\n")
         assert report["sd_filesystems"],("SD FAT filesystem did not mount",report["MSDC_counters"],report.get("sd_diagnostics"))
         first=int(report["sd_filesystems"][0],16)
-        report["sd_file_read"]=p.storage_read(first,(build/"AARCH64/Shell.efi").read_bytes())
+        sd_write = not report["media_fixture"]["firmware_readonly_policy"]
+        report["sd_file_read"]=p.storage_read(first,(build/"AARCH64/Shell.efi").read_bytes(),sd_write=sd_write)
         block=p.protocol(first,"964e5b21-6459-11d2-8e39-00a0c969723b")
         media=remote.memory(p.read64(block+8),48)
         media_id=struct.unpack_from("<I",media)[0]
@@ -615,7 +662,7 @@ def exercise(remote,monitor,build,out,mode,report):
         assert reinserted,"SD card did not remount after removal"
         # DXE pool allocation may reuse an address after the old handle is gone.
         report["sd_handle_address_reused"]=hex(reinserted[0])==report["sd_filesystems"][0]
-        report["sd_read_after_reinsert"]=p.storage_read(reinserted[0],(build/"AARCH64/Shell.efi").read_bytes())
+        report["sd_read_after_reinsert"]=p.storage_read(reinserted[0],(build/"AARCH64/Shell.efi").read_bytes(),sd_write=sd_write)
         p.boot_external(reinserted[0],report)
         report["external_EFI_boot"]["launch"]="real CoreLoadImage from SD device path + CoreStartImage; no source buffer"
         report["MSDC_counters_after"]=list(struct.unpack("<5I",remote.memory(0x11240f00,20)))

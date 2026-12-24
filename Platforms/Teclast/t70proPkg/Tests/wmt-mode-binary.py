@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Check the WMT mode switch against the shipped MT6789 ARM64 driver."""
+"""Check the WMT power-on script against the shipped MT6789 ARM64 driver."""
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -88,6 +89,61 @@ def stock_sequence(stock, sha, module, isolated_module):
     return {"stock_sha256": sha, "function_offset": low, "sequence": tape}
 
 
+def symbol_reader(module, stock):
+    _, _, symbols, _, section_data = module(stock)
+
+    def read(name):
+        _, section, offset, size = symbols[name]
+        return bytearray(section_data(section)[offset:offset + size])
+    return read
+
+
+def stock_script(read, config):
+    """The script tables of the shipped wmt_drv.ko, filled as its code does."""
+    chip = read("WMT_SET_CHIP_ID_CMD")
+    chip[5:7] = (0x6789).to_bytes(2, "little")  # PLATFORM_SOC_CHIP
+    tssi = read("WMT_BT_TSSI_FROM_WIFI_CONFIG_CMD")
+    tssi[4:8] = bytes((0x10, int(config["bt_tssi_from_wifi"]),
+                       *int(config["bt_tssi_target"]).to_bytes(2, "little")))
+    antenna = read("WMT_WIFI_ANT_SWAP_CMD")
+    assert config["wifi_ant_swap_mode"] == "1"
+    antenna[6:8] = bytes((int(config["wifi_main_ant_polarity"]),
+                          int(config["wifi_ant_swap_ant_sel_gpio"])))
+    coex = []
+    for name, opcode in (("BT_CTRL", 0x1e), ("ADDJUST_OPP_TIME_RATIO", 0x1f),
+                         ("ADDJUST_BLE_SCAN_TIME_RATIO", 0x20)):
+        command = read(f"WMT_COEX_CONFIG_{name}_CMD")
+        command[4] = opcode  # OPT_COEX_CONFIG_ADJUST_NEW_FLAG
+        coex.append((command, read("WMT_COEX_SPLIT_MODE_EVT")))
+    utc = read("WMT_UTC_SYNC_CMD")
+    utc[5:] = struct.pack("<II", 155772009, 234567)  # the fixture's clock
+    blank = read("WMT_BLANK_STATUS_CMD")
+    blank[5] = 1
+    # Its event is only logged, so the module has no WMT_BLANK_STATUS_EVT.
+    # CFG_WMT_FILTER_MODE_SETTING is off, so it has no LTE coex command.
+    for absent in ("WMT_BLANK_STATUS_EVT", "WMT_COEX_IS_LTE_PROJ_CMD"):
+        try:
+            read(absent)
+        except KeyError:
+            continue
+        raise AssertionError(absent)
+    script = [
+        (read("WMT_QUERY_STP_CMD"), read("WMT_QUERY_STP_EVT_DEFAULT")),
+        (read("WMT_SET_STP_CMD"), read("WMT_SET_STP_EVT")),
+        (read("WMT_QUERY_STP_CMD"), read("WMT_QUERY_STP_EVT")),
+        (chip, read("WMT_SET_CHIP_ID_EVT")),
+        (read("WMT_QUERY_A_DIE_CMD"), read("WMT_QUERY_A_DIE_EVT")),
+        (tssi, read("WMT_BT_TSSI_FROM_WIFI_EVENT")),
+        (antenna, read("WMT_WIFI_ANT_SWAP_EVT")),
+        (read("WMT_CORE_START_RF_CALIBRATION_CMD"), read("WMT_CORE_START_RF_CALIBRATION_EVT")),
+        *coex,
+        (read("WMT_STRAP_CONF_CMD_FM_COMM"), read("WMT_STRAP_CONF_EVT")),
+        (utc, read("WMT_UTC_SYNC_EVT")),
+        (blank, bytes.fromhex("02f002000300")),
+    ]
+    return [(command.hex(), event.hex()) for command, event in script]
+
+
 def verify(root, out, stock, sha, module, isolate, arm64_test):
     assert not out.exists(), "Use a new output directory"
     silicon = root / "Silicon/MediaTek/MediaTekPkg"
@@ -103,27 +159,8 @@ def verify(root, out, stock, sha, module, isolate, arm64_test):
 
     before = hashes()
     evidence = stock_sequence(stock, sha, module, isolate)
-    # The SoC initializer sends these data symbols after the mode exchange.
-    # MT6789's platform header supplies 0x6789 to the two ID bytes.
-    _, _, symbols, _, section_data = module(stock)
-    def symbol_bytes(name):
-        _, section, offset, size = symbols[name]
-        return section_data(section)[offset:offset + size]
-    command = bytearray(symbol_bytes("WMT_SET_CHIP_ID_CMD"))
-    reply = symbol_bytes("WMT_SET_CHIP_ID_EVT")
-    assert command == bytes.fromhex("010205001100000000")
-    assert reply == bytes.fromhex("0202010000")
-    platform = root.parent / "kernel-reference/mindone/modules/wmt_drv/common_main/platform/include/mt6789.h"
-    assert "#define PLATFORM_SOC_CHIP 0x6789" in platform.read_text()
-    command[5:7] = (0x6789).to_bytes(2, "little")
-    assert command == bytes.fromhex("010205001189670000")
-    evidence["soc_chip_id"] = {"command": command.hex(), "reply": reply.hex(),
-                               "platform_header": str(platform.relative_to(root.parent))}
-    adie_command = symbol_bytes("WMT_QUERY_A_DIE_CMD")
-    adie_reply = symbol_bytes("WMT_QUERY_A_DIE_EVT")
-    assert adie_command == bytes.fromhex("0102010012")
-    assert adie_reply == bytes.fromhex("0202050000")
-    # The shipped MT6789 consys_get_options body must enable OPT_QUERY_ADIE.
+    # The shipped consys_get_options body selects the branches of
+    # mtk_wcn_soc_sw_init, and the shipped WMT_SOC.cfg fills their commands.
     _, _, _, ranges, bases, uc, stub, _, _, _ = isolate(stock, ("consys_get_options",))
     section, low, high = ranges[0]
     start, end = bases[section] + low, bases[section] + high
@@ -134,9 +171,19 @@ def verify(root, out, stock, sha, module, isolate, arm64_test):
     uc.emu_start(start, stop, count=100)
     assert uc.reg_read(UC_ARM64_REG_PC) == stop
     options = uc.reg_read(UC_ARM64_REG_X0)
-    assert options & (1 << 3)  # OPT_QUERY_ADIE, mtk_wcn_consys_hw.h
-    evidence["adie_query"] = {"command": adie_command.hex(), "reply": adie_reply.hex(),
-                              "platform_options": hex(options), "function_bytes": end - start}
+    # OPT_ bits of mtk_wcn_consys_hw.h: QUERY_ADIE, WIFI_LTE_COEX,
+    # BT_TSSI_FROM_WIFI_CONFIG_NEW_OPID, COEX_CONFIG_ADJUST and its NEW_FLAG,
+    # WIFI_LTE_COEX_TABLE_3, NORMAL_PATCH_DWN_3, PATCH_CHECKSUM,
+    # DISABLE_ROM_PATCH_DWN and no other step.
+    assert options == sum(1 << bit for bit in (3, 5, 7, 10, 11, 19, 24, 25, 26)), hex(options)
+    evidence["platform_options"] = {"value": hex(options), "function_bytes": end - start}
+    config = dict(line.split("=", 1) for line in
+                  (stock.parents[1] / "vendor_a_firmware/WMT_SOC.cfg").read_text().split()
+                  if "=" in line)
+    assert not [key for key in config if key.startswith(("coex_config_", "coex_wmt_filter"))]
+    evidence["script"] = stock_script(symbol_reader(module, stock), config)
+    script = re.findall(r'^  \{MtkWmtMode\w+, "([0-9a-f]+)", "([0-9a-f]+)",', fixture.read_text(), re.M)
+    assert script == evidence["script"], (script, evidence["script"])
     flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", include]
     with tempfile.TemporaryDirectory(prefix="t70-wmt-mode-") as directory:
         stage = Path(directory)
@@ -158,11 +205,11 @@ def verify(root, out, stock, sha, module, isolate, arm64_test):
         subprocess.run(["lld-link", "/nologo", "/machine:arm64", "/entry:TestMain",
                         "/subsystem:native", "/nodefaultlib", "/noimplib",
                         "/export:T70WmtModeAssertions,DATA", f"/out:{image}", *objects], check=True)
-        arm = arm64_test(image, "T70WmtModeAssertions", 1400)
+        arm = arm64_test(image, "T70WmtModeAssertions", 7000)
         assert hashes() == before
         out.mkdir(parents=True, exist_ok=False)
         shutil.copyfile(image, out/image.name)
         (out/"verification.json").write_text(json.dumps(
             {"original": evidence, "arm64": arm, "inputs": before,
              "pe_sha256": hashlib.sha256(image.read_bytes()).hexdigest()}, indent=2)+"\n")
-        print(f"WMT mode switch matched the ARM64 stock scripts and passed {arm['assertions']} ARM64 checks: {out}")
+        print(f"WMT power-on matched the ARM64 stock scripts and passed {arm['assertions']} ARM64 checks: {out}")

@@ -25,27 +25,19 @@ typedef enum {
 typedef struct {
   MTK_BTIF_IO Io;
   unsigned Initialized,Owned,Running,Faulted,Uncertain;
-  unsigned Saved[5],SavedWake,WakeOwned,Head,Tail,Count;
+  unsigned Head,Tail,Count;
   unsigned char Tx[MTK_BTIF_TX_BYTES];
 } MTK_BTIF_CORE;
 typedef struct {
   unsigned Received,Transmitted,More,Handled;
 } MTK_BTIF_SERVICE;
-/* Init is software-only, for a fresh object or after external stream/hardware
- * recovery, never to discard an active lease. Buffers/IO/results must not alias
- * Core; input/output and RX/result buffers must not overlap each other. All calls, including STP calls and interrupt work, share one owner lock. */
+/* Software only. Buffers/IO/results must not alias Core; input/output and
+ * RX/result buffers must not overlap each other. All calls, including STP calls
+ * and interrupt work, share one owner lock. */
 MTK_BTIF_STATUS MtkBtifInit(MTK_BTIF_CORE *Core,const MTK_BTIF_IO *Io);
-/* Requires exclusive OS ownership and a quiesced peer. Reject active DMA, live
- * controller IRQs, unread RX or unfinished TX before any FIFO reset/write.
- * On a failure after the first write, retain the baseline and lease for Stop. */
+/* hal_btif_hw_init (btif_plat.c:488): thirteen unconditional writes that reset
+ * both FIFOs whatever an earlier owner left there. Drops the software queue. */
 MTK_BTIF_STATUS MtkBtifStart(MTK_BTIF_CORE *Core,unsigned TxTrigger,unsigned RxTrigger);
-/* The stock wake pulse clears controller 0x64 bit 0, waits 128..160 us, then
- * sets it. Wait returns zero only after at least MinimumUs; it must be bounded
- * and must not reenter Core. This is an electrical request, not a firmware ACK
- * or RF power-on. Require empty TX/RX and retain the inherited pin level for
- * Stop. Any failure latches the owner until explicit recovery/idle restore. */
-typedef int (*MTK_BTIF_WAIT_US)(void *Context,unsigned MinimumUs,unsigned MaximumUs);
-MTK_BTIF_STATUS MtkBtifRaiseWake(MTK_BTIF_CORE *Core,MTK_BTIF_WAIT_US Wait);
 /* Real MTK_STP_WRITE backend. Atomically accepts one complete mandatory frame
  * into the 4096-byte queue, then enables TX IRQ. Written means queued, not sent
  * or acknowledged. Queue pressure is returned without accepting a prefix.
@@ -66,9 +58,7 @@ MTK_STP_STATUS MtkBtifFullStpWrite(void *Context,const unsigned char *Data,
  * A byte-write error is ambiguous: latch failure and never replay that byte. */
 MTK_BTIF_STATUS MtkBtifService(MTK_BTIF_CORE *Core,unsigned char *Rx,
   unsigned Capacity,MTK_BTIF_SERVICE *Result);
-/* Never flush outstanding TX/RX. Quiesce the peer first. Restore controls only
- * after empty FIFO/queue and inactive DMA; a failed restore keeps its lease for
- * retry. Uncertain FIFO IO needs external stream/hardware recovery, not Stop.
- * FIFO reset pulses cannot be undone and are only issued at idle Start. */
+/* Mask both controller interrupt enables and drop the queue. Stock btif_close
+ * restores no control: the next open runs hal_btif_hw_init again. */
 MTK_BTIF_STATUS MtkBtifStop(MTK_BTIF_CORE *Core);
 #endif

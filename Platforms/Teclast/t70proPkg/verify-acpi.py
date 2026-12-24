@@ -120,6 +120,10 @@ def verify_rtc_timer_aml(acpiexec, iasl, rtc_aml, fixture, directory):
     transaction("_TIP 0", 16, timer_payload(), disabled, response=7, error=2)
     transaction("_GWS 0", 17, timer_payload(), 0, response=3, error=2)
     transaction("_CWS 0", 18, timer_payload(), 1, error=2)
+    # A request that the firmware never finishes ends after RCAL's five seconds.
+    stuck, buffers = evaluate(mock, connected + [r"evaluate \_SB.RMRP 0 5"] + methods("_GRT") +
+                              [r"evaluate \_SB.RMCN"])
+    assert stuck == [0] and buffers == [bytes(16)], (stuck, buffers)
 
     return {"capabilities": {"calendar": 4, "qualified_timer": 5}, "timer_id": 0,
             "handoff_timer_offset": 0x18, "abi_command": 20, "abi_gate_cases": len(authorizations),
@@ -1360,8 +1364,16 @@ def main():
                     after_first + [3, 15, 15, 3, 15, 15, 3, 15, 15]), ready
                 for radio in ("WLN0", "BTI0"):
                     assert len(re.findall(rf"Received a (?:System|Device) Notify on \[{radio}\].*Value 0x01", ready)) == 1, ready
+            # WLCL withdraws a radio: absent once even if WLRD ran before _STA.
+            clear = r"evaluate \_SB.WCN0.WLCL "
+            left = acpi(";".join([latch + "3", sta, clear + "4", clear + "1", sta, clear + "1",
+                                  latch + "1", sta, clear + "3", latch + "3", sta, sta]))
+            assert integer_results(left) == [3, 15, 15, invalid, 2, 0, 15, 2,
+                                             3, 15, 15, 0, 3, 0, 0, 15, 15], left
+            for radio, checks in (("WLN0", 6), ("BTI0", 4)):
+                assert len(re.findall(rf"Received a (?:System|Device) Notify on \[{radio}\].*Value 0x01", left)) == checks, left
             connectivity_acpi["WLRD"] = {"cold": 0, "wlan_mask": 1, "btif_mask": 2,
-                                           "boot_latched": True, "ready_sta": 15}
+                                           "withdraw": "WLCL", "ready_sta": 15}
 
         if "T70AUDIO" in paths:
             assert tables["T70AUDIO"].count(b"HANA67AD\0") == 1
@@ -1656,11 +1668,9 @@ def main():
             assert not re.search(r"\bAE_[A-Z_]+\b", out), out
             return out
 
-        out = display(r"evaluate \_SB.DISP._CRS")
-        disp_resource = resource_bytes(out)
-        expected_disp = (b"\x86\x09\x00\x00" + struct.pack("<II", 0x43f7f0c0, 48) +
-                         b"\x86\x09\x00\x01" + struct.pack("<II", *pwm_range) + b"\x79\x00")
-        assert disp_resource == expected_disp, out
+        # One panel is one display adapter: only GPU0 has a display class.
+        assert sum(len(re.findall(rb"_CLS\x12.\x03\x0a\x03", data, re.S)) for data in tables.values()) == 1
+        assert all(b"HANA678C\0" not in data for data in tables.values())
 
         baseline=[1,1,0x80000000,0,0xc00000,0,1400,2240,5600,1,0,0]
         for changes in [[],[(0,0)],[(0,2)],[(1,0)],[(2,0x80000001)],[(2,0)],[(3,16)],
@@ -1672,17 +1682,14 @@ def main():
             for index,value in changes:
                 wire[index]=value
                 command+=r"evaluate \_SB.DSET %d 0x%x;" % (index,value)
-            # GPU0.DFBI forwards the same record. Even with open gates,
-            # BLRD refuses every invalid record.
-            out = display(command + r"evaluate \_SB.DISP.DRDY;evaluate \_SB.DISP._STA;"
-                          r"evaluate \_SB.DISP.DFBI;evaluate \_SB.GPU0.DFBI;evaluate \_SB.DISP.BLRD")
-            expected=[1,15] if not changes else [0,0]
-            assert integer_results(out) == expected + [expected[0]], (changes,out)
+            # Even with open gates, BLRD refuses every invalid record.
+            out = display(command + r"evaluate \_SB.GPU0.DRDY;evaluate \_SB.GPU0.DFBI;evaluate \_SB.GPU0.BLRD")
+            expected=int(not changes)
+            assert integer_results(out) == [expected]*2, (changes,out)
             returned=resource_bytes(out)
-            wire[0]=expected[0];wire[10]=wire[11]=0
-            assert returned==struct.pack("<12I",*wire)*2,(changes,returned.hex(),wire,out)
-            display_cases.append({"changes":changes,"ready_and_sta":expected,"dfbi":returned[:48].hex(),
-                                  "gpu_dfbi_matches":True,"BLRD":expected[0]})
+            wire[0]=expected;wire[10]=wire[11]=0
+            assert returned==struct.pack("<12I",*wire),(changes,returned.hex(),wire,out)
+            display_cases.append({"changes":changes,"ready":expected,"dfbi":returned.hex(),"BLRD":expected})
 
         # Verify the complete predicate with a valid record and independent
         # changes to each clock word, including unrelated bits.
@@ -1713,14 +1720,14 @@ def main():
                            for selector in range(5, 8))
         for name, mux, gate, osc, pll, expected in clock_cases:
             command = (r"evaluate \_SB.DINI;evaluate \_SB.DBLK 0x%x 0x%x 0x%x;"
-                       r"evaluate \_SB.DBLP 0x%x 0x%x 0x%x;evaluate \_SB.DISP.BLRD")
+                       r"evaluate \_SB.DBLP 0x%x 0x%x 0x%x;evaluate \_SB.GPU0.BLRD")
             out = display(command % (mux, gate, osc, *pll))
             assert integer_results(out) == [expected], (name,out)
             backlight_cases.append({"case":name,"BLRD":expected})
 
-        assert b"HANA678C\0" in tables["DSDT"]
-        inf=Path(__file__).resolve().parents[3]/"Windows/MtkDisplay/MtkDisplay.inf"
-        assert r"ACPI\HANA678C" in inf.read_text()
+        # The display-only fallback binds the same node, ranked below maliwddm.
+        inf=(Path(__file__).resolve().parents[3]/"Windows/MtkDisplay/MtkDisplay.inf").read_text()
+        assert r"ACPI\HANA678E" in inf and re.search(r"^FeatureScore=FA$", inf, re.M)
     usb_role_ids = [tables["DSDT"].count(hid) for hid in (b"HANA67B2\0", b"HANA67B3\0")]
     assert usb_role_ids in ([0, 0], [1, 1]), usb_role_ids
     usb_profiles_present = usb_role_ids == [1, 1]
@@ -2012,8 +2019,8 @@ def main():
     assert pwrap_regs==[0,0x10026000,0,4096]
     # GPU0 describes the Mali, MFG_TOP, panel pipeline and power pins.
     # After Mali and MFG_TOP come MMSYS config, OVL0 and OVL0_2L (one range),
-    # RDMA0, COLOR0 to DITHER0 (one range including reserved 0x1400A000)
-    # and DSI0. DISP owns the backlight PWM.
+    # RDMA0, COLOR0 to DITHER0 (one range including reserved 0x1400A000),
+    # DSI0 and the backlight PWM.
     mmsys_regs=cells("/soc/dispsys_config@14000000","reg")
     assert mmsys_regs==[0,0x14000000,0,0x1000]
     ovl_regs=[cells(n,"reg") for n in ("/soc/disp_ovl0@14005000","/soc/disp_ovl0_2l@14006000")]
@@ -2032,7 +2039,7 @@ def main():
     gpu_ranges=[(mali_regs[1],mali_regs[3]),(owner_regs[2][1],owner_regs[2][3]),
                 (mmsys_regs[1],mmsys_regs[3]),(ovl_regs[0][1],ovl_regs[0][3]+ovl_regs[1][3]),
                 (rdma_regs[1],rdma_regs[3]),(pq_regs[0][1],sum(r[3] for r in pq_regs)),
-                (dsi_regs[1],dsi_regs[3])]
+                (dsi_regs[1],dsi_regs[3]),pwm_range]
     # The panel's eight pins in the stock panel1@0 node, active high on the
     # SoC pin controller, in GPU0's order. reset-gpios (85) belongs only to
     # the stock driver's debug command and is not listed.
@@ -2062,10 +2069,10 @@ def main():
     # at 0x43F7F500), and GPU0 is present only when the firmware published one.
     assert [int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]==[0,0],out
     assert b"HANA678E\0" in tables["DSDT"]
-    # The declared GPU0 ranges and the DISP PWM window each have one owner.
+    # Every range GPU0 declares has one owner.
     fixed=[(m.start(),)+struct.unpack_from("<II",data,m.end())
            for data in tables.values() for m in re.finditer(rb"\x86\x09\x00[\x00\x01]",data)]
-    for base,length in [*gpu_ranges, pwm_range]:
+    for base,length in gpu_ranges:
         assert len([f for f in fixed if f[1]<base+length and base<f[1]+f[2]])==1,(hex(base),fixed)
     # The DSI0 interrupt is level triggered. It is assigned only with a driver
     # that clears DSI INTSTA in its ISR, so no table lists it yet.
@@ -2179,9 +2186,9 @@ def main():
     assert zone_devices.pop("\\_TZ.SKN0._TZD")==["GPU0"],zone_devices
     assert zone_devices.pop("\\_TZ.LTPA._TZD")==["MDM0"],zone_devices
     assert not any({"GPU0","BAT0","MDM0"}.intersection(devices) for devices in zone_devices.values()),zone_devices
-    # The firmware handoff record is forwarded (checked with the display
-    # cases above). EDID is the internal panel's base block, byte for byte the
-    # one Tools/panel-edid.py builds from the stock timing.
+    # DFBI and BLRD are checked with the display cases above. EDID is the
+    # internal panel's base block, byte for byte the one Tools/panel-edid.py
+    # builds from the stock timing.
     edid_tool=runpy.run_path(str(Path(__file__).resolve().parent/"Tools/panel-edid.py"))
     expected_edid=edid_tool["build_edid"]()
     _,edid_refresh=edid_tool["check"](expected_edid)
@@ -2799,8 +2806,8 @@ def main():
         "csrt_always_on_timer": csrt_check,
         "watchdog_wdat": watchdog_wdat,
         "display_readiness_cases":display_cases,
-        "display_backlight_acpi":{"device":"\\_SB.DISP","node":pwm_node,"resource_bytes":disp_resource.hex(),
-                                 "clock_cases":backlight_cases,"physical_execution":False},
+        "display_backlight_acpi":{"device":"\\_SB.GPU0","node":pwm_node,"clock_cases":backlight_cases,
+                                 "physical_execution":False},
         "usb_role_profile":"auto" if usb_auto else "urs" if usb_role_profile else "legacy",
         "musb_readiness_cases":musb_cases,"musb_gate_resume_cases":musb_gate_cases,
         "musb_resource_bytes":musb_resource.hex(),
@@ -2811,13 +2818,13 @@ def main():
             "memory_ranges":[[hex(b),hex(n)] for b,n in gpu_ranges],"gsiv":mali_gsiv,
             "stock_nodes":[mali_node,"/syscon@13fbf000","/soc/dispsys_config@14000000",
                            "/soc/disp_ovl0@14005000","/soc/disp_ovl0_2l@14006000","/soc/disp_rdma0@14007000",
-                           *pq_nodes,dsi_node,panel_node],
+                           *pq_nodes,dsi_node,panel_node,pwm_node],
             "ranges_overlap_other_devices":False,"dsi_gsiv_unassigned":dsi_gsiv,"MFG0_present":False,
             "panel_gpio":{"controller":"\\_SB.GPO0","roles":list(panel_roles),"pins":panel_pins,
                           "PNLG":list(pnlg),"other_acpi_users":False,
                           "other_stock_dt_users_disabled":["%s %s %d"%u for u in dt_other_pin_users]},
             "skin_zone_TZD":["\\_SB.GPU0"],"thermal_zones":zones,
-            "DFBI_forwards_DISP":True,"edid_bytes":edid.hex(),"edid_refresh_hz":round(edid_refresh,4),
+            "edid_bytes":edid.hex(),"edid_refresh_hz":round(edid_refresh,4),
             "PWRAP_in_OS_resources":False,"PWRAP_runtime_broker_registers":pwrap_regs,"physical_execution":False},
         "soc_power_owner":{"device":"\\_SB.SPM0","hid":"HANA679A","registers":spm_regs,"resource_bytes":spm_resource.hex(),
                            "dvfsrc_ready_resource_bytes":spm_dvfsrc_resource.hex(),"dvfsrc_stock_registers":dvfs_regs,

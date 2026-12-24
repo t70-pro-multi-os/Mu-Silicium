@@ -29,6 +29,10 @@
 !include SiliciumPkg/SiliciumPkg.dsc.inc
 
 [BuildOptions]
+!ifdef T70_DISABLE_MODEM
+  *_*_*_ASLPP_FLAGS = -DT70_DISABLE_MODEM=1
+  *_CLANGPDB_AARCH64_CC_FLAGS = -DT70_DISABLE_MODEM=1
+!endif
 !ifdef T70_WINDOWS_URS_AUTO
   *_CLANGPDB_AARCH64_CC_FLAGS = -DT70_WINDOWS_URS_AUTO=1
 !endif
@@ -54,11 +58,29 @@
   gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemRevision|0x6789
   gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiTableStorageFile|{0xAB,0xE1,0x48,0xDC,0x92,0xED,0xB3,0x4C,0xA1,0x2F,0x81,0x49,0x61,0x91,0x87,0xEF}
 
+  # Pages reserved per firmware-owned memory type. Windows resumes from S4 only
+  # if these ranges match the boot that hibernated (oem-uefi, "Hibernation State
+  # (S4) transition requirements"), and only a bin above real use keeps them in
+  # place. Used today: 72 (62 are LK's DTB), 8 (TCG2 final events), 0 and 1008;
+  # runtime data uses 47 without I2C and up to 143 on the tablet (32 for each of
+  # its three I2C buses) of the common 300. Tests/verify-s4-memory-map.py checks.
+  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiACPIReclaimMemory|128
+  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiACPIMemoryNVS|16
+  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiReservedMemoryType|16
+  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiRuntimeServicesCode|1280
+
   # Internal LU2 BlockIo is read-only; board dependencies are included in FV.
   gMediaTekPkgTokenSpaceGuid.PcdStorageIsEMMC|FALSE
   gMediaTekPkgTokenSpaceGuid.PcdMsdcHostMask|2
+!ifdef T70_WINDOWS_SD
+  # The ESP and the Windows volume share MSDC1. Let Windows boot applications
+  # update their state via Block I/O. SdDxe still checks card write protection.
+  gMediaTekPkgTokenSpaceGuid.PcdMsdcReadOnly|FALSE
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSdDxeReadOnly|FALSE
+!else
   gMediaTekPkgTokenSpaceGuid.PcdMsdcReadOnly|TRUE
   gEfiMdeModulePkgTokenSpaceGuid.PcdSdDxeReadOnly|TRUE
+!endif
   gEfiMdeModulePkgTokenSpaceGuid.PcdSdDxeSynchronousPassThru|TRUE
   gMediaTekPkgTokenSpaceGuid.PcdMsdcMaxClockHz|25000000
   gMediaTekPkgTokenSpaceGuid.PcdSdDetectPin|7
@@ -255,6 +277,8 @@
   t70proPkg/Drivers/DriverDiskDxe/DriverDiskDxe.inf
   # LK's /chosen atag,devinfo as \_SB.DVIF (VCU0 and GPU0 DVIN) at EndOfDxe.
   t70proPkg/Drivers/DevinfoAcpiDxe/DevinfoAcpiDxe.inf
+  # LK's boot reason and TOPRGU NONRST_REG as SMBIOS OEM strings.
+  t70proPkg/Drivers/ResetReasonDxe/ResetReasonDxe.inf
   MediaTekPkg/Drivers/HimaxTouchDxe/HimaxTouchDxe.inf
   MediaTekPkg/Drivers/StockPowerReadOnlyDxe/StockPowerReadOnlyDxe.inf
   # Board dependencies below are dispatched; internal storage stays read-only.

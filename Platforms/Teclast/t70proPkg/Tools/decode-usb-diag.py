@@ -422,9 +422,13 @@ DRIVER_FIELDS = {
     "TcValue": tc_value,
     "TcPort": tc_port,
     "TcPartner": tc_partner,
-    "TcRxRetry": lambda v: f"{v} attach probes retried a RECEIVE_DETECT read",
-    "TcRxOk": lambda v: f"{v} retry reads completed (before checking the byte)",
-    "TcRxStatus": lambda v: ntstatus(v) + " (last failed RECEIVE_DETECT transfer)" if v else "0 (no transfer error)",
+    "TcI2cRetry": lambda v: f"{v} repeated HUSB311 transfers",
+    "TcI2cStatus": lambda v: ntstatus(v) + " (last failed attempt)" if v else "0 (none failed)",
+    "TcChipFault": lambda v: f"{v:#010x} FAULT_STATUS cleared {v >> 8} times" +
+                             (f": {TCPC_VALUE[0x1f](v & 0xff)}" if v & 0xff else ""),
+    "TcOwnerErrors": lambda v: f"{v} failed charger queries, port served without them",
+    "TcPdRecoveryRun": lambda v: f"{v} error recoveries with this partner" +
+                                 (" (Type-C only)" if v > 4 else ""),
     "TcRaWait": lambda v: f"{v} probes waited for Rd after Ra alone",
     "TcRaTimeout": lambda v: f"{v} probes timed out after Ra alone",
     "TcRaAttach": lambda v: f"{v} sources enabled after Ra alone then stable Rd",
@@ -460,8 +464,8 @@ DRIVER_FIELDS = {
     "TcQueryPeakUs": lambda v: f"{v} us longest charger VBUS query since start",
     "TcOwnerDefers": lambda v: f"{v} steps answered PD as a sink without calling BAT0",
     "TcOwnerBusy": lambda v: f"{v} steps went on while a BAT0 charger poll held the owner",
-    "MaxXferUs": lambda v: f"{v} us longest single PIO transfer in the window",
-    "PeakMaxXferUs": lambda v: f"{v} us longest single PIO transfer since start",
+    "MaxXferUs": lambda v: f"{v} us longest control or EP1 PIO transfer in the window",
+    "PeakMaxXferUs": lambda v: f"{v} us longest control or EP1 PIO transfer since start",
     "MaxXferEp": lambda v: f"{v:#010x} {ep_id(v)}" if v else "0 (none)",
     "PeakXferEp": lambda v: f"{v:#010x} {ep_id(v)}" if v else "0 (none)",
     "LastPipeFault": lambda v: (f"{v:#010x} {PIPE_FAULT_SITE.get(v >> 28, v >> 28)}, " +

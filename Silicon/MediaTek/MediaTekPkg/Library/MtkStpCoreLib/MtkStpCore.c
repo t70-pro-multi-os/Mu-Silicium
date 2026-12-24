@@ -21,7 +21,7 @@ MTK_STP_STATUS MtkStpReceive(MTK_STP_DECODER *D,const unsigned char *Data,
   if (!ValidMode(D->Mode)) return MtkStpUnsupported;
   if (D->Faulted) return MtkStpFaulted;
   if (D->State>7 || D->Used>D->Length || D->Length>MTK_STP_RX_MAX ||
-      D->Channel>7 || D->Padding>3 ||
+      D->Channel>7 || D->Padding>3 || (D->State==7 && !D->Padding) ||
       (D->State==4 && D->Used>=D->Length)) {
     D->Faulted=1; return MtkStpMalformed;
   }
@@ -29,33 +29,33 @@ MTK_STP_STATUS MtkStpReceive(MTK_STP_DECODER *D,const unsigned char *Data,
     Byte=Data[I++];
     switch (D->State) {
     case 0:
-      if (Byte!=0x80) goto Malformed;
+      if (Byte!=0x80) { *Consumed=Length; return MtkStpNeedMore; }
       D->Used=D->Length=0; D->State=1; break;
     case 1:
-      if (Byte&0x80) goto Malformed;
-      D->Channel=Byte>>4; D->Length=(Byte&15U)<<8; D->State=2; break;
+      D->Channel=(Byte>>4)&7U; D->Length=(Byte&15U)<<8; D->State=2; break;
     case 2:
-      D->Length|=Byte;
-      if (D->Length>MTK_STP_RX_MAX) goto Malformed;
-      D->State=3; break;
+      D->Length|=Byte; D->State=3;
+      if (D->Length<=MTK_STP_RX_MAX) break;
+      D->State=D->Length=0; *Consumed=Length; return MtkStpNeedMore;
     case 3:
-      if (Byte) goto Malformed;
-      D->State=D->Length?4U:5U; break;
+      /* The firmware's assert text (MTKSTP_FW_MSG), not a frame. */
+      if (D->Channel==5U || D->Channel==6U) {
+        while (I<Length && D->Used<D->Length) D->Payload[D->Used++]=Data[I++];
+        D->Faulted=1; *Consumed=I; return MtkStpFaulted;
+      }
+      D->State=D->Length?4U:0U; break;
     case 4:
       D->Payload[D->Used++]=(unsigned char)Byte;
       if (D->Used==D->Length) D->State=5;
       break;
     case 5:
-      if (Byte) goto Malformed;
       D->State=6; break;
     case 6:
-      if (Byte) goto Malformed;
       D->Padding=D->Mode==MTK_STP_SDIO?((0U-D->Length-6U)&3U):0;
       D->State=7;
       if (D->Padding) break;
       goto Ready;
     case 7:
-      if (!D->Padding) goto Malformed;
       if (--D->Padding) break;
       goto Ready;
     }
@@ -64,8 +64,6 @@ MTK_STP_STATUS MtkStpReceive(MTK_STP_DECODER *D,const unsigned char *Data,
 Ready:
   Frame->Channel=D->Channel; Frame->Length=D->Length; Frame->Data=D->Payload;
   D->State=0; *Consumed=I; return MtkStpFrameReady;
-Malformed:
-  D->Faulted=1; *Consumed=I; return MtkStpMalformed;
 }
 MTK_STP_STATUS MtkStpEncode(unsigned Mode,unsigned Channel,
   const unsigned char *Data,unsigned Length,unsigned char *Output,

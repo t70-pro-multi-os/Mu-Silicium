@@ -564,8 +564,7 @@ static void TestPen(void) {
   /* An all-zero pen block carries no pen data; the pen output is untouched. */
   PenEvent(E,7000,11200,0,0,0,1,0,0); memset(E+56,0,12); memset(&P,0x5a,sizeof(P)); PB=P;
   CHECK(HmDecodeEvent(E,68,10,1400,2240,&F,&P,&PS)==HmOk && PS==HmEmpty && !memcmp(&P,&PB,sizeof(P)));
-  /* A pen block that breaks the 68-byte sum is rejected; the finger report,
-   * whose own 56-byte sum holds, still decodes. */
+  /* A pen block that breaks the 68-byte sum drops the whole event. */
   for (I=56;I<68;I++) {
     PenEvent(E,7000,11200,0,0,0,1,0,0); E[I]^=0x10; memset(&P,0x5a,sizeof(P)); PB=P;
     CHECK(HmDecodeEvent(E,68,10,1400,2240,&F,&P,&PS)==HmChecksum && PS==HmChecksum && !memcmp(&P,&PB,sizeof(P)));
@@ -576,13 +575,17 @@ static void TestPen(void) {
   { unsigned Sum=0; for (I=0;I<55;I++) Sum+=E[I]; for (I=56;I<68;I++) Sum+=E[I]; E[55]=(unsigned char)(0U-Sum); }
   { unsigned Sum56=0; for (I=0;I<56;I++) Sum56+=E[I]; CHECK(Sum56&255); }
   CHECK(HmDecodeEvent(E,68,10,1400,2240,&F,&P,&PS)==HmOk && PS==HmOk && P.Present && F.Count==1);
+  /* An event of another mode is skipped, pen block included. */
+  PenEvent(E,7000,11200,0,0,0,1,0,0); E[52]=0x21; Checksum(E,56); memset(&P,0x5a,sizeof(P)); FB=F; PB=P;
+  CHECK(HmDecodeEvent(E,68,10,1400,2240,&F,&P,&PS)==HmUnsupported && PS==HmUnsupported);
+  CHECK(!memcmp(&F,&FB,sizeof(F)) && !memcmp(&P,&PB,sizeof(P)));
   /* Neither sum holds: nothing decodes and nothing changes. */
   PenEvent(E,7000,11200,0,0,0,1,0,0); E[1]^=1; E[57]^=2; FB=F; PB=P;
   CHECK(HmDecodeEvent(E,68,10,1400,2240,&F,&P,&PS)==HmChecksum && PS==HmChecksum);
   CHECK(!memcmp(&F,&FB,sizeof(F)) && !memcmp(&P,&PB,sizeof(P)));
   /* A zero finger report in a valid pen event is a report without fingers;
-   * with a pen block that fails the sum it is an empty read. Then an
-   * all-zero event. */
+   * with a pen block that fails the sum nothing decodes. Then an all-zero
+   * event. */
   PenEvent(E,7000,11200,0,0,0,1,0,0); memset(E,0,56);
   CHECK(HmDecodeEvent(E,68,10,1400,2240,&F,&P,&PS)==HmOk && PS==HmOk && P.Present);
   CHECK(F.Count==0 && F.DeclaredCount==0);
@@ -655,16 +658,16 @@ int main(void) {
   CHECK(HmDecode(D,56,10,1400,2240,NULL)==HmInvalid);
   for(I=0;I<56;I++) { unsigned char Old=D[I];D[I]^=128;CHECK(HmDecode(D,56,10,1400,2240,&F)==HmChecksum);D[I]=Old; }
   D[52]=0x21;Checksum(D,56);CHECK(HmDecode(D,56,10,1400,2240,&F)==HmUnsupported);
-  D[52]=11;Checksum(D,56);CHECK(HmDecode(D,56,10,1400,2240,&F)==HmInvalid);
-  D[52]=2;Checksum(D,56);CHECK(HmDecode(D,56,10,1400,2240,&F)==HmInvalid);
+  D[52]=11;Checksum(D,56);CHECK(HmDecode(D,56,10,1400,2240,&F)==HmOk&&F.Count==1&&F.Contacts[1].Active);
+  D[52]=2;Checksum(D,56);CHECK(HmDecode(D,56,10,1400,2240,&F)==HmOk&&F.Count==1&&F.Contacts[1].Active);
   D[52]=255;Checksum(D,56);CHECK(HmDecode(D,56,10,1400,2240,&F)==HmOk&&!F.Count);
   CHECK(HmPointerUpdate(&P,&F)&&!P.Active);CHECK(!HmPointerRelease(&P));
   memset(D,0,56);CHECK(HmDecode(D,56,10,1400,2240,&F)==HmEmpty);
   memset(D,255,40);memset(D+40,0,16);
   D[0]=1400>>8;D[1]=1400&255;D[2]=2240>>8;D[3]=2240&255;D[52]=1;Checksum(D,56);
   CHECK(HmDecode(D,56,10,1400,2240,&F)==HmOk&&F.Contacts[0].Active);
-  D[1]++;Checksum(D,56);CHECK(HmDecode(D,56,10,1400,2240,&F)==HmInvalid);
+  D[1]++;Checksum(D,56);CHECK(HmDecode(D,56,10,1400,2240,&F)==HmOk&&!F.Count);
   memset(D,0,56);memset(D,255,4);D[4]=0;D[5]=0;D[6]=0;D[7]=0;D[8]=1;Checksum(D,12);
-  CHECK(HmDecode(D,12,1,1400,2240,&F)==HmInvalid); // malformed one-slot count is at byte8 (pressure), not a 10-slot frame
+  CHECK(HmDecode(D,12,1,1400,2240,&F)==HmOk&&!F.Count&&F.DeclaredCount==1); // one-slot report: count at byte8, slot out of range
   printf("Himax core: %u checks passed (stock report fields, stock pen format 2 and pen ID hash, guarded indirect I2C commands, ID/sense-on sequence, retry and failure behavior)\n",Checks);
 }

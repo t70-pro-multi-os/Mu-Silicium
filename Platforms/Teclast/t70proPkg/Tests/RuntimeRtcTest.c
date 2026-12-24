@@ -39,10 +39,15 @@ static UINT16 Data, WriteData, Calendar[MTK_RTC_FIELDS], Shadow[MTK_RTC_FIELDS];
 static UINT16 AlarmRegisters[(MTK_RTC_TRIGGER-MTK_RTC_BBPU)/2];
 static UINT16 AlarmShadow[ARRAY_SIZE(AlarmRegisters)];
 static UINT16 SckEnable, SckPending, PscPending, OtherSummary, DropAlarmWrite;
-static UINT16 BmEnable, BmPending, BmAcknowledged, FgControl, BatteryThresholds[4];
+static UINT16 BbpuShadow, BmEnable, BmPending, BmAcknowledged, FgControl, BatteryThresholds[4];
 static UINT32 CarValue;
-static BOOLEAN FireOnArm;
-static unsigned ChildStatusReads, SckAcks;
+static BOOLEAN FireOnArm, FireBeforeAck, AlarmLatch, LatchStuck;
+static unsigned ChildStatusReads, SckAcks, FgReads;
+static UINT32 AccessNs, StuckRead;
+static UINT64 DoneNs, ThresholdNs, BusyNs, BusyUntilNs, ReplayNs;
+static BOOLEAN StepMode, TickOften;
+static UINT16 BootEnables[0x3000/2];
+static BOOLEAN PmicPresent;
 
 #define ALARM_WORD(Reg) AlarmRegisters[((Reg)-MTK_RTC_BBPU)/2]
 #define ALARM_SHADOW(Reg) AlarmShadow[((Reg)-MTK_RTC_BBPU)/2]
@@ -81,11 +86,24 @@ static UINTN Offset(UINTN Address) {
   return Address-Base;
 }
 
+// The alarm sets its cause, the SCK parent status and the BBPU latch. One-shot
+// mode drops the enable.
+static VOID FireAlarm(VOID) {
+  ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)&=~MTK_RTC_ALARM_ENABLE;
+  ALARM_WORD(MTK_RTC_IRQ_ENABLE)&=~MTK_RTC_ALARM_ENABLE;
+  ALARM_SHADOW(MTK_RTC_IRQ_STATUS)=ALARM_WORD(MTK_RTC_IRQ_STATUS)=1;
+  SckPending|=MTK_RTC_SCK_ALARM;
+  AlarmLatch=TRUE;
+}
+
 UINT32 EFIAPI MmioRead32(UINTN Address) {
   CHECK(mPowerLock==1);
   switch (Offset(Address)) {
-    case 0: return InitDone;
-    case 0x8A8: return Machine<<1;
+    case 0: TimeNs+=ReplayNs; return InitDone;
+    case 0x8A8:
+      // With AccessNs a transfer is in WFDLE (4) that long. Bit 3 marks it.
+      if ((Machine&8) && TimeNs>=DoneNs) Machine&=~8U;
+      return (Machine&8)?4U<<1:Machine<<1;
     case 0x894: CHECK(Machine==6); return Data;
     default: CHECK(FALSE); return 0;
   }
@@ -157,7 +175,7 @@ UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
     Clears++;
     return Value;
   }
-  CHECK(!Machine);
+  CHECK(!(MmioRead32(Address-OffsetInRange+0x8A8)));
   if (OffsetInRange==0x884) {
     CHECK(Value<=MAX_UINT16);
     WriteData=(UINT16)Value;
@@ -172,21 +190,31 @@ UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
       TriggerCount++;
       CopyMem(Calendar,Shadow,sizeof(Calendar));
       CopyMem(AlarmRegisters,AlarmShadow,sizeof(AlarmRegisters));
-      if (FireOnArm && (ALARM_WORD(MTK_RTC_IRQ_ENABLE)&MTK_RTC_ALARM_ENABLE)) {
-        ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)=0;
-        ALARM_SHADOW(MTK_RTC_IRQ_STATUS)=ALARM_WORD(MTK_RTC_IRQ_STATUS)=1;
-        SckPending|=MTK_RTC_SCK_ALARM;
+      if (BbpuShadow) {
+        AlarmLatch=FALSE;
+        BbpuShadow=0;
       }
+      if (FireOnArm && (ALARM_WORD(MTK_RTC_IRQ_ENABLE)&MTK_RTC_ALARM_ENABLE)) FireAlarm();
       BusyPolls=BusyAfterTrigger;
+      BusyUntilNs=TimeNs+BusyNs;
+    } else if (Reg==MTK_RTC_BBPU) {
+      // RTC_BBPU_KEY | RTC_BBPU_CLR | RTC_BBPU_PWREN of rtc-mt6397.c, no other
+      // value: without PWREN the RTC lets the tablet power off.
+      CHECK(WriteData==0x4303);
+      BbpuShadow=WriteData;
     } else if (Reg==MTK_RTC_SCK_IRQ_ENABLE) {
       CHECK(((SckEnable^WriteData)&~MTK_RTC_SCK_ALARM)==0);
       SckEnable=WriteData;
     } else if (Reg==MTK_RTC_SCK_IRQ_STATUS) {
       CHECK(WriteData==MTK_RTC_SCK_ALARM);
+      if (FireBeforeAck) FireAlarm();
+      FireBeforeAck=FALSE;
       SckPending&=~WriteData;
       SckAcks++;
     } else if (Reg==TEST_BM_ENABLE) {
       CHECK(((BmEnable^WriteData)&~TEST_BAT1_MASK)==0);
+      // mdelay(1) of the stock coulomb_interrupt_ht_set and _lt_set.
+      CHECK(!(WriteData&~BmEnable) || TimeNs-ThresholdNs>=1000000);
       BmEnable=WriteData;
     } else if (Reg==TEST_BM_STATUS) {
       CHECK(WriteData && (WriteData&~TEST_BAT1_MASK)==0 && (BmEnable&WriteData)==0);
@@ -194,10 +222,11 @@ UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
       BmAcknowledged|=WriteData;
     } else if (Reg==TEST_FG_CTRL) {
       CHECK(WriteData==0 || WriteData==1 || WriteData==8);
-      FgControl=WriteData==1 ? 0x8001 : WriteData;
+      FgControl=WriteData==1 && !LatchStuck ? 0x8001 : WriteData;
     } else if (Reg>=TEST_CAR_TRIP && Reg<TEST_CAR_TRIP+8 && !(Reg&1)) {
       CHECK(!(BmEnable&(Reg<TEST_CAR_TRIP+4?TEST_BAT1_LOW:TEST_BAT1_HIGH)));
       BatteryThresholds[(Reg-TEST_CAR_TRIP)/2]=WriteData;
+      ThresholdNs=TimeNs;
     } else if (RtcCalendarRegister(Reg)) {
       Shadow[(Reg-MTK_RTC_SECONDS)/2]=WriteData;
     } else {
@@ -205,9 +234,10 @@ UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
       if (Reg!=DropAlarmWrite) ALARM_SHADOW(Reg)=WriteData;
     }
     if (StallWrite==Writes) Machine=4;
+    else if (AccessNs) Machine=8;
   } else {
     if (Reg==MTK_RTC_BBPU) {
-      Data=(BusyAtEntry || BusyPolls)?MTK_RTC_BUSY:0;
+      Data=(BusyAtEntry || BusyPolls || TimeNs<BusyUntilNs)?MTK_RTC_BUSY:0;
       if (BusyPolls) BusyPolls--;
     } else if (Reg==MTK_RTC_SCK_IRQ_ENABLE) {
       Data=SckEnable;
@@ -224,6 +254,7 @@ UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
       Data=BmPending;
     } else if (Reg==TEST_FG_CTRL) {
       Data=FgControl;
+      FgReads++;
     } else if (Reg==TEST_CAR_LOW || Reg==TEST_CAR_HIGH) {
       CHECK(FgControl==0x8001);
       Data=Reg==TEST_CAR_LOW ? (UINT16)CarValue : (UINT16)(CarValue>>16);
@@ -233,10 +264,12 @@ UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
       Data=PscPending;
     } else if (RtcCalendarRegister(Reg)) {
       Data=Calendar[(Reg-MTK_RTC_SECONDS)/2];
-      if (Reg==MTK_RTC_SECONDS && ++SecondsReads%2==0 && Rollovers) {
-        Rollovers--;
-        Calendar[0]=(Calendar[0]+1)%60;
-        Data=Calendar[0];
+      if (Reg==MTK_RTC_SECONDS && ++SecondsReads%2==0 && (Rollovers || (TickOften && SecondsReads%6))) {
+        // A commit applies only what was written, so it keeps this tick.
+        if (Rollovers) Rollovers--;
+        Data=(Calendar[0]+1)%60;
+        if (Shadow[0]==Calendar[0]) Shadow[0]=Data;
+        Calendar[0]=Data;
       }
     } else {
       CHECK(RtcAlarmDataRegister(Reg) || Reg==MTK_RTC_IRQ_STATUS);
@@ -246,8 +279,9 @@ UINT32 EFIAPI MmioWrite32(UINTN Address, UINT32 Value) {
         ChildStatusReads++;
       }
     }
-    Machine=StallRead==Commands?4:6;
+    Machine=StallRead==Commands || (StuckRead && StuckRead==Reg)?4:AccessNs?14:6;
   }
+  DoneNs=TimeNs+AccessNs;
   return Value;
 }
 
@@ -270,9 +304,26 @@ static EFI_STATUS EFIAPI InstallProtocol(EFI_HANDLE *Handle, EFI_GUID *Guid,
   return EFI_SUCCESS;
 }
 
+static EFI_STATUS EFIAPI BootPmicRead(UINT16 Address, UINT16 *Value) {
+  (VOID)Address; (VOID)Value;
+  CHECK(FALSE);
+  return EFI_UNSUPPORTED;
+}
+static EFI_STATUS EFIAPI BootPmicWrite(UINT16 Address, UINT16 Value) {
+  CHECK(!AfterExit && !(Address&1) && !Value && Address/2<ARRAY_SIZE(BootEnables));
+  BootEnables[Address/2]=Value;
+  return EFI_SUCCESS;
+}
+static MTK_PMIC_WRAPPER_PROTOCOL BootPmic={BootPmicRead,BootPmicWrite};
+
 static EFI_STATUS EFIAPI Locate(EFI_GUID *Guid, VOID *Registration, VOID **Interface) {
   (VOID)Registration;
-  CHECK(!AfterExit && CompareGuid(Guid,&gMtkPmicRtcRuntimeProtocolGuid));
+  CHECK(!AfterExit);
+  if (CompareGuid(Guid,&gMediaTekPmicWrapperProtocolGuid)) {
+    *Interface=PmicPresent?&BootPmic:NULL;
+    return PmicPresent?EFI_SUCCESS:EFI_NOT_FOUND;
+  }
+  CHECK(CompareGuid(Guid,&gMtkPmicRtcRuntimeProtocolGuid));
   *Interface=Provider;
   return Provider?EFI_SUCCESS:EFI_NOT_FOUND;
 }
@@ -361,7 +412,7 @@ static VOID Boot(VOID *Fdt, UINT32 Supported) {
     .AllocatePages=AllocateAcpiPage,.FreePages=FreeAcpiPage
   };
   gDS->GetMemorySpaceDescriptor=Descriptor;
-  mRtcEnded=mRtcReading=mRtcWriteFault=mRuntimeRtcWriteFault=FALSE;
+  mRtcEnded=mRtcReading=mRtcWriteFault=mRtc.WriteFault=FALSE;
   mRtcExitEvent=mRtcVirtualEvent=NULL;
   mRtcBoot=NULL;
   mRtcRuntimeAccess=NULL;
@@ -392,8 +443,15 @@ static VOID Boot(VOID *Fdt, UINT32 Supported) {
   BmEnable=BmPending=BmAcknowledged=FgControl=0;
   CarValue=0;
   ZeroMem(BatteryThresholds,sizeof(BatteryThresholds));
-  FireOnArm=FALSE;
-  ChildStatusReads=SckAcks=0;
+  FireOnArm=FireBeforeAck=AlarmLatch=LatchStuck=FALSE;
+  ChildStatusReads=SckAcks=FgReads=0;
+  AccessNs=StepMode?3000:0;
+  StuckRead=0;
+  DoneNs=ThresholdNs=BusyNs=BusyUntilNs=0;
+  TickOften=FALSE;
+  BbpuShadow=0;
+  PmicPresent=TRUE;
+  memset(BootEnables,0xff,sizeof(BootEnables));
   AcpiHandoff=(MTK_RTC_ACPI_HANDOFF){
     .Signature=MTK_RTC_ACPI_HANDOFF_SIGNATURE,.PmicRoute=MTK_RTC_ACPI_PMIC_ROUTE_READY,
     .TimerAbi=MTK_RTC_ACPI_TIMER_ABI,.Reserved=1
@@ -566,12 +624,12 @@ static VOID RuntimeWakeAlarm(VOID *Fdt) {
         Time.Hour==3 && Time.Minute==4 && Time.Second==5 && Time.TimeZone==-540);
   CHECK(!ChildStatusReads && !SckAcks);
 
+  // RTC_IRQ_EN_LP of LK: stock changes only its own bits and never refuses.
   ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)|=BIT3;
-  Before=Writes;
-  CHECK(LibSetWakeupTime(FALSE,NULL)==EFI_ACCESS_DENIED && Writes==Before);
-  CHECK(!ChildStatusReads && SckPending==(BIT7|MTK_RTC_SCK_ALARM));
-  ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)&=~BIT3;
-  CHECK(LibSetWakeupTime(FALSE,NULL)==EFI_SUCCESS && TriggerCount==3);
+  AlarmLatch=TRUE;
+  CHECK(LibSetWakeupTime(FALSE,NULL)==EFI_SUCCESS && TriggerCount==4 && !AlarmLatch);
+  CHECK(ALARM_WORD(MTK_RTC_IRQ_ENABLE)==BIT3);
+  ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)=0;
   CHECK(ChildStatusReads==1 && SckAcks==1 && SckPending==BIT7);
   CHECK(ALARM_WORD(MTK_RTC_POWERON_FLAGS)==BIT10);
   CHECK(!(ALARM_WORD(MTK_RTC_POWERON_YEAR_MONTH)&MTK_RTC_POWERON_PENDING));
@@ -582,12 +640,12 @@ static VOID RuntimeWakeAlarm(VOID *Fdt) {
   Past.Year=2020;
   CHECK(LibSetWakeupTime(TRUE,&Past)==EFI_INVALID_PARAMETER && Writes==Before);
   StallWrite=Writes+2;
-  CHECK(LibSetWakeupTime(TRUE,&Target)==EFI_TIMEOUT && mRuntimeRtcWriteFault && TriggerCount==3);
+  CHECK(LibSetWakeupTime(TRUE,&Target)==EFI_TIMEOUT && mRtc.WriteFault && TriggerCount==4);
   Machine=0;
   /* Reads need no repair. The next write first commits the live registers
    * over whatever the failed one staged, then its own values. */
-  CHECK(LibGetWakeupTime(&Enabled,&Pending,&Time)==EFI_SUCCESS && !Enabled && TriggerCount==3);
-  CHECK(LibSetTime(&Target)==EFI_SUCCESS && !mRuntimeRtcWriteFault && TriggerCount==5);
+  CHECK(LibGetWakeupTime(&Enabled,&Pending,&Time)==EFI_SUCCESS && !Enabled && TriggerCount==4);
+  CHECK(LibSetTime(&Target)==EFI_SUCCESS && !mRtc.WriteFault && TriggerCount==6);
   CHECK(ALARM_WORD(MTK_RTC_IRQ_ENABLE)==0 && !memcmp(AlarmRegisters,AlarmShadow,sizeof(AlarmRegisters)));
   CHECK(LibGetWakeupTime(&Enabled,&Pending,&Time)==EFI_SUCCESS && !Enabled);
 
@@ -613,6 +671,46 @@ static VOID RuntimeWakeAlarm(VOID *Fdt) {
   CHECK(!ChildStatusReads && !SckAcks);
 }
 
+/* What else can use the PMIC while a stepped request is waiting for its next
+ * call: UFS, the broker and the UEFI clock. A finished read must not stop them. */
+static VOID Peers(VOID) {
+  EFI_TIME Time={0};
+  BOOLEAN Commit=TimeNs<BusyUntilNs || BusyPolls;
+  CheckPeers(Machine==4);
+  if (Machine!=4) CHECK(LibGetTime(&Time,NULL)==(Commit?EFI_NOT_READY:EFI_SUCCESS));
+}
+
+/* One PRM call. Windows makes it at DISPATCH_LEVEL, so it has 100 us. */
+static EFI_STATUS Step(VOID *Buffer) {
+  MTK_RTC_ACPI_BUFFER *Request=Buffer, Sent=*Request;
+  UINT64 Started=TimeNs;
+  UINT32 Held=mPowerLock;
+  EFI_STATUS Status=MtkRtcPrmHandler(Request,&mContextBuffers[2]);
+  CHECK(mPowerLock==Held && TimeNs-Started<=100000);
+  if (!EFI_ERROR(Status) && Request->Reserved) {
+    Sent.Reserved=Request->Reserved;
+    CHECK(!memcmp(&Sent,Request,sizeof(Sent)));
+  }
+  return Status;
+}
+
+static EFI_STATUS Finish(VOID *Buffer, VOID (*Between)(VOID)) {
+  EFI_STATUS Status;
+  for (unsigned Calls=0;;Calls++) {
+    CHECK(Calls<5000);
+    Status=Step(Buffer);
+    if (EFI_ERROR(Status) || !((MTK_RTC_ACPI_BUFFER *)Buffer)->Reserved) return Status;
+    TimeNs+=1000000;
+    if (Between) Between();
+  }
+}
+
+static EFI_STATUS Send(VOID *Buffer) {
+  if (!StepMode) return MtkRtcPrmHandler(Buffer,&mContextBuffers[2]);
+  ((MTK_RTC_ACPI_BUFFER *)Buffer)->Reserved=MTK_RTC_STEP_FIRST;
+  return Finish(Buffer,Peers);
+}
+
 static EFI_STATUS PmicEventRequest(UINT32 Command,UINT32 Generation,MTK_RTC_PMIC_EVENTS *Events) {
   MTK_RTC_ACPI_BUFFER Request={
     .Signature=MTK_RTC_ACPI_BUFFER_SIGNATURE, .Length=sizeof(Request), .Command=Command
@@ -620,7 +718,7 @@ static EFI_STATUS PmicEventRequest(UINT32 Command,UINT32 Generation,MTK_RTC_PMIC
   MTK_RTC_PMIC_EVENTS Input={.Generation=Generation};
   EFI_STATUS Status;
   CopyMem(&Request.Time,&Input,sizeof(Input));
-  Status=MtkRtcPrmHandler(&Request,&mContextBuffers[2]);
+  Status=Send(&Request);
   if (!EFI_ERROR(Status)) CopyMem(Events,&Request.Time,sizeof(*Events));
   return Status;
 }
@@ -644,12 +742,15 @@ static VOID PmicRtcRouteLease(VOID *Fdt) {
   CHECK(Events.Generation==Lease && SckEnable==BIT7 && Writes==Before+1);
   CHECK(PmicEventRequest(MtkRtcAcpiReleaseEventRoute,Lease,&Events)==EFI_SUCCESS && Writes==Before+1);
 
+  // As unmasking and masking one mt6358-irq interrupt: a bit that was already
+  // set is taken over, and RTC_IRQ_EN has no say in it.
   SckEnable=BIT7|MTK_RTC_SCK_ALARM;
-  Before=Writes;
+  ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)=BIT3;
   CHECK(PmicEventRequest(MtkRtcAcpiAcquireEventRoute,0,&Events)==EFI_SUCCESS);
-  CHECK(Events.Generation!=Lease && Writes==Before);
+  CHECK(Events.Generation!=Lease && SckEnable==(BIT7|MTK_RTC_SCK_ALARM));
   CHECK(PmicEventRequest(MtkRtcAcpiReleaseEventRoute,Events.Generation,&Events)==EFI_SUCCESS);
-  CHECK(Writes==Before && SckEnable==(BIT7|MTK_RTC_SCK_ALARM));
+  CHECK(SckEnable==BIT7 && ALARM_WORD(MTK_RTC_IRQ_ENABLE)==BIT3);
+  ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)=0;
 
   SckEnable=BIT7;
   StallWrite=Writes+1;
@@ -690,12 +791,12 @@ static VOID PmicRtcEvents(VOID *Fdt) {
   CHECK(Events.Flags==MTK_RTC_EVENT_PENDING && !Events.Generation);
   CHECK(!ChildStatusReads && !SckAcks && Writes==Before);
 
-  ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)=BIT3;
-  CHECK(PmicEventRequest(MtkRtcAcpiServiceRtcEvent,RouteToken,&Events)==EFI_ACCESS_DENIED);
-  CHECK(!ChildStatusReads && !SckAcks && Writes==Before);
-
-  ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)=0;
+  // RTC_IRQ_EN_LP of LK stays and does not keep the alarm from its owner.
+  ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)|=BIT3;
+  CHECK(AlarmLatch);
   CHECK(PmicEventRequest(MtkRtcAcpiServiceRtcEvent,RouteToken,&Events)==EFI_SUCCESS);
+  CHECK(ALARM_WORD(MTK_RTC_IRQ_ENABLE)==BIT3 && !AlarmLatch);
+  ALARM_SHADOW(MTK_RTC_IRQ_ENABLE)=ALARM_WORD(MTK_RTC_IRQ_ENABLE)=0;
   CHECK(Events.Summary==(PMIC_PSC_PENDING|BIT4) && Events.RtcStatus==0 && Events.KeyStatus==0x8005);
   CHECK(Events.Flags==(MTK_RTC_EVENT_PENDING|MTK_RTC_EVENT_SERVICED));
   Generation=Events.Generation;
@@ -712,14 +813,24 @@ static VOID PmicRtcEvents(VOID *Fdt) {
   SckPending=MTK_RTC_SCK_ALARM;
   CHECK(PmicEventRequest(MtkRtcAcpiServiceRtcEvent,RouteToken,&Events)==EFI_SUCCESS);
   CHECK(!Events.Flags && !Events.Generation && Events.KeyStatus==0x8005);
-  CHECK(Events.Summary==(PMIC_PSC_PENDING|BIT4) && ChildStatusReads==2 && SckAcks==2);
+  CHECK(Events.Summary==(PMIC_PSC_PENDING|BIT4) && ChildStatusReads==3 && SckAcks==2);
 
+  // Nor does it cost an armed alarm: mt6358_irq_sp_handler acknowledges the
+  // parent after the child handler, whatever that one found.
   FireOnArm=FALSE;
   CHECK(LibSetWakeupTime(TRUE,&Target)==EFI_SUCCESS);
   SckPending=MTK_RTC_SCK_ALARM;
-  CHECK(PmicEventRequest(MtkRtcAcpiServiceRtcEvent,RouteToken,&Events)==EFI_NOT_READY);
-  CHECK((ALARM_WORD(MTK_RTC_IRQ_ENABLE)&MTK_RTC_ALARM_ENABLE) &&
-         SckPending==MTK_RTC_SCK_ALARM && SckAcks==2);
+  CHECK(PmicEventRequest(MtkRtcAcpiServiceRtcEvent,RouteToken,&Events)==EFI_SUCCESS);
+  CHECK(!Events.Flags && !Events.Generation && !SckPending && SckAcks==3);
+  CHECK(ALARM_WORD(MTK_RTC_IRQ_ENABLE)==MTK_RTC_ALARM_ONESHOT);
+
+  // An alarm between the cause read and that acknowledgement is not lost.
+  SckPending=MTK_RTC_SCK_ALARM;
+  FireBeforeAck=TRUE;
+  CHECK(PmicEventRequest(MtkRtcAcpiServiceRtcEvent,RouteToken,&Events)==EFI_SUCCESS);
+  CHECK(Events.Flags==(MTK_RTC_EVENT_PENDING|MTK_RTC_EVENT_SERVICED) && Events.Generation==Generation+1);
+  CHECK(!SckPending && !AlarmLatch && !(ALARM_WORD(MTK_RTC_IRQ_ENABLE)&MTK_RTC_ALARM_ONESHOT));
+  CHECK(PmicEventRequest(MtkRtcAcpiClearEvent,Events.Generation,&Events)==EFI_SUCCESS);
 
   // A wrong PMIC trigger disqualifies event servicing, not the RTC calendar.
   INT32 Length;
@@ -741,9 +852,9 @@ static EFI_STATUS TadRequest(UINT32 Command, UINT32 Input, UINT32 *Result) {
     .Signature=MTK_RTC_ACPI_BUFFER_SIGNATURE,.Length=sizeof(Request),.Command=Command,
     .Data.Value=Input
   };
-  EFI_STATUS Status=MtkRtcPrmHandler(&Request,&mContextBuffers[2]);
+  EFI_STATUS Status=Send(&Request);
   if (!EFI_ERROR(Status)) {
-    CHECK(!Request.Data.Reserved[0] && !Request.Data.Reserved[1] && !Request.Data.Reserved[2]);
+    CHECK(!Request.Reserved && !Request.Data.Reserved[0] && !Request.Data.Reserved[1] && !Request.Data.Reserved[2]);
     if (Result) *Result=Request.Data.Value;
   }
   return Status;
@@ -818,14 +929,13 @@ static VOID PmicTad(VOID *Fdt) {
   CHECK(TadRequest(MtkRtcTadGetTimer,0,&Value)==EFI_SUCCESS && Value==MTK_RTC_TAD_DISABLED);
   CHECK(PmicEventRequest(MtkRtcAcpiReleaseEventRoute,Token,&Events)==EFI_SUCCESS);
   CHECK(PscPending==5 && !(ALARM_WORD(MTK_RTC_POWERON_FLAGS)&MTK_RTC_POWERON_VALID));
-  puts("ACPI RTC timer: lease, relative deadline and rebase, S0 comparator, expiration, wake generation and cancel passed");
 }
 
 static EFI_STATUS BatteryTripRequest(UINT32 Command,MTK_PMIC_BATTERY_TRIP *Data) {
   MTK_PMIC_BATTERY_TRIP_REQUEST Request={
     .Signature=MTK_RTC_ACPI_BUFFER_SIGNATURE,.Length=sizeof(Request),.Command=Command,.Data=*Data
   };
-  EFI_STATUS Status=MtkRtcPrmHandler(&Request,&mContextBuffers[2]);
+  EFI_STATUS Status=Send(&Request);
   if (!EFI_ERROR(Status)) *Data=Request.Data;
   return Status;
 }
@@ -842,11 +952,10 @@ static VOID PmicBatteryTripEvents(VOID *Fdt) {
   EnterRuntime(TRUE);
   CopyMem(BatteryThresholds,Inherited,sizeof(Inherited));
   CarValue=(UINT32)(INT32)-170000;
-  BmEnable=TEST_BAT1_LOW|BIT3; /* Inherited owner cannot be stolen. */
+  /* BAT1_L is on and pending from an earlier OS; bit 3 is somebody else's. */
+  BmEnable=TEST_BAT1_LOW|BIT3;
+  BmPending=TEST_BAT1_LOW|BIT3;
   Before=Writes;
-  CHECK(BatteryTripRequest(MtkPmicBatteryTripProgram,&Trip)==EFI_ACCESS_DENIED && Writes==Before);
-  BmEnable=BIT3;
-  BmPending=BIT3;
   mPmicBroker.GaugeLeaseToken=11;
   CHECK(BatteryTripRequest(MtkPmicBatteryTripProgram,&Trip)==EFI_NOT_READY && Writes==Before);
   mPmicBroker.GaugeLeaseToken=0;
@@ -854,6 +963,7 @@ static VOID PmicBatteryTripEvents(VOID *Fdt) {
   CHECK(BatteryTripRequest(MtkPmicBatteryTripProgram,&Trip)==EFI_SUCCESS);
   Token=Trip.Program.Token;
   CHECK(Token && BmEnable==(TEST_BAT1_MASK|BIT3) && BmPending==BIT3 && !FgControl);
+  BmAcknowledged=0;
   CHECK((((UINT32)BatteryThresholds[1]<<16)|BatteryThresholds[0])==(UINT32)(INT32)(-170000-93435));
   CHECK((((UINT32)BatteryThresholds[3]<<16)|BatteryThresholds[2])==(UINT32)(INT32)(-170000+186871));
   Before=Writes;
@@ -868,7 +978,7 @@ static VOID PmicBatteryTripEvents(VOID *Fdt) {
         Events.Summary==(PMIC_BM_PENDING|PMIC_SCK_PENDING|PMIC_PSC_PENDING));
 
   Trip=(MTK_PMIC_BATTERY_TRIP){0};
-  mRuntimeRtcWriteFault=TRUE; /* The gauge owner's IRQ service stays available. */
+  mRtc.WriteFault=TRUE; /* The gauge owner's IRQ service stays available. */
   CHECK(BatteryTripRequest(MtkPmicBatteryTripService,&Trip)==EFI_SUCCESS);
   CHECK(Trip.Event.Token==Token && Trip.Event.Generation && Trip.Event.Causes==MTK_BATTERY_TRIP_LOW &&
         Trip.Event.Summary==(PMIC_BM_PENDING|PMIC_SCK_PENDING|PMIC_PSC_PENDING));
@@ -892,6 +1002,187 @@ static VOID PmicBatteryTripEvents(VOID *Fdt) {
   CHECK(BatteryTripRequest(MtkPmicBatteryTripRelease,&Trip)==EFI_SUCCESS && Writes==Before);
 }
 
+/* mt6358_irq_init clears all enables of the eight groups (mt6366/core.h). */
+static VOID InterruptHandOver(VOID *Fdt) {
+  static CONST UINT16 Enables[]={0x1318,0x1A50,0x1A56,0x0910,0x052E,0x0C32,0x0C38,0x0F92,0x2228,0x0188};
+  for (unsigned Case=0;Case<3;Case++) {
+    INT32 Length;
+    INT32 Node=FdtPathOffset(Fdt,"/soc/pwrap@10026000/mt6366");
+    UINT8 *Interrupts=(UINT8 *)FdtGetProp(Fdt,Node,"interrupts",&Length);
+    Interrupts[7]=Case==1?1:4;
+    Boot(Fdt,ALL_SERVICES);
+    PmicPresent=Case!=2;
+    EnterRuntime(TRUE);
+    CHECK(mRtcAcpiEnabled && mRtcPmicEventRoute==(Case!=1));
+    unsigned Cleared=0;
+    for (UINTN I=0;I<ARRAY_SIZE(BootEnables);I++) Cleared+=!BootEnables[I];
+    CHECK(Cleared==(Case?0:ARRAY_SIZE(Enables)));
+    for (UINTN I=0;!Case && I<ARRAY_SIZE(Enables);I++) CHECK(!BootEnables[Enables[I]/2]);
+    Interrupts[7]=4;
+  }
+}
+
+static MTK_RTC_ACPI_BUFFER Request32(UINT32 Command, UINT32 Value) {
+  MTK_RTC_ACPI_BUFFER Request={
+    .Signature=MTK_RTC_ACPI_BUFFER_SIGNATURE, .Length=sizeof(Request), .Command=Command,
+    .Reserved=MTK_RTC_STEP_FIRST
+  };
+  CopyMem(&Request.Time,&Value,sizeof(Value));
+  return Request;
+}
+
+static VOID StepContract(VOID *Fdt) {
+  static CONST MTK_RTC_ACPI_TIME Date={.Year=2026,.Month=1,.Day=2,.Hour=3,.Minute=4,.Second=5};
+  MTK_RTC_ACPI_BUFFER First, Second;
+  MTK_PMIC_BATTERY_TRIP Trip={.Program={.LowMahTenth=100,.HighMahTenth=200}};
+  MTK_RTC_PMIC_EVENTS Events;
+  EFI_TIME Time={.Year=2026,.Month=1,.Day=2,.TimeZone=EFI_UNSPECIFIED_TIMEZONE};
+  UINT64 Started;
+  UINT32 Ticket, Value;
+
+  // Detection touches nothing. Firmware before steps refuses the flag, and
+  // this one refuses a flag it does not know.
+  StepMode=TRUE;
+  Boot(Fdt,ALL_SERVICES);
+  EnterRuntime(TRUE);
+  First=Request32(MtkRtcTadGetAbi,0);
+  mPowerLock=1;
+  CHECK(MtkRtcPrmHandler(&First,&mContextBuffers[2])==EFI_SUCCESS && !First.Reserved);
+  CopyMem(&Value,&First.Time,sizeof(Value));
+  CHECK(Value==MTK_RTC_ACPI_TIMER_ABI);
+  // The holder of the PMIC lock only delays a request.
+  First=Request32(MtkRtcAcpiGetTime,0);
+  CHECK(MtkRtcPrmHandler(&First,&mContextBuffers[2])==EFI_SUCCESS && First.Reserved && mPowerLock==1);
+  mPowerLock=0;
+  First.Reserved=2;
+  CHECK(Step(&First)==EFI_INVALID_PARAMETER && !Commands);
+  First.Reserved=MTK_RTC_STEP_FIRST;
+  mPowerCore.WacsStage=1;
+  CHECK(Step(&First)==EFI_SUCCESS && First.Reserved && !Commands);
+  mPowerCore.WacsStage=0;
+  CHECK(Finish(&First,NULL)==EFI_SUCCESS && First.Time.Second==59 && Commands==8);
+
+  // Stock waits one second for a commit. 900 ms is slow, longer is a fault.
+  BusyNs=900000000;
+  First=Request32(MtkRtcAcpiSetTime,0);
+  First.Time=Date;
+  Started=TimeNs;
+  CHECK(Finish(&First,Peers)==EFI_SUCCESS && TimeNs-Started>=BusyNs && !mRtc.WriteFault);
+  BusyNs=5000000000;
+  First.Reserved=MTK_RTC_STEP_FIRST;
+  Started=TimeNs;
+  CHECK(Finish(&First,Peers)==EFI_TIMEOUT && mRtc.WriteFault);
+  CHECK(TimeNs-Started>=1000000000 && TimeNs-Started<1010000000);
+  BusyNs=0;
+  TimeNs=BusyUntilNs;
+  First.Reserved=MTK_RTC_STEP_FIRST;
+  CHECK(Finish(&First,Peers)==EFI_SUCCESS && !mRtc.WriteFault && !memcmp(Calendar,Shadow,sizeof(Calendar)));
+
+  // The PMIC answers the read-to-clear cause between two calls and UFS takes
+  // the channel before the driver is back. The alarm is not lost.
+  CHECK(PmicEventRequest(MtkRtcAcpiAcquireEventRoute,0,&Events)==EFI_SUCCESS);
+  FireAlarm();
+  StuckRead=MTK_RTC_IRQ_STATUS;
+  First=Request32(MtkRtcAcpiServiceRtcEvent,0);
+  CopyMem((UINT8 *)&First.Time+OFFSET_OF(MTK_RTC_PMIC_EVENTS,Generation),&Events.Generation,4);
+  while (Machine!=4) CHECK(Step(&First)==EFI_SUCCESS && First.Reserved);
+  CHECK(ChildStatusReads==1);
+  StuckRead=0;
+  Machine=6;
+  CheckPeers(FALSE);
+  CHECK(!Machine);
+  CHECK(Finish(&First,Peers)==EFI_SUCCESS && ChildStatusReads==1 && !AlarmLatch && mRtc.LatchedEvent==1);
+
+  // Without an answer, the 50 ms of pwrap_wait_for_state end the request.
+  First=Request32(MtkRtcAcpiGetTime,0);
+  StuckRead=MTK_RTC_SECONDS;
+  Started=TimeNs;
+  CHECK(Finish(&First,NULL)==EFI_TIMEOUT && TimeNs-Started>=50000000 && TimeNs-Started<52000000);
+  StuckRead=Machine=0;
+
+  // One request at a time. Another caller waits, whole requests are refused.
+  First=Request32(MtkRtcTadSetTimer,100);
+  CHECK(Step(&First)==EFI_SUCCESS && (First.Reserved&MTK_RTC_STEP_TICKET));
+  Ticket=First.Reserved;
+  Second=Request32(MtkRtcTadSetTimer,200);
+  Value=Commands;
+  CHECK(Step(&Second)==EFI_SUCCESS && Second.Reserved==MTK_RTC_STEP_FIRST && Commands==Value);
+  Second.Reserved=0;
+  CHECK(Step(&Second)==EFI_NOT_READY && Commands==Value);
+  CHECK(LibSetTime(&Time)==EFI_NOT_READY && Commands==Value);
+  // A caller that stays away for a second loses its place and starts over.
+  // Reading the clock does not need the place.
+  TimeNs+=999000000;
+  Second.Reserved=MTK_RTC_STEP_FIRST;
+  CHECK(Step(&Second)==EFI_SUCCESS && Second.Reserved==MTK_RTC_STEP_FIRST);
+  TimeNs+=2000000;
+  CHECK(LibGetTime(&Time,NULL)==EFI_SUCCESS && mRtcJob.Ticket==Ticket);
+  CHECK(Step(&Second)==EFI_SUCCESS && (Second.Reserved&MTK_RTC_STEP_TICKET) && Second.Reserved!=Ticket);
+  CHECK(Step(&First)==EFI_SUCCESS && First.Reserved==MTK_RTC_STEP_FIRST);
+  CHECK(Finish(&Second,Peers)==EFI_SUCCESS);
+  CHECK(TadRequest(MtkRtcTadGetTimer,0,&Value)==EFI_SUCCESS && Value==200);
+  First.Reserved=Ticket;
+  CHECK(Finish(&First,Peers)==EFI_SUCCESS);
+  CHECK(TadRequest(MtkRtcTadGetTimer,0,&Value)==EFI_SUCCESS && Value==100);
+
+  // Every wait and every retry in one request: a restage, an expired alarm,
+  // a clock that ticks during most reads and a deadline that passes twice.
+  FireAlarm();
+  ALARM_SHADOW(MTK_RTC_POWERON_FLAGS)=ALARM_WORD(MTK_RTC_POWERON_FLAGS)|=MTK_RTC_POWERON_VALID;
+  mRtc.WriteFault=TRUE;
+  Calendar[0]=Shadow[0]=5;
+  SecondsReads=0;
+  TickOften=TRUE;
+  // On a slow core running through the finished accesses again takes a while.
+  ReplayNs=70000;
+  First=Request32(MtkRtcTadSetTimer,3);
+  CHECK(Finish(&First,NULL)==EFI_INVALID_PARAMETER && !mRtc.WriteFault && !AlarmLatch);
+  ReplayNs=0;
+  CHECK(!(ALARM_WORD(MTK_RTC_IRQ_ENABLE)&MTK_RTC_ALARM_ONESHOT));
+  CHECK(mRtcJob.Count>250 && mRtcJob.Count<RTC_STEP_ACCESSES);
+  TickOften=FALSE;
+
+  // pre_gauge_update gives up after 1000 reads. The gauge client gets the
+  // latch only between trip requests.
+  MTK_PMIC_BATTERY_TRIP_REQUEST Program={
+    .Signature=MTK_RTC_ACPI_BUFFER_SIGNATURE,.Length=sizeof(Program),.Command=MtkPmicBatteryTripProgram,
+    .Reserved=MTK_RTC_STEP_FIRST,.Data=Trip
+  };
+  CopyMem(&Second,&Program,sizeof(Second));
+  LatchStuck=TRUE;
+  CHECK(Finish(&Second,Peers)==EFI_TIMEOUT && FgReads==1003 && !FgControl);
+  LatchStuck=FALSE;
+  CopyMem(&Second,&Program,sizeof(Second));
+  CHECK(Step(&Second)==EFI_SUCCESS && Second.Reserved);
+  TimeNs+=1000000;
+  MTK_PMIC_BROKER_REQUEST Lease={
+    .Size=sizeof(Lease),.Version=MTK_PMIC_BROKER_VERSION_GAUGE,.Operation=MtkPmicBrokerAcquireGaugeLease
+  }, Granted=Lease;
+  CHECK(MtkPmicPrmHandler(&Lease,&mContextBuffers[1])==EFI_SUCCESS && Lease.Result==MtkPmicBrokerResultBusy);
+  CHECK(!mPmicBroker.GaugeLeaseToken);
+  CHECK(Finish(&Second,Peers)==EFI_SUCCESS && BmEnable==TEST_BAT1_MASK && !FgControl);
+  CHECK(MtkPmicPrmHandler(&Granted,&mContextBuffers[1])==EFI_SUCCESS);
+  CHECK(Granted.Result!=MtkPmicBrokerResultBusy && mPmicBroker.GaugeLeaseToken);
+  CHECK(BatteryTripRequest(MtkPmicBatteryTripService,&(MTK_PMIC_BATTERY_TRIP){0})==EFI_SUCCESS);
+
+  // The ACPI method sees the same reply in its own buffer.
+  StepMode=TRUE;
+  Boot(Fdt,ALL_SERVICES);
+  EnterRuntime(TRUE);
+  StepMode=FALSE;
+  BusyNs=5000000;
+  AmlView=*(MTK_RTC_ACPI_BUFFER *)AcpiPage;
+  AmlView.Command=MtkRtcAcpiSetTime;
+  AmlView.Reserved=MTK_RTC_STEP_FIRST;
+  AmlView.Time=Date;
+  ModelAmlCache=TRUE;
+  for (Value=0;AmlView.Reserved;Value++) {
+    CHECK(MtkRtcAmlPrmHandler(AcpiPage,&mContextBuffers[3])==EFI_SUCCESS && Value<100);
+    TimeNs+=1000000;
+  }
+  CHECK(Value>5 && Calendar[0]==5 && Calendar[6]==58 && TriggerCount==1);
+}
+
 int main(int argc, char **argv) {
   static const EFI_TIME Date={.Year=2026,.Month=1,.Day=2,.Hour=3,.Minute=4,.Second=5,
                              .TimeZone=EFI_UNSPECIFIED_TIMEZONE};
@@ -908,10 +1199,16 @@ int main(int argc, char **argv) {
   AcpiCalendar(Fdt);
   AcpiMailbox(Fdt);
   RuntimeWakeAlarm(Fdt);
-  PmicRtcEvents(Fdt);
-  PmicRtcRouteLease(Fdt);
-  PmicTad(Fdt);
-  PmicBatteryTripEvents(Fdt);
+  InterruptHandOver(Fdt);
+  for (unsigned Mode=0;Mode<2;Mode++) {
+    StepMode=Mode!=0;
+    PmicRtcEvents(Fdt);
+    PmicRtcRouteLease(Fdt);
+    PmicTad(Fdt);
+    PmicBatteryTripEvents(Fdt);
+  }
+  StepMode=FALSE;
+  StepContract(Fdt);
   Boot(Fdt,ALL_SERVICES);
   EnterRuntime(FALSE);
   CHECK(Published->RuntimeServicesSupported==ALL_SERVICES);
@@ -933,10 +1230,10 @@ int main(int argc, char **argv) {
   CHECK(LibSetTime(&Time)==EFI_INVALID_PARAMETER && Commands==16);
   Time=Date;
   BusyAtEntry=TRUE;
-  CHECK(LibSetTime(&Time)==EFI_NOT_READY && !Writes && !mRuntimeRtcWriteFault);
+  CHECK(LibSetTime(&Time)==EFI_NOT_READY && !Writes && !mRtc.WriteFault);
   BusyAtEntry=FALSE;
   BusyAfterTrigger=2;
-  CHECK(LibSetTime(&Time)==EFI_SUCCESS && Writes==8 && TriggerCount==1 && !mRuntimeRtcWriteFault);
+  CHECK(LibSetTime(&Time)==EFI_SUCCESS && Writes==8 && TriggerCount==1 && !mRtc.WriteFault);
   CHECK(TimeNs==2U*MTK_RTC_STOCK_POLL_US*1000U && Commands==29 && Clears==21);
   CHECK(LibGetTime(&Time,NULL)==EFI_SUCCESS);
   CHECK(Time.Year==Date.Year && Time.Month==Date.Month && Time.Day==Date.Day &&
@@ -1010,23 +1307,23 @@ int main(int argc, char **argv) {
   EnterRuntime(TRUE);
   StallWrite=2;
   Time=Date;
-  CHECK(LibSetTime(&Time)==EFI_TIMEOUT && Writes==2 && !TriggerCount && mRuntimeRtcWriteFault);
+  CHECK(LibSetTime(&Time)==EFI_TIMEOUT && Writes==2 && !TriggerCount && mRtc.WriteFault);
   CheckPeers(TRUE);
   Machine=0;
   CheckPeers(FALSE);
   CHECK(Commands==3 && Clears==1 && Writes==2 && !TriggerCount);
   /* The failed write is not a latch: reads go on, and the next write
    * restages the live calendar before its own commit. */
-  CHECK(LibGetTime(&Time,NULL)==EFI_SUCCESS && mRuntimeRtcWriteFault && !TriggerCount);
+  CHECK(LibGetTime(&Time,NULL)==EFI_SUCCESS && mRtc.WriteFault && !TriggerCount);
   Time=Date;
-  CHECK(LibSetTime(&Time)==EFI_SUCCESS && TriggerCount==2 && !mRuntimeRtcWriteFault);
+  CHECK(LibSetTime(&Time)==EFI_SUCCESS && TriggerCount==2 && !mRtc.WriteFault);
   CHECK(!memcmp(Calendar,Shadow,sizeof(Calendar)));
 
   Boot(Fdt,ALL_SERVICES);
   EnterRuntime(TRUE);
   BusyAfterTrigger=200000;
   CHECK(LibSetTime(&Time)==EFI_TIMEOUT && TimeNs==1000000000ULL && TriggerCount==1);
-  CHECK(mRuntimeRtcWriteFault && !Machine);
+  CHECK(mRtc.WriteFault && !Machine);
   CheckPeers(FALSE);
 
   /* A boot write that failed is handed to the runtime owner at exit: time
@@ -1034,11 +1331,11 @@ int main(int argc, char **argv) {
   Boot(Fdt,ALL_SERVICES);
   mRtcWriteFault=TRUE;
   EnterRuntime(TRUE);
-  CHECK(!mRtcWriteFault && mRuntimeRtcWriteFault && mRtcRuntimeAccess && mRtcRuntimeWakeAccess);
+  CHECK(!mRtcWriteFault && mRtc.WriteFault && mRtcRuntimeAccess && mRtcRuntimeWakeAccess);
   CHECK((Published->RuntimeServicesSupported&TIME_SERVICES)==TIME_SERVICES);
-  CHECK(LibGetTime(&Time,NULL)==EFI_SUCCESS && !TriggerCount && mRuntimeRtcWriteFault);
+  CHECK(LibGetTime(&Time,NULL)==EFI_SUCCESS && !TriggerCount && mRtc.WriteFault);
   Time=Date;
-  CHECK(LibSetTime(&Time)==EFI_SUCCESS && TriggerCount==2 && !mRuntimeRtcWriteFault);
+  CHECK(LibSetTime(&Time)==EFI_SUCCESS && TriggerCount==2 && !mRtc.WriteFault);
   CHECK(!memcmp(Calendar,Shadow,sizeof(Calendar)));
   free(Fdt);
   printf("Runtime RTC: %u checks passed (EFI events, mapped time, clock and alarm commits, WACS2 ownership)\n",Checks);

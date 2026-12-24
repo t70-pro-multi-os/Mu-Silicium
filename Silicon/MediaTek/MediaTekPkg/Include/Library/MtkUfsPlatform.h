@@ -37,8 +37,7 @@ typedef enum {
 typedef enum { MtkUfsRefClockUnknown, MtkUfsRefClockOff, MtkUfsRefClockOn } MTK_UFS_REF_CLOCK_STATE;
 typedef enum {
   MtkUfsSramNoRestore,
-  MtkUfsSramPowerOnRequired,
-  MtkUfsSramRetained
+  MtkUfsSramPowerOnRequired
 } MTK_UFS_SRAM_RESUME;
 
 typedef struct {
@@ -71,9 +70,6 @@ typedef struct {
   uint32_t RefClockUngatingWaitUs;
   /* HCI, UniPro, crypto; write-one SET/CLR aliases, no read/modify/write. */
   MTK_UFS_RESET_LINE Reset[3];
-  /* T70 only: cmd32=-1 may retain SRAM while VCC/domain power stays on.
-   * This is clock-gated Hibern8, not a rail-off/D3 recovery policy. */
-  uint32_t AllowSramRetention;
 } MTK_UFS_PLATFORM_CONFIG;
 
 /* Outcome of the last power mode change, kept for diagnosis. A failure

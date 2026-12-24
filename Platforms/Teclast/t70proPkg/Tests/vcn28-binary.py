@@ -87,27 +87,31 @@ def compare(lib,loader,read_module,path):
  lib.MtkVcn28Set.argtypes=[C.POINTER(Rail),C.c_uint,C.c_uint]
  cases=0;bypass=0
  for adie in (0x6631,0x6635):
-  for selector,user in ((2,1),(3,2)):
+  # FM and GPS dispatch, and the co-clock efuse supply of CONN power-on.
+  for selector,user in ((2,1),(3,2),(None,4)):
+   other=1 if user==2 else 2
+   stock=lambda on:call('mtk_wcn_consys_hw_vcn28_ctrl',on) if selector is None else call('wmt_plat_soc_paldo_ctrl',selector,on)
    for enable in (0,1,0xa4,0xa5,0x8000,0x8001,0xfffe,0xffff):
-    port={0x1d88:enable,0x1d8a:0x42,0x1d90:0x84,0x1d96:0x18|((enable&1)<<15)};port_writes.clear();port_reads=0;rail=Rail()
+    port={0x1d88:enable,0x1d8a:0x42,0x1d90:0x87,0x1d96:0x18|((enable&1)<<15)};port_writes.clear();port_reads=0;rail=Rail()
     assert lib.MtkVcn28Initialize(C.byref(rail),C.byref(io),adie)==0 and not port_reads
-    assert call('wmt_plat_soc_paldo_ctrl',selector,1)==0
+    stock(1)
     assert lib.MtkVcn28Set(C.byref(rail),user,1)==0
     if adie==0x6635:
      assert trace==[] and port_writes==[] and not port_reads;bypass+=1
     else:
      assert trace==[('write',0x1d8a,3),('write',0x1d90,0),('fixed_uv',2800000),('enable',1)]
-     assert port_writes[:2]==[(0x1d8a,3),(0x1d90,0)]
+     # Same SW/HW0 fields as stock; bits of the other hardware requests stay.
+     assert [(a,v&3) for a,v in port_writes[:2]]==[t[1:] for t in trace[:2]]
      assert port_writes[2:]==([] if enable&1 else [(0x1d88,enable|1)])
-     assert port[0x1d88]==enable|1 and port[0x1d8a]==3 and port[0x1d90]==0
+     assert port[0x1d88]==enable|1 and port[0x1d8a]==0x43 and port[0x1d90]==0x84
     before=list(port_writes)
-    assert lib.MtkVcn28Set(C.byref(rail),3^user,1)==0 and rail.Users==3 and port_writes==before
+    assert lib.MtkVcn28Set(C.byref(rail),other,1)==0 and rail.Users==user|other and port_writes==before
     assert lib.MtkVcn28Set(C.byref(rail),user,0)==0 and port_writes==before
-    assert call('wmt_plat_soc_paldo_ctrl',selector,0)==0
-    assert lib.MtkVcn28Set(C.byref(rail),3^user,0)==0 and not rail.Users
+    stock(0)
+    assert lib.MtkVcn28Set(C.byref(rail),other,0)==0 and not rail.Users
     if adie!=0x6635:
      assert trace==[('write',0x1d8a,0),('write',0x1d90,0),('enable',0)]
-     assert port[0x1d88]==enable|1 and port[0x1d8a]==0x42 and port[0x1d90]==0x84
+     assert port[0x1d88]==enable|1 and port[0x1d8a]==0x42 and port[0x1d90]==0x87
     cases+=1
  dispatch=0
  for selector in range(8):
@@ -141,5 +145,5 @@ def compare(lib,loader,read_module,path):
   'relocations':relocations,'executed_virtual_services':sorted(executed),'MT6789_ops_VCN28_callback_offset':0x88,
   'regulator_module_sha256':hashlib.sha256(rr).hexdigest(),'VCN28_descriptor_offset':base,'descriptor_fields':fields,
   'DTB_sha256':hashlib.sha256(dtb.read_bytes()).hexdigest(),'DT_voltage_uv':2800000,'DT_always_on':True,'DT_enable_delay_us':270,
-  'intentional_differences':['Read and verify PMIC writes, propagate failed/ignored IO and retain failed ownership; original returns zero on regulator/regmap errors','One arbiter tracks GPS/FM leases; only the last confirmed/quiesced owner restores inherited mode/select','Preserve inherited enable bits and the exact DT always-on supply instead of blindly regulator_disable/mode zero','Skip redundant stable writes; fixed voltage needs no selector programming','Virtual ADIE probes (including 0x6631) do not identify the fitted ADIE or runtime configuration'],
+  'intentional_differences':['Read and verify PMIC writes, propagate failed/ignored IO and retain failed ownership; original returns zero on regulator/regmap errors','Write only the SW/HW0 fields of the mode registers; stock overwrites the other hardware request bits','One arbiter tracks GPS/FM/efuse leases; only the last confirmed/quiesced owner restores inherited mode/select','Preserve inherited enable bits and the exact DT always-on supply instead of blindly regulator_disable/mode zero','Skip redundant stable writes; fixed voltage needs no selector programming','Virtual ADIE probes (including 0x6631) do not identify the fitted ADIE or runtime configuration'],
   'scope':'actual selected original ARM64 dispatch/wrapper/MT6789 callback with virtual regmap, regulator and ADIE probe; production C physical/lease core; no real PMIC, WMT on/off, RF, GNSS consumer or positioning execution'}

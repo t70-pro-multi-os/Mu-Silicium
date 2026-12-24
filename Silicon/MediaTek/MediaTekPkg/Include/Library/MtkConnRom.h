@@ -40,7 +40,6 @@ typedef struct {
   int (*Read32)(void *Context, MTK_CONN_ROM_REGION Region, unsigned Offset, unsigned *Value);
   int (*Sha256)(void *Context, const unsigned char *Data, unsigned Size, unsigned char Digest[32]);
   int (*WriteEmi)(void *Context, unsigned long long Address, const unsigned char *Data, unsigned Size);
-  int (*ReadEmi)(void *Context, unsigned long long Address, unsigned char *Data, unsigned Size);
 } MTK_CONN_ROM_IO;
 
 // Wait for the MT6789 IP revision with power and MCU reset held.

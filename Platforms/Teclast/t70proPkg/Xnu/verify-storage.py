@@ -13,6 +13,8 @@ import re
 import runpy
 import struct
 import sys
+sys.dont_write_bytecode = True
+from xnu_paths import OUT, RELEASE
 import uuid
 import zlib
 
@@ -27,7 +29,7 @@ if not args.locked:
              ["with-build-lock", "T70Pro", "Verify XNU storage integration", "--",
               sys.executable, str(Path(__file__).resolve()), "--locked"])
 sys.dont_write_bytecode = True
-report_path = project / "analysis/xnu-storage-verification.json"
+report_path = OUT / "analysis/xnu-storage-verification.json"
 report = {"started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
           "status": "running", "device_boot": "not_run", "filesystem_mount": "not_run",
           "whole_os_runtime_qualified": False, "checks": []}
@@ -37,7 +39,7 @@ def digest(path):
     return hashlib.sha256((target if target.is_absolute() else project / target).read_bytes()).hexdigest()
 
 def read(name):
-    return json.loads((project / "analysis" / name).read_text())
+    return json.loads((OUT / "analysis" / name).read_text())
 
 def require(condition, message):
     if not condition:
@@ -80,7 +82,7 @@ try:
             "Native VirtIO kernel identity mismatch")
     require(digest(prelink["path"]) == prelink["sha256"] and
             digest(prelink["report"]) == prelink["metadata_sha256"] and
-            digest(project / "analysis/xnu-kernel-virtio-build.json") == prelink["native_build_record_sha256"],
+            digest(OUT / "analysis/xnu-kernel-virtio-build.json") == prelink["native_build_record_sha256"],
             "Candidate/prelink build identities changed")
     require(digest(here / "build-kernel.py") == build["builder_script_sha256"] and
             digest(here / "prelink-ios.py") == prelink["builder_script_sha256"], "Build scripts changed")
@@ -119,8 +121,8 @@ try:
         raise RuntimeError("Driver preparation accepted a changed read-only/provider rule")
     passed("actual driver instrumentation and three changed-write/provider-rule refusals")
 
-    efi = {"vm_launcher": mu / "Build/t70proPkg/RELEASE_CLANGPDB/AARCH64/T70QemuXnu.efi",
-           "darwinboot": mu / "Build/t70proPkg/RELEASE_CLANGPDB/XnuStage/EFI/Teclast/DarwinBoot.efi"}
+    efi = {"vm_launcher": RELEASE / "AARCH64/T70QemuXnu.efi",
+           "darwinboot": RELEASE / "XnuStage/EFI/Teclast/DarwinBoot.efi"}
     efi_hashes = {name: digest(path) for name, path in efi.items()}
     runtime = {}
     for checkpoint in ("block", "root"):
@@ -190,7 +192,7 @@ try:
                     "Actual IOBlockStorageDevice normal, split and partial-completion execution is incomplete")
     passed("actual UFS host, stock FDT, RAM ownership guard and concrete block-method fault execution")
 
-    physical_build_path = project / "analysis/xnu-kernel-t70-ufs-build.json"
+    physical_build_path = OUT / "analysis/xnu-kernel-t70-ufs-build.json"
     physical_build = read(physical_build_path.name)
     linked = physical_build["t70_ufs"]
     require(physical_build["status"] == "driver_linked_kernel_built_runtime_unqualified" and
@@ -201,7 +203,7 @@ try:
             "Concrete UFS provider/block class did not link into the full current kernel")
     for path_key, hash_key in (("archive", "archive_sha256"), ("bindings", "bindings_sha256"),
             ("shared_original_bindings", "shared_original_bindings_sha256"),
-            ("generated_catalogue", "generated_catalogue_sha256"), ("catalogue_object", "catalogue_object_sha256")):
+            ("catalogue_source", "catalogue_source_sha256"), ("catalogue_object", "catalogue_object_sha256")):
         require(digest(linked[path_key]) == linked[hash_key], "UFS build artifact changed: " + path_key)
     for item in linked["files"] + linked["generated_fdt_files"]:
         require(digest(item["path"]) == item["sha256"], "Linked UFS input changed: " + item["path"])
@@ -222,7 +224,7 @@ try:
     hfs_tree = ast.parse((here / "prepare-hfs-root-fixture.py").read_text())
     nodes = [n for n in hfs_tree.body if isinstance(n, ast.FunctionDef) or
              (isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) and t.id.isupper() for t in n.targets))]
-    hfs_ns = {"Path": Path, "project": project, "hashlib": hashlib, "struct": struct, "uuid": uuid, "zlib": zlib}
+    hfs_ns = {"Path": Path, "OUT": OUT, "hashlib": hashlib, "struct": struct, "uuid": uuid, "zlib": zlib}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "actual-hfs-fixture-functions", "exec"), hfs_ns)
     hfs_facts = hfs_ns["verify_disk"](hfs_data)
     require(len(hfs_ns["malformed_input_checks"](hfs_data)) == 7 and

@@ -9,6 +9,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from xnu_paths import KERNEL, LOGS, OUT
 
 here = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
@@ -23,7 +26,7 @@ if not args.locked:
              ["with-build-lock", "T70Pro", "Build T70 UFS driver", "--", sys.executable,
               str(Path(__file__).resolve()), *sys.argv[1:], "--locked"])
 sys.dont_write_bytecode = True
-if tree != project / "tools/xnu-build-t70-ufs":
+if tree != OUT / "tools/xnu-build-t70-ufs":
     raise SystemExit("The physical driver must use its isolated build tree")
 out = tree / "build/t70-ufs"
 out.mkdir(parents=True, exist_ok=True)
@@ -38,7 +41,7 @@ def digest(path):
 def run(label, command, cwd=None):
     result = subprocess.run([str(a) for a in command], cwd=cwd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
-    (out / (label + ".log")).write_text(result.stdout)
+    (LOGS / ("ufs-" + label + ".log")).write_text(result.stdout)
     report["stages"].append({"name": label, "exit_code": result.returncode})
     if result.returncode:
         print(result.stdout[-6000:], end="", flush=True)
@@ -72,7 +75,7 @@ try:
     virtio = json.loads((tree / "build/virtio-mmio-block/t70pro-build-report.json").read_text())
     audit_path = Path(virtio["storage_abi_audit"])
     audit = json.loads(audit_path.read_text())
-    base = json.loads((project / "analysis/xnu-ios-security-prelink-build.json").read_text())
+    base = json.loads((OUT / "analysis/xnu-ios-security-prelink-build.json").read_text())
     if (digest(audit_path) != virtio["storage_abi_audit_sha256"] or audit["method_slots"] != 190 or
             audit["candidate_sha256"] != base["sha256"] or digest(base["path"]) != base["sha256"] or
             not audit["live_native_4k"] or not audit["original_executable_code_unchanged"]):
@@ -132,27 +135,7 @@ try:
     archive.unlink(missing_ok=True)
     # Both drivers use the same original IOStorageFamily imports; emit those aliases once.
     run("archive", ["xcrun", "ar", "rcs", archive, *compiled])
-    config_record = objects / "iokit/DEVELOPMENT/KernelConfigTables.cpo.json"
-    original_config = project / "xnu-sources/xnu-mtk/iokit/KernelConfigTables.cpp"
-    config = original_config.read_text()
-    ending = '    ")";\n'
-    if config.count(ending) != 1:
-        raise RuntimeError("The IOKit catalogue anchor changed")
-    personalities = '''    "   ,{"
-    "     'IOClass'         = T70UfsControllerProvider;"
-    "     'IOProviderClass' = IOResources;"
-    "     'IOResourceMatch' = IOBSD;"
-    "     'IOProbeScore'    = 1000:32;"
-    "   },{"
-    "     'IOClass'         = NativeT70UfsBlock;"
-    "     'IOProviderClass' = T70UfsControllerProvider;"
-    "     'IOProbeScore'    = 1000:32;"
-    "   }"
-'''
-    generated_config = out / "KernelConfigTables.cpp"
-    generated_config.write_text(config.replace(ending, personalities + ending, 1))
-    compiled_config = objects / "iokit/DEVELOPMENT/KernelConfigTables.cpo"
-    compile_record("iokit-registration", config_record, generated_config, compiled_config)
+    original_config = KERNEL / "iokit/KernelConfigTables.cpp"
     nm = run("symbols", ["xcrun", "nm", "-g", archive])
     names = {words[-1] for line in nm.splitlines() if len(words := line.split()) >= 3 and words[-2] not in ("U", "u")}
     required = ["_T70UfsHostStart", "_T70UfsHostStop", "_T70UfsHostReadBlocks", "_T70UfsReadBlocks",
@@ -166,9 +149,9 @@ try:
     inputs += [shared / "Library/UfsCoreLib" / name for name in ("MtkUfsTransport.c", "MtkUfsCore.c")]
     inputs += [shared / "Include/Library" / name for name in ("MtkUfsTransport.h", "MtkUfsCore.h")]
     inputs += fdt_inputs + [here / "build_t70_ufs.py", original_config]
-    inputs += [project / "xnu-sources/xnu-mtk/bsd/sys" / name for name in
+    inputs += [KERNEL / "bsd/sys" / name for name in
                ("mount_internal.h", "proc_internal.h", "filedesc.h", "vnode_internal.h", "vnode.h")]
-    report.update(status="archive_and_iokit_registration_built_runtime_unqualified",
+    report.update(status="archive_built_runtime_unqualified",
         archive=str(archive), archive_sha256=digest(archive),
         bindings=str(out / "bindings.json"), bindings_sha256=digest(out / "bindings.json"),
         shared_original_bindings=str(shared_bindings_path), shared_original_bindings_sha256=digest(shared_bindings_path),
@@ -177,10 +160,9 @@ try:
         storage_abi_candidate_sha256=base["sha256"], binding_addresses_already_include_slide=True,
         required_symbols=required, generator_sha256=digest(__file__),
         files=[{"path": str(path), "sha256": digest(path)} for path in inputs],
-        generated_catalogue=str(generated_config), generated_catalogue_sha256=digest(generated_config),
-        catalogue_object=str(compiled_config), catalogue_object_sha256=digest(compiled_config),
+        catalogue_source=str(original_config), catalogue_source_sha256=digest(original_config),
         generated_fdt_files=[{"path":str(path),"sha256":digest(path)} for path in sorted(generated_fdt.iterdir())])
-    print("PASS: concrete UFS storage class, retained-link provider and generated IOKit registration compiled", flush=True)
+    print("PASS: concrete UFS storage class, retained-link provider compiled for the kernel link", flush=True)
 except Exception as error:
     report.update(status="failed", error=str(error))
     raise

@@ -7,10 +7,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import struct
 import subprocess
 import sys
+sys.dont_write_bytecode = True
+from xnu_paths import OUT
 import tomllib
 from types import SimpleNamespace
 
@@ -18,6 +21,7 @@ here = Path(__file__).resolve().parent
 mu = here.parents[3]
 project = mu.parent
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--offline", action="store_true", help="Use only the pinned local manifest and components")
 parser.add_argument("--locked", action="store_true", help=argparse.SUPPRESS)
 args = parser.parse_args()
 if not args.locked:
@@ -27,8 +31,8 @@ if not args.locked:
 sys.dont_write_bytecode = True
 profile_path = here / "targets/macbook-neo.toml"
 profile = tomllib.loads(profile_path.read_text())
-out = project / "tools/xnu-os-neo"
-report_path = project / "analysis/xnu-macos-neo-target.json"
+out = OUT / "tools/xnu-os-neo"
+report_path = OUT / "analysis/xnu-macos-neo-target.json"
 report = {"status": "running", "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
           "device_boot": "not_run", "target_os_runtime_qualified": False,
           "neo_modules_prelinked": False, "whole_ipsw_downloaded": False}
@@ -83,18 +87,33 @@ try:
     from kc_image import Image
     os.environ["PATH"] = str(project / "tools/unixnu-linux/bin") + os.pathsep + os.environ["PATH"]
     ctx = SimpleNamespace(board=profile, out_root=out, option_text=lambda *args: None)
-    source = Ipsw(ctx)
-    manifest = source.zip.read("BuildManifest.plist")
+    manifest_path = out / "BuildManifest.plist"
+    if args.offline:
+        manifest = manifest_path.read_bytes()
+        require(digest(manifest) == profile["ipsw"]["manifest_sha256"], "Local Neo BuildManifest pin mismatch")
+        local = SimpleNamespace(config=profile["ipsw"], manifest=plistlib.loads(manifest))
+        identity_record = Ipsw._identity(local)
+        source = SimpleNamespace(identity=identity_record, spec="pinned-local-components",
+                                 cache=out / "ipsw" / profile["ipsw"]["build"])
+    else:
+        source = Ipsw(ctx)
+        manifest = source.zip.read("BuildManifest.plist")
     require(digest(manifest) == profile["ipsw"]["manifest_sha256"], "Neo BuildManifest pin mismatch")
+    if not manifest_path.exists():
+        out.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_bytes(manifest)
     components = {}
     for name in ("DeviceTree", "StaticTrustCache", "KernelCache"):
-        member, size, packed = source.info(name)
-        require(size <= 128 << 20, "Unexpected Neo component size")
+        member = source.identity["Manifest"][name]["Info"]["Path"]
+        if not args.offline:
+            require(source.info(name)[1] <= 128 << 20, "Unexpected Neo component size")
         path = source.cache / Path(member).name
         pin = profile["ipsw"]["sha256"][path.name]
         if path.exists():
             require(digest(path.read_bytes()) == pin, "Changed cached artifact preserved: " + str(path))
-        path = source.extract(name)
+        if not args.offline:
+            path = source.extract(name)
+        require(path.stat().st_size <= 128 << 20, "Oversized Neo component")
         data = path.read_bytes()
         require(digest(data) == pin, "Neo component SHA-256 mismatch: " + name)
         require(hashlib.sha384(data).digest() == source.identity["Manifest"][name]["Digest"],
@@ -125,7 +144,8 @@ try:
     if path.exists():
         require(digest(path.read_bytes()) == profile["kernel"]["prelink"]["kernelcache_sha256"],
                 "Changed decompressed Neo kernel preserved")
-    path = kernelcache(ctx, source)
+    if not args.offline:
+        path = kernelcache(ctx, source)
     data = path.read_bytes()
     require(digest(data) == profile["kernel"]["prelink"]["kernelcache_sha256"], "Neo kernel pin mismatch")
     header = struct.unpack_from("<8I", data)
@@ -150,7 +170,7 @@ try:
                 "Unexpected Neo security component ABI")
         security[name] = {"header_file_offset": offset, "virtual_address": hex(va), "architecture": "arm64e"}
     tag = "refs/tags/xnu-" + profile["reference"]["xnu_version"]
-    query = subprocess.run(["git", "ls-remote", "--tags",
+    query = None if args.offline else subprocess.run(["git", "ls-remote", "--tags",
         "https://github.com/apple-oss-distributions/xnu.git", tag],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=40, check=True)
     report.update(status="target_artifacts_verified_port_incomplete", product_target=identity,
@@ -161,8 +181,8 @@ try:
         kernel={"path": str(path), "sha256": digest(data), "bytes": len(data), "architecture": "arm64e",
                 "file_type": "MH_FILESET", "fileset_entries": len(cache.entries),
                 "version_string": version_strings[0], "deployment": list(deployment), "security_components": security},
-        prelink_commit=kit_pin, exact_apple_xnu_tag=tag, exact_apple_xnu_tag_found=bool(query.stdout.strip()),
-        exact_apple_xnu_tag_query_exit_code=query.returncode,
+        prelink_commit=kit_pin, exact_apple_xnu_tag=tag, exact_apple_xnu_tag_found=bool(query.stdout.strip()) if query else None,
+        exact_apple_xnu_tag_query_exit_code=query.returncode if query else None,
         bootstrap=profile["bootstrap"],
         remaining=["Newer XNU/macOS KPI and syscall compatibility",
                    "arm64e/PAC compatibility on Cortex-A55/A76 and sufficient user virtual address space",

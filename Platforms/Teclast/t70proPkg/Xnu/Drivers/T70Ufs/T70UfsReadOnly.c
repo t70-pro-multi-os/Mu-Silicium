@@ -158,6 +158,11 @@ T70UfsReadBlocks(
       }
       return T70UfsReadSuccess;
     }
+    if ((IoStatus == MtkUfsIoCommandError) && !Transport->Active && !Transport->Faulted) {
+      /* The controller retired this slot. Discard its data, but keep the
+       * transport available for a subsequent request. */
+      return T70UfsReadDeviceError;
+    }
     if (IoStatus != MtkUfsIoPending) {
       /*
        * Polling did not prove completion. Preserve the active descriptor and

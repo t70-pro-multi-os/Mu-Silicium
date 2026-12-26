@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import struct
 import sys
+sys.dont_write_bytecode = True
+from xnu_paths import OUT
 import tempfile
 import uuid
 import zlib
@@ -177,8 +179,8 @@ def build():
     return bytes(image)
 
 
-output = project / "tools/xnu-qemu-root-fixture/gpt-root.raw"
-report_path = project / "analysis/xnu-qemu-root-fixture.json"
+output = OUT / "tools/xnu-qemu-root-fixture/gpt-root.raw"
+report_path = OUT / "analysis/xnu-qemu-root-fixture.json"
 data = build()
 facts = verify(data)
 facts["malformed_input_self_checks"] = self_check(data)

@@ -146,7 +146,8 @@ FakeComplete(FAKE_HARDWARE *Fake)
     Fake->MalformedResponse = 0;
   }
   if (Fake->InterruptFault) {
-    Fake->Registers[0x20U / sizeof(uint32_t)] |= 0x2U;
+    Fake->Registers[0x20U / sizeof(uint32_t)] |= MTK_UFS_UIC_ERROR_INTERRUPT;
+    Fake->Registers[0x3CU / sizeof(uint32_t)] = 0x80002000U; /* DL PA_INIT */
     Fake->InterruptFault = 0;
   }
   Fake->Registers[0x58U / sizeof(uint32_t)] = 0U;
@@ -255,6 +256,15 @@ TestSuccessfulStartAndRead(void)
         T70UfsReadSuccess);
   CHECK(Fixture.Fake.Commands == 4U);
   CHECK(ReadBuffer[0] == 0xA5U && ReadBuffer[1] == 0xA4U);
+  Fixture.Fake.InterruptFault = 1;
+  memset(ReadBuffer, 0xCC, sizeof(ReadBuffer));
+  CHECK(T70UfsHostReadBlocks(&Fixture.Host, 18U, 1U, ReadBuffer, sizeof(ReadBuffer)) ==
+        T70UfsReadDmaOwnershipUncertain);
+  CHECK(!Fixture.Host.Ready && Fixture.Host.DmaQuarantined);
+  CHECK(ReadBuffer[0] == 0xCC && Fixture.Fake.Commands == 5U);
+  CHECK(T70UfsHostReadBlocks(&Fixture.Host, 19U, 1U, ReadBuffer, sizeof(ReadBuffer)) ==
+        T70UfsReadDmaOwnershipUncertain);
+  CHECK(Fixture.Fake.Commands == 5U);
   CHECK(T70UfsHostStop(&Fixture.Host) == T70UfsHostSuccess);
   CHECK(Fixture.Host.StopSucceeded == 1U);
   CHECK(Fixture.Host.DmaQuarantined == 0U);

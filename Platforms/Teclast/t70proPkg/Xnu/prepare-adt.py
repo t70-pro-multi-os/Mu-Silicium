@@ -9,6 +9,8 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+sys.dont_write_bytecode = True
+from xnu_paths import OUT, RELEASE
 here = Path(__file__).resolve().parent
 mu = here.parents[3]
 project = mu.parent
@@ -25,7 +27,7 @@ sys.dont_write_bytecode = True
 subprocess.run([sys.executable, str(here / "analyze-stock.py"), "--locked"], check=True)
 sys.path.insert(0, str(project / "xnu-sources/UniXNU/scripts"))
 from unixnu.devicetree import read_fdt, node, hardware_properties, arm_io_window, empty_nvram_proxy
-facts = json.loads((project / "analysis/xnu-stock-platform.json").read_text())
+facts = json.loads((OUT / "analysis/xnu-stock-platform.json").read_text())
 raw = Path(facts["dtb"]).read_bytes()
 assert hashlib.sha256(raw).hexdigest() == facts["dtb_sha256"]
 root = read_fdt(raw)
@@ -56,7 +58,7 @@ children = [node("chosen", chosen, [node("memory-map")]), node("cpus", children=
 adt = node("device-tree", [("compatible", root.properties["compatible"]),
                           ("model", root.properties["model"]), ("#address-cells", struct.pack("<I", 2)),
                           ("#size-cells", struct.pack("<I", 2))], children)
-stage = mu / f"Build/t70proPkg/RELEASE_CLANGPDB/XnuStage{os_suffix}/xnu/kernel.macho.adt"
+stage = RELEASE / f"XnuStage{os_suffix}/xnu/kernel.macho.adt"
 stage.parent.mkdir(parents=True, exist_ok=True)
 stage.write_bytes(adt)
 assert stage.read_bytes() == adt
@@ -66,5 +68,5 @@ report = {"status": "staged", "os_abi": args.os, "path": str(stage), "bytes": le
           "excluded_ranges_enabled": False, "framebuffer_policy": "live_GOP_validated_against_runtime_SEC_display_reservation",
           "hardware_dtb_sha256": facts["dtb_sha256"], "generator_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
           "device_boot": "not_run", "userspace_supplied": False}
-(project / f"analysis/xnu-adt{os_suffix}-build.json").write_text(json.dumps(report, indent=2) + "\n")
+(OUT / f"analysis/xnu-adt{os_suffix}-build.json").write_text(json.dumps(report, indent=2) + "\n")
 print("PASS: staged hardware ADT with 256 MiB full-allocation request; no physical RAM/reservation guesses")

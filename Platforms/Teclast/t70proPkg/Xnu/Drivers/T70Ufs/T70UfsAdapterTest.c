@@ -21,7 +21,7 @@ typedef struct {
   unsigned DelayCalls;
   int CompleteOnDelay;
   int MalformedResponse;
-  int InterruptFault;
+  uint32_t InterruptStatus;
   uint8_t ScsiStatus;
 } FAKE_HARDWARE;
 
@@ -81,9 +81,7 @@ FakeComplete(FAKE_HARDWARE *Fake)
   if (Fake->MalformedResponse) {
     Response[0] = 0xFFU;
   }
-  if (Fake->InterruptFault) {
-    Fake->Registers[0x20U / sizeof(uint32_t)] |= 0x2U;
-  }
+  Fake->Registers[0x20U / sizeof(uint32_t)] |= Fake->InterruptStatus;
   Fake->Dma[8] = 0U;
   for (Index = 0; Index < MTK_UFS_BLOCK_BYTES; ++Index) {
     Fake->Dma[MTK_UFS_DATA_OFFSET + Index] =
@@ -221,26 +219,31 @@ main(void)
   memset(ReadBuffer, 0x6BU, sizeof(ReadBuffer));
   Status = T70UfsReadBlocks(&Fixture.Transport, Last,
       MTK_UFS_BLOCK_BYTES, 0U, 1U, ReadBuffer, sizeof(ReadBuffer));
-  CHECK(Status == T70UfsReadDmaOwnershipUncertain);
-  CHECK(Fixture.Transport.Active && Fixture.Transport.Faulted);
+  CHECK(Status == T70UfsReadDeviceError);
+  CHECK(!Fixture.Transport.Active && !Fixture.Transport.Faulted);
   CHECK(Fixture.Fake.Commands == 1U);
   for (Index = 0; Index < sizeof(ReadBuffer); ++Index) {
     CHECK(ReadBuffer[Index] == 0x6BU);
   }
-  ReadsBefore = Fixture.Fake.Reads;
-  CommandsBefore = Fixture.Fake.Commands;
+  /* A malformed completion cannot supply data. The next command can. */
+  Fixture.Fake.MalformedResponse = 0;
+  Fixture.Fake.DelayCalls = 0;
   Status = T70UfsReadBlocks(&Fixture.Transport, Last,
       MTK_UFS_BLOCK_BYTES, 0U, 1U, ReadBuffer, sizeof(ReadBuffer));
-  CHECK(Status == T70UfsReadNotReady);
-  CHECK(Fixture.Fake.Reads == ReadsBefore);
-  CHECK(Fixture.Fake.Commands == CommandsBefore);
-  for (Index = 0; Index < sizeof(ReadBuffer); ++Index) {
-    CHECK(ReadBuffer[Index] == 0x6BU);
-  }
+  CHECK(Status == T70UfsReadSuccess && Fixture.Fake.Commands == 2U);
+  CHECK(ReadBuffer[0] == 0xA5U && ReadBuffer[1] == 0xA4U);
   FixtureClose(&Fixture);
 
   CHECK(FixtureOpen(&Fixture, 1, 0U));
-  Fixture.Fake.InterruptFault = 1;
+  Fixture.Fake.InterruptStatus = MTK_UFS_UIC_ERROR_INTERRUPT;
+  Status = T70UfsReadBlocks(&Fixture.Transport, Last,
+      MTK_UFS_BLOCK_BYTES, 0U, 1U, ReadBuffer, sizeof(ReadBuffer));
+  CHECK(Status == T70UfsReadSuccess && Fixture.Transport.UicErrors == 1U);
+  CHECK(!Fixture.Transport.Active && !Fixture.Transport.Faulted);
+  FixtureClose(&Fixture);
+
+  CHECK(FixtureOpen(&Fixture, 1, 0U));
+  Fixture.Fake.InterruptStatus = MTK_UFS_FATAL_INTERRUPTS;
   memset(ReadBuffer, 0x3CU, sizeof(ReadBuffer));
   Status = T70UfsReadBlocks(&Fixture.Transport, Last,
       MTK_UFS_BLOCK_BYTES, 0U, 1U, ReadBuffer, sizeof(ReadBuffer));

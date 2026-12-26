@@ -30,6 +30,11 @@ case "$target" in
   *) echo "Usage: $0 [acpi [DEBUG|RELEASE]|firmware|firmware-trial|firmware-no-modem|devicecheck|linuxboot|xnuboot|xnuboot-macos|xnuqemu|module MediaTekPkg/Drivers/name/name.inf]" >&2; exit 2 ;;
 esac
 # Use one output root for both EDK2 and post-processing.
+if ((${#xnu_args[@]})); then
+  export PYTHONDONTWRITEBYTECODE=1
+  T70_BUILD_OUTPUT=$("${PYTHON_COMMAND:-python3}" "$repo/Platforms/Teclast/t70proPkg/Xnu/xnu_paths.py")
+  export T70_BUILD_OUTPUT
+fi
 build_output=${T70_BUILD_OUTPUT:-Build/t70proPkg}
 output_args=()
 if [[ -n ${T70_BUILD_OUTPUT:-} ]]; then
@@ -125,7 +130,7 @@ case "${T70_GPU_POWER_ON:-1}" in
 esac
 build -p "Platforms/Teclast/t70proPkg/$platform" -a AARCH64 -t CLANGPDB -b "$mode" -n 6 ${host_args[@]+"${host_args[@]}"} ${xnu_args[@]+"${xnu_args[@]}"} ${module_args[@]+"${module_args[@]}"} ${output_args[@]+"${output_args[@]}"} "${BUILD_ACTION:-all}"
 if [[ $target == xnuboot || $target == xnuboot-macos || $target == xnuqemu ]]; then
-  build -p "Platforms/Teclast/t70proPkg/$platform" -a AARCH64 -t CLANGPDB -b "$mode" -n 6 ${host_args[@]+"${host_args[@]}"} ${xnu_args[@]+"${xnu_args[@]}"} -m DarwinBootPkg/Driver/DarwinBoot.inf "${BUILD_ACTION:-all}"
+  build -p "Platforms/Teclast/t70proPkg/$platform" -a AARCH64 -t CLANGPDB -b "$mode" -n 6 ${host_args[@]+"${host_args[@]}"} ${xnu_args[@]+"${xnu_args[@]}"} -m DarwinBootPkg/Driver/DarwinBoot.inf "${output_args[@]}" "${BUILD_ACTION:-all}"
   [[ ${BUILD_ACTION:-all} == all && $target != xnuqemu ]] || exit 0
   output="$build_output/${mode}_CLANGPDB"
   stage="$output/$xnu_stage/EFI/Teclast"

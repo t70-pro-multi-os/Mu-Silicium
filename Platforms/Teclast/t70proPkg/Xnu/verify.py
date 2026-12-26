@@ -10,6 +10,8 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+sys.dont_write_bytecode = True
+from xnu_paths import OUT, RELEASE
 import tempfile
 
 package = Path(__file__).resolve().parents[1]
@@ -23,13 +25,13 @@ if not args.locked:
     os.execv(str(repo / "Resources/Scripts/with-build-lock"),
              ["with-build-lock", "T70Pro", "Verify XNU loader integration", "--",
               sys.executable, str(Path(__file__).resolve()), *sys.argv[1:], "--locked"])
-output = repo / "Build/t70proPkg/RELEASE_CLANGPDB"
+output = RELEASE
 sources = repo.parent / "xnu-sources"
 report = {"time_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
           "device": "Teclast T70 Pro / MT6789", "scope": "loader-only", "os_abi": args.os,
           "source_revisions": json.loads((package / "Xnu/sources.json").read_text()),
-          "kernel_build_report": str(repo.parent / f"analysis/xnu-kernel{os_suffix}-build.json"), "device_boot": "not_run", "checks": []}
-report_path = repo.parent / f"analysis/xnu-loader{os_suffix}-verification.json"
+          "kernel_build_report": str(OUT / f"analysis/xnu-kernel{os_suffix}-build.json"), "device_boot": "not_run", "checks": []}
+report_path = OUT / f"analysis/xnu-loader{os_suffix}-verification.json"
 
 def run(name, command, **kwargs):
     result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
@@ -43,7 +45,7 @@ try:
     includes = ["Mu_Basecore/MdePkg/Include", "Mu_Basecore/MdePkg/Include/AArch64",
                 "Mu_Basecore/ArmPkg/Include", "Mu_Basecore/MdeModulePkg/Include",
                 "Mu_Basecore/EmbeddedPkg/Include", "Silicon/Silicium/SiliciumPkg/Include"]
-    with tempfile.TemporaryDirectory(prefix="xnu-test-", dir=repo / "Build") as temporary:
+    with tempfile.TemporaryDirectory(prefix="xnu-test-", dir=OUT) as temporary:
         exe = Path(temporary) / "XnuBootTest"
         command = ["gcc", "-std=gnu11", "-O1", "-g", "-fshort-wchar", "-DMDEPKG_NDEBUG",
                    "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
@@ -64,7 +66,7 @@ try:
                              ("fdt.c", "fdt_ro.c", "fdt_check.c", "fdt_addresses.c", "fdt_rw.c", "fdt_sw.c", "fdt_wip.c")]
         platform_command += ["-o", str(platform_exe)]
         run("compile production runtime platform/libfdt checks with sanitizers", platform_command)
-        run("runtime CPU/GIC/timer/GOP reservation checks", [str(platform_exe), str(repo.parent / "analysis/stock-fdt/effective.dtb")])
+        run("runtime CPU/GIC/timer/GOP reservation checks", [str(platform_exe), str(OUT / "stock-fdt/effective.dtb")])
         env = os.environ.copy()
         # Upstream uses ctypes to load UBSan-instrumented shared libraries.
         # Linux Python needs the sanitizer runtime loaded first.

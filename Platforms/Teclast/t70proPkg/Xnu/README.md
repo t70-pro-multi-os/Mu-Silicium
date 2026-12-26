@@ -1,5 +1,10 @@
 # T70 Pro XNU 초기 부팅 개발
 
+[현재 빌드·검사·복구 순서](RECOVERY.md)를 먼저 읽는다.
+아래의 출력 상대 경로는 `~/out/t70pro-xnu` 기준이다.
+QEMU의 단일 A55와 단일 A76에서 13 MHz를 확인했다. 빈 HFS+에서는
+PID 1의 /sbin/launchd 실행 시도가 ENOENT로 끝나며 /dev 마운트 지점도 없다.
+
 OrbStack `builder`의 `/home/builder/teclast-t70pro`에서 개발한다.
 순정 펌웨어의 CPU·GIC·PSCI·타이머 설명을 바탕으로 별도 XNU 포크와
 EDK2 실행기를 구현했다. iOS용과 macOS용 전체 ARM64 커널을 각각 빌드했으며,
@@ -45,13 +50,10 @@ python3 Platforms/Teclast/t70proPkg/Xnu/prepare-neo.py
 
 ## 소스 관리
 
-EDK2는 기존 `wwwhana/Mu-Silicium` 포크에서 관리한다.
-커널은 별도 [wwwhana/xnu-mtk](https://github.com/wwwhana/xnu-mtk)의 `t70pro`
-브랜치이며 `xnu-sources/xnu-mtk` 한 벌을 두 OS 빌드가 공유한다.
-기준은 `woaphone/xnu-mtk`의 `yunluo` 커밋
-`53bc420e5acda41c1689f6690a85841393a347cf`다. 기존 ARM 포팅 변경이 포함된
-기반이며 Apple 원본에서 새로 시작한 포크는 아니다. 구현 변경은 builder의
-로컬 작업 트리에 있고 커밋·푸시는 미실행이다.
+EDK2와 빌드 스크립트는 이 저장소의 t70pro 브랜치에 있다.
+두 OS는 ~/src/xnu-mtk의 t70pro 브랜치를 공유한다. 기준은
+[woaphone/xnu-mtk](https://github.com/woaphone/xnu-mtk/commit/53bc420e5acda41c1689f6690a85841393a347cf)의
+yunluo 포트다. 커널 빌드 기록에 기준과 실제 커밋을 모두 기록한다.
 
 공통 소스는 [sources.json](sources.json)에 고정한다.
 UniXNU `dff276535db3ac394f628cec58a718cd46c20ac2`, DarwinBoot
@@ -62,7 +64,7 @@ reset/checkout하지 않고 기존 내용을 보존한 채 중단한다.
 
 ## 순정 펌웨어와 메모리
 
-[analyze-stock.py](analyze-stock.py)는 기존 `analysis/stock-fdt`의 base DTB·오버레이·
+[analyze-stock.py](analyze-stock.py)는 기존 `stock-fdt`의 base DTB·오버레이·
 합성 DTB 해시를 검사하고 오버레이 재적용 결과를 비교한다. CPU·GIC·타이머·PSCI
 항목만 [t70pro-hardware.dts](t70pro-hardware.dts)에 옮긴다.
 
@@ -108,8 +110,8 @@ Mach-O 배포 명령을 바꾸며, 파일 이름만 바꾸는 방식이 아니�
 
 | 프로필 | 컴파일 대상 | 생성 빌드 폴더 | 배치 폴더 |
 | --- | --- | --- | --- |
-| iOS | `arm64-apple-ios17.0` | `tools/xnu-build` | `Build/t70proPkg/RELEASE_CLANGPDB/XnuStage` |
-| macOS | `arm64-apple-macos14.0` | `tools/xnu-build-macos` | `Build/t70proPkg/RELEASE_CLANGPDB/XnuStage-macos` |
+| iOS | `arm64-apple-ios17.0` | `tools/xnu-build` | `RELEASE_CLANGPDB/XnuStage` |
+| macOS | `arm64-apple-macos14.0` | `tools/xnu-build-macos` | `RELEASE_CLANGPDB/XnuStage-macos` |
 
 각 배치 폴더에는 다음 파일이 들어간다.
 
@@ -280,7 +282,7 @@ LU2 읽기만 허용하며 용량 제한값은 기존 EDK2 정책이다. 새 실
 오류 시 중단도 포함해 ASan·UBSan 검사 29개가 통과했다.
 전체 순정 FDT와 10개 잘못된 입력, 메모리 경계 12개 경우도 통과했다.
 
-전체 순정 `analysis/stock-fdt/effective.dtb`에는
+전체 순정 `stock-fdt/effective.dtb`에는
 `/soc/ufshci@11270000`, `mediatek,mt8183-ufshci`, 주소 `0x11270000/0x2300`,
 GIC 인터럽트 `[0,137,4,0]`, 클럭 6개·리셋 3개·VEMC 전원이 있다.
 `t70pro-hardware.dts`는 CPU·GIC·타이머·PSCI만 옮긴 파일이다. 현재 UFS 구현은
@@ -321,15 +323,15 @@ python3 Platforms/Teclast/t70proPkg/Xnu/qemu-check.py --prelink security-t70-ufs
 python3 Platforms/Teclast/t70proPkg/Xnu/qemu-check.py --prelink security-t70-ufs-hfs --checkpoint mount
 python3 Platforms/Teclast/t70proPkg/Xnu/qemu-check.py --prelink security-t70-ufs-hfs --checkpoint root-vnode
 python3 Platforms/Teclast/t70proPkg/Xnu/qemu-check.py --prelink security-t70-ufs-hfs --checkpoint init
-python3 Platforms/Teclast/t70proPkg/Xnu/verify-storage.py
+python3 Platforms/Teclast/t70proPkg/Xnu/qemu-check.py --prelink security-t70-ufs-hfs --checkpoint init --expect-missing-init
+python3 Platforms/Teclast/t70proPkg/Xnu/qemu-check.py --prelink security-t70-ufs-hfs --checkpoint init --expect-missing-init --cpu cortex-a55
 ```
 
-실행 근거는 `analysis/xnu-qemu-prelink-security-t70-ufs[-hfs]-{block,root,mount,root-vnode,init}-execution.json`의
-해당 시험에 있다. `analysis/xnu-t70-ufs-{host,device-tree,memory,block-method}-verification.json`은
-각 코드 실행 결과와 현재 소스 해시를 기록한다. `analysis/xnu-storage-verification.json`은
-전체 커널·IOKit 등록표·원본 연결 심볼·EFI·시험 디스크·실행 스크립트 해시와 실제
-마운트 결과를 함께 확인한다. 기존 부팅 경로도 VM 11개 경우와 커널 검사 2개로
-재확인했다. 커밋·푸시·실기기 부팅·설치는 미실행이다.
+현재 결과는 analysis/xnu-offline.json에서 확인한다. 위의 개별 시험 외에도
+[복구 순서](RECOVERY.md)의 기본 커널별 검사와 호스트 검사가 필요하다.
+IOKit 장치 항목은 커널의 XNU_T70_UFS 설정으로 빌드하며 최종 오브젝트와
+커널 본문에 두 장치 항목이 존재해야 한다. 전송이 끝난 명령 오류에서는
+잘못된 데이터를 버린다. DMA 소유권이 불확실할 때는 정지가 확인될 때까지 격리한다.
 
 ## 다음 구현 경계
 

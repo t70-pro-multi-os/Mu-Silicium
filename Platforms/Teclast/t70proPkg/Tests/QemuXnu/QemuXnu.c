@@ -14,6 +14,7 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE Image,EFI_SYSTEM_TABLE *System) {
   VOID *Tree=NULL;INT32 Length;CONST VOID *Compatible;
   EFI_LOADED_IMAGE_PROTOCOL *Own;EFI_DEVICE_PATH_PROTOCOL *Path;EFI_HANDLE Driver=NULL;
   UNIXNU_LOADER_PROTOCOL *Loader=NULL;UNIXNU_LOADER_BOOT_REQUEST Request={0};EFI_STATUS Status;
+  UINT64 Midr, CounterHz;
   (VOID)System;
   Status=EfiGetSystemConfigurationTable(&gFdtTableGuid,&Tree);
   if (EFI_ERROR(Status) || !Tree || FdtCheckHeader(Tree)) return EFI_UNSUPPORTED;
@@ -28,6 +29,9 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE Image,EFI_SYSTEM_TABLE *System) {
   if(EFI_ERROR(Status) || !Loader || Loader->Revision!=UNIXNU_LOADER_REVISION || !Loader->Boot)return EFI_UNSUPPORTED;
   Request.Volume=Own->DeviceHandle;Request.KernelPath=L"\\xnu\\kernel.macho";
   Request.BootArgs=L"-v keepsyms=1 debug=0x14e";
+  __asm__ volatile ("mrs %0, midr_el1" : "=r" (Midr));
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (CounterHz));
+  Print(L"T70-QEMU: MIDR=%08x CNTFRQ=%u\r\n", (UINT32)Midr, (UINT32)CounterHz);
   Print(L"T70-QEMU: real T70PRO kernel through DarwinBoot\r\n");
   Status=gBS->SetWatchdogTimer(0,0,0,NULL);if(EFI_ERROR(Status))return Status;
   Status=Loader->Boot(Loader,&Request);

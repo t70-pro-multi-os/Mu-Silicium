@@ -11,6 +11,8 @@ import re
 import socket
 import subprocess
 import sys
+sys.dont_write_bytecode = True
+from xnu_paths import LOGS, OUT
 from types import SimpleNamespace
 
 here = Path(__file__).resolve().parent
@@ -25,10 +27,10 @@ if not args.locked:
               sys.executable, str(Path(__file__).resolve()), "--locked"])
 sys.dont_write_bytecode = True
 common = project / "xnu-sources/UniXNU"
-base = project / "tools/xnu-build"
-work = project / "tools/xnu-storage-abi-live"
+base = OUT / "tools/xnu-build"
+work = OUT / "tools/xnu-storage-abi-live"
 work.mkdir(parents=True, exist_ok=True)
-report_path = project / "analysis/xnu-storage-abi-qualification.json"
+report_path = OUT / "analysis/xnu-storage-abi-qualification.json"
 report = {"status": "running", "device_boot": "not_run", "disk_io_tested": False,
           "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()}
 
@@ -45,7 +47,7 @@ def git(path, *arguments):
 def checked(name, command, env=None):
     result = subprocess.run([str(x) for x in command], env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
-    (work / (name + ".log")).write_text(result.stdout)
+    (LOGS / ("storage-" + name + ".log")).write_text(result.stdout)
     if result.returncode:
         raise RuntimeError(name + ": " + result.stdout[-3500:])
     print(name + ": passed", flush=True)
@@ -68,16 +70,16 @@ try:
     if not kit.exists():
         kit.symlink_to(project / "xnu-sources/XnuPrelink")
     require(kit.resolve() == (project / "xnu-sources/XnuPrelink").resolve(), "Unexpected prelink source link")
-    inputs = json.loads((project / "analysis/xnu-ios-security-prelink-build.json").read_text())
+    inputs = json.loads((OUT / "analysis/xnu-ios-security-prelink-build.json").read_text())
     candidate, plan_path = Path(inputs["path"]), Path(inputs["report"])
     require(sha(candidate) == inputs["sha256"] and sha(plan_path) == inputs["metadata_sha256"],
             "Security candidate or metadata changed")
     plan = json.loads(plan_path.read_text())
     require(plan["slide"] == -0x1000000, "Unexpected original module slide")
-    prior = json.loads((project / "analysis/xnu-qemu-prelink-security-root-entry-execution.json").read_text())
+    prior = json.loads((OUT / "analysis/xnu-qemu-prelink-security-root-entry-execution.json").read_text())
     require(prior["status"] == "passed" and prior["kernel_sha256"] == inputs["sha256"],
             "A verified security candidate root-entry run is required")
-    esp = project / "tools/xnu-qemu-prelink-security-root-entry/esp"
+    esp = OUT / "tools/xnu-qemu-prelink-security-root-entry/esp"
     require(sha(esp / "xnu/kernel.macho") == inputs["sha256"], "Previous VM image changed")
     for name, relative in [("vm_launcher", "EFI/BOOT/BOOTAA64.EFI"),
                            ("darwinboot", "EFI/Teclast/DarwinBoot.efi")]:
@@ -161,11 +163,11 @@ try:
     script_path.write_text("\n".join(script))
     command = list(prior["qemu_command"])
     command[command.index("-gdb") + 1] = "tcp:127.0.0.1:" + str(port)
-    command[command.index("-serial") + 1] = "file:" + str(work / "serial.log")
+    command[command.index("-serial") + 1] = "file:" + str(LOGS / "storage-serial.log")
     report.update(candidate_sha256=inputs["sha256"], original_sha256=inputs["original_sha256"],
                   metadata_sha256=inputs["metadata_sha256"], qemu_command=command,
                   efi_sha256=prior["efi_sha256"])
-    with (work / "qemu.log").open("w") as log:
+    with (LOGS / "storage-qemu.log").open("w") as log:
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         try:
             checked("live-storage-metadata", ["gdb-multiarch", "-q", "-batch", "-x", script_path], env)

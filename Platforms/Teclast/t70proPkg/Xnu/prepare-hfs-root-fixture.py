@@ -10,6 +10,8 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+sys.dont_write_bytecode = True
+from xnu_paths import OUT
 import uuid
 import zlib
 
@@ -25,16 +27,16 @@ if not args.locked:
               sys.executable, str(Path(__file__).resolve()), "--locked"])
 sys.dont_write_bytecode = True
 
-OUT = project / "tools/xnu-hfs-root-fixture"
-ANALYSIS = project / "analysis/xnu-hfs-root-fixture.json"
-VOLUME = OUT / "hfs-volume.raw"
-DISK = OUT / "gpt-hfs-root.raw"
-UUID_FILE = OUT / "root-matching-uuid.txt"
-VOLUME_PENDING = OUT / "hfs-volume.pending.raw"
-DISK_PENDING = OUT / "gpt-hfs-root.pending.raw"
-UUID_PENDING = OUT / "root-matching-uuid.pending.txt"
-PACKAGE = OUT / "packages/hfsprogs_540.1.linux3-6build1_arm64.deb"
-TOOL_ROOT = OUT / "hfsprogs-root"
+FIXTURE = OUT / "tools/xnu-hfs-root-fixture"
+ANALYSIS = OUT / "analysis/xnu-hfs-root-fixture.json"
+VOLUME = FIXTURE / "hfs-volume.raw"
+DISK = FIXTURE / "gpt-hfs-root.raw"
+UUID_FILE = FIXTURE / "root-matching-uuid.txt"
+VOLUME_PENDING = FIXTURE / "hfs-volume.pending.raw"
+DISK_PENDING = FIXTURE / "gpt-hfs-root.pending.raw"
+UUID_PENDING = FIXTURE / "root-matching-uuid.pending.txt"
+PACKAGE = FIXTURE / "packages/hfsprogs_540.1.linux3-6build1_arm64.deb"
+TOOL_ROOT = FIXTURE / "hfsprogs-root"
 MKFS = TOOL_ROOT / "usr/sbin/mkfs.hfsplus"
 FSCK = TOOL_ROOT / "usr/sbin/fsck.hfsplus"
 PACKAGE_VERSION = "540.1.linux3-6build1"
@@ -229,7 +231,7 @@ def malformed_input_checks(image):
 
 
 def main():
-    OUT.mkdir(parents=True, exist_ok=True)
+    FIXTURE.mkdir(parents=True, exist_ok=True)
     previous_attempt = None
     if ANALYSIS.exists():
         previous_attempt = json.loads(ANALYSIS.read_text())
@@ -242,8 +244,8 @@ def main():
     for path in (VOLUME, DISK, UUID_FILE, UUID_PENDING):
         if path.exists():
             raise RuntimeError("Refuse to overwrite existing fixture output: " + str(path))
-    old_fixture = project / "tools/xnu-qemu-root-fixture/gpt-root.raw"
-    old_report = project / "analysis/xnu-qemu-root-fixture.json"
+    old_fixture = OUT / "tools/xnu-qemu-root-fixture/gpt-root.raw"
+    old_report = OUT / "analysis/xnu-qemu-root-fixture.json"
     old_raw_sha = sha256_file(old_fixture)
     old_report_sha = sha256_file(old_report)
     old_report_data = json.loads(old_report.read_text())
@@ -258,7 +260,11 @@ def main():
             apt_metadata.get("SHA256") != PACKAGE_SHA256 or
             apt_metadata.get("Filename") != "pool/universe/h/hfsprogs/" + PACKAGE.name):
         raise RuntimeError("hfsprogs APT candidate differs from the verified official metadata")
-    if sha256_file(PACKAGE) != PACKAGE_SHA256 or not MKFS.is_file() or not FSCK.is_file():
+    if sha256_file(PACKAGE) != PACKAGE_SHA256:
+        raise RuntimeError("hfsprogs package hash mismatch")
+    if not TOOL_ROOT.exists():
+        subprocess.run(["dpkg-deb", "--extract", PACKAGE, TOOL_ROOT], check=True)
+    if not MKFS.is_file() or not FSCK.is_file():
         raise RuntimeError("Project-local hfsprogs package or extracted tools are missing or changed")
     formatter_sha = sha256_file(MKFS)
     fsck_sha = sha256_file(FSCK)

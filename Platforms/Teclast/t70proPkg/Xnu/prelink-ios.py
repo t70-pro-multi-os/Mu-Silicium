@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+sys.dont_write_bytecode = True
+from xnu_paths import KERNEL, OUT
 import tomllib
 from types import SimpleNamespace
 
@@ -24,7 +26,7 @@ if not args.locked:
              ["with-build-lock", "T70Pro", "Prepare real iOS security modules", "--",
               sys.executable, str(Path(__file__).resolve()), *sys.argv[1:], "--locked"])
 sys.dont_write_bytecode = True
-report_path = project / ("analysis/xnu-ios-" + args.kind + "-prelink-build.json")
+report_path = OUT / ("analysis/xnu-ios-" + args.kind + "-prelink-build.json")
 report = {"status": "running", "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
           "os_abi": "ios", "device_boot": "not_run", "native_stage_replaced": False,
           "runtime_qualified": False}
@@ -41,14 +43,14 @@ try:
     ufs_candidate = args.kind in ("security-t70-ufs", "security-t70-ufs-hfs")
     virtio_candidate = args.kind == "security-virtio" or ufs_candidate
     variant = "t70-ufs" if ufs_candidate else "virtio"
-    build_record_path = project / ("analysis/xnu-kernel-" + variant + "-build.json" if virtio_candidate else
+    build_record_path = OUT / ("analysis/xnu-kernel-" + variant + "-build.json" if virtio_candidate else
                                    "analysis/xnu-kernel-build.json")
     build = json.loads(build_record_path.read_text())
     image_record = build.get("image", {})
     native = Path(image_record["stage"]).resolve()
     native_digest = digest(native)
     expected_status = "driver_linked_kernel_built_runtime_unqualified" if virtio_candidate else "passed"
-    expected_stage = (project / ("tools/xnu-prelink-ios/" + variant + "-native/kernel.macho")).resolve()
+    expected_stage = (OUT / ("tools/xnu-prelink-ios/" + variant + "-native/kernel.macho")).resolve()
     if (build.get("status") != expected_status or build.get("os_abi") != "ios" or
             native_digest != image_record.get("sha256") or
             (virtio_candidate and native != expected_stage)):
@@ -75,7 +77,7 @@ try:
             raise RuntimeError("The pinned VirtIO driver source changed after the kernel build")
         def project_file(value):
             path = Path(value).resolve()
-            if not path.is_relative_to(project.resolve()):
+            if not any(path.is_relative_to(root) for root in (project, OUT, KERNEL)):
                 raise RuntimeError("VirtIO build metadata points outside the project")
             return path
         generated_source = project_file(driver["generated_source"])
@@ -115,14 +117,14 @@ try:
                 ufs.get("virtual_methods_checked") != 190 or
                 digest(project_file(ufs["archive"])) != ufs.get("archive_sha256") or
                 digest(project_file(ufs["bindings"])) != ufs.get("bindings_sha256") or
-                digest(project_file(ufs["generated_catalogue"])) != ufs.get("generated_catalogue_sha256") or
+                digest(project_file(ufs["catalogue_source"])) != ufs.get("catalogue_source_sha256") or
                 digest(project_file(ufs["catalogue_object"])) != ufs.get("catalogue_object_sha256")):
             raise RuntimeError("T70 UFS kernel archive, registration, symbols or storage ABI changed")
         for item in ufs["files"] + ufs["generated_fdt_files"]:
             if digest(project_file(item["path"])) != item["sha256"]:
                 raise RuntimeError("T70 UFS source changed after the complete kernel build: " + item["path"])
         report["ufs_driver_metadata"] = ufs
-    kernel = project / "xnu-sources/xnu-mtk"
+    kernel = KERNEL
     for name, expected in build["kernel_source_sha256"].items():
         if digest(kernel / name) != expected:
             raise RuntimeError("Kernel source changed after build: " + name)
@@ -148,13 +150,19 @@ try:
     sys.path.insert(0, str(common / "scripts"))
     from unixnu.ipsw import Ipsw, kernelcache
     os.environ["PATH"] = str(project / "tools/unixnu-linux/bin") + os.pathsep + os.environ["PATH"]
-    ctx = SimpleNamespace(board=profile, out_root=project / "tools/xnu-os-ios", option_text=lambda *args: None)
-    source = Ipsw(ctx)
-    report["apple_source"] = source.spec
-    report["manifest_identity"] = {"version": source.manifest["ProductVersion"],
-        "build": source.manifest["ProductBuildVersion"], "device_class": source.identity["Info"]["DeviceClass"],
-        "kernelcache_member": source.member("KernelCache")}
-    original = kernelcache(ctx, source)
+    ctx = SimpleNamespace(board=profile, out_root=OUT / "tools/xnu-os-ios", option_text=lambda *args: None)
+    cached = ctx.out_root / "ipsw" / profile["ipsw"]["build"] / "kernelcache.decompressed"
+    if cached.is_file():
+        original = cached
+        report.update(apple_source="local-pinned-kernelcache", manifest_rechecked=False)
+    else:
+        source = Ipsw(ctx)
+        report["apple_source"] = source.spec
+        report["manifest_identity"] = {"version": source.manifest["ProductVersion"],
+            "build": source.manifest["ProductBuildVersion"], "device_class": source.identity["Info"]["DeviceClass"],
+            "kernelcache_member": source.member("KernelCache")}
+        original = kernelcache(ctx, source)
+        report["manifest_rechecked"] = True
     original_digest = digest(original)
     if original_digest != profile["kernel"]["prelink"]["kernelcache_sha256"]:
         raise RuntimeError("Original iOS kernelcache differs from the pinned identity")
@@ -178,7 +186,7 @@ try:
         report["filesystem_module"] = "com.apple.filesystems.hfs.kext"
     image, plan = emit(native.read_bytes(), original.read_bytes(), roots,
                        int(profile["kernel"]["prelink"]["slide"], 0), initializers)
-    output = project / ("tools/xnu-prelink-ios/" + args.kind + "-" + native_digest[:12] + "/kernel.macho")
+    output = OUT / ("tools/xnu-prelink-ios/" + args.kind + "-" + native_digest[:12] + "/kernel.macho")
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists() and output.read_bytes() != image:
         raise RuntimeError("A different existing prelink candidate was preserved")

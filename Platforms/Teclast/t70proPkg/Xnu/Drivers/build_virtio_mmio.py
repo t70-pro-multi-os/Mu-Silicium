@@ -9,6 +9,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from xnu_paths import OUT
 
 PIN = "4e1013eb8c45077b57f8d38d61b389fe899ea1c3"
 PIN_SHA = "bfd6eac739590583f3154c248a153f02e84b0ce888185a0bfe73a697e4a842c5"
@@ -118,7 +121,7 @@ def main():
     if revision != PIN or dirty or digest(source) != PIN_SHA:
         raise SystemExit("VirtioMmioBlock pin/hash mismatch or dirty checkout; preserving source")
 
-    base = json.loads((project / "analysis/xnu-ios-security-prelink-build.json").read_text())
+    base = json.loads((OUT / "analysis/xnu-ios-security-prelink-build.json").read_text())
     plan = json.loads(Path(base["report"]).read_text())
     audit_path, qualification_path = args.storage_audit.resolve(), args.qualification.resolve()
     audit, qualification = json.loads(audit_path.read_text()), json.loads(qualification_path.read_text())

@@ -11,6 +11,8 @@ import shutil
 import struct
 import subprocess
 import sys
+sys.dont_write_bytecode = True
+from xnu_paths import KERNEL, LOGS, OUT, RELEASE
 import tomllib
 
 here = Path(__file__).resolve().parent
@@ -39,10 +41,10 @@ if not args.locked:
               sys.executable, str(Path(__file__).resolve()), *sys.argv[1:], "--locked"])
 sys.dont_write_bytecode = True
 common = project / "xnu-sources/UniXNU"
-kernel = project / "xnu-sources/xnu-mtk"
+kernel = KERNEL
 prefix = project / "tools/unixnu-linux"
-tree = project / ("tools/xnu-build" + variant_suffix)
-analysis = project / "analysis"
+tree = OUT / ("tools/xnu-build" + variant_suffix)
+analysis = OUT / "analysis"
 report_path = analysis / ("xnu-kernel" + variant_suffix + "-build.json")
 report = {"started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
           "target": "T70PRO", "architecture": "arm64", "stages": [], "os_abi": args.os,
@@ -64,7 +66,7 @@ if args.os == "macos":
 
 
 def run(label, command, *, cwd=None, env=None, tolerate=False):
-    log = analysis / ("xnu" + variant_suffix + "-" + label + ".log")
+    log = LOGS / ("xnu" + variant_suffix + "-" + label + ".log")
     print(label + ": " + str(log), flush=True)
     with log.open("w") as output:
         result = subprocess.run([str(p) for p in command], cwd=cwd, env=env,
@@ -104,9 +106,12 @@ def link(source, destination):
 try:
     run("loader-source-pins", [sys.executable, here / "prepare-sources.py", "--check"])
     baseline = git(kernel, "rev-parse", "HEAD")
-    if baseline != "53bc420e5acda41c1689f6690a85841393a347cf":
+    donor = "53bc420e5acda41c1689f6690a85841393a347cf"
+    if git(kernel, "merge-base", donor, baseline) != donor or git(kernel, "branch", "--show-current") != "t70pro":
         raise RuntimeError("Review the new kernel base before changing the build pin")
-    report["kernel_base_commit"] = baseline
+    report["kernel_base_commit"] = donor
+    report["kernel_commit"] = baseline
+    report["kernel_dirty"] = bool(git(kernel, "status", "--porcelain"))
     report["common_commit"] = git(common, "rev-parse", "HEAD")
     tree.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(common / "scripts"))
@@ -144,6 +149,11 @@ try:
             ])
             if updated.count(old_guard) != 1:
                 raise RuntimeError("Generated VirtIO guard anchor changed")
+            if args.t70_ufs:
+                # Make owns KernelConfigTables.cpo. Its final link pass can
+                # invalidate objects after the storage archive is generated.
+                new_guard = new_guard.replace("-DXNU_NATIVE_VIRTIO_BLOCK=1",
+                                              "-DXNU_NATIVE_VIRTIO_BLOCK=1 -DXNU_T70_UFS=1")
             updated = updated.replace(old_guard, new_guard, 1)
         if args.os == "macos":
             updated = updated.replace("mach.development.t70pro", "kernel.development.t70pro")
@@ -182,6 +192,11 @@ try:
     link(common / "patches/libpthread", tree / "patches/libpthread")
     link(kernel, tree / "refer/xnu")
     link(kernel, tree / ".cache/xnu-work")
+    # Share the pinned dependency inputs across all ABI and storage variants.
+    for entry in ("linux/llvm-project", "linux/Libc", "libdispatch-work", "libpthread-work", "sources"):
+        shared = OUT / "inputs" / entry
+        if shared.is_dir():
+            link(shared, tree / ".cache" / entry)
     modules = {}
     catalog = tomllib.loads((common / "components.toml").read_text())["component"]
     for spec in catalog:
@@ -198,8 +213,8 @@ try:
     virtio_source = None
     storage_revision = "e45fbe30a7879e0b16e26dddb78538f1b00e0bff"
     if args.virtio:
-        base_conditionals = project / "tools/xnu-build/.cache/fakeroot/usr/include/TargetConditionals.h"
-        base_fakeroot = project / "tools/xnu-build/.cache/fakeroot"
+        base_conditionals = OUT / "tools/xnu-build/.cache/fakeroot/usr/include/TargetConditionals.h"
+        base_fakeroot = OUT / "tools/xnu-build/.cache/fakeroot"
         variant_fakeroot = tree / ".cache/fakeroot"
         if variant_fakeroot.is_symlink():
             if variant_fakeroot.resolve() != base_fakeroot.resolve():
@@ -271,7 +286,7 @@ try:
                      "kernel_configuration_sha256": {name: hashlib.sha256((kernel/name).read_bytes()).hexdigest()
                                                         for name in config_files}}
     if args.virtio:
-        audit_path = project / "tools/xnu-build/build/storage-abi/interface-audit.json"
+        audit_path = OUT / "tools/xnu-build/build/storage-abi/interface-audit.json"
         qualification_path = analysis / "xnu-storage-abi-qualification.json"
         configuration["virtio_mmio_block"] = {
             "source_revision": git(virtio_source, "rev-parse", "HEAD"),
@@ -279,7 +294,7 @@ try:
             "generator_sha256": hashlib.sha256((here / "Drivers/build_virtio_mmio.py").read_bytes()).hexdigest(),
             "storage_audit_sha256": hashlib.sha256(audit_path.read_bytes()).hexdigest(),
             "storage_qualification_sha256": hashlib.sha256(qualification_path.read_bytes()).hexdigest(),
-            "target_conditionals_sha256": hashlib.sha256((project / "tools/xnu-build/.cache/fakeroot/usr/include/TargetConditionals.h").read_bytes()).hexdigest(),
+            "target_conditionals_sha256": hashlib.sha256((OUT / "tools/xnu-build/.cache/fakeroot/usr/include/TargetConditionals.h").read_bytes()).hexdigest(),
             "xnu_prelink_revision": modules["XnuPrelink"],
             "xnu_prelink_source_sha256": hashlib.sha256((prelink_tools / "native_prelink.py").read_bytes()).hexdigest(),
         }
@@ -322,11 +337,11 @@ try:
     report["configuration"] = configuration
     report["configuration_rebuilt"] = changed
     if args.virtio and args.driver_only:
-        base_record = project / "tools/xnu-build/build/xnu/ios-obj/DEVELOPMENT_ARM64_T70PRO/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
+        base_record = OUT / "tools/xnu-build/build/xnu/ios-obj/DEVELOPMENT_ARM64_T70PRO/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
         helper = here / "Drivers/build_virtio_mmio.py"
         run("virtio-driver-only", [sys.executable, helper, "--project", project, "--tree", tree,
             "--source-repository", virtio_source,
-            "--storage-audit", project / "tools/xnu-build/build/storage-abi/interface-audit.json",
+            "--storage-audit", OUT / "tools/xnu-build/build/storage-abi/interface-audit.json",
             "--qualification", analysis / "xnu-storage-abi-qualification.json",
             "--compile-record", base_record, "--locked"], cwd=tree, env=env)
         driver_report = tree / "build/virtio-mmio-block/t70pro-build-report.json"
@@ -352,7 +367,7 @@ try:
         helper = here / "Drivers/build_virtio_mmio.py"
         run("virtio-driver", [sys.executable, helper, "--project", project, "--tree", tree,
             "--source-repository", virtio_source,
-            "--storage-audit", project / "tools/xnu-build/build/storage-abi/interface-audit.json",
+            "--storage-audit", OUT / "tools/xnu-build/build/storage-abi/interface-audit.json",
             "--qualification", analysis / "xnu-storage-abi-qualification.json", "--locked"], cwd=tree, env=env)
         report["virtio_mmio_block"] = json.loads((tree / "build/virtio-mmio-block/t70pro-build-report.json").read_text())
     if args.t70_ufs:
@@ -366,8 +381,8 @@ try:
     magic, cpu, subtype, kind = struct.unpack_from("<4I", data)
     if (magic, cpu, subtype, kind) != (0xfeedfacf, 0x100000c, 0, 2):
         raise RuntimeError("Final image is not a plain ARM64 MH_EXECUTE kernel")
-    stage = (project / ("tools/xnu-prelink-ios/" + variant_suffix[1:] + "-native/kernel.macho") if args.virtio else
-             mu / f"Build/t70proPkg/RELEASE_CLANGPDB/XnuStage{os_suffix}/xnu/kernel.macho")
+    stage = (OUT / ("tools/xnu-prelink-ios/" + variant_suffix[1:] + "-native/kernel.macho") if args.virtio else
+             RELEASE / f"XnuStage{os_suffix}/xnu/kernel.macho")
     stage.parent.mkdir(parents=True, exist_ok=True)
     stage.write_bytes(data)
     if stage.read_bytes() != data:
@@ -395,11 +410,20 @@ try:
         required = set(report["t70_ufs"]["required_symbols"])
         if not required or required - symbols:
             raise RuntimeError("Full kernel lacks required T70 UFS provider/block symbols")
-        report["t70_ufs"].update(linked_into_kernel=True,
+        catalogue = image.parent / "iokit/DEVELOPMENT/KernelConfigTables.cpo"
+        compiled = catalogue.read_bytes()
+        for driver_name in (b"T70UfsControllerProvider", b"NativeT70UfsBlock"):
+            entry = b"'IOClass'         = " + driver_name + b";"
+            if entry not in compiled or entry not in data:
+                raise RuntimeError("Missing IOKit registration after final link: " + driver_name.decode())
+        report["t70_ufs"].update(catalogue_object=str(catalogue),
+            catalogue_object_sha256=hashlib.sha256(compiled).hexdigest(),
+            status="archive_and_iokit_registration_built_runtime_unqualified",
+            linked_into_kernel=True,
             linked_kernel_sha256=report["image"]["sha256"], linked_symbols_checked=sorted(required))
     source_files = ("makedefs/MakeInc.def", "config/MASTER.arm64.t70pro",
                     "config/MASTER.arm64.t70pro.MacOSX",
-                    "pexpert/pexpert/arm64/T70PRO.h", "pexpert/pexpert/arm64/board_config.h",
+                    "pexpert/arm/pe_identify_machine.c", "pexpert/pexpert/arm64/T70PRO.h", "pexpert/pexpert/arm64/board_config.h",
                     "pexpert/pexpert/arm64/Makefile", "osfmk/arm64/start.s", "osfmk/arm64/proc_reg.h",
                     "osfmk/kern/debug.c", "osfmk/kern/kalloc.c", "osfmk/kern/zalloc.c", "osfmk/arm/arm_init.c",
                     "osfmk/mach/arm/vm_param.h", "bsd/kern/bsd_init.c", "bsd/kern/kern_exec.c",

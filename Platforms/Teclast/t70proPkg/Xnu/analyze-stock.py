@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Extract the verified offline stock CPU/GIC/timer description, without RAM guesses."""
+import argparse
 import copy
 import hashlib
 import json
@@ -9,22 +10,28 @@ from pathlib import Path
 import subprocess
 import struct
 import sys
+sys.dont_write_bytecode = True
+from xnu_paths import OUT
 import tempfile
 
 here = Path(__file__).resolve().parent
 repo = here.parents[3]
 project = repo.parent
-if "--locked" not in sys.argv:
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--archive", type=Path, help="Read only vendor_boot.img and dtbo.img from the T70 Pro stock RAR")
+parser.add_argument("--locked", action="store_true", help=argparse.SUPPRESS)
+args = parser.parse_args()
+if not args.locked:
     os.execv(str(repo / "Resources/Scripts/with-build-lock"),
              ["with-build-lock", "T70Pro", "Analyze stock XNU platform", "--",
-              sys.executable, str(Path(__file__).resolve()), "--locked"])
+              sys.executable, str(Path(__file__).resolve()), *sys.argv[1:], "--locked"])
 subprocess.run([sys.executable, str(here / "prepare-sources.py"), "--check"], check=True)
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(project / "xnu-sources/UniXNU/scripts"))
 from unixnu.devicetree import read_fdt, registers, generate, hardware_properties, arm_io_window
 from unixnu.util import Error
 
-stock = project / "analysis/stock-fdt"
+stock = OUT / "stock-fdt"
 expected = {
     "base.dtb": "c42433faf6996c2ba7b6d4d745ce69b5a1723ea4dcb44cbff631ac2710a396f6",
     "board.dtbo": "b64e9993e30179d572aeb702b645ea26ead5b1a63bf98121688e09154cf1def2",
@@ -99,6 +106,30 @@ def dts(info):
         '        interrupts = <1 13 4 0>, <1 14 4 0>, <1 11 4 0>, <1 10 4 0>;\n'
         '    };\n};\n')
 
+if args.archive:
+    stock.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="stock-", dir=stock) as work:
+        pending = Path(work)
+        for member, target in (("vendor_boot", "base.dtb"), ("dtbo", "board.dtbo")):
+            image = subprocess.check_output(["unrar", "p", "-inul", args.archive.resolve(),
+                                             "Firmware/" + member + ".img"])
+            start = image.index(b"\xd0\x0d\xfe\xed")
+            size, = struct.unpack_from(">I", image, start + 4)
+            data = image[start:start + size]
+            require(hashlib.sha256(data).hexdigest() == expected[target], "Unexpected " + target)
+            (pending / target).write_bytes(data)
+        subprocess.run(["fdtoverlay", "-i", pending / "base.dtb", "-o", pending / "effective.dtb",
+                        pending / "board.dtbo"], check=True)
+        for name, pin in expected.items():
+            require(hashlib.sha256((pending / name).read_bytes()).hexdigest() == pin,
+                    "Unexpected firmware input " + name)
+            if (stock / name).exists():
+                require((stock / name).read_bytes() == (pending / name).read_bytes(),
+                        "Existing stock input differs, preserved " + name)
+        for name in expected:
+            if not (stock / name).exists():
+                (pending / name).rename(stock / name)
+
 hashes = {name: hashlib.sha256((stock/name).read_bytes()).hexdigest() for name in expected}
 require(hashes == expected, "Stock DTB hashes changed; inspect new firmware before updating pins")
 root = read_fdt((stock / "effective.dtb").read_bytes())
@@ -119,10 +150,10 @@ for node, prop, value in (("cpus", "reg", bytes(4)), ("timer", "interrupts", byt
     else:
         raise AssertionError("Altered hardware was accepted: " + node)
 
-build = repo / "Build/t70proPkg/XnuPlatform"
+build = OUT / "XnuPlatform"
 build.mkdir(parents=True, exist_ok=True)
 source = here / "t70pro-hardware.dts"
-source.write_text(dts(info))
+require(source.read_text() == dts(info), "Review changes to the checked-in hardware DTS")
 compiled = build / "t70pro-hardware.dtb"
 with tempfile.TemporaryDirectory(prefix="stock-xnu-", dir=build) as temp:
     composed = Path(temp) / "effective.dtb"
@@ -158,12 +189,11 @@ except Error as error:
     require(str(error) == "ADT handoff requires one contiguous DRAM range", str(error))
 else:
     raise AssertionError("Hardware-only DTS was accepted as a bootable ADT")
-inventory = json.loads((stock/"inventory.json").read_text())
 reserved = child(root, "reserved-memory")
 info.update({"status": "offline_platform_verified", "input_sha256": hashes,
     "checks": ["stock hashes", "overlay reproduction", "CPU/IRQ/PSCI rejection cases", "DTS compilation/round-trip", "incomplete ADT rejection"],
     "source_image_hash_rechecked": False, "runtime_fixups_verified": False,
-    "recorded_offline_overlay_applied": inventory.get("offline_overlay_applied"),
+    "overlay_reproduced": True,
     "static_memory_reg": registers(child(root,"memory")), "static_memory_is_runtime_evidence": False,
     "stock_model": root.strings("model"), "generated_model": "Teclast T70 Pro",
     "generated_model_basis": "target board label; not the stock /model property",
@@ -175,10 +205,10 @@ info.update({"status": "offline_platform_verified", "input_sha256": hashes,
     "reserved_memory": [{"name": n.name, "has_fixed_reg": "reg" in n.properties,
         "size_cells": n.cells("size"), "alignment_cells": n.cells("alignment")} for n in reserved.children],
     "bootable_adt": "not_generated_requires_verified_runtime_memory_and_reservations",
-    "kernel_build_report": str(project / "analysis/xnu-kernel-build.json"), "device_boot": "not_run",
+    "kernel_build_report": str(OUT / "analysis/xnu-kernel-build.json"), "device_boot": "not_run",
     "dts": str(source), "dts_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
     "dtb": str(compiled), "dtb_sha256": hashlib.sha256(compiled.read_bytes()).hexdigest()})
-report = project / "analysis/xnu-stock-platform.json"
+report = OUT / "analysis/xnu-stock-platform.json"
 report.write_text(json.dumps(info, indent=2) + "\n")
 print("PASS: stock overlay, eight CPUs, GICv3, PSCI SMC, 13 MHz timer; incomplete ADT refused")
 print("Report:", report)

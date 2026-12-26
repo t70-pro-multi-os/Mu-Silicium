@@ -13,6 +13,8 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+sys.dont_write_bytecode = True
+from xnu_paths import KERNEL, OUT, RELEASE
 
 here = Path(__file__).resolve().parent
 mu = here.parents[3]
@@ -27,7 +29,7 @@ if not args.locked:
              ["with-build-lock", "T70Pro", "Verify built T70PRO kernel", "--",
               sys.executable, str(Path(__file__).resolve()), *sys.argv[1:], "--locked"])
 sys.dont_write_bytecode = True
-report_path = project / f"analysis/xnu-kernel{os_suffix}-verification.json"
+report_path = OUT / f"analysis/xnu-kernel{os_suffix}-verification.json"
 report = {"time_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
           "status": "running", "os_abi": args.os, "device_boot": "not_run", "runtime_crypto_selftests": "not_run"}
 
@@ -36,7 +38,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 try:
-    build = json.loads((project / f"analysis/xnu-kernel{os_suffix}-build.json").read_text())
+    build = json.loads((OUT / f"analysis/xnu-kernel{os_suffix}-build.json").read_text())
     require(build.get("os_abi") == args.os, "Kernel OS ABI selection mismatch")
     require(build["status"] == "passed", "Full kernel build has not passed")
     if args.os == "macos":
@@ -99,7 +101,7 @@ try:
         "decoder_exit_code": result, "decoder_diagnostics": warnings}
     require(result == 0 and not warnings and instructions > 100000, "Kernel instruction decoder failed")
     require(not bad, "Kernel contains unsupported PAC/RCpc-immediate instructions: " + repr(bad))
-    kernel = project / "xnu-sources/xnu-mtk"
+    kernel = KERNEL
     for name, expected in build["kernel_source_sha256"].items():
         require(hashlib.sha256((kernel/name).read_bytes()).hexdigest() == expected,
                 "Kernel source changed since full build: " + name)
@@ -125,7 +127,7 @@ try:
     report["darwinboot_parser"] = {"exit_code": parsed.returncode, "output": parsed.stdout}
     print(parsed.stdout, end="")
     parsed.check_returncode()
-    adt_record = json.loads((project / f"analysis/xnu-adt{os_suffix}-build.json").read_text())
+    adt_record = json.loads((OUT / f"analysis/xnu-adt{os_suffix}-build.json").read_text())
     adt = Path(adt_record["path"])
     require(adt_record == build["adt"] and hashlib.sha256(adt.read_bytes()).hexdigest() == adt_record["sha256"],
             "ADT differs from the full build record")
@@ -138,7 +140,7 @@ try:
     adt_parsed.check_returncode()
     runner_digest = hashlib.sha256((here/"qemu-check.py").read_bytes()).hexdigest()
     observer_files = {
-        "vm_launcher": mu / "Build/t70proPkg/RELEASE_CLANGPDB/AARCH64/T70QemuXnu.efi",
+        "vm_launcher": RELEASE / "AARCH64/T70QemuXnu.efi",
         "darwinboot": stage.parents[1] / "EFI/Teclast/DarwinBoot.efi",
     }
     observer_hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest()
@@ -147,7 +149,7 @@ try:
     report["qemu_evidence"] = {}
     report["ignored_qemu_evidence"] = []
     for case in ("", "-negative-post", "-bsd"):
-        path = project / f"analysis/xnu-qemu{os_suffix}{case}-execution.json"
+        path = OUT / f"analysis/xnu-qemu{os_suffix}{case}-execution.json"
         if not path.is_file():
             continue
         evidence = json.loads(path.read_text())

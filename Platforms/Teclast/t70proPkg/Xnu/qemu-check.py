@@ -15,6 +15,8 @@ import socket
 import struct
 import subprocess
 import sys
+sys.dont_write_bytecode = True
+from xnu_paths import KERNEL, LOGS, OUT, RELEASE
 import uuid
 def parse_root_matching_log(kernel_log):
     waiting = list(re.finditer(r"Waiting on\s*(<dict\b[^>]*>)", kernel_log))
@@ -129,6 +131,30 @@ def _check_root_vnode_evidence():
         assert not root_vnode_evidence({**good, key: bad})["verified"], key
     return good
 
+def missing_init_evidence(observed):
+    # In the Darwin arm64 variadic ABI the path and errno follow the fixed
+    # panic format argument on the stack. Verify against the actual exec log.
+    words = observed.get("panic_stack_words", [])
+    error = words[1] & 0xffffffff if len(words) > 1 else None
+    lines = observed.get("kernel_log_tail", "")
+    entries = [re.sub(r"^\s*\[\s*\d+(?:\.\d+)?\]:\s*", "", line)
+               for line in lines.splitlines()]
+    events = [line for line in entries if line.startswith("YUNLUO: execve ")]
+    launchd = bool(len(events) >= 2 and re.fullmatch(
+        r"YUNLUO: execve /sbin/launchd envp=0x[0-9a-fA-F]+", events[-2]))
+    strings = observed.get("panic_stack_strings", [])
+    proof = {
+        "pid_one": init_process_evidence(observed)["verified"],
+        "exec_entered": launchd,
+        "exec_returned": launchd and events[-1] == "YUNLUO: execve returned 2",
+        "panic": observed.get("stop") == "panic" and
+                 observed.get("panic_format") == "Process 1 exec of %s failed, errno %d @%s:%d",
+        "path_matches": strings[:2] == ["/sbin/launchd", "kern_exec.c"],
+        "enoent": error == 2,
+    }
+    return {**proof, "verified": all(proof.values()), "errno": error, "userspace_execution": "not_run"}
+
+
 def _check_init_process_evidence():
     good = {**_check_root_vnode_evidence(), "init_entry_observed": True, "initproc": 0x5000,
             "init_proc_argument": 0x5000, "initproc_pid": 1, "initproc_cdir": 0x1000,
@@ -147,12 +173,20 @@ here = Path(__file__).resolve().parent
 mu = here.parents[3]
 project = mu.parent
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--cpu", choices=("cortex-a76", "cortex-a55"), default="cortex-a76")
+parser.add_argument("--expect-missing-init", action="store_true",
+                    help="Continue from PID 1 to the expected ENOENT on the blank HFS+ volume")
 parser.add_argument("--os", choices=("ios", "macos"), default="ios")
 parser.add_argument("--prelink", choices=("image4", "security", "security-virtio", "security-t70-ufs", "security-t70-ufs-hfs"), help="Execute an isolated, pinned iOS module candidate")
 parser.add_argument("--negative-post", action="store_true", help="Corrupt only the VM copy of the POST integrity field")
 parser.add_argument("--locked", action="store_true", help=argparse.SUPPRESS)
 parser.add_argument("--checkpoint", choices=("crypto", "bsd", "root-entry", "block", "root", "mount", "root-vnode", "init"), default="crypto")
 args = parser.parse_args()
+if args.expect_missing_init and args.checkpoint != "init":
+    parser.error("--expect-missing-init requires --checkpoint init")
+part, cluster = {"cortex-a55": (0xd05, "E"), "cortex-a76": (0xd0b, "P")}[args.cpu]
+counter_hz = 13_000_000
+qemu_cpu = f"{args.cpu},cntfrq={counter_hz}"
 ufs_candidate = args.prelink in ("security-t70-ufs", "security-t70-ufs-hfs")
 hfs_candidate = args.prelink == "security-t70-ufs-hfs"
 storage_candidate = args.prelink == "security-virtio" or ufs_candidate
@@ -168,25 +202,31 @@ if args.checkpoint in ("block", "root", "mount", "root-vnode", "init") and not s
     parser.error("Block and root-return checkpoints require --prelink security-virtio")
 os_suffix = "-macos" if args.os == "macos" else ""
 case_suffix = ("-prelink-" + args.prelink if args.prelink else "") + ("-negative-post" if args.negative_post else "-" + args.checkpoint if args.checkpoint != "crypto" else "")
+if args.expect_missing_init:
+    case_suffix += "-enoent"
+if args.cpu == "cortex-a55":
+    case_suffix += "-a55"
 if not args.locked:
     os.execv(str(mu / "Resources/Scripts/with-build-lock"),
              ["with-build-lock", "T70Pro", "Offline QEMU XNU execution", "--",
               sys.executable, str(Path(__file__).resolve()), *sys.argv[1:], "--locked"])
 sys.dont_write_bytecode = True
-work = project / ("tools/xnu-qemu" + os_suffix + case_suffix)
+work = OUT / ("tools/xnu-qemu" + os_suffix + case_suffix)
+logs = LOGS / work.name
+logs.mkdir(exist_ok=True)
 esp = work / "esp"
 (esp / "EFI/BOOT").mkdir(parents=True, exist_ok=True)
 (esp / "EFI/Teclast").mkdir(parents=True, exist_ok=True)
 (esp / "xnu").mkdir(exist_ok=True)
-build = mu / "Build/t70proPkg/RELEASE_CLANGPDB/AARCH64"
-stage = mu / ("Build/t70proPkg/RELEASE_CLANGPDB/XnuStage" + os_suffix)
-build_record_path = project / ("analysis/xnu-kernel" + os_suffix + "-build.json")
+build = RELEASE / "AARCH64"
+stage = RELEASE / ("XnuStage" + os_suffix)
+build_record_path = OUT / ("analysis/xnu-kernel" + os_suffix + "-build.json")
 if storage_candidate:
-    build_record_path = project / ("analysis/xnu-kernel-t70-ufs-build.json" if ufs_candidate else "analysis/xnu-kernel-virtio-build.json")
+    build_record_path = OUT / ("analysis/xnu-kernel-t70-ufs-build.json" if ufs_candidate else "analysis/xnu-kernel-virtio-build.json")
 build_record = json.loads(build_record_path.read_text())
 if storage_candidate:
     native_kernel = Path(build_record["image"]["stage"]).resolve()
-    expected_variant_kernel = (project / ("tools/xnu-prelink-ios/" + ("t70-ufs" if ufs_candidate else "virtio") + "-native/kernel.macho")).resolve()
+    expected_variant_kernel = (OUT / ("tools/xnu-prelink-ios/" + ("t70-ufs" if ufs_candidate else "virtio") + "-native/kernel.macho")).resolve()
     if native_kernel != expected_variant_kernel:
         raise RuntimeError("VirtIO build record names the wrong isolated native image stage")
 else:
@@ -202,11 +242,11 @@ if (build_record.get("status") != expected_build_status or build_record.get("os_
 kernel = native_kernel
 prelink_record = None
 if args.prelink:
-    prelink_record = json.loads((project / ("analysis/xnu-ios-" + args.prelink + "-prelink-build.json")).read_text())
+    prelink_record = json.loads((OUT / ("analysis/xnu-ios-" + args.prelink + "-prelink-build.json")).read_text())
     assert prelink_record["status"].startswith("emitted") and prelink_record["native_sha256"] == native_digest
     assert prelink_record["original_sha256"] == "f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969de7"
     kernel = Path(prelink_record["path"]).resolve()
-    assert kernel.is_relative_to((project / "tools/xnu-prelink-ios").resolve())
+    assert kernel.is_relative_to((OUT / "tools/xnu-prelink-ios").resolve())
     assert hashlib.sha256(kernel.read_bytes()).hexdigest() == prelink_record["sha256"]
     assert hashlib.sha256(Path(prelink_record["report"]).read_bytes()).hexdigest() == prelink_record["metadata_sha256"]
     if storage_candidate:
@@ -227,10 +267,10 @@ if ufs_candidate:
         raise RuntimeError("T70 UFS prelink provenance differs from the linked kernel")
     for item in ufs["files"] + ufs["generated_fdt_files"]:
         path = Path(item["path"]).resolve()
-        if not path.is_relative_to(project.resolve()) or hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
+        if not any(path.is_relative_to(root) for root in (project, OUT, KERNEL)) or hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
             raise RuntimeError("T70 UFS source changed after kernel build")
     for path_key, hash_key in (("archive","archive_sha256"),("bindings","bindings_sha256"),
-                               ("generated_catalogue","generated_catalogue_sha256"),("catalogue_object","catalogue_object_sha256")):
+                               ("catalogue_source","catalogue_source_sha256"),("catalogue_object","catalogue_object_sha256")):
         if hashlib.sha256(Path(ufs[path_key]).read_bytes()).hexdigest() != ufs[hash_key]:
             raise RuntimeError("T70 UFS archive or IOKit registration changed")
 for source, destination in ((build / "T70QemuXnu.efi", esp / "EFI/BOOT/BOOTAA64.EFI"),
@@ -256,9 +296,9 @@ root_fixture = None
 root_fixture_sha256 = None
 root_matching_uuid = None
 if storage_candidate:
-    fixture_report_path = project / ("analysis/xnu-hfs-root-fixture.json" if hfs_candidate else "analysis/xnu-qemu-root-fixture.json")
+    fixture_report_path = OUT / ("analysis/xnu-hfs-root-fixture.json" if hfs_candidate else "analysis/xnu-qemu-root-fixture.json")
     fixture_report = json.loads(fixture_report_path.read_text())
-    root_fixture = project / ("tools/xnu-hfs-root-fixture/gpt-hfs-root.raw" if hfs_candidate else "tools/xnu-qemu-root-fixture/gpt-root.raw")
+    root_fixture = OUT / ("tools/xnu-hfs-root-fixture/gpt-hfs-root.raw" if hfs_candidate else "tools/xnu-qemu-root-fixture/gpt-root.raw")
     if Path(fixture_report["path"]).resolve() != root_fixture.resolve():
         raise RuntimeError("The fixture report names an unexpected disk")
     root_fixture_sha256 = hashlib.sha256(root_fixture.read_bytes()).hexdigest()
@@ -283,12 +323,12 @@ if storage_candidate:
     root_device = "virtio-blk-device,drive=root,bus=" + qemu_bus
     qemu_root_drive = "if=none,id=root,format=raw,readonly=on,file=" + str(root_fixture)
     qtree_command = ["qemu-system-aarch64", "-machine", "virt,gic-version=3,acpi=off,virtualization=off",
-                     "-accel", "tcg", "-cpu", "cortex-a76", "-smp", "1", "-m", "1024",
+                     "-accel", "tcg", "-cpu", qemu_cpu, "-smp", "1", "-m", "1024",
                      "-nodefaults", "-display", "none", "-global", "virtio-mmio.force-legacy=false",
                      "-drive", qemu_root_drive, "-device", root_device, "-monitor", "stdio"]
     qtree_result = subprocess.run(qtree_command, input="info qtree\nquit\n", stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True, timeout=20)
-    qtree_path = work / "qemu-qtree.log"
+    qtree_path = logs / "qemu-qtree.log"
     qtree_path.write_text(qtree_result.stdout)
     if qtree_result.returncode:
         raise RuntimeError("QEMU qtree inspection failed: " + qtree_result.stdout[-1000:])
@@ -316,12 +356,12 @@ if storage_candidate:
     dtb_path = work / "qemu-virtio-device-tree.dtb"
     dumpdtb_machine = "virt,gic-version=3,acpi=off,virtualization=off,dumpdtb=" + str(dtb_path)
     dtb_command = ["qemu-system-aarch64", "-machine", dumpdtb_machine, "-accel", "tcg",
-                   "-cpu", "cortex-a76", "-smp", "1", "-m", "1024", "-nodefaults",
+                   "-cpu", qemu_cpu, "-smp", "1", "-m", "1024", "-nodefaults",
                    "-display", "none", "-global", "virtio-mmio.force-legacy=false",
                    "-drive", qemu_root_drive, "-device", root_device]
     dtb_result = subprocess.run(dtb_command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, timeout=20)
-    (work / "qemu-dumpdtb.log").write_text(dtb_result.stdout)
+    (logs / "qemu-dumpdtb.log").write_text(dtb_result.stdout)
     if dtb_result.returncode or not dtb_path.is_file():
         raise RuntimeError("QEMU did not emit the virtual device tree: " + dtb_result.stdout[-1000:])
     fdt_root = read_fdt(dtb_path.read_bytes())
@@ -357,8 +397,7 @@ if storage_candidate:
                              [("AAPL,phandle", struct.pack("<I", gic_entry.scalar("phandle")))]),
         "virtio_adt_node": node("virtio_mmio", hardware_properties(virtio_entry, handles, arm_io_base))}
 
-# Resources are QEMU virt's GICv3, one Cortex-A76 and its actual architectural
-# timer frequency. This fixture is not a tablet DT or tablet execution evidence.
+# QEMU virt supplies the GIC. Match the selected CPU and architectural counter.
 chosen = [("random-seed", os.urandom(256)), *empty_nvram_proxy(),
           ("darwinboot-memory-size", struct.pack("<Q", 0x10000000))]
 if root_matching_uuid:
@@ -372,8 +411,8 @@ if args.prelink:
     chosen.extend([("crypto-hash-method", b"sha2-384\0"),
                    ("amfi-only-platform-code", struct.pack("<I", 1))])
 cpus = node("cpus", children=[node("cpu0", [("reg", struct.pack("<I", 0)),
-    ("device_type", b"cpu\0"), ("compatible", b"arm,cortex-a76\0"), ("state", b"running\0"),
-    ("timebase-frequency", struct.pack("<I", 62500000)), ("cluster-type", struct.pack("<I", ord("P")))])])
+    ("device_type", b"cpu\0"), ("compatible", ("arm," + args.cpu + "\0").encode()), ("state", b"running\0"),
+    ("timebase-frequency", struct.pack("<I", counter_hz)), ("cluster-type", struct.pack("<I", ord(cluster)))])])
 if virtio_runtime:
     arm_io = node("arm-io", [("device_type", b"arm-io\0"), ("#address-cells", struct.pack("<I", 2)),
                               ("#size-cells", struct.pack("<I", 2)),
@@ -467,6 +506,8 @@ gdb_script.write_text("\n".join([
     "            gdb.execute('continue')",
     "            out['init_entry_observed'] = int(gdb.parse_and_eval('$pc')) == " + str(symbols.get("_load_init_program", 0)),
     "            if out['init_entry_observed']: out['init_proc_argument'] = int(gdb.parse_and_eval('$x0')) & ((1<<64)-1)",
+    "            if out['init_entry_observed'] and " + repr(args.expect_missing_init) + ":",
+    "                gdb.execute('continue')",
     "out['pc'] = int(gdb.parse_and_eval('$pc'))",
     "out['stop'] = 'panic' if out['pc'] == " + str(symbols["_panic"]) + " else ('load_init_program' if out.get('init_entry_observed') else ('devfs_kernel_mount' if out.get('root_setup_entry_observed') and out['pc'] == " + str(symbols.get("_devfs_kernel_mount", 0)) + " else ('vfs_mountroot_return' if " + repr(mount_return_probe) + " and out.get('mount_return_address') == out['pc'] else ('IOFindBSDRoot_return' if " + repr(root_return_probe) + " and out.get('root_return_address') == out['pc'] else (" + repr(checkpoint_symbol) + " if out['pc'] == " + str(symbols["_" + checkpoint_symbol]) + " else 'unexpected_stop')))))",
     "out['registers'] = {n:int(gdb.parse_and_eval('$'+n)) & ((1<<64)-1) for n in ['x0','x1','x2','x3','x4','x5','x6','x7','x29','x30','sp','cpsr']}",
@@ -589,15 +630,16 @@ firmware = Path("/usr/share/qemu-efi-aarch64/QEMU_EFI.fd")
 command = ["qemu-system-aarch64", "-machine", "virt,gic-version=3,acpi=off,virtualization=off", "-accel", "tcg"]
 if virtio_runtime:
     command.extend(["-global", "virtio-mmio.force-legacy=false"])
-command.extend(["-cpu", "cortex-a76", "-smp", "1", "-m", "1024", "-bios", str(firmware), "-display", "none",
-                "-serial", "file:" + str(work / "serial.log"), "-monitor", "none", "-nic", "none", "-device", "ramfb",
+command.extend(["-cpu", qemu_cpu, "-smp", "1", "-m", "1024", "-bios", str(firmware), "-display", "none",
+                "-serial", "file:" + str(logs / "serial.log"), "-monitor", "none", "-nic", "none", "-device", "ramfb",
                 "-drive", "if=none,id=esp,format=raw,readonly=on,file=fat:ro:" + str(esp),
                 "-device", "virtio-blk-pci,drive=esp"])
 if virtio_runtime:
     command.extend(["-drive", "if=none,id=root,format=raw,readonly=on,file=" + str(root_fixture),
                     "-device", "virtio-blk-device,drive=root,bus=" + virtio_runtime["bus"]])
 command.extend(["-gdb", "tcp:127.0.0.1:" + str(port), "-S"])
-report = {"status": "running", "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "scope": "selected T70PRO iOS kernel candidate and DarwinBoot in QEMU virt; virtual CPU/GIC fixture",
+report = {"status": "running", "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "scope": "T70PRO kernel and DarwinBoot on QEMU virt",
+           "cpu": args.cpu, "counter_hz": counter_hz, "expect_missing_init": args.expect_missing_init,
            "os_abi": args.os, "kernel_sha256": original_digest, "negative_post": args.negative_post,
            "native_kernel_sha256": native_digest, "native_build_record": str(build_record_path), "prelink_kind": args.prelink, "prelink_record": prelink_record,
            "executed_kernel_sha256": hashlib.sha256((esp / "xnu/kernel.macho").read_bytes()).hexdigest(), "adt_sha256": hashlib.sha256(adt).hexdigest(),
@@ -614,25 +656,33 @@ if virtio_runtime:
         "partition_uuid_from_verified_gpt": root_matching_uuid, "gpt_verification_report": str(fixture_report_path),
         "filesystem_present": hfs_candidate, "mount_observed": False}
 try:
-    with (work / "qemu.log").open("w") as output:
+    with (logs / "qemu.log").open("w") as output:
         process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
         try:
             try:
                 result = subprocess.run(["gdb-multiarch", "-q", "-batch", "-x", str(gdb_script)],
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120 if root_return_probe else 50)
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120 if args.prelink else 50)
             except subprocess.TimeoutExpired as error:
                 partial = error.stdout or ""
                 if isinstance(partial, bytes):
                     partial = partial.decode("utf-8", "replace")
-                (work / "gdb.log").write_text(partial)
+                (logs / "gdb.log").write_text(partial)
                 report["gdb_timed_out"] = True
                 raise RuntimeError("Kernel checkpoint timed out; partial GDB output preserved") from error
-            (work / "gdb.log").write_text(result.stdout)
+            (logs / "gdb.log").write_text(result.stdout)
             report["gdb_exit_code"] = result.returncode
             if not observation.exists():
                 raise RuntimeError("No kernel checkpoint observation; inspect serial.log and gdb.log")
             report["observation"] = json.loads(observation.read_text())
             observed = report["observation"]
+            serial = (logs / "serial.log").read_text(errors="replace")
+            cpu_info = re.search(r"T70-QEMU: MIDR=([0-9a-fA-F]+) CNTFRQ=(\d+)", serial)
+            if not cpu_info:
+                raise RuntimeError("Missing VM CPU/counter observation from UEFI")
+            midr, freq = int(cpu_info[1], 16), int(cpu_info[2])
+            report["uefi_cpu"] = {"midr": hex(midr), "counter_hz": freq}
+            if midr >> 24 != 0x41 or (midr >> 4) & 0xfff != part or freq != counter_hz:
+                raise RuntimeError("UEFI CPU/counter differs from the VM ADT")
             tcr = observed["sysregs"].get("tcr_el1")
             sctlr = observed["sysregs"].get("sctlr_el1", 0)
             report["native_4k_mmu_observed"] = (tcr is not None and bool(sctlr & 1) and
@@ -663,7 +713,13 @@ try:
                 security_ready = (args.checkpoint == "crypto" or
                     (observed["image4_interface"] and
                      (args.prelink == "image4" or observed["amfi_interface"])))
-                if (observed["stop"] != checkpoint or not original_provider or not observed["prng_ready"] or
+                expected_stop = "panic" if args.expect_missing_init else checkpoint
+                if args.expect_missing_init:
+                    report["missing_init"] = missing_init_evidence(observed)
+                    report["init_executable_loaded"] = False
+                    if not report["missing_init"]["verified"]:
+                        raise RuntimeError("Expected PID 1 exec of /sbin/launchd to fail with ENOENT")
+                if (observed["stop"] != expected_stop or not original_provider or not observed["prng_ready"] or
                         observed["source_prelinked_provider_ready"] != 1 or observed["source_crypto_status"] != 5 or
                         not security_ready):
                     raise RuntimeError("Prelinked kernel stopped before " + checkpoint + ": " + observed.get("panic_format", "provider/security state mismatch"))
@@ -782,6 +838,8 @@ try:
                         "next_step": "load_init_program searches for launchd; the blank fixture contains no executable"}
                     if not init_proof["verified"]:
                         raise RuntimeError("PID 1 did not inherit the verified HFS root directory at load_init_program")
+                if args.expect_missing_init:
+                    report["init_process"]["next_step"] = "Supply a compatible system volume containing /sbin/launchd"
                 after_hash = hashlib.sha256(root_fixture.read_bytes()).hexdigest()
                 report["synthetic_root"]["sha256_after"] = after_hash
                 report["synthetic_root"]["unchanged"] = after_hash == root_fixture_sha256
@@ -799,13 +857,15 @@ try:
                     raise RuntimeError("T70 UFS provider was not refused before physical MMIO in QEMU")
             if not report["native_4k_mmu_observed"]:
                 raise RuntimeError("Native 4 KiB page-table configuration was not observed")
-            report["bsd_entry_observed"] = observed["stop"] in ("bsd_init", "IOFindBSDRoot", "IOFindBSDRoot_return", "vfs_mountroot_return", "devfs_kernel_mount", "load_init_program")
+            report["bsd_entry_observed"] = observed["init_entry_observed"] or observed["stop"] in ("bsd_init", "IOFindBSDRoot", "IOFindBSDRoot_return", "vfs_mountroot_return", "devfs_kernel_mount", "load_init_program")
             report["root_selection_entry_observed"] = (observed["stop"] == "IOFindBSDRoot" or bool(observed.get("root_entry_pc")))
             report["root_selection_return_observed"] = observed["stop"] == "IOFindBSDRoot_return"
             report["platform_driver_initialization_complete"] = all(observed[name] == 1 for name in
                 ("armdt_platform_configured", "armdt_platform_cpu_count", "armdt_platform_nvram_proxy",
                  "armcpu_registered", "armcpu_gic_ready"))
             report["timer_interrupt_observed"] = observed["armcpu_timer_interrupts"] > 0
+            if args.checkpoint == "init" and not report["timer_interrupt_observed"]:
+                raise RuntimeError("No architectural timer interrupt observed by PID 1")
             # bsd_init entry can precede asynchronous CPU driver matching.
             # Keep that milestone distinct from the later driver requirement.
             if args.checkpoint != "crypto" and any(observed[name] != 1 for name in
@@ -816,7 +876,9 @@ try:
             assert hashlib.sha256(kernel.read_bytes()).hexdigest() == original_digest
             report["staged_kernel_unchanged"] = True
             report["status"] = "passed"
-            if args.prelink:
+            if args.expect_missing_init:
+                print("PASS: blank HFS+ control reached the expected /sbin/launchd ENOENT panic in PID 1")
+            elif args.prelink:
                 print("PASS: prelinked T70PRO kernel reached", checkpoint,
                       "with original crypto/PRNG; source POST not run; security interfaces:",
                       report["security_interfaces_observed"])
@@ -839,6 +901,6 @@ finally:
             report.update(status="failed", error="QEMU changed the read-only synthetic GPT fixture")
     report["staged_kernel_unchanged"] = hashlib.sha256(kernel.read_bytes()).hexdigest() == original_digest
     report["native_kernel_unchanged"] = hashlib.sha256(native_kernel.read_bytes()).hexdigest() == native_digest
-    report_path = project / ("analysis/xnu-qemu" + os_suffix + case_suffix + "-execution.json")
+    report_path = OUT / ("analysis/xnu-qemu" + os_suffix + case_suffix + "-execution.json")
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     print("Report:", report_path)

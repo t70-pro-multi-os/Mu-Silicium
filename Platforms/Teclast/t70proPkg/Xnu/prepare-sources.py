@@ -30,7 +30,10 @@ for name, spec in sources.items():
         subprocess.run(["git", "-C", str(path), "remote", "add", "origin", spec["url"]], check=True)
         subprocess.run(["git", "-C", str(path), "fetch", "--depth=1", "origin", spec["commit"]], check=True)
         if spec.get("sparse"):
-            subprocess.run(["git", "-C", str(path), "sparse-checkout", "set", *spec["sparse"]], check=True)
+            sparse = list(spec["sparse"])
+            if name == "UniXNU":
+                sparse += ["scripts", "patches/libpthread", "profiles/os/ipados-17.7.11-21H461"]
+            subprocess.run(["git", "-C", str(path), "sparse-checkout", "set", *sparse], check=True)
         subprocess.run(["git", "-C", str(path), "checkout", "--detach", "FETCH_HEAD"], check=True)
     actual = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
     dirty = subprocess.check_output(["git", "-C", str(path), "status", "--porcelain", "--untracked-files=normal"], text=True)

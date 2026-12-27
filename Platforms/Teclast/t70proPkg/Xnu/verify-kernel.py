@@ -15,6 +15,7 @@ import subprocess
 import sys
 sys.dont_write_bytecode = True
 from xnu_paths import KERNEL, OUT, RELEASE
+from xnu_adt import interrupt_routes
 
 here = Path(__file__).resolve().parent
 mu = here.parents[3]
@@ -129,8 +130,15 @@ try:
     parsed.check_returncode()
     adt_record = json.loads((OUT / f"analysis/xnu-adt{os_suffix}-build.json").read_text())
     adt = Path(adt_record["path"])
-    require(adt_record == build["adt"] and hashlib.sha256(adt.read_bytes()).hexdigest() == adt_record["sha256"],
+    adt_data = adt.read_bytes()
+    require(adt_record == build["adt"] and hashlib.sha256(adt_data).hexdigest() == adt_record["sha256"],
             "ADT differs from the full build record")
+    routes = interrupt_routes(adt_data)
+    controller = "/device-tree/arm-io/intc"
+    require(routes == adt_record["iokit_interrupt_routes"] and
+            routes.get(controller) == {"controllers": [controller], "specifier_count": 1} and
+            routes.get("/device-tree/arm-io/timer") == {"controllers": [controller], "specifier_count": 4},
+            "Missing or inconsistent T70 GIC and timer routes in the staged ADT")
     env = os.environ.copy()
     env["LD_PRELOAD"] = subprocess.check_output(["gcc", "-print-file-name=libubsan.so"], text=True).strip()
     adt_parsed = subprocess.run([sys.executable, str(here / "run-upstream-check.py"), "test-adt-window.py", str(adt)],
@@ -148,12 +156,14 @@ try:
     report["current_qemu_efi_sha256"] = observer_hashes
     report["qemu_evidence"] = {}
     report["ignored_qemu_evidence"] = []
-    for case in ("", "-negative-post", "-bsd"):
+    for case in ("", "-negative-post", "-bsd", "-el2-t70-interrupts", "-a55-el2-t70-interrupts"):
         path = OUT / f"analysis/xnu-qemu{os_suffix}{case}-execution.json"
         if not path.is_file():
             continue
         evidence = json.loads(path.read_text())
         if (evidence.get("kernel_sha256") != digest or evidence.get("os_abi") != args.os or
+                (case.endswith("-t70-interrupts") and
+                 evidence.get("hardware_interrupt_adt_sha256") != adt_record["sha256"]) or
                 evidence.get("runner_sha256") != runner_digest or
                 len(observer_hashes) != len(observer_files) or
                 evidence.get("efi_sha256") != observer_hashes):

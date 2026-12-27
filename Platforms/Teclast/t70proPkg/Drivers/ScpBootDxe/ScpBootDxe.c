@@ -10,7 +10,7 @@
 //     ULPOSC2 calibration for 250/330/400 MHz (algorithm v0, fmeter ABIST 36,
 //     ULPOSC2 on/off through the secure monitor), scp_sel on 26 MHz,
 //     SCP_REQ_26M, region query, then the reset release;
-//   stock scp_A_notify_ws, as soon as the SCP reports READY (IPI 9)
+//   stock scp_A_notify_ws, as soon as the SCP reports READY (IPI 22 or 9)
 //     SPM clear 0xFF, ULPOSC code sync (IPI 5) under the awake lock,
 //     scp_sel gated, secure op 12, SCP_REQ_26M dropped.
 //
@@ -66,11 +66,14 @@
 #define SCP_CFG_SPM_CLEAR   (SCP_CFG + 0x94)
 #define MBOX1               0x107FC000UL
 #define MBOX1_SET           (MBOX1 + 0x100)
-#define MBOX1_CLR           (MBOX1 + 0x10C)
-// Mailbox 1 slots (8 bytes each) from the stock send/recv tables.
-#define SLOT_C_SLEEP        2U    // IPI 5 out, 2 words
-#define SLOT_READY          15U   // IPI 9 in, 1 word
-#define SLOT_C_SLEEP_ACK    21U   // IPI 5 ack in, 1 word
+#define MBOX3               0x107FE000UL
+#define MBOX_CLR(Base)      ((Base) + 0x10C)
+// Stock send/recv tables allocate 8-byte slots. Both READY routes
+// land at slot 15. C_SLEEP stays on mailbox 1 regardless of READY.
+#define SLOT_C_SLEEP        2U    // mailbox 1, IPI 5 out, 2 words
+#define SLOT_READY          15U   // mailbox 3, IPI 22 or mailbox 1, IPI 9
+#define SLOT_C_SLEEP_ACK    21U   // mailbox 1, IPI 5 ack in, 1 word
+#define SCP_TCM_BYTES       0xC0000U
 
 // Clocks (clk-mt6789 scp_sel, clk-fmeter-mt6789).
 #define TOPCKGEN            0x10000000UL
@@ -118,7 +121,12 @@
 #define SCP_SYNC_ULPOSC     7U
 
 #define READY_MS            10000U   // stock SCP_READY_TIMEOUT (10 * HZ), scp_helper.c:74
-#define SYNC_ACK_MS         100U
+// RV55_A sends READY before starting its scheduler. IPI 5 is handled
+// by an ISR, but its answer is sent by the slp_ipi_debug task. Allow
+// startup time for the first answer and use the reference scp_dvfs.c
+// 500 ms budget once that task is running. Return on the first reply.
+#define FIRST_SYNC_ACK_MS   5000U
+#define SYNC_ACK_MS         500U
 #define SLEEP_ACK_MS        500U
 #define MBOX_BUSY_US        10000U
 
@@ -476,7 +484,7 @@ Calibrate (VOID)
   return 0;
 }
 
-// ---- Mailbox 1 and the awake lock -----------------------------------------
+// ---- Mailboxes and the awake lock -----------------------------------------
 
 // Stock scp_awake_lock/unlock: the status is cleared whether or not the SCP
 // took the request.
@@ -495,18 +503,54 @@ AwakeRequest (UINT32 Value, UINT32 Busy)
   return State == 0xA0U;
 }
 
-// Wait for one inbound message and take it in the order of stock mtk_mbox_isr:
-// payload, SPM wake source (scp_clr_spm_reg), then the mailbox bit.
-STATIC INT32
-Receive (UINT32 Slot, UINT32 TimeoutMs, UINT32 *Value)
+// mtk_mbox_isr: take the payload before clearing the SPM wake source,
+// then acknowledge only the consumed pin on the originating mailbox.
+STATIC VOID
+Acknowledge (UINTN Box, UINT32 Slot)
 {
-  for (UINT32 Waited = 0; !(MmioRead32 (MBOX1_CLR) & (1U << Slot)); ++Waited) {
-    if (Waited >= TimeoutMs) return E_TIMEOUT;
+  MmioWrite32 (SCP_CFG_SPM_CLEAR, 1);
+  MmioWrite32 (MBOX_CLR (Box), 1U << Slot);
+}
+
+// G3D1 V1.08 scp.img sends IPI_IN_SCP_READY_1 (22). Stock scp.ko
+// registers the same handler for READY_0 (9). Poll both within one
+// deadline: waiting for the wrong route first can miss the awake window.
+STATIC INT32
+ReceiveReady (UINT32 *Value)
+{
+  STATIC CONST UINTN Boxes[] = { MBOX3, MBOX1 };
+  for (UINT32 Waited = 0; ; ++Waited) {
+    for (UINTN Index = 0; Index < ARRAY_SIZE (Boxes); ++Index) {
+      UINTN Box = Boxes[Index];
+      if (!(MmioRead32 (MBOX_CLR (Box)) & (1U << SLOT_READY))) continue;
+      *Value = MmioRead32 (Box + SLOT_READY * 8U);
+      if (*Value != SCP_TCM_BYTES) return E_IMAGE;
+      Acknowledge (Box, SLOT_READY);
+      return 0;
+    }
+    if (Waited >= READY_MS) return E_TIMEOUT;
     MicroSecondDelay (1000);
   }
-  if (Value != NULL) *Value = MmioRead32 (MBOX1 + Slot * 8U);
-  MmioWrite32 (SCP_CFG_SPM_CLEAR, 1);
-  MmioWrite32 (MBOX1_CLR, 1U << Slot);
+}
+
+STATIC INT32
+ReceiveSleepAck (UINT32 TimeoutMs)
+{
+  for (UINT32 Waited = 0; ; ++Waited) {
+    UINT32 Pending = MmioRead32 (MBOX_CLR (MBOX1));
+    if (Pending == MAX_UINT32) return E_MAP;
+    if (Pending & (1U << SLOT_C_SLEEP_ACK)) break;
+    if (Waited >= TimeoutMs) {
+      // Snapshot delivery while we still own the awake lock. The request
+      // bit clears when the SCP consumes it, not when its task replies.
+      if (MmioRead32 (MBOX1_SET) & (1U << SLOT_C_SLEEP)) {
+        mFlags |= MTK_SCP_FLAG_TX_PENDING;
+      }
+      return E_TIMEOUT;
+    }
+    MicroSecondDelay (1000);
+  }
+  Acknowledge (MBOX1, SLOT_C_SLEEP_ACK);
   return 0;
 }
 
@@ -525,11 +569,18 @@ SendCSleep (UINT32 Word0, UINT32 Word1, UINT32 AckMs)
     MicroSecondDelay (10);
   }
   if (Reason == 0) {
+    // IPI 5 has no sequence number. No command is outstanding here, so
+    // discard an old completion before issuing the new command exactly once.
+    UINT32 Pending = MmioRead32 (MBOX_CLR (MBOX1));
+    if (Pending == MAX_UINT32) Reason = E_MAP;
+    else if (Pending & (1U << SLOT_C_SLEEP_ACK)) Acknowledge (MBOX1, SLOT_C_SLEEP_ACK);
+  }
+  if (Reason == 0) {
     MmioWrite32 (MBOX1 + SLOT_C_SLEEP * 8U, Word0);
     MmioWrite32 (MBOX1 + SLOT_C_SLEEP * 8U + 4U, Word1);
     MemoryFence ();
     MmioWrite32 (MBOX1_SET, 1U << SLOT_C_SLEEP);
-    Reason = Receive (SLOT_C_SLEEP_ACK, AckMs, NULL);
+    Reason = ReceiveSleepAck (AckMs);
   }
   if (!AwakeRequest (AWAKE_UNLOCK, BIT1) && Reason == 0) Reason = E_AWAKE;
   return Reason;
@@ -602,7 +653,7 @@ Start (VOID)
 {
   STATIC CONST struct { UINTN Base; UINTN Bytes; } Windows[] = {
     { TOPCKGEN, SIZE_4KB }, { INFRACFG_AO, SIZE_4KB }, { APMIXED, SIZE_4KB },
-    { SCP_CFG, SIZE_4KB }, { MBOX1, SIZE_4KB },
+    { SCP_CFG, SIZE_4KB }, { MBOX1, SIZE_4KB }, { MBOX3, SIZE_4KB },
   };
   INT32 Reason;
   UINT32 Value;
@@ -647,7 +698,7 @@ Start (VOID)
   // Only READY proves the release. An idle SCP may sleep, so it is taken here
   // and not at a later event.
   Step (MTK_SCP_STEP_READY);
-  Reason = Receive (SLOT_READY, READY_MS, &Value);
+  Reason = ReceiveReady (&Value);
   if (Reason != 0) { FailHeld (MTK_SCP_STEP_READY, Reason); return; }
   Rec (0x30, (UINT32)DivU64x32 (GetTimeInNanoSecond (GetPerformanceCounter () - Released), 1000000U));
   Rec (0x34, Value);
@@ -656,8 +707,13 @@ Start (VOID)
 
   Step (MTK_SCP_STEP_SYNC);
   for (UINTN Index = 0; Index < ARRAY_SIZE (mTargets); ++Index) {
-    Reason = SendCSleep (SCP_SYNC_ULPOSC, mTargets[Index].Mhz | (mCodes[Index] << 16), SYNC_ACK_MS);
-    if (Reason != 0) { FailHeld (MTK_SCP_STEP_SYNC, Reason); return; }
+    Reason = SendCSleep (SCP_SYNC_ULPOSC, mTargets[Index].Mhz | (mCodes[Index] << 16),
+                         Index == 0 ? FIRST_SYNC_ACK_MS : SYNC_ACK_MS);
+    if (Reason != 0) {
+      mFlags |= (UINT32)(Index + 1U) << MTK_SCP_SYNC_INDEX_SHIFT;
+      FailHeld (MTK_SCP_STEP_SYNC, Reason);
+      return;
+    }
   }
   mFlags |= MTK_SCP_FLAG_SYNCED;
 

@@ -114,6 +114,9 @@ static struct {
 static UINT8 TxPayload[MSDC_TEST_TX_CAPACITY];
 static unsigned TxExpected, TxQueued, TxPending, TxDrained, TxPolls, TxBusyPolls;
 static BOOLEAN TxStreaming, TxStarted, TxNoComplete, TxEarlyComplete;
+static UINT64 TxStepNs;      // the card needs this long for 32 bytes
+static unsigned TxStallAt;   // it takes no more after this many bytes
+static UINT64 TxStallNs;     // when it stopped
 // Optional byte source for integration fixtures; default fixed-pattern tests unchanged.
 static CONST UINT8 *RxSource;
 static UINTN RxSourceSize,RxSourcePosition;
@@ -123,6 +126,9 @@ static UINT8 RxByte(void) {
 }
 static UINT32 StreamRemaining, StreamError;
 static unsigned StreamErrorAfterReads, FifoDelayPolls;
+static UINT32 StreamRate;    // bytes per second the card delivers
+static UINT32 StreamStallAt; // the card stops with this many bytes left
+static UINT64 StreamStallNs; // when it did
 static BOOLEAN StreamStall, StreamStarted, StreamNoComplete, StreamEmptyComplete;
 static unsigned BusyReads, BusyClearAfter;
 static UINT32 BusyClearMask;
@@ -143,6 +149,7 @@ static EFI_HANDLE ChildHandle=(EFI_HANDLE)(UINTN)0x77;
 static EFI_BLOCK_IO_MEDIA ChildMedia;
 static EFI_BLOCK_IO_PROTOCOL ChildBlockIo;
 static BOOLEAN ChildPathInstalled, ChildParentOpen, ChildBlockIoInstalled;
+static BOOLEAN DriverOpen; // the SD driver holds the controller: from its Start to its Stop
 static BOOLEAN ChildConnectSucceeds;
 static EFI_STATUS OpenInfoStatus, ChildDevicePathStatus, ChildBlockIoStatus;
 UINT32 EFIAPI MmioRead32(UINTN a) {
@@ -151,6 +158,10 @@ UINT32 EFIAPI MmioRead32(UINTN a) {
   if (TxStreaming && TxStarted && off==MSDC_INT && !(Regs[off/4]&MSDC_INT_CMDRDY)) {
     TxPolls++;
     unsigned drained=MIN(TxPending,32U);
+    if (TxStallAt && TxDrained>=TxStallAt) {
+      if (!TxStallNs) TxStallNs=TimeNs;
+      drained=0; TimeNs+=1000000ULL;
+    } else if (drained) TimeNs+=TxStepNs;
     TxPending-=drained;TxDrained+=drained;
     CHECK(TxDrained<=TxQueued && TxQueued<=TxExpected);
     if ((TxDrained==TxExpected && !TxNoComplete) ||
@@ -170,12 +181,15 @@ UINT32 EFIAPI MmioRead32(UINTN a) {
       if (Bus.On) FifoBytes=MSDC_FIFO_SIZE; // of the broken block
       return Regs[off/4];
     }
-    if (StreamStall) { TimeNs+=1000000ULL; }
+    if (StreamStall || (StreamStallAt && StreamRemaining<=StreamStallAt && !FifoBytes)) {
+      if (!StreamStallNs) StreamStallNs=TimeNs;
+      TimeNs+=1000000ULL;
+    }
     else if (!FifoBytes) {
       FifoBytes=MIN(StreamRemaining,MSDC_FIFO_SIZE);
       StreamRemaining-=FifoBytes;
       /* Model 2.5 MB/s card delivery (within the 25 MHz, 1-bit bus), independently of CPU polling delays. */
-      TimeNs+=(UINT64)FifoBytes*1000000000ULL/2500000ULL;
+      TimeNs+=(UINT64)FifoBytes*1000000000ULL/StreamRate;
       if (!StreamRemaining && !StreamNoComplete) Regs[off/4]|=MSDC_INT_XFER_COMPL;
     }
   }
@@ -370,10 +384,12 @@ static void Reset(MSDC_PRIVATE_DATA *p) {
   memset(Regs,0,sizeof(Regs)); TimeNs=0; Writes=Commands=AutoClear=AutoCommand=FifoBytes=0;
   TxCompletionStatus=0;RxSource=NULL;RxSourceSize=RxSourcePosition=0;
   TxStreaming=TxStarted=TxNoComplete=TxEarlyComplete=FALSE;
-  TxExpected=TxQueued=TxPending=TxDrained=TxPolls=TxBusyPolls=0;
+  TxExpected=TxQueued=TxPending=TxDrained=TxPolls=TxBusyPolls=TxStallAt=0;
+  TxStepNs=TxStallNs=0;
   memset(TxPayload,0,sizeof(TxPayload));
   StreamErrorAfterReads=0; HostFailed=FALSE; memset(&Bus,0,sizeof(Bus));
   SourceClockOn=TRUE; TrackClockGating=FALSE; gPlatformInfo.AsyncFifo=FALSE;
+  StreamRate=2500000; StreamStallAt=0; StreamStallNs=0;
   StreamRemaining=StreamError=FifoDelayPolls=0; StreamStall=StreamStarted=StreamNoComplete=StreamEmptyComplete=FALSE;
   BusyReads=BusyClearAfter=BusyClearMask=0;
   FailIdentifyCommand=MAX_UINT32; FailIdentifyInterrupt=0;
@@ -754,6 +770,14 @@ static void TransferTimeoutTests(void) {
   CHECK(packet.TransactionStatus==status && !p.CommandActive && CurrentTpl==TPL_APPLICATION);
   CHECK(TimeNs>5000000000ULL && TimeNs<packet.Timeout*1000ULL);
   CHECK(buffer[0]==0x11 && buffer[bytes-1]==0x44);
+  // Slower than the budget allows for the whole transfer, but never standing still.
+  Reset(&p); AutoClear=AutoCommand=1; StreamRemaining=bytes; StreamRate=1000000;
+  CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_SUCCESS && !StreamRemaining && !FifoBytes);
+  CHECK(TimeNs>packet.Timeout*1000ULL && buffer[0]==0x11 && buffer[bytes-1]==0x44);
+  // A card that stops halfway has the budget from its last data on.
+  Reset(&p); AutoClear=AutoCommand=1; StreamRemaining=bytes; StreamStallAt=bytes/2;
+  CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_TIMEOUT && StreamStallNs>5000000000ULL && StreamRemaining==bytes/2);
+  CHECK(TimeNs-StreamStallNs>=packet.Timeout*1000ULL-1000000ULL && TimeNs-StreamStallNs<packet.Timeout*1000ULL+2000000ULL);
   Reset(&p); AutoClear=AutoCommand=1; StreamRemaining=bytes; StreamStall=TRUE;
   CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_TIMEOUT);
   CHECK(packet.TransactionStatus==EFI_TIMEOUT && !p.CommandActive && CurrentTpl==TPL_APPLICATION);
@@ -773,6 +797,21 @@ static void TransferTimeoutTests(void) {
   packet.InTransferLength=512; packet.Timeout=MAX_UINT64;
   CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_SUCCESS);
   CHECK(p.TimeoutNs==(MAX_UINT64/1000ULL)*1000ULL);
+  // Writes have the same limit: 32 ms for the whole, 4 ms for each FIFO fill.
+  gPlatformInfo.ReadOnly=FALSE; gPlatformInfo.SdBlockWritesOnly=TRUE;
+  cmd.CommandIndex=25; packet.InDataBuffer=NULL; packet.InTransferLength=0;
+  packet.OutDataBuffer=buffer; packet.OutTransferLength=1024; packet.Timeout=5000;
+  Reset(&p); AutoClear=AutoCommand=1; TxStreaming=TRUE; TxExpected=1024; TxStepNs=1000000ULL;
+  CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_SUCCESS && TxDrained==1024 && TimeNs>=32000000ULL);
+  // A card that stops halfway fails the write once it has taken nothing for that long.
+  Reset(&p); AutoClear=AutoCommand=1; TxStreaming=TRUE; TxExpected=1024; TxStepNs=1000000ULL; TxStallAt=512;
+  CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_TIMEOUT && TxDrained==512 && !p.CommandActive);
+  CHECK(TxStallNs>=16000000ULL && TimeNs-TxStallNs>=1000000ULL && TimeNs-TxStallNs<=6000000ULL);
+  // One that never reports the end does too.
+  Reset(&p); AutoClear=AutoCommand=1; TxStreaming=TRUE; TxExpected=1024; TxNoComplete=TRUE;
+  CHECK(MsdcPassThru(&p.PassThru,0,&packet,NULL)==EFI_TIMEOUT && TxDrained==1024 && !p.CommandActive);
+  CHECK(TimeNs>=5000000ULL && TimeNs<7000000ULL);
+  gPlatformInfo.SdBlockWritesOnly=FALSE; gPlatformInfo.ReadOnly=TRUE;
   free(buffer);
 }
 int main(void) {
@@ -965,7 +1004,7 @@ static VOID DestroyChild(VOID) {
     free(ChildPath);
     ChildPath=NULL;
   }
-  ChildPathInstalled=ChildParentOpen=ChildBlockIoInstalled=FALSE;
+  ChildPathInstalled=ChildParentOpen=ChildBlockIoInstalled=DriverOpen=FALSE;
 }
 
 static VOID CreateChild(VOID) {
@@ -975,6 +1014,7 @@ static VOID CreateChild(VOID) {
     (EFI_DEVICE_PATH_PROTOCOL *)InstalledPath,
     (EFI_DEVICE_PATH_PROTOCOL *)&gSDDevicePathTemplate);
   CHECK(ChildPath!=NULL);
+  DriverOpen=TRUE;
   ChildPathInstalled=TRUE;
   ChildParentOpen=TRUE;
   ChildBlockIoInstalled=TRUE;
@@ -1017,16 +1057,25 @@ static EFI_STATUS EFIAPI MockOpenProtocolInformation(
   *EntryCount=0;
   // Failed enumeration does not transfer ownership of its output buffer.
   if (EFI_ERROR(OpenInfoStatus)) { *EntryBuffer=(VOID *)(UINTN)0xdead; return OpenInfoStatus; }
-  if (ChildPathInstalled && ChildParentOpen) {
-    *EntryBuffer=malloc(sizeof(**EntryBuffer));
+  if (DriverOpen || (ChildPathInstalled && ChildParentOpen)) {
+    *EntryBuffer=malloc(2*sizeof(**EntryBuffer));
     if (*EntryBuffer==NULL) return EFI_OUT_OF_RESOURCES;
-    (*EntryBuffer)[0]=(EFI_OPEN_PROTOCOL_INFORMATION_ENTRY){
+  }
+  if (DriverOpen) {
+    (*EntryBuffer)[(*EntryCount)++]=(EFI_OPEN_PROTOCOL_INFORMATION_ENTRY){
+      .AgentHandle=(EFI_HANDLE)(UINTN)0x88,
+      .ControllerHandle=Handle,
+      .Attributes=EFI_OPEN_PROTOCOL_BY_DRIVER,
+      .OpenCount=1
+    };
+  }
+  if (ChildPathInstalled && ChildParentOpen) {
+    (*EntryBuffer)[(*EntryCount)++]=(EFI_OPEN_PROTOCOL_INFORMATION_ENTRY){
       .AgentHandle=(EFI_HANDLE)(UINTN)0x88,
       .ControllerHandle=ChildHandle,
       .Attributes=EFI_OPEN_PROTOCOL_BY_CHILD_CONTROLLER,
       .OpenCount=1
     };
-    *EntryCount=1;
   }
   return EFI_SUCCESS;
 }
@@ -1328,6 +1377,9 @@ static void HotplugTests(void) {
   ChildConnectSucceeds=FALSE;
   ChildParentOpen=FALSE;
   beforeCmd=Commands;
+  // It also looks like a Start about to link its child, for a second.
+  for(unsigned n=0;n<50;n++) Poll(Installed);
+  CHECK(Reinstalls==0 && ChildPathInstalled && Installed->ChildConnectionPending);
   Poll(Installed);
   CHECK(Installed->MediaReady && Installed->ChildConnectionPending &&
         !ChildPathInstalled && Commands==beforeCmd);
@@ -1335,6 +1387,50 @@ static void HotplugTests(void) {
   for(unsigned n=0;n<100 && Installed->ChildConnectionPending;n++) Poll(Installed);
   CHECK(!Installed->ChildConnectionPending && ChildPathInstalled && ChildParentOpen &&
         ChildMedia.LastBlock==Installed->SdInfo.LastBlock && Commands==beforeCmd);
+  Dispose();
+
+  // The timer interrupts the Start of the SD driver between two commands. A
+  // reinstall would stop the driver under its own Start, so there is none until
+  // the child is linked, however long that takes.
+  Setup(); ChildConnectSucceeds=FALSE; Present=TRUE;
+  AutoClear=AutoCommand=AutoIdentify=1; Regs[MSDC_PS/4]=BIT16;
+  CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && Installed->MediaReady && !ChildPathInstalled);
+  DriverOpen=TRUE;
+  for(unsigned n=0;n<20;n++) {
+    for(unsigned quiet=0;quiet<50;quiet++) Poll(Installed);
+    CHECK(Reinstalls==0 && DriverOpen && Installed->MediaReady && Installed->ChildConnectionPending);
+    if (n&1) CHECK(MsdcPassThru(&Installed->PassThru,0,&packet,NULL)==EFI_SUCCESS);
+    else { CHECK(MsdcBuildDevicePath(&Installed->PassThru,0,&node)==EFI_SUCCESS); FreePool(node); }
+  }
+  CreateChild(); ChildParentOpen=FALSE; Poll(Installed);
+  CHECK(Reinstalls==0 && ChildPathInstalled && Installed->ChildConnectionPending);
+  ChildParentOpen=TRUE; Poll(Installed);
+  CHECK(Reinstalls==0 && ChildPathInstalled && !Installed->ChildConnectionPending);
+  Dispose();
+
+  // A driver that keeps the controller without a child and without a command
+  // for a second is not in its Start: connect it again.
+  Setup(); ChildConnectSucceeds=FALSE; Present=TRUE;
+  AutoClear=AutoCommand=AutoIdentify=1; Regs[MSDC_PS/4]=BIT16;
+  CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && Installed->MediaReady && !ChildPathInstalled);
+  DriverOpen=TRUE; ChildConnectSucceeds=TRUE;
+  for(unsigned n=0;n<50;n++) Poll(Installed);
+  CHECK(Reinstalls==0);
+  Poll(Installed);
+  CHECK(Reinstalls==1 && ChildPathInstalled && !Installed->ChildConnectionPending);
+  Dispose();
+
+  // The card goes during Start. Its commands fail and it gives the controller
+  // back by itself; only then is the old card gone.
+  Setup(); ChildConnectSucceeds=FALSE; Present=TRUE;
+  AutoClear=AutoCommand=AutoIdentify=1; Regs[MSDC_PS/4]=BIT16;
+  CHECK(InitMsdc(NULL,NULL)==EFI_SUCCESS && Installed->MediaReady && !ChildPathInstalled);
+  DriverOpen=TRUE; Present=FALSE;
+  for(unsigned n=0;n<3;n++) Poll(Installed);
+  CHECK(Reinstalls==0 && DriverOpen && Installed->ChildWithdrawalPending);
+  CHECK(MsdcPassThru(&Installed->PassThru,0,&packet,NULL)==EFI_NO_MEDIA);
+  DriverOpen=FALSE; Poll(Installed);
+  CHECK(Reinstalls==0 && !Installed->ChildWithdrawalPending && !Installed->MediaAnnounced);
   Dispose();
 
   // An OpenProtocolInformation failure is unknown state and must not be

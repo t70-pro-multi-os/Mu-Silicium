@@ -17,6 +17,7 @@ import subprocess
 import sys
 sys.dont_write_bytecode = True
 from xnu_paths import KERNEL, LOGS, OUT, RELEASE
+from xnu_adt import read_nodes
 import uuid
 def parse_root_matching_log(kernel_log):
     waiting = list(re.finditer(r"Waiting on\s*(<dict\b[^>]*>)", kernel_log))
@@ -177,28 +178,40 @@ parser.add_argument("--cpu", choices=("cortex-a76", "cortex-a55"), default="cort
 parser.add_argument("--expect-missing-init", action="store_true",
                     help="Continue from PID 1 to the expected ENOENT on the blank HFS+ volume")
 parser.add_argument("--os", choices=("ios", "macos"), default="ios")
-parser.add_argument("--prelink", choices=("image4", "security", "security-virtio", "security-t70-ufs", "security-t70-ufs-hfs"), help="Execute an isolated, pinned iOS module candidate")
+parser.add_argument("--t70-interrupts", action="store_true",
+                    help="Use the staged T70 interrupt references with QEMU GIC addresses")
+parser.add_argument("--firmware-el", choices=(1, 2), type=int, default=1,
+                    help="Start the EFI firmware at EL1 or EL2 and check the EL1 kernel checkpoint")
+parser.add_argument("--prelink", choices=("image4", "security", "security-virtio", "security-t70-ufs", "security-t70-ufs-hfs", "security-t70-ufs-apfs"), help="Execute an isolated, pinned iOS module candidate")
 parser.add_argument("--negative-post", action="store_true", help="Corrupt only the VM copy of the POST integrity field")
+parser.add_argument("--view", action="store_true", help="Save a live read-only boot view and the final QEMU frame")
 parser.add_argument("--locked", action="store_true", help=argparse.SUPPRESS)
-parser.add_argument("--checkpoint", choices=("crypto", "bsd", "root-entry", "block", "root", "mount", "root-vnode", "init"), default="crypto")
+parser.add_argument("--checkpoint", choices=("crypto", "bsd", "root-entry", "block", "root", "mount", "root-auth", "root-vnode", "init"), default="crypto")
 args = parser.parse_args()
 if args.expect_missing_init and args.checkpoint != "init":
     parser.error("--expect-missing-init requires --checkpoint init")
 part, cluster = {"cortex-a55": (0xd05, "E"), "cortex-a76": (0xd0b, "P")}[args.cpu]
 counter_hz = 13_000_000
 qemu_cpu = f"{args.cpu},cntfrq={counter_hz}"
-ufs_candidate = args.prelink in ("security-t70-ufs", "security-t70-ufs-hfs")
+qemu_machine = "virt,gic-version=3,acpi=off,virtualization=" + ("on" if args.firmware_el == 2 else "off")
+ufs_candidate = args.prelink in ("security-t70-ufs", "security-t70-ufs-hfs", "security-t70-ufs-apfs")
 hfs_candidate = args.prelink == "security-t70-ufs-hfs"
+apfs_candidate = args.prelink == "security-t70-ufs-apfs"
+root_media_key = "restore_root" if apfs_candidate else "synthetic_root"
 storage_candidate = args.prelink == "security-virtio" or ufs_candidate
+if args.t70_interrupts and storage_candidate:
+    parser.error("--t70-interrupts cannot be combined with the VirtIO storage fixture")
 if args.checkpoint in ("mount", "root-vnode", "init") and not hfs_candidate:
-    parser.error("Mount and later checkpoints require --prelink security-t70-ufs-hfs")
+    parser.error("These mount and startup checkpoints use --prelink security-t70-ufs-hfs")
+if args.checkpoint == "root-auth" and not (hfs_candidate or apfs_candidate):
+    parser.error("Root authentication observation requires the HFS control or the APFS restore disk")
 if args.negative_post and args.checkpoint != "crypto":
     parser.error("The integrity refusal control stops at the crypto checkpoint")
 if args.prelink and (args.os != "ios" or args.negative_post):
     parser.error("Prelinked module trials require iOS and cannot use the native POST corruption control")
-if storage_candidate and args.checkpoint not in ("block", "root", "mount", "root-vnode", "init"):
+if storage_candidate and args.checkpoint not in ("block", "root", "mount", "root-auth", "root-vnode", "init"):
     parser.error("Storage candidates require a block, root or supported later checkpoint")
-if args.checkpoint in ("block", "root", "mount", "root-vnode", "init") and not storage_candidate:
+if args.checkpoint in ("block", "root", "mount", "root-auth", "root-vnode", "init") and not storage_candidate:
     parser.error("Block and root-return checkpoints require --prelink security-virtio")
 os_suffix = "-macos" if args.os == "macos" else ""
 case_suffix = ("-prelink-" + args.prelink if args.prelink else "") + ("-negative-post" if args.negative_post else "-" + args.checkpoint if args.checkpoint != "crypto" else "")
@@ -206,6 +219,10 @@ if args.expect_missing_init:
     case_suffix += "-enoent"
 if args.cpu == "cortex-a55":
     case_suffix += "-a55"
+if args.firmware_el == 2:
+    case_suffix += "-el2"
+if args.t70_interrupts:
+    case_suffix += "-t70-interrupts"
 if not args.locked:
     os.execv(str(mu / "Resources/Scripts/with-build-lock"),
              ["with-build-lock", "T70Pro", "Offline QEMU XNU execution", "--",
@@ -291,38 +308,61 @@ common = project / "xnu-sources/UniXNU"
 sys.path.insert(0, str(common / "scripts"))
 from unixnu.devicetree import (node, empty_nvram_proxy, read_fdt, registers, physical,
                                 hardware_properties, arm_io_window)
+def file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 virtio_runtime = None
 root_fixture = None
 root_fixture_sha256 = None
 root_matching_uuid = None
 if storage_candidate:
-    fixture_report_path = OUT / ("analysis/xnu-hfs-root-fixture.json" if hfs_candidate else "analysis/xnu-qemu-root-fixture.json")
-    fixture_report = json.loads(fixture_report_path.read_text())
-    root_fixture = OUT / ("tools/xnu-hfs-root-fixture/gpt-hfs-root.raw" if hfs_candidate else "tools/xnu-qemu-root-fixture/gpt-root.raw")
-    if Path(fixture_report["path"]).resolve() != root_fixture.resolve():
-        raise RuntimeError("The fixture report names an unexpected disk")
-    root_fixture_sha256 = hashlib.sha256(root_fixture.read_bytes()).hexdigest()
-    fixture_verification = fixture_report.get("verification", {})
-    required_gpt_facts = ("primary_header_crc_valid", "backup_header_crc_valid",
-        "primary_partition_array_crc_valid", "backup_partition_array_crc_valid", "protective_mbr_valid")
-    expected_fixture_status = "verified_synthetic_hfsplus_gpt_fixture" if hfs_candidate else "fixture_verified_not_filesystem"
-    self_checks = fixture_report.get("malformed_input_self_checks", []) if hfs_candidate else fixture_verification.get("malformed_input_self_checks", [])
-    if hfs_candidate and (fixture_report.get("filesystem_type") != "HFS+" or
-            fixture_report.get("read_only_fsck", {}).get("exit_code") != 0 or
-            not fixture_report.get("read_only_fsck", {}).get("standard_clean") or
-            fixture_report.get("builder_script_sha256") != hashlib.sha256((here / "prepare-hfs-root-fixture.py").read_bytes()).hexdigest()):
-        raise RuntimeError("The HFS fixture lacks current formatting/fsck evidence")
-    if (fixture_report.get("status") != expected_fixture_status or
-            fixture_report.get("mounted") is not False or fixture_report.get("sha256") != root_fixture_sha256 or
-            fixture_report.get("bytes") != root_fixture.stat().st_size or root_fixture.stat().st_size % 512 or
-            not all(fixture_verification.get(name) is True for name in required_gpt_facts) or
-            len(self_checks) != (7 if hfs_candidate else 5)):
-        raise RuntimeError("The isolated root image is not the verified synthetic GPT fixture")
-    root_matching_uuid = str(uuid.UUID(fixture_report["verification"]["partition_guid"])).upper()
+    if apfs_candidate:
+        # Pin the restore disk for reproducibility. XNU independently asks
+        # Apple's APFS driver to authenticate the mounted root.
+        fixture_report_path = OUT / "analysis/xnu-ipados-qemu-disks.json"
+        fixture_report = json.loads(fixture_report_path.read_text())
+        image = fixture_report["images"]["OS"]
+        root_fixture = OUT / "tools/xnu-os-ios/ipsw/21H461/OS.gpt.raw"
+        root_fixture_sha256 = file_digest(root_fixture)
+        if (root_fixture_sha256 != "e5634d04a8ac35f024845f583394e0a35deb26a04cb0c00286a8674e25a9a4f2" or
+                root_fixture_sha256 != image["sha256"] or
+                root_fixture.stat().st_size != image["bytes"] or root_fixture.stat().st_size % 512 or
+                Path(image["path"]).resolve() != root_fixture.resolve() or
+                fixture_report.get("apfs_bytes_identical_to_7zip") is not True or
+                fixture_report.get("gpt_primary_backup_match") is not True):
+            raise RuntimeError("The iPadOS 17.7.11 restore disk does not match the original APFS bytes")
+        root_matching_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
+        print("Verified the iPadOS 17.7.11 restore bytes for read-only attachment", flush=True)
+    else:
+        fixture_report_path = OUT / ("analysis/xnu-hfs-root-fixture.json" if hfs_candidate else "analysis/xnu-qemu-root-fixture.json")
+        fixture_report = json.loads(fixture_report_path.read_text())
+        root_fixture = OUT / ("tools/xnu-hfs-root-fixture/gpt-hfs-root.raw" if hfs_candidate else "tools/xnu-qemu-root-fixture/gpt-root.raw")
+        if Path(fixture_report["path"]).resolve() != root_fixture.resolve():
+            raise RuntimeError("The fixture report names an unexpected disk")
+        root_fixture_sha256 = file_digest(root_fixture)
+        fixture_verification = fixture_report.get("verification", {})
+        required_gpt_facts = ("primary_header_crc_valid", "backup_header_crc_valid",
+            "primary_partition_array_crc_valid", "backup_partition_array_crc_valid", "protective_mbr_valid")
+        expected_fixture_status = "verified_synthetic_hfsplus_gpt_fixture" if hfs_candidate else "fixture_verified_not_filesystem"
+        self_checks = fixture_report.get("malformed_input_self_checks", []) if hfs_candidate else fixture_verification.get("malformed_input_self_checks", [])
+        if hfs_candidate and (fixture_report.get("filesystem_type") != "HFS+" or
+                fixture_report.get("read_only_fsck", {}).get("exit_code") != 0 or
+                not fixture_report.get("read_only_fsck", {}).get("standard_clean") or
+                fixture_report.get("builder_script_sha256") != hashlib.sha256((here / "prepare-hfs-root-fixture.py").read_bytes()).hexdigest()):
+            raise RuntimeError("The HFS fixture lacks current formatting/fsck evidence")
+        if (fixture_report.get("status") != expected_fixture_status or
+                fixture_report.get("mounted") is not False or fixture_report.get("sha256") != root_fixture_sha256 or
+                fixture_report.get("bytes") != root_fixture.stat().st_size or root_fixture.stat().st_size % 512 or
+                not all(fixture_verification.get(name) is True for name in required_gpt_facts) or
+                len(self_checks) != (7 if hfs_candidate else 5)):
+            raise RuntimeError("The isolated root image is not the verified synthetic GPT fixture")
+        root_matching_uuid = str(uuid.UUID(fixture_report["verification"]["partition_guid"])).upper()
     qemu_bus = "virtio-mmio-bus.0"
     root_device = "virtio-blk-device,drive=root,bus=" + qemu_bus
     qemu_root_drive = "if=none,id=root,format=raw,readonly=on,file=" + str(root_fixture)
-    qtree_command = ["qemu-system-aarch64", "-machine", "virt,gic-version=3,acpi=off,virtualization=off",
+    qtree_command = ["qemu-system-aarch64", "-machine", qemu_machine,
                      "-accel", "tcg", "-cpu", qemu_cpu, "-smp", "1", "-m", "1024",
                      "-nodefaults", "-display", "none", "-global", "virtio-mmio.force-legacy=false",
                      "-drive", qemu_root_drive, "-device", root_device, "-monitor", "stdio"]
@@ -354,7 +394,7 @@ if storage_candidate:
     if qtree_bus != qemu_bus or not force_legacy_false:
         raise RuntimeError("QEMU did not attach the root block backend to the requested modern MMIO bus")
     dtb_path = work / "qemu-virtio-device-tree.dtb"
-    dumpdtb_machine = "virt,gic-version=3,acpi=off,virtualization=off,dumpdtb=" + str(dtb_path)
+    dumpdtb_machine = qemu_machine + ",dumpdtb=" + str(dtb_path)
     dtb_command = ["qemu-system-aarch64", "-machine", dumpdtb_machine, "-accel", "tcg",
                    "-cpu", qemu_cpu, "-smp", "1", "-m", "1024", "-nodefaults",
                    "-display", "none", "-global", "virtio-mmio.force-legacy=false",
@@ -419,9 +459,25 @@ if virtio_runtime:
                               ("ranges", struct.pack("<QQQ", 0, virtio_runtime["arm_io_base"], virtio_runtime["arm_io_size"]))],
                  [virtio_runtime["gic_adt_node"], virtio_runtime["virtio_adt_node"]])
 else:
-    intc = node("intc", [("compatible", b"arm,gic-v3\0"), ("reg", struct.pack("<4Q", 0, 0x10000, 0xa0000, 0x20000)),
-                         ("interrupt-controller", b""), ("#interrupt-cells", struct.pack("<I", 3))])
-    arm_io = node("arm-io", [("device_type", b"arm-io\0"), ("ranges", struct.pack("<3Q", 0, 0x08000000, 0x01000000))], [intc])
+    intc_properties = [("compatible", b"arm,gic-v3\0"),
+                       ("reg", struct.pack("<4Q", 0, 0x10000, 0xa0000, 0x20000))]
+    timer_nodes = []
+    if args.t70_interrupts:
+        hardware_adt = (stage / "xnu/kernel.macho.adt").read_bytes()
+        hardware_adt_sha = hashlib.sha256(hardware_adt).hexdigest()
+        if hardware_adt_sha != build_record["adt"]["sha256"]:
+            raise RuntimeError("T70 interrupt fixture does not match the staged ADT")
+        hardware_nodes = read_nodes(hardware_adt)
+        for key, value in hardware_nodes["/device-tree/arm-io/intc"].items():
+            if key in ("phandle", "AAPL,phandle", "#interrupt-cells", "interrupt-controller",
+                       "interrupt-parent", "interrupts"):
+                intc_properties.append((key, value))
+        timer_properties = hardware_nodes["/device-tree/arm-io/timer"]
+        timer_nodes.append(node("timer", [(key, value) for key, value in timer_properties.items() if key != "name"]))
+    else:
+        intc_properties.extend([("interrupt-controller", b""), ("#interrupt-cells", struct.pack("<I", 3))])
+    arm_io = node("arm-io", [("device_type", b"arm-io\0"), ("ranges", struct.pack("<3Q", 0, 0x08000000, 0x01000000))],
+                  [node("intc", intc_properties), *timer_nodes])
 adt = node("device-tree", [("model", b"QEMU T70PRO kernel execution fixture\0"), ("compatible", b"linux,dummy-virt\0")],
            [node("chosen", chosen, [node("memory-map"), node("manifest-properties")]), cpus, arm_io,
             node("defaults", [("vmm-present", struct.pack("<I", 1))]), node("options"), node("product")])
@@ -444,7 +500,7 @@ if storage_candidate:
 if ufs_candidate:
     required_symbols += tuple("_t70_ufs_" + name for name in
         ("ready", "probe_attempts", "probe_refusals", "start_attempts", "mmio_accesses", "dma_quarantines"))
-if args.checkpoint in ("mount", "root-vnode", "init"):
+if args.checkpoint in ("mount", "root-auth", "root-vnode", "init"):
     required_symbols += ("_vfs_mountroot", "_mountlist", "_rootdevice", "_rootdev",
         "_t70_ufs_mount_vtable_offset", "_t70_ufs_vfs_name_offset", "_t70_ufs_mount_flags_offset",
         "_t70_ufs_mnt_rdonly_flag", "_t70_ufs_fs_name_bytes")
@@ -464,11 +520,14 @@ observation = work / "gdb-observation.json"
 observation.unlink(missing_ok=True)
 checkpoint_symbol = {"crypto": "kmem_crypto_init", "bsd": "bsd_init", "root-entry": "IOFindBSDRoot",
                      "block": "native_virtio_read_checkpoint", "root": "IOFindBSDRoot", "mount": "vfs_mountroot",
-                     "root-vnode": "vfs_mountroot", "init": "vfs_mountroot"}[args.checkpoint]
+                     "root-auth": "vfs_mountroot", "root-vnode": "vfs_mountroot", "init": "vfs_mountroot"}[args.checkpoint]
 checkpoint = {"mount": "vfs_mountroot_return", "root-vnode": "devfs_kernel_mount", "init": "load_init_program",
-              "root": "IOFindBSDRoot_return"}.get(args.checkpoint, checkpoint_symbol)
+              "root": "IOFindBSDRoot_return", "root-auth": "t70pro_root_authentication_result"}.get(args.checkpoint, checkpoint_symbol)
 root_return_probe = storage_candidate and args.checkpoint == "root"
-mount_return_probe = args.checkpoint in ("mount", "root-vnode", "init")
+mount_return_probe = args.checkpoint in ("mount", "root-auth", "root-vnode", "init")
+root_auth_symbol = symbols.get("_t70pro_root_authentication_result", 0)
+if args.os == "ios" and args.checkpoint in ("root-auth", "root-vnode", "init") and not root_auth_symbol:
+    raise RuntimeError("This checkpoint requires the T70 iPadOS signed root check in the selected kernel")
 root_vnode_probe = args.checkpoint in ("root-vnode", "init")
 gdb_script = work / "observe.gdb"
 gdb_script.write_text("\n".join([
@@ -490,6 +549,10 @@ gdb_script.write_text("\n".join([
     "    gdb.execute('continue')",
     "    out['mount_return_pc'] = int(gdb.parse_and_eval('$pc'))",
     "    out['mount_return_x0'] = int(gdb.parse_and_eval('$x0')) & ((1<<64)-1)",
+    "if " + repr(args.checkpoint == "root-auth") + " and out.get('mount_return_x0') == 0:",
+    "    gdb.execute('disable 2 3')",
+    "    gdb.execute('hbreak *' + hex(" + str(root_auth_symbol) + "))",
+    "    gdb.execute('continue')",
     "out['root_setup_entry_observed'] = False",
     "out['init_entry_observed'] = False",
     "if " + repr(root_vnode_probe) + " and out.get('mount_return_pc') == out.get('mount_return_address') and out.get('mount_return_x0') == 0:",
@@ -510,6 +573,8 @@ gdb_script.write_text("\n".join([
     "                gdb.execute('continue')",
     "out['pc'] = int(gdb.parse_and_eval('$pc'))",
     "out['stop'] = 'panic' if out['pc'] == " + str(symbols["_panic"]) + " else ('load_init_program' if out.get('init_entry_observed') else ('devfs_kernel_mount' if out.get('root_setup_entry_observed') and out['pc'] == " + str(symbols.get("_devfs_kernel_mount", 0)) + " else ('vfs_mountroot_return' if " + repr(mount_return_probe) + " and out.get('mount_return_address') == out['pc'] else ('IOFindBSDRoot_return' if " + repr(root_return_probe) + " and out.get('root_return_address') == out['pc'] else (" + repr(checkpoint_symbol) + " if out['pc'] == " + str(symbols["_" + checkpoint_symbol]) + " else 'unexpected_stop')))))",
+    "if " + repr(args.checkpoint == "root-auth") + " and out['pc'] == " + str(root_auth_symbol) + ":",
+    "    out['stop'] = 't70pro_root_authentication_result'",
     "out['registers'] = {n:int(gdb.parse_and_eval('$'+n)) & ((1<<64)-1) for n in ['x0','x1','x2','x3','x4','x5','x6','x7','x29','x30','sp','cpsr']}",
     "out['root_return_observed'] = False",
     "if out.get('root_entry_registers') and out['stop'] == 'IOFindBSDRoot_return':",
@@ -627,7 +692,7 @@ gdb_script.write_text("\n".join([
 gdb_python = gdb_script.read_text().split("\npython\n", 1)[1].rsplit("\nend\n", 1)[0]
 compile(gdb_python, str(gdb_script) + ":python", "exec")
 firmware = Path("/usr/share/qemu-efi-aarch64/QEMU_EFI.fd")
-command = ["qemu-system-aarch64", "-machine", "virt,gic-version=3,acpi=off,virtualization=off", "-accel", "tcg"]
+command = ["qemu-system-aarch64", "-machine", qemu_machine, "-accel", "tcg"]
 if virtio_runtime:
     command.extend(["-global", "virtio-mmio.force-legacy=false"])
 command.extend(["-cpu", qemu_cpu, "-smp", "1", "-m", "1024", "-bios", str(firmware), "-display", "none",
@@ -648,17 +713,28 @@ report = {"status": "running", "started_utc": datetime.datetime.now(datetime.tim
            "efi_sha256": {name: hashlib.sha256((esp/path).read_bytes()).hexdigest() for name,path in
                           (("vm_launcher", "EFI/BOOT/BOOTAA64.EFI"), ("darwinboot", "EFI/Teclast/DarwinBoot.efi"))},
            "boot_args": "-v keepsyms=1 debug=0x14e"}
+if args.t70_interrupts:
+    report["hardware_interrupt_adt_sha256"] = hardware_adt_sha
 if virtio_runtime:
     report["qemu_virtio_transport"] = {key: value for key, value in virtio_runtime.items()
                                        if key not in ("gic_adt_node", "virtio_adt_node")}
-    report["synthetic_root"] = {"path": str(root_fixture), "sha256_before": root_fixture_sha256,
+    report[root_media_key] = {"path": str(root_fixture), "sha256_before": root_fixture_sha256,
         "bytes": root_fixture.stat().st_size, "backend_read_only": True, "read_only_qemu_drive": True,
         "partition_uuid_from_verified_gpt": root_matching_uuid, "gpt_verification_report": str(fixture_report_path),
-        "filesystem_present": hfs_candidate, "mount_observed": False}
+        "filesystem_present": hfs_candidate or apfs_candidate, "mount_observed": False}
+view = None
+if args.view:
+    from qemu_view import QemuView
+    view = QemuView(OUT / "analysis/qemu-view", logs / "serial.log", args.cpu, checkpoint)
+    command.extend(["-qmp", f"unix:{view.socket},server=on,wait=off"])
+    report["view"] = {"page": str(view.page)}
+    print("QEMU view:", view.page, flush=True)
 try:
     with (logs / "qemu.log").open("w") as output:
         process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
         try:
+            if view:
+                view.start()
             try:
                 result = subprocess.run(["gdb-multiarch", "-q", "-batch", "-x", str(gdb_script)],
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120 if args.prelink else 50)
@@ -676,6 +752,14 @@ try:
             report["observation"] = json.loads(observation.read_text())
             observed = report["observation"]
             serial = (logs / "serial.log").read_text(errors="replace")
+            loader_el = re.search(r"DARWINBOOT: loader v2 installed EL([12])", serial)
+            kernel_el = (observed["registers"]["cpsr"] >> 2) & 3
+            report["firmware_el"] = int(loader_el[1]) if loader_el else None
+            report["kernel_el"] = kernel_el
+            if report["firmware_el"] != args.firmware_el or kernel_el != 1:
+                raise RuntimeError("Unexpected EFI or kernel exception level")
+            if args.firmware_el == 2 and "DARWINBOOT: EL2 to EL1 at kernel entry" not in serial:
+                raise RuntimeError("EL2 handoff was not reported by DarwinBoot")
             cpu_info = re.search(r"T70-QEMU: MIDR=([0-9a-fA-F]+) CNTFRQ=(\d+)", serial)
             if not cpu_info:
                 raise RuntimeError("Missing VM CPU/counter observation from UEFI")
@@ -727,7 +811,8 @@ try:
                   observed["source_prelinked_provider_ready"] or not observed["crypto_pointer"] or not observed["prng_ready"]):
                 raise RuntimeError("Kernel stopped before " + checkpoint + ": " + observed.get("panic_format", "unknown stop"))
             if virtio_runtime:
-                expected_sector_sha256 = hashlib.sha256(root_fixture.read_bytes()[:512]).hexdigest()
+                with root_fixture.open("rb") as stream:
+                    expected_sector_sha256 = hashlib.sha256(stream.read(512)).hexdigest()
                 virtio_observed = {"ready": observed["native_virtio_ready"],
                     "read_requests": observed["native_virtio_read_requests"],
                     "read_failures": observed["native_virtio_read_failures"],
@@ -799,8 +884,9 @@ try:
                     uuid_matches = root_proof["query_uuid_matches"]
                     mounted = (observed.get("mount_return_observed") is True and
                         observed.get("mount_return_code") == 0 and observed.get("mount_pointer", 0) != 0 and
-                        observed.get("mounted_filesystem") == "hfs" and observed.get("mount_read_only") is True and
-                        re.fullmatch(r"disk[0-9]+s[0-9]+", observed.get("mount_root_device", "")) is not None and
+                        observed.get("mounted_filesystem") == ("apfs" if apfs_candidate else "hfs") and
+                        observed.get("mount_read_only") is True and
+                        re.fullmatch(r"disk[0-9]+(?:s[0-9]+)+", observed.get("mount_root_device", "")) is not None and
                         uuid_matches and root_proof["provider_is_iomedia"] and root_proof["bsd_log_matches_mount"] and io["read_requests"] > 1)
                     report["filesystem_mount"] = {
                         "return_observed": observed.get("mount_return_observed", False),
@@ -815,9 +901,20 @@ try:
                         "compiler_measured_layout": observed.get("mount_layout"),
                         "mount_observed": mounted, "volume_authentication": "not_run",
                         "root_vnode_setup": "not_run", "userspace": "not_run"}
-                    report["synthetic_root"]["mount_observed"] = mounted
+                    report[root_media_key]["mount_observed"] = mounted
                     if not mounted:
-                        raise RuntimeError("vfs_mountroot did not return a verified read-only HFS mount")
+                        raise RuntimeError("vfs_mountroot did not return the selected read-only root")
+                if args.checkpoint == "root-auth":
+                    auth_error = observed["registers"]["x0"] & 0xffffffff
+                    report["root_authentication"] = {
+                        "error": auth_error, "authenticated": auth_error == 0,
+                        "filesystem": observed.get("mounted_filesystem"),
+                        "userspace": "not_started",
+                    }
+                    if hfs_candidate and auth_error != 102:
+                        raise RuntimeError("The HFS control did not receive the expected EOPNOTSUPP refusal")
+                    report["root_authentication"]["apple_apfs_ioctl_observed"] = apfs_candidate
+                    report["filesystem_mount"]["volume_authentication"] = "accepted" if auth_error == 0 else "refused"
                 if root_vnode_probe:
                     vnode_proof = root_vnode_evidence(observed)
                     report["root_vnode_setup"] = {
@@ -834,17 +931,17 @@ try:
                         "proc": observed.get("initproc"), "argument": observed.get("init_proc_argument"),
                         "current_directory": observed.get("initproc_cdir"),
                         "entry_observed": init_proof["verified"], "userspace_execution": "not_run",
-                        "root_authentication": "not_requested_by_inherited_ios_build_policy",
+                        "root_authentication": "required_before_userspace",
                         "next_step": "load_init_program searches for launchd; the blank fixture contains no executable"}
                     if not init_proof["verified"]:
                         raise RuntimeError("PID 1 did not inherit the verified HFS root directory at load_init_program")
                 if args.expect_missing_init:
                     report["init_process"]["next_step"] = "Supply a compatible system volume containing /sbin/launchd"
-                after_hash = hashlib.sha256(root_fixture.read_bytes()).hexdigest()
-                report["synthetic_root"]["sha256_after"] = after_hash
-                report["synthetic_root"]["unchanged"] = after_hash == root_fixture_sha256
+                after_hash = file_digest(root_fixture)
+                report[root_media_key]["sha256_after"] = after_hash
+                report[root_media_key]["unchanged"] = after_hash == root_fixture_sha256
                 if after_hash != root_fixture_sha256:
-                    raise RuntimeError("QEMU changed the read-only synthetic GPT fixture")
+                    raise RuntimeError("QEMU changed the selected read-only root disk")
             if ufs_candidate:
                 refusal = {name: observed["t70_ufs_" + name] for name in
                     ("ready", "probe_attempts", "probe_refusals", "start_attempts", "mmio_accesses", "dma_quarantines")}
@@ -871,12 +968,16 @@ try:
             if args.checkpoint != "crypto" and any(observed[name] != 1 for name in
                     ("armdt_platform_configured", "armdt_platform_cpu_count", "armdt_platform_nvram_proxy")):
                 raise RuntimeError("BSD entry lacks real virtual platform publication")
-            if args.checkpoint in ("root", "root-entry", "mount", "root-vnode", "init") and not report["platform_driver_initialization_complete"]:
+            if args.checkpoint in ("root", "root-entry", "mount", "root-auth", "root-vnode", "init") and not report["platform_driver_initialization_complete"]:
                 raise RuntimeError("Root selection entry lacks real virtual CPU/GIC initialization")
             assert hashlib.sha256(kernel.read_bytes()).hexdigest() == original_digest
             report["staged_kernel_unchanged"] = True
             report["status"] = "passed"
-            if args.expect_missing_init:
+            if args.checkpoint == "root-auth":
+                root_auth = report["root_authentication"]
+                print(f"OBSERVED: {root_auth['filesystem']} root check returned errno {root_auth['error']}; "
+                      "stopped before userland")
+            elif args.expect_missing_init:
                 print("PASS: blank HFS+ control reached the expected /sbin/launchd ENOENT panic in PID 1")
             elif args.prelink:
                 print("PASS: prelinked T70PRO kernel reached", checkpoint,
@@ -885,7 +986,11 @@ try:
             else:
                 print("PASS:", "complete POST refused the damaged VM copy" if args.negative_post else "actual T70PRO kernel reached " + checkpoint + " with complete POST and PRNG initialized")
         finally:
-            process.terminate()
+            try:
+                if view:
+                    view.capture_last_frame()
+            finally:
+                process.terminate()
             try: process.wait(timeout=5)
             except subprocess.TimeoutExpired: process.kill(); process.wait()
 except Exception as error:
@@ -893,14 +998,17 @@ except Exception as error:
     raise
 finally:
     report["finished_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    if root_fixture and "synthetic_root" in report:
-        final_fixture_hash = hashlib.sha256(root_fixture.read_bytes()).hexdigest()
-        report["synthetic_root"]["sha256_after"] = final_fixture_hash
-        report["synthetic_root"]["unchanged"] = final_fixture_hash == root_fixture_sha256
+    if root_fixture and root_media_key in report:
+        final_fixture_hash = file_digest(root_fixture)
+        report[root_media_key]["sha256_after"] = final_fixture_hash
+        report[root_media_key]["unchanged"] = final_fixture_hash == root_fixture_sha256
         if final_fixture_hash != root_fixture_sha256 and report.get("status") == "passed":
-            report.update(status="failed", error="QEMU changed the read-only synthetic GPT fixture")
+            report.update(status="failed", error="QEMU changed the selected read-only root disk")
     report["staged_kernel_unchanged"] = hashlib.sha256(kernel.read_bytes()).hexdigest() == original_digest
     report["native_kernel_unchanged"] = hashlib.sha256(native_kernel.read_bytes()).hexdigest() == native_digest
     report_path = OUT / ("analysis/xnu-qemu" + os_suffix + case_suffix + "-execution.json")
+    if view:
+        report["view"]["screen_captured"] = view.captured
+        view.finish(report)
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     print("Report:", report_path)

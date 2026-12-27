@@ -40,6 +40,8 @@ static UINT16                           KpdRegisters[TEST_KPD_SIZE / sizeof (UIN
 static UINT16                           ReadOffsets[256];
 static unsigned                         MmioReadCount;
 static unsigned                         MmioWriteCount;
+static UINT16                           WriteOffsets[2];
+static BOOLEAN                          IgnoreWrites;
 static unsigned                         PmicReadCount;
 static unsigned                         PmicWriteCount;
 static UINT16                           LastPmicAddress;
@@ -125,11 +127,13 @@ MmioWrite16 (
   UINT16 Value
   )
 {
-  (VOID)Address;
-  (VOID)Value;
-  MmioWriteCount++;
-  CHECK (FALSE);
-  return 0;
+  CHECK (Address == TEST_KPD_BASE + 0x18 || Address == TEST_KPD_BASE + 0x24);
+  CHECK (MmioWriteCount < 2);
+  UINT16 Offset = (UINT16)(Address - TEST_KPD_BASE);
+  WriteOffsets[MmioWriteCount++] = Offset;
+  CHECK (Offset == 0x18 ? (Value & 0x3fff) == 1024 : (Value & 1) == 1);
+  if (!IgnoreWrites) KpdRegisters[Offset / sizeof (UINT16)] = Value;
+  return Value;
 }
 
 static
@@ -216,6 +220,7 @@ ResetFixture (
 
   MmioReadCount   = 0;
   MmioWriteCount  = 0;
+  IgnoreWrites    = FALSE;
   PmicReadCount   = 0;
   PmicWriteCount  = 0;
   LastPmicAddress = 0;
@@ -299,6 +304,42 @@ TestConstructorValidation (
 
 static
 VOID
+TestKeypadHandoff (VOID)
+{
+  UINT16 *Enable = &KpdRegisters[0x24 / 2];
+  UINT16 *Debounce = &KpdRegisters[0x18 / 2];
+  ResetFixture ();
+  CHECK (KeypadDeviceConstructor () == RETURN_SUCCESS && MmioWriteCount == 0);
+  ResetFixture ();
+  *Enable = 0;
+  *Debounce = 0;
+  CHECK (KeypadDeviceConstructor () == RETURN_SUCCESS && MmioWriteCount == 2);
+  CHECK (WriteOffsets[0] == 0x18 && WriteOffsets[1] == 0x24 && *Debounce == 1024 && *Enable == 1);
+  KpdRegisters[0x04 / 2] = (UINT16)~BIT0;
+  CHECK (Sample (0) == EFI_SUCCESS && EventCount == 0);
+  KpdRegisters[0x04 / 2] = 0xffff;
+  CHECK (Sample (MS2NS (50)) == EFI_SUCCESS && EventCount == 1 && Events[0].Key.ScanCode == SCAN_UP);
+  CHECK (MmioWriteCount == 2 && PmicWriteCount == 0);
+  ResetFixture ();
+  *Enable = 0;
+  CHECK (KeypadDeviceConstructor () == RETURN_SUCCESS && MmioWriteCount == 1 && WriteOffsets[0] == 0x24);
+  ResetFixture ();
+  *Debounce = 0x8000;
+  CHECK (KeypadDeviceConstructor () == RETURN_SUCCESS && MmioWriteCount == 1 && *Debounce == 0x8400);
+  ResetFixture ();
+  *Enable = 0;
+  *Debounce = 0;
+  IgnoreWrites = TRUE;
+  CHECK (KeypadDeviceConstructor () == RETURN_SUCCESS && MmioWriteCount == 1 && *Enable == 0);
+  CHECK (Sample (0) == EFI_NOT_READY && MmioWriteCount == 1 && EventCount == 0);
+  ResetFixture ();
+  *Enable = *Debounce = MAX_UINT16;
+  CHECK (KeypadDeviceConstructor () == RETURN_SUCCESS && MmioWriteCount == 0);
+  CHECK (Sample (0) == EFI_NOT_READY && EventCount == 0);
+}
+
+static
+VOID
 TestReadinessAndAtomicReadOrder (
   VOID
   )
@@ -310,6 +351,7 @@ TestReadinessAndAtomicReadOrder (
   ResetFixture ();
   CHECK (KeypadDeviceConstructor () == RETURN_SUCCESS);
 
+  ClearTrace ();
   KpdRegisters[0x24 / sizeof (UINT16)] = 0;
   CHECK (Sample (0) == EFI_NOT_READY);
   CheckReadOffsets (EnableOnly, 1);
@@ -509,6 +551,7 @@ TestReentrantSampleIsRejected (
 {
   ResetFixture ();
   CHECK (KeypadDeviceConstructor () == RETURN_SUCCESS);
+  ClearTrace ();
   ReenterPmicRead = TRUE;
   CHECK (Sample (0) == EFI_SUCCESS);
   CHECK (ReenterStatus == EFI_NOT_READY);
@@ -522,6 +565,7 @@ main (
 {
   ReturnApi.PushEfikeyBufTail = PushKey;
   TestConstructorValidation ();
+  TestKeypadHandoff ();
   TestReadinessAndAtomicReadOrder ();
   TestVolumePressReleaseAndMultipleKeys ();
   TestPowerShortLongAndVolumeRepeat ();

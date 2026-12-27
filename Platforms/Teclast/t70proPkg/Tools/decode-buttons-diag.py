@@ -39,7 +39,8 @@ FLAGS = ["prepared", "in D0", "KPD interrupt assigned", "injection target open",
          "PMIC key lease held", "PMIC events trusted", "PMIC acknowledgement pending",
          "reserved", "inbox resynchronization pending",
          "PMIC power-key reads failing", "KPD sample invalid",
-         "power key from the PMIC interrupt (not polled)"]
+         "power key from the PMIC interrupt (not polled)",
+         "display off", "200 ms power-key fallback or delivery retry"]
 STAGES = ["DeviceAdd", "Resources", "Mapped", "Interrupt", "Prepared", "D0Entry",
           "KpdProgrammed", "Polling", "KpdSample", "PmicSample", "TargetOpen", "Write",
           "KeyEvent", "PmicQuery", "PmicLease"]

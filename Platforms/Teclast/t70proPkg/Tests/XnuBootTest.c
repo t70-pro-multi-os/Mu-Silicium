@@ -20,11 +20,18 @@ static UINT8 Tree[256];
 static EFI_EVENT_NOTIFY Notify;
 static VOID *LastAllocation;
 static unsigned Loads,Starts,Boots,Unloads,Creates,Closes,Allocations,LiveAllocations;
+static EFI_EVENT const PollEvent = (EFI_EVENT)6;
+static BOOLEAN PollOpen;
+static EFI_STATUS PollSetupStatus;
+static unsigned PollOpens, PollCloses, PollWaits, EmptyPolls;
+static unsigned StartMessages, FailureMessages, MapReads;
 static BOOLEAN Exited,Halted;
 static jmp_buf HaltJump;
 enum {
-  OK, BAD_MAGIC, BAD_HANDOFF, WRONG_TREE, BAD_SIZE, BAD_FDT, BAD_RESERVATIONS,
-  NO_OWN, INTERNAL_MEDIA, NO_MEDIA, NO_FS, EXISTING_LOADER, LOCATE_ERROR,
+  OK, BAD_MAGIC, BAD_HANDOFF, WRONG_TREE, BAD_SIZE, BAD_FDT,
+  BAD_RESERVATIONS, BAD_SEC_MARKER, BAD_MAP_VERSION, GROW_MAP,
+  NO_OWN, INTERNAL_MEDIA, NO_MEDIA, NO_FS, NO_KERNEL_FILE, OPEN_VOLUME_ERROR,
+  NO_PRELINK, NO_IMAGE4, NO_AMFI, MALFORMED_COMMAND, TRUNCATED_PRELINK, EXISTING_LOADER, LOCATE_ERROR,
   NO_PATH_MEMORY, LOAD_ERROR, LOAD_SECURITY, EVENT_ERROR, START_ERROR,
   NO_PROTOCOL, OLD_REVISION, NO_BOOT, WATCHDOG_ERROR, BOOT_RETURNS_SUCCESS,
   BOOT_RETURNS_AFTER_EXIT, START_RETURNS_AFTER_EXIT, CLOSE_EVENT_ERROR, UNLOAD_ERROR, NO_GOP, BAD_PLATFORM
@@ -32,24 +39,149 @@ enum {
 static int Fault;
 UINTN EFIAPI ArmReadMpidr(VOID) { return 0; }
 UINTN EFIAPI ArmGenericTimerGetTimerFreq(VOID) { return 13000000; }
-EFI_STATUS T70XnuValidatePlatform(CONST VOID *P,UINTN N,CONST EFI_MEMORY_REGION_DESCRIPTOR *R,
-  UINT8 C,CONST EFI_GRAPHICS_OUTPUT_PROTOCOL *G,UINT64 M,UINT32 F) {
-  assert(P==Tree && N==sizeof(Tree) && R && C==0 && G && M==0 && F==13000000);
+EFI_STATUS T70XnuValidatePlatform(CONST VOID *P,UINTN N,CONST VOID *Map,UINTN Bytes,
+  UINTN Stride,CONST EFI_GRAPHICS_OUTPUT_PROTOCOL *G,UINT64 M,UINT32 F) {
+  assert(P==Tree && N==sizeof(Tree) && Map && Bytes==sizeof(EFI_MEMORY_DESCRIPTOR));
+  assert(Stride==sizeof(EFI_MEMORY_DESCRIPTOR) && G && M==0 && F==13000000);
   return Fault==BAD_PLATFORM?EFI_UNSUPPORTED:EFI_SUCCESS;
 }
 static BOOLEAN Same16(CONST CHAR16 *A,CONST CHAR16 *B) {
   while (*A && *A==*B) { A++;B++; }return *A==*B;
 }
 static VOID Active(VOID) { assert(!Exited); }
+UINT32 EFIAPI ReadUnaligned32(CONST VOID *Pointer) {
+  UINT32 Value;
+  memcpy(&Value, Pointer, sizeof(Value));
+  return Value;
+}
+UINT64 EFIAPI ReadUnaligned64(CONST VOID *Pointer) {
+  UINT64 Value;
+  memcpy(&Value, Pointer, sizeof(Value));
+  return Value;
+}
+INTN EFIAPI CompareMem(CONST VOID *A, CONST VOID *B, UINTN Bytes) {
+  return memcmp(A, B, Bytes);
+}
+
+static EFI_FILE_PROTOCOL KernelFile, RootDirectory;
+static UINT8 KernelImage[512];
+static FILE *DiskKernel;
+static UINTN KernelSize, KernelPosition;
+static unsigned KernelCloses, RootCloses;
+
+static EFI_STATUS EFIAPI CloseFixture(EFI_FILE_PROTOCOL *This) {
+  Active();
+  assert(This == &KernelFile || This == &RootDirectory);
+  if (This == &KernelFile) KernelCloses++;
+  else RootCloses++;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI OpenFixture(EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCOL **File,
+                                    CHAR16 *Name, UINT64 Mode, UINT64 Attributes) {
+  Active();
+  assert(This == &RootDirectory && Same16(Name, L"\\xnu\\kernel.macho"));
+  assert(Mode == EFI_FILE_MODE_READ && Attributes == 0);
+  if (Fault == NO_KERNEL_FILE) return EFI_NOT_FOUND;
+  *File = &KernelFile;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI OpenFixtureVolume(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This, EFI_FILE_PROTOCOL **Root) {
+  Active();
+  assert(This == &Fs);
+  if (Fault == OPEN_VOLUME_ERROR) return EFI_DEVICE_ERROR;
+  *Root = &RootDirectory;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI ReadFixture(EFI_FILE_PROTOCOL *This, UINTN *Bytes, VOID *Buffer) {
+  Active();
+  assert(This == &KernelFile && KernelPosition <= KernelSize);
+  if (DiskKernel != NULL) {
+    *Bytes = fread(Buffer, 1, *Bytes, DiskKernel);
+    return ferror(DiskKernel) ? EFI_DEVICE_ERROR : EFI_SUCCESS;
+  }
+  if (*Bytes > KernelSize - KernelPosition) *Bytes = KernelSize - KernelPosition;
+  memcpy(Buffer, KernelImage + KernelPosition, *Bytes);
+  KernelPosition += *Bytes;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI SeekFixture(EFI_FILE_PROTOCOL *This, UINT64 Position) {
+  Active();
+  assert(This == &KernelFile);
+  if (DiskKernel != NULL) {
+    return fseek(DiskKernel, (long)Position, SEEK_SET) == 0 ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+  }
+  if (Position > KernelSize) return EFI_DEVICE_ERROR;
+  KernelPosition = (UINTN)Position;
+  return EFI_SUCCESS;
+}
+
+static void Put32(UINTN Offset, UINT32 Value) {
+  memcpy(KernelImage + Offset, &Value, sizeof(Value));
+}
+
+static void Put64(UINTN Offset, UINT64 Value) {
+  memcpy(KernelImage + Offset, &Value, sizeof(Value));
+}
+
+static void SetKernelFixture(void) {
+  static const char Image4[] = "<string>com.apple.security.AppleImage4</string>";
+  static const char Amfi[] = "<string>com.apple.driver.AppleMobileFileIntegrity</string>";
+  const UINTN Data = 32 + 72;
+  memset(KernelImage, 0, sizeof(KernelImage));
+  KernelPosition = 0;
+  KernelCloses = RootCloses = 0;
+  Put32(0, 0xfeedfacf);
+  Put32(4, 0x0100000c);
+  Put32(12, 2);
+  Put32(16, 1);
+  Put32(20, 72);
+  Put32(32, 0x19);
+  Put32(36, Fault == MALFORMED_COMMAND ? 4 : 72);
+  memcpy(KernelImage + 40, "__PRELINK_INFO", sizeof("__PRELINK_INFO"));
+  Put64(32 + 40, Data);
+  KernelSize = Data;
+  if (Fault != NO_PRELINK) {
+    if (Fault != NO_IMAGE4) {
+      memcpy(KernelImage + KernelSize, Image4, sizeof(Image4) - 1);
+      KernelSize += sizeof(Image4) - 1;
+    }
+    if (Fault != NO_AMFI) {
+      memcpy(KernelImage + KernelSize, Amfi, sizeof(Amfi) - 1);
+      KernelSize += sizeof(Amfi) - 1;
+    }
+    Put64(32 + 48, KernelSize - Data);
+    if (Fault == TRUNCATED_PRELINK) KernelSize--;
+  }
+
+  Fs.OpenVolume = OpenFixtureVolume;
+  RootDirectory.Open = OpenFixture;
+  RootDirectory.Close = CloseFixture;
+  KernelFile.Close = CloseFixture;
+  KernelFile.Read = ReadFixture;
+  KernelFile.SetPosition = SeekFixture;
+}
+
 VOID *EFIAPI AllocatePool(UINTN N) {
-  Active();if (Fault==NO_PATH_MEMORY) return NULL;
+  Active();if (Fault==NO_PATH_MEMORY && N==sizeof(EndPath)) return NULL;
   VOID *P=malloc(N);assert(P);Allocations++;LiveAllocations++;LastAllocation=P;return P;
 }
 VOID EFIAPI FreePool(VOID *P) { Active();assert(P && LiveAllocations);LiveAllocations--;free(P); }
-UINTN EFIAPI Print(CONST CHAR16 *Format,...) { Active();(VOID)Format;return 0; }
+UINTN EFIAPI Print(CONST CHAR16 *Format,...) {
+  Active();
+  if (Same16(Format, L"Checking XNU boot files...\r\n")) StartMessages++;
+  if (Same16(Format, L"XNU stopped at %s: %r\r\n")) FailureMessages++;
+  return 0;
+}
 VOID EFIAPI CpuDeadLoop(VOID) { Halted=TRUE;longjmp(HaltJump,1); }
 UINT64 EFIAPI MmioRead64(UINTN Address) {
   Active();
+  if (Address == T70_CCCI_MEMORY_MAP_STATE_ADDRESS) {
+    return Fault == BAD_SEC_MARKER ? T70_CCCI_MEMORY_MAP_STATE_FAILED : T70_CCCI_MEMORY_MAP_STATE_VALID;
+  }
   switch (Address-HANDOFF_BASE) {
     case 0:return Fault==BAD_MAGIC?0:HANDOFF_MAGIC;
     case 0x58:return Fault==BAD_HANDOFF?EFI_NOT_READY:EFI_SUCCESS;
@@ -62,9 +194,27 @@ UINT32 EFIAPI Fdt32ToCpu(UINT32 N) { return __builtin_bswap32(N); }
 INT32 EFIAPI FdtCheckFull(CONST VOID *P,UINTN N) {
   Active();assert(P==Tree && N==sizeof(Tree));return Fault==BAD_FDT?-1:0;
 }
-EFI_STATUS BuildRuntimeMemoryMap(CONST VOID *P,UINTN N,EFI_MEMORY_REGION_DESCRIPTOR *R,UINT8 *Count) {
-  Active();assert(P==Tree && N==sizeof(Tree) && R && *Count==0);
-  return Fault==BAD_RESERVATIONS?EFI_COMPROMISED_DATA:EFI_SUCCESS;
+static EFI_STATUS EFIAPI PublishedMap(UINTN *Bytes, EFI_MEMORY_DESCRIPTOR *Map,
+                                        UINTN *Key, UINTN *Stride, UINT32 *Version) {
+  Active();
+  if (Fault == BAD_RESERVATIONS) return EFI_COMPROMISED_DATA;
+  *Stride = sizeof(EFI_MEMORY_DESCRIPTOR);
+  *Version = Fault == BAD_MAP_VERSION ? 0 : EFI_MEMORY_DESCRIPTOR_VERSION;
+  *Key = 0;
+  if (Map == NULL) {
+    assert(*Bytes == 0);
+    *Bytes = *Stride;
+    return EFI_BUFFER_TOO_SMALL;
+  }
+  MapReads++;
+  if (Fault == GROW_MAP && MapReads == 1) {
+    *Bytes = 4 * *Stride;
+    return EFI_BUFFER_TOO_SMALL;
+  }
+  assert(*Bytes >= *Stride);
+  memset(Map, 0, *Stride);
+  *Bytes = *Stride;
+  return EFI_SUCCESS;
 }
 EFI_STATUS EFIAPI EfiGetSystemConfigurationTable(EFI_GUID *Guid,VOID **Out) {
   Active();assert(Guid==&gFdtTableGuid);*Out=Fault==WRONG_TREE?Tree+4:Tree;return EFI_SUCCESS;
@@ -101,7 +251,7 @@ static EFI_STATUS EFIAPI Locate(EFI_GUID *Guid,VOID *Registration,VOID **Out) {
 }
 static EFI_STATUS EFIAPI Load(BOOLEAN Policy,EFI_HANDLE Parent,EFI_DEVICE_PATH_PROTOCOL *Path,
                               VOID *Image,UINTN Bytes,EFI_HANDLE *Out) {
-  Active();assert(!Policy && Parent==(EFI_HANDLE)1 && Path && !Image && !Bytes);Loads++;
+  Active();assert(!PollOpen && !Policy && Parent==(EFI_HANDLE)1 && Path && !Image && !Bytes);Loads++;
   if (Fault==LOAD_ERROR) return EFI_LOAD_ERROR;
   *Out=(EFI_HANDLE)3;return Fault==LOAD_SECURITY?EFI_SECURITY_VIOLATION:EFI_SUCCESS;
 }
@@ -113,7 +263,14 @@ static EFI_STATUS EFIAPI Event(UINT32 Type,EFI_TPL Tpl,EFI_EVENT_NOTIFY Callback
   Notify=Callback;*Out=(EFI_EVENT)4;return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI Close(EFI_EVENT Handle) {
-  Active();Closes++;assert(Handle==(EFI_EVENT)4);
+  Active();
+  if (Handle == PollEvent) {
+    assert(PollOpen);
+    PollOpen = FALSE;
+    PollCloses++;
+    return EFI_SUCCESS;
+  }
+  Closes++;assert(Handle==(EFI_EVENT)4);
   if (Fault==CLOSE_EVENT_ERROR) return EFI_DEVICE_ERROR;
   Notify=NULL;return EFI_SUCCESS;
 }
@@ -143,15 +300,49 @@ static EFI_STATUS EFIAPI Boot(UNIXNU_LOADER_PROTOCOL *This,CONST UNIXNU_LOADER_B
   if (Fault==BOOT_RETURNS_AFTER_EXIT) SimulateExit();
   return Fault==BOOT_RETURNS_SUCCESS?EFI_SUCCESS:EFI_LOAD_ERROR;
 }
-static EFI_STATUS EFIAPI Wait(UINTN Count,EFI_EVENT *Events,UINTN *Index) {
-  Active();assert(Count==1 && Events==&Console.WaitForKey);*Index=0;return EFI_SUCCESS;
+static EFI_STATUS EFIAPI CreatePoll(UINT32 Type, EFI_TPL Tpl, EFI_EVENT_NOTIFY NotifyFn,
+                                      VOID *Context, EFI_EVENT *Handle) {
+  Active();
+  assert(Type == EVT_TIMER && Tpl == TPL_APPLICATION && !NotifyFn && !Context && !PollOpen);
+  PollOpen = TRUE;
+  PollOpens++;
+  *Handle = PollEvent;
+  return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI SetPoll(EFI_EVENT Handle, EFI_TIMER_DELAY Delay, UINT64 Period) {
+  Active();
+  assert(PollOpen && Handle == PollEvent && Delay == TimerPeriodic && Period == 500000);
+  return PollSetupStatus;
+}
+static EFI_STATUS EFIAPI Wait(UINTN Count, EFI_EVENT *Events, UINTN *Index) {
+  Active();
+  assert(PollOpen && Count == 1 && Events[0] == PollEvent);
+  PollWaits++;
+  *Index = 0;
+  return EFI_SUCCESS;
+}
+static EFI_INPUT_KEY Keys[4];static unsigned KeyCount,KeyIndex;
+static VOID PushKey(UINT16 ScanCode,CHAR16 UnicodeChar) {
+  assert(KeyCount<sizeof(Keys)/sizeof(Keys[0]));
+  Keys[KeyCount].ScanCode=ScanCode;Keys[KeyCount++].UnicodeChar=UnicodeChar;
 }
 static EFI_STATUS EFIAPI ReadKey(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *This,EFI_INPUT_KEY *Key) {
-  assert(This==&Console);Key->ScanCode=SCAN_ESC;Key->UnicodeChar=0;return EFI_SUCCESS;
+  assert(This == &Console && PollOpen);
+  if (EmptyPolls != 0) {
+    EmptyPolls--;
+    return EFI_NOT_READY;
+  }
+  assert(KeyIndex < KeyCount);
+  *Key = Keys[KeyIndex++];
+  return EFI_SUCCESS;
 }
 static VOID Reset(int Scenario) {
   Fault=Scenario;Loads=Starts=Boots=Unloads=Creates=Closes=Allocations=LiveAllocations=0;
-  Exited=Halted=FALSE;Notify=NULL;memset(&Services,0,sizeof(Services));memset(&System,0,sizeof(System));
+  Exited=Halted=FALSE;Notify=NULL;KeyCount=KeyIndex=0;PushKey(SCAN_ESC,0);
+  PollOpen = FALSE;
+  PollSetupStatus = EFI_SUCCESS;
+  PollOpens = PollCloses = PollWaits = EmptyPolls = StartMessages = FailureMessages = MapReads = 0;
+  memset(&Services,0,sizeof(Services));memset(&System,0,sizeof(System));
   memset(&Own,0,sizeof(Own));memset(&Media,0,sizeof(Media));
   memset(Tree,0,sizeof(Tree));((FDT_HEADER *)Tree)->TotalSize=__builtin_bswap32(sizeof(Tree));
   Own.DeviceHandle=(EFI_HANDLE)2;Media.MediaPresent=Scenario!=NO_MEDIA;
@@ -161,9 +352,30 @@ static VOID Reset(int Scenario) {
   Services.HandleProtocol=Protocol;Services.LocateProtocol=Locate;Services.LoadImage=Load;
   Services.StartImage=Start;Services.UnloadImage=Unload;Services.CreateEventEx=Event;
   Services.CloseEvent=Close;Services.SetWatchdogTimer=Watchdog;Services.WaitForEvent=Wait;
+  Services.GetMemoryMap = PublishedMap;
+  Services.CreateEvent = CreatePoll;
+  Services.SetTimer = SetPoll;
+  SetKernelFixture();
   Console.ReadKeyStroke=ReadKey;System.ConIn=&Console;
 }
-int main(void) {
+int main(int Argc, char **Argv) {
+  if (Argc == 3) {
+    EFI_STATUS Expected, Actual;
+    if (strcmp(Argv[1], "--kernel-only") == 0) Expected = EFI_NOT_FOUND;
+    else if (strcmp(Argv[1], "--with-providers") == 0) Expected = EFI_SUCCESS;
+    else return 2;
+    Reset(OK);
+    DiskKernel = fopen(Argv[2], "rb");
+    assert(DiskKernel != NULL);
+    Actual = CheckKernelComponents(&Fs);
+    assert(fclose(DiskKernel) == 0);
+    DiskKernel = NULL;
+    assert(Actual == Expected && !LiveAllocations && KernelCloses == 1 && RootCloses == 1);
+    puts(Expected == EFI_SUCCESS ? "PASS: preflight found both providers in the linked kernel"
+                                 : "PASS: preflight refused the actual kernel-only stage");
+    return 0;
+  }
+  assert(Argc == 1);
   static CONST struct { int Scenario;EFI_STATUS Status;unsigned Load,Start,Boot,Unload,Create,Close; } Cases[]={
     {OK,EFI_LOAD_ERROR,1,1,1,1,1,1},
     {BAD_MAGIC,EFI_NOT_READY,0,0,0,0,0,0},
@@ -172,10 +384,20 @@ int main(void) {
     {BAD_SIZE,EFI_COMPROMISED_DATA,0,0,0,0,0,0},
     {BAD_FDT,EFI_COMPROMISED_DATA,0,0,0,0,0,0},
     {BAD_RESERVATIONS,EFI_COMPROMISED_DATA,0,0,0,0,0,0},
+    {BAD_SEC_MARKER,EFI_NOT_READY,0,0,0,0,0,0},
+    {BAD_MAP_VERSION,EFI_COMPROMISED_DATA,0,0,0,0,0,0},
+    {GROW_MAP,EFI_LOAD_ERROR,1,1,1,1,1,1},
     {NO_OWN,EFI_NOT_FOUND,0,0,0,0,0,0},
     {INTERNAL_MEDIA,EFI_ACCESS_DENIED,0,0,0,0,0,0},
     {NO_MEDIA,EFI_ACCESS_DENIED,0,0,0,0,0,0},
     {NO_FS,EFI_NOT_FOUND,0,0,0,0,0,0},
+    {NO_KERNEL_FILE,EFI_NOT_FOUND,0,0,0,0,0,0},
+    {OPEN_VOLUME_ERROR,EFI_DEVICE_ERROR,0,0,0,0,0,0},
+    {NO_PRELINK,EFI_NOT_FOUND,0,0,0,0,0,0},
+    {NO_IMAGE4,EFI_NOT_FOUND,0,0,0,0,0,0},
+    {NO_AMFI,EFI_NOT_FOUND,0,0,0,0,0,0},
+    {MALFORMED_COMMAND,EFI_COMPROMISED_DATA,0,0,0,0,0,0},
+    {TRUNCATED_PRELINK,EFI_COMPROMISED_DATA,0,0,0,0,0,0},
     {EXISTING_LOADER,EFI_ALREADY_STARTED,0,0,0,0,0,0},
     {LOCATE_ERROR,EFI_DEVICE_ERROR,0,0,0,0,0,0},
     {NO_PATH_MEMORY,EFI_OUT_OF_RESOURCES,0,0,0,0,0,0},
@@ -193,7 +415,15 @@ int main(void) {
     {BAD_PLATFORM,EFI_UNSUPPORTED,0,0,0,0,0,0}
   };
   for (unsigned I=0;I<sizeof(Cases)/sizeof(Cases[0]);I++) {
-    Reset(Cases[I].Scenario);EFI_STATUS S=BootXnu((EFI_HANDLE)1);
+    CONST CHAR16 *Step;
+    Reset(Cases[I].Scenario);EFI_STATUS S=BootXnu((EFI_HANDLE)1, &Step);
+    assert(Step != NULL);
+    if (Cases[I].Scenario == GROW_MAP) assert(MapReads == 2);
+    if (Cases[I].Scenario >= NO_KERNEL_FILE && Cases[I].Scenario <= TRUNCATED_PRELINK) {
+      assert(Same16(Step, L"BSD dependencies (Image4 and AMFI)"));
+      assert(RootCloses == (Cases[I].Scenario == OPEN_VOLUME_ERROR ? 0U : 1U));
+      assert(KernelCloses == (Cases[I].Scenario <= OPEN_VOLUME_ERROR ? 0U : 1U));
+    }
     assert(S==Cases[I].Status && !Halted && !LiveAllocations && !Notify);
     assert(Loads==Cases[I].Load && Starts==Cases[I].Start && Boots==Cases[I].Boot &&
            Unloads==Cases[I].Unload && Creates==Cases[I].Create && Closes==Cases[I].Close);
@@ -201,7 +431,11 @@ int main(void) {
   // A failed event close must retain application code; an exited firmware must not be called again.
   for (int I=BOOT_RETURNS_AFTER_EXIT;I<=CLOSE_EVENT_ERROR;I++) {
     Reset(I);
-    if (setjmp(HaltJump)==0) { (void)BootXnu((EFI_HANDLE)1);assert(0); }
+    if (setjmp(HaltJump)==0) {
+      CONST CHAR16 *Step;
+      (void)BootXnu((EFI_HANDLE)1, &Step);
+      assert(0);
+    }
     assert(Halted && Notify && !Unloads && LiveAllocations==1);
     assert(Closes==(I==CLOSE_EVENT_ERROR?1U:0U));
     // Simulate teardown of the isolated test process; production intentionally keeps these alive.
@@ -209,6 +443,37 @@ int main(void) {
   }
   Reset(OK);assert(UefiMain((EFI_HANDLE)1,&System)==EFI_ABORTED && Loads==0);
   System.ConIn=NULL;assert(UefiMain((EFI_HANDLE)1,&System)==EFI_NOT_READY && Loads==0);
-  puts("PASS: 31 launcher cases (runtime DT, removable volume, loader lifecycle, exit guard, UI)");
+  // A keyboard X/x and the tablet's short power press (Enter) start the launcher.
+  static CONST EFI_INPUT_KEY StartKeys[]={{SCAN_NULL,L'x'},{SCAN_NULL,L'X'},{SCAN_NULL,CHAR_CARRIAGE_RETURN}};
+  for (unsigned I=0;I<sizeof(StartKeys)/sizeof(StartKeys[0]);I++) {
+    Reset(OK);
+    KeyCount = KeyIndex = 0;
+    PushKey(StartKeys[I].ScanCode, StartKeys[I].UnicodeChar);
+    PushKey(SCAN_NULL, CHAR_CARRIAGE_RETURN);
+    PushKey(SCAN_ESC, 0);
+    assert(UefiMain((EFI_HANDLE)1, &System) == EFI_LOAD_ERROR);
+    assert(Loads == 1 && Starts == 1 && Boots == 1 && !LiveAllocations);
+    assert(KeyIndex == KeyCount && PollOpens == 2 && PollCloses == 2);
+    assert(StartMessages == 1 && FailureMessages == 1);
+  }
+  // The tablet's volume keys (up/down) never start the launcher.
+  Reset(OK);KeyCount=KeyIndex=0;PushKey(SCAN_UP,0);PushKey(SCAN_DOWN,0);PushKey(SCAN_ESC,0);
+  assert(UefiMain((EFI_HANDLE)1,&System)==EFI_ABORTED && Loads==0);
+  // Input arrives on a later poll even without a WaitForKey event.
+  Reset(BAD_HANDOFF);
+  Console.WaitForKey = NULL;
+  KeyCount = KeyIndex = 0;
+  EmptyPolls = 2;
+  PushKey(SCAN_NULL, CHAR_CARRIAGE_RETURN);
+  PushKey(SCAN_NULL, 0x1b);
+  assert(UefiMain((EFI_HANDLE)1, &System) == EFI_NOT_READY && Loads == 0);
+  assert(PollWaits == 4 && KeyIndex == KeyCount && PollCloses == 2);
+  assert(StartMessages == 1 && FailureMessages == 1);
+
+  Reset(OK);
+  PollSetupStatus = EFI_DEVICE_ERROR;
+  assert(UefiMain((EFI_HANDLE)1, &System) == EFI_DEVICE_ERROR && Loads == 0);
+  assert(PollOpens == 1 && PollCloses == 1 && PollWaits == 0);
+  puts("PASS: 47 launcher cases (runtime DT, removable volume, loader lifecycle, exit guard, console polling, visible failure)");
   return 0;
 }

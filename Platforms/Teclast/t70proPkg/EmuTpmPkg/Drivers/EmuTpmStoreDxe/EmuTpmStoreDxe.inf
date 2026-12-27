@@ -39,11 +39,16 @@
   gEmuTpmEngineProtocolGuid         ## CONSUMES
   gEmuTpmReadyProtocolGuid          ## PRODUCES
   gEfiSimpleFileSystemProtocolGuid  ## CONSUMES
+  gEfiDevicePathProtocolGuid        ## CONSUMES
+  gEfiPartitionInfoProtocolGuid     ## CONSUMES
   gEfiTcg2ProtocolGuid              ## NOTIFY
 
 [Pcd]
   gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString       ## CONSUMES
   gEfiSecurityPkgTokenSpaceGuid.PcdStatusCodeSubClassTpmDevice  ## CONSUMES
+
+[Guids]
+  gEfiPartTypeSystemPartGuid
 
 [Depex]
   # File systems exist only once BDS has connected the devices; BDS then

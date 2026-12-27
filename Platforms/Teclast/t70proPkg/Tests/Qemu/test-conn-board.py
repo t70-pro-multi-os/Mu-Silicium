@@ -337,12 +337,9 @@ typedef struct {
     MTK_BT_HCI_TRANSPORT Hci;
     MTK_BT_VENDOR_INIT Vendor;
     ULONG HciEpoch;
-    BOOLEAN Negotiating, Session, Online, VendorReady, Child, RxPaused, PendingActive;
+    BOOLEAN Negotiating, Session, Online, VendorReady, Child;
     NTSTATUS Fault, WriteStatus;
     ULONGLONG RetryAt;
-    MTK_STP_FRAME PendingFrame;
-    ULONG PendingOffset, PendingLength, PendingRawLength;
-    UCHAR PendingRaw[MTK_BTIF_RX_BUDGET];
     /* The Bluetooth stack above the child device: the writes it queued, whether
      * it keeps reads pended, and the events those reads returned. */
     BOOLEAN Reads;
@@ -355,7 +352,7 @@ typedef struct {
         ULONG Bytes;
         UCHAR Data[257];
     } Event[EVENTS];
-    unsigned Storms, Unclaimed, Thermal, Interrupts, Paused;
+    unsigned Storms, Unclaimed, Thermal, Interrupts;
 } OWNER;
 typedef struct {
     ULONG Line, Written;
@@ -422,7 +419,6 @@ static NTSTATUS process(const UCHAR *bytes, ULONG length)
 
     for (ULONG at = 0; at < length;) {
         unsigned raw = 0;
-        ULONG used = 0;
         MTK_STP_FRAME frame, event;
         MTK_STP_STATUS rx = MtkStpFullReceive(link, bytes + at, length - at, &raw, &frame);
 
@@ -431,27 +427,10 @@ static NTSTATUS process(const UCHAR *bytes, ULONG length)
         }
         if (rx == MtkStpFrameReady) {
             if (frame.Channel == MTK_BT_STP_CHANNEL && owner.HciEpoch) {
-                NTSTATUS status = MtkBtHciReceive(&owner.Hci, owner.HciEpoch, &frame, &used);
+                NTSTATUS status = MtkBtHciReceive(&owner.Hci, owner.HciEpoch, &frame);
 
-                if (status != STATUS_SUCCESS &&
-                    !(status == STATUS_DEVICE_BUSY && used == frame.Length)) {
-                    ULONG tail = length - at - raw;
-
-                    if (status != STATUS_DEVICE_BUSY) {
-                        return status;
-                    }
-                    if (tail > sizeof(owner.PendingRaw)) {
-                        return STATUS_BUFFER_OVERFLOW;
-                    }
-                    owner.PendingFrame = frame;
-                    owner.PendingOffset = used;
-                    owner.PendingLength = frame.Length;
-                    owner.PendingActive = TRUE;
-                    memcpy(owner.PendingRaw, bytes + at + raw, tail);
-                    owner.PendingRawLength = tail;
-                    owner.RxPaused = TRUE;
-                    owner.Paused++;
-                    return exact(MtkBtifDmaMask(&owner.Dma));
+                if (status != STATUS_SUCCESS) {
+                    return status;
                 }
             } else if (frame.Channel == MTK_STP_WMT_CHANNEL) {
                 for (unsigned next = 0; MtkWmtNextMessage(&frame, &next, &event);) {
@@ -496,70 +475,6 @@ static NTSTATUS service_link(void)
     }
 }
 
-/* BtifResumePendingRx */
-static NTSTATUS resume(void)
-{
-    NTSTATUS status;
-
-    if (!owner.RxPaused) {
-        return STATUS_SUCCESS;
-    }
-    if (owner.PendingActive) {
-        MTK_STP_FRAME rest = owner.PendingFrame;
-        ULONG used = 0;
-
-        rest.Data += owner.PendingOffset;
-        rest.Length = owner.PendingLength - owner.PendingOffset;
-        status = MtkBtHciReceive(&owner.Hci, owner.HciEpoch, &rest, &used);
-        owner.PendingOffset += used;
-        if (status == STATUS_DEVICE_BUSY && owner.PendingOffset < owner.PendingLength) {
-            return STATUS_SUCCESS;
-        }
-        if (status != STATUS_SUCCESS &&
-            !(status == STATUS_DEVICE_BUSY && owner.PendingOffset == owner.PendingLength)) {
-            return status;
-        }
-        if (owner.PendingOffset != owner.PendingLength ||
-            MtkStpFullAccept(&owner.Mode.Link) != MtkStpOk) {
-            return STATUS_DATA_ERROR;
-        }
-        owner.PendingActive = FALSE;
-        owner.PendingOffset = owner.PendingLength = 0;
-    }
-    if (owner.PendingRawLength) {
-        UCHAR pending[MTK_BTIF_RX_BUDGET];
-        ULONG length = owner.PendingRawLength;
-
-        memcpy(pending, owner.PendingRaw, length);
-        owner.PendingRawLength = 0;
-        status = process(pending, length);
-        if (!NT_SUCCESS(status)) {
-            return status;
-        }
-    }
-    if (owner.PendingActive) {
-        return STATUS_SUCCESS;
-    }
-    status = service_link();
-    if (status != STATUS_SUCCESS) {
-        return status;
-    }
-    owner.RxPaused = FALSE;
-    return exact(MtkBtifDmaUnmask(&owner.Dma));
-}
-
-/* BtifResumeRx: TRUE once RX runs again */
-static BOOLEAN resume_rx(void)
-{
-    NTSTATUS status = owner.RxPaused && owner.HciEpoch ? exact(resume()) : STATUS_SUCCESS;
-
-    if (!NT_SUCCESS(status)) {
-        owner.Fault = status;
-        (void)quiet();
-    }
-    return status == STATUS_SUCCESS && !owner.RxPaused;
-}
-
 /* BtifSendDma */
 static NTSTATUS send_dma(void)
 {
@@ -590,17 +505,13 @@ static NTSTATUS pump_tx(PASS *io)
 /* BtifServiceFifo */
 static NTSTATUS service(PASS *io)
 {
-    MTK_BTIF_DMA_SERVICE dma;
-    NTSTATUS status;
+    MTK_BTIF_DMA_SERVICE dma = { 0 };
+    NTSTATUS status = STATUS_SUCCESS;
 
-    if (!io->Negotiating && owner.RxPaused) {
-        BOOLEAN live;
-
-        status = exact(MtkBtifDmaAsserted(&owner.Dma, io->Line, &live));
-        return status != STATUS_SUCCESS ? status : live ? STATUS_INVALID_DEVICE_STATE : status;
+    if (!io->Negotiating || owner.Mode.Failure == MtkWmtOk) {
+        status = exact(MtkBtifDmaService(&owner.Dma, io->Line, io->First, io->Bytes,
+                                         sizeof(io->Bytes), &dma));
     }
-    status = exact(MtkBtifDmaService(&owner.Dma, io->Line, io->First, io->Bytes,
-                                     sizeof(io->Bytes), &dma));
     io->Claimed = dma.Claimed;
     if (status != STATUS_SUCCESS) {
         return status;
@@ -642,7 +553,7 @@ static NTSTATUS service(PASS *io)
         return status;
     }
     status = service_link();
-    if (status != STATUS_SUCCESS || owner.RxPaused) {
+    if (status != STATUS_SUCCESS) {
         return status;
     }
     status = pump_tx(io);
@@ -665,7 +576,7 @@ static void arm_retry(BOOLEAN again)
     if (!owner.Online || owner.Fault) {
         return;
     }
-    if (link->TxLength && !owner.RxPaused) {
+    if (link->TxLength) {
         resend = link->LastSendMs + MTK_STP_FULL_ACK_MS;
         limit = link->FirstSendMs + MTK_STP_FULL_ACK_MS * (MTK_STP_FULL_RETRIES + 1U);
         if (resend <= now) {
@@ -683,9 +594,8 @@ static void arm_retry(BOOLEAN again)
     }
 }
 
-/* BtifCompleteReads: the pended reads of the stack take the events; TRUE while
- * receive stays paused */
-static BOOLEAN complete_reads(void)
+/* BtifCompleteReads: the pended reads of the stack take the events */
+static void complete_reads(void)
 {
     while (owner.VendorReady && !owner.Fault && owner.Child && owner.Hci.Events.Count &&
            owner.Reads && owner.EventCount < EVENTS) {
@@ -702,7 +612,6 @@ static BOOLEAN complete_reads(void)
         memcpy(owner.Event[slot].Data, context->Data, context->DataLen);
         owner.EventCount++;
     }
-    return owner.RxPaused;
 }
 
 /* BtifServiceLoop */
@@ -713,7 +622,6 @@ static BOOLEAN loop(ULONG line)
 
     for (ULONG pass = 0; pass < 2U * MTK_BTIF_DMA_VFF_BYTES / MTK_BTIF_RX_BUDGET; pass++) {
         PASS io = { .Line = line, .First = pass == 0, .Negotiating = owner.Negotiating };
-        BOOLEAN paused = FALSE;
         NTSTATUS status;
 
         if (owner.Fault || (!owner.Session && !io.Negotiating)) {
@@ -743,9 +651,9 @@ static BOOLEAN loop(ULONG line)
             return claimed;
         }
         if (owner.Hci.Events.Count) {
-            paused = complete_reads();
+            complete_reads();
         }
-        if (paused ? !resume_rx() : !io.More) {
+        if (!io.More) {
             return claimed;
         }
     }
@@ -952,10 +860,6 @@ static NTSTATUS vendor_pass(void)
             return STATUS_DEVICE_DATA_ERROR;
         }
     }
-    if (owner.RxPaused && (status = resume()) != STATUS_SUCCESS) {
-        owner.Fault = status;
-        return status;
-    }
     return vendor->State == MtkBtVendorDone && !owner.Mode.Link.TxLength &&
            !owner.Mode.Link.AckPending && !owner.Fifo.Count ? STATUS_SUCCESS : STATUS_PENDING;
 }
@@ -984,7 +888,6 @@ int bt_vendor(unsigned adie, const unsigned char *address)
     }
     if (exact(status) == STATUS_SUCCESS) {
         owner.VendorReady = owner.Online = TRUE;
-        MtkBtHciSetReader(&owner.Hci, owner.Child);
     }
     return exact(status);
 }
@@ -994,16 +897,10 @@ int bt_vendor(unsigned adie, const unsigned char *address)
 void child_power(int on)
 {
     owner.Child = owner.Reads = on;
-    if (on) {
-        MtkBtHciSetReader(&owner.Hci, TRUE);
-        return;
-    }
-    if (owner.VendorReady) {
-        MtkBtHciSetReader(&owner.Hci, FALSE);
-    }
-    owner.WriteCount = owner.EventCount = 0;
-    if (resume_rx()) {
-        (void)loop(MTK_BTIF_LINE_NONE);
+    if (!on) {
+        owner.WriteCount = owner.EventCount = 0;
+    } else if (owner.VendorReady) {
+        MtkBtHciFlush(&owner.Hci);
     }
 }
 
@@ -1035,13 +932,12 @@ int hci_write(const unsigned char *packet, unsigned bytes)
     return owner.WriteCount ? STATUS_PENDING : owner.WriteStatus;
 }
 
-/* The stack pends its reads again, or stops reading. As in BtifChildIoctl, a
- * read that ends the backpressure drains what waited. */
+/* The stack pends its reads again, or stops reading (BtifChildIoctl) */
 void stack_reads(int on)
 {
     owner.Reads = on;
-    if (on && complete_reads() && resume_rx()) {
-        (void)loop(MTK_BTIF_LINE_NONE);
+    if (on) {
+        complete_reads();
     }
 }
 
@@ -1071,11 +967,11 @@ unsigned state(unsigned what)
 {
     const unsigned values[] = {
         (unsigned)owner.Fault, owner.Storms, owner.Unclaimed, owner.Thermal, owner.Interrupts,
-        owner.Paused, owner.Mode.Stage, owner.Mode.Failure, owner.Mode.FailedSteps,
+        owner.Mode.Stage, owner.Mode.Failure, owner.Mode.FailedSteps,
         owner.Mode.ChipId, owner.Mode.HardwareVersion, owner.Mode.FirmwareVersion,
         owner.Radio.Confirmed, owner.Radio.FirmwareStatus, owner.Vendor.Index,
         owner.Mode.Link.Faulted, owner.Mode.Link.Misplaced, (unsigned)owner.WriteStatus,
-        owner.WriteCount, owner.Hci.Events.Count, owner.RxPaused,
+        owner.WriteCount, owner.Hci.Events.Count,
     };
 
     return what < sizeof(values) / sizeof(values[0]) ? values[what] : 0;
@@ -1097,10 +993,9 @@ PATCHES = ("soc2_2_ram_bt_1d_1_hdr.bin", "soc2_2_ram_wifi_1d_1_hdr.bin",
 SUCCESS, PENDING, TIMEOUT = 0, 0x103, 0xC00000B5
 ADDRESS = bytes.fromhex("00005e005302")  # what the driver writes with 0xfc1a, RFC 7042
 FAULT_SILENT, FAULT_LATE, FAULT_ASSERT, FAULT_RESET, FAULT_REMOVED, FAULT_LOST = 1, 2, 4, 8, 16, 32
-STATE = ("fault", "storms", "unclaimed", "thermal", "interrupts", "pauses", "stage", "failure",
+STATE = ("fault", "storms", "unclaimed", "thermal", "interrupts", "stage", "failure",
          "failed_steps", "chip", "hardware", "firmware", "confirmed", "function_status",
-         "vendor_steps", "link_faulted", "misplaced", "write_status", "writes", "unread",
-         "paused")
+         "vendor_steps", "link_faulted", "misplaced", "write_status", "writes", "unread")
 
 
 def compile_bridge(tree, out):
@@ -1145,7 +1040,6 @@ class Qmp:
 class Test:
     def __init__(self, qemu, tree, firmware, out):
         self.out, self.vm = out, None
-        self.differences = []
         self.images = [(firmware / name).read_bytes() for name in PATCHES]
         self.lib = lib = compile_bridge(tree, out)
         lib.now_ms.restype = C.c_ulonglong
@@ -1182,11 +1076,6 @@ class Test:
                 digest, hashlib.sha256(C.string_at(data, size)).digest(), 32) and 0)
         assert not lib.bridge_open(str(out / "qtest").encode(), str(out / "lines").encode(),
                                    str(ram).encode(), C.c_ulonglong(RAM_BYTES), self.sha)
-
-    def differs(self, text):
-        """The driver does something the stock firmware would not take."""
-        self.differences.append(text)
-        print("DIFFERENCE", text, flush=True)
 
     def close(self):
         self.vm.terminate()
@@ -1347,17 +1236,15 @@ def check_bluetooth(t):
                                          bytes.fromhex("2253005e00c0")], reports
     assert t.command(0x200C, b"\x00\x00") == (0, b"")
     # Duplicates not filtered and the stack takes no event for 2.5 s: six reports
-    # meet the four-packet queue of the driver, which holds its receive side back
-    # while the chip repeats the frames it got no acknowledgement for.
+    # wait in the driver, which goes on acknowledging, so the chip repeats none.
     assert t.command(0x200C, b"\x01\x00") == (0, b"")
     t.lib.stack_reads(0)
     t.lib.run_ms(2500)
-    state = t.state()
-    assert state["paused"] and state["unread"] == 4, state
+    assert t.state()["unread"] == 6, t.state()
     t.healthy("LE scan, no reads for 2.5 s")
     t.lib.stack_reads(1)
     reports = t.events(50)
-    assert [r[6] for r in reports] == [0x21, 0x22] * 3 and not t.state()["paused"], \
+    assert [r[6] for r in reports] == [0x21, 0x22] * 3 and not t.state()["unread"], \
         (reports, t.state())
     t.healthy("LE scan, reads again")
     # No read for 6 s. Stock acknowledges every frame in sequence and drops what
@@ -1365,23 +1252,18 @@ def check_bluetooth(t):
     # stops acknowledging lets the chip run out of repeats.
     t.lib.stack_reads(0)
     t.lib.run_ms(6000)
+    t.healthy("LE scan, no reads for 6 s")
     t.lib.stack_reads(1)
-    if any("acknowledged no STP frame" in line for line in t.refused()):
-        t.differs("no HCI read for 6 s: with four events unread the driver stops "
-                  "acknowledging STP frames (BtifProcessFullBytes pauses receive) "
-                  "until the chip has repeated its frames 10 times; stock "
-                  "acknowledges and drops")
-    assert t.events(50) and not t.state()["paused"], t.state()
-    t.healthy("LE scan after 6 s without reads")
-    # The stack leaves (child D0 exit) while the chip still scans: the reports
-    # are acknowledged and dropped, as stock does for a function nobody reads.
+    assert t.events(50) and not t.state()["unread"], t.state()
+    # The stack leaves (child D0 exit) while the chip still scans, and what waits
+    # for it then is not given to the next one (MtkBtHciFlush).
     t.lib.child_power(0)
     t.lib.run_ms(3000)
-    state = t.state()
-    assert not (state["paused"] or state["unread"]), state
+    assert t.state()["unread"], t.state()
     t.healthy("LE scan without a reader")
-    # It comes back and starts the controller again, which ends the scan.
     t.lib.child_power(1)
+    assert not t.state()["unread"], t.state()
+    # It starts the controller again, which ends the scan.
     t.events(50)
     assert t.command(0x0C03) == (0, b"") and t.events(1500) == [], t.state()
     t.refused()
@@ -1476,8 +1358,6 @@ def main():
         if test and test.vm and test.vm.poll() is None:
             test.close()
         shutil.rmtree(out)
-    if test.differences:
-        sys.exit(f"{len(test.differences)} differences from the stock firmware's rules")
     print("PASS")
 
 

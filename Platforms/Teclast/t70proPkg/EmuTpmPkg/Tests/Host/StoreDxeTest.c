@@ -17,6 +17,9 @@
 static unsigned  Checks;
 #define CHECK(x)  do { Checks++; if (!(x)) { fprintf (stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort (); } } while (0)
 
+EFI_GUID  gEfiPartitionInfoProtocolGuid   = { 0x5, 0, 0, { 0 } };
+EFI_GUID  gEfiDevicePathProtocolGuid      = { 0x6, 0, 0, { 0 } };
+EFI_GUID  gEfiPartTypeSystemPartGuid      = { 0x7, 0, 0, { 0 } };
 EFI_GUID  gEmuTpmEngineProtocolGuid        = { 0x1, 0, 0, { 0 } };
 EFI_GUID  gEmuTpmReadyProtocolGuid         = { 0x2, 0, 0, { 0 } };
 EFI_GUID  gEfiSimpleFileSystemProtocolGuid = { 0x3, 0, 0, { 0 } };
@@ -324,6 +327,66 @@ static EFI_STATUS EFIAPI FakeLocateHandleBuffer (EFI_LOCATE_SEARCH_TYPE Type, EF
   return EFI_NOT_FOUND;
 }
 
+static EFI_PARTITION_INFO_PROTOCOL  Partition;
+static struct {
+  VENDOR_DEVICE_PATH Host;
+  SD_DEVICE_PATH Sd;
+  HARDDRIVE_DEVICE_PATH Hd;
+  EFI_DEVICE_PATH_PROTOCOL End;
+} CardPath;
+
+static EFI_STATUS EFIAPI FakeVolumeProtocol (EFI_HANDLE Handle, EFI_GUID *Guid, VOID **Out)
+{
+  if (!Handle) return EFI_NOT_FOUND;
+  if (CompareGuid (Guid, &gEfiPartitionInfoProtocolGuid)) {
+    *Out = &Partition;
+    return EFI_SUCCESS;
+  }
+  if (CompareGuid (Guid, &gEfiDevicePathProtocolGuid)) {
+    *Out = &CardPath;
+    return EFI_SUCCESS;
+  }
+  return EFI_UNSUPPORTED;
+}
+
+static void TestSdEsp (void)
+{
+  EFI_HANDLE Volume = &CardPath;
+  CHECK (sizeof (CardPath) == sizeof (VENDOR_DEVICE_PATH) + sizeof (SD_DEVICE_PATH) +
+         sizeof (HARDDRIVE_DEVICE_PATH) + sizeof (EFI_DEVICE_PATH_PROTOCOL));
+  Services.HandleProtocol = FakeVolumeProtocol;
+  Partition.Type = PARTITION_TYPE_GPT;
+  Partition.System = 1;
+  Partition.Info.Gpt.PartitionTypeGUID = gEfiPartTypeSystemPartGuid;
+  CardPath.Host.Header = (EFI_DEVICE_PATH_PROTOCOL){HARDWARE_DEVICE_PATH, HW_VENDOR_DP, {sizeof (CardPath.Host), 0}};
+  CardPath.Sd.Header = (EFI_DEVICE_PATH_PROTOCOL){MESSAGING_DEVICE_PATH, MSG_SD_DP, {sizeof (CardPath.Sd), 0}};
+  CardPath.Hd.Header = (EFI_DEVICE_PATH_PROTOCOL){MEDIA_DEVICE_PATH, MEDIA_HARDDRIVE_DP, {sizeof (CardPath.Hd), 0}};
+  CardPath.Hd.MBRType = MBR_TYPE_EFI_PARTITION_TABLE_HEADER;
+  CardPath.Hd.SignatureType = SIGNATURE_TYPE_GUID;
+  CardPath.End = (EFI_DEVICE_PATH_PROTOCOL){END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, {4, 0}};
+  CHECK (T70IsSdEsp (Volume));
+  CHECK (!T70IsSdEsp (NULL));
+  Partition.System = 0;
+  CHECK (!T70IsSdEsp (Volume));
+  Partition.System = 1;
+  Partition.Info.Gpt.PartitionTypeGUID.Data1++;
+  CHECK (!T70IsSdEsp (Volume));
+  Partition.Info.Gpt.PartitionTypeGUID = gEfiPartTypeSystemPartGuid;
+  Partition.Type = PARTITION_TYPE_MBR;
+  CHECK (!T70IsSdEsp (Volume));
+  Partition.Type = PARTITION_TYPE_GPT;
+  CardPath.Sd.Header.SubType = MSG_USB_DP;
+  CHECK (!T70IsSdEsp (Volume));
+  CardPath.Sd.Header.SubType = MSG_UFS_DP;
+  CHECK (!T70IsSdEsp (Volume));
+  CardPath.Sd.Header.SubType = MSG_SD_DP;
+  CardPath.Hd.Header.Length[0]--;
+  CHECK (!T70IsSdEsp (Volume));
+  CardPath.Hd.Header.Length[0]++;
+  CardPath.End.SubType = END_INSTANCE_DEVICE_PATH_SUBTYPE;
+  CHECK (!T70IsSdEsp (Volume));
+}
+
 static EFI_STATUS EFIAPI FakeClose (EFI_EVENT Event) { CHECK (Event == NOTIFY_EVENT); Closed++; return EFI_SUCCESS; }
 
 static EFI_STATUS EFIAPI FakeInstall (EFI_HANDLE *Handle, EFI_GUID *Guid, EFI_INTERFACE_TYPE Type, VOID *Interface)
@@ -560,7 +623,7 @@ static void PlatformHierarchy (void)
 int main (int argc, char **argv)
 {
   static const struct { const char *Name; void (*Run) (void); } Cases[] = {
-    { "start-allocation", StartAllocation }, { "physical-presence", PhysicalPresence },
+    { "sd-esp", TestSdEsp }, { "start-allocation", StartAllocation }, { "physical-presence", PhysicalPresence },
     { "measurements", Measurements }, { "platform-hierarchy", PlatformHierarchy },
   };
   unsigned  Index;

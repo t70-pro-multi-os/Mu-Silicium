@@ -12,7 +12,8 @@ QEMU에서 실제 DarwinBoot로 실행해 초기 메모리 설정과 소스 core
 전체 자체 검사(POST), 암호화 공급자 등록, 난수 생성기 준비까지 확인했다.
 
 기본 배치 커널 두 개는 신뢰 캐시 초기화에서 `image4 interface not available`로
-멈춘다. 별도 iOS 시험 커널에 실제 Apple corecrypto·Image4·AMFI와 의존 모듈을
+멈춘다. 실기 실행기는 부팅 전에 커널의 모듈 목록을 읽고 Image4와 AMFI 공급자가
+빠졌으면 UEFI에서 오류를 표시한다. 별도 iOS 시험 커널에 실제 Apple corecrypto·Image4·AMFI와 의존 모듈을
 연결한 경우에는 원본 모듈 초기화, 플랫폼·CPU·GIC 초기화와 타이머 인터럽트를
 확인했다. 저장장치 시험 커널에서는 실제 가상 디스크 읽기와 `IOFindBSDRoot`의
 `disk0s1` 선택·성공 반환을 확인했고, 별도 HFS+ 시험에서는 루트 볼륨의 읽기 전용
@@ -83,14 +84,27 @@ DarwinBoot가 현재 UEFI의 사용 가능한 메모리에서 연속된 256 MiB 
 커널이 처리한다고 가정하는 방식은 사용하지 않는다. 이 크기는 초기 실행용
 할당 요청이며 태블릿의 RAM 용량을 뜻하지 않는다.
 
-실기기용 `T70XnuBoot.efi`는 부팅 중 전달된 실제 FDT와 기존 SEC 메모리 파서를
-검사한다. MPIDR·CPU·GIC·PSCI·CNTFRQ와 BGRA GOP를 확인하고, 프레임버퍼 전체가
-SEC의 런타임 화면 예약 영역 안에 들어가는지도 확인한다. 정적 DTB만 넣어서 이
-검사를 통과시킬 수 없다. 이 실기기 검사는 아직 태블릿에서 실행하지 않았다.
+실기기용 `T70XnuBoot.efi`는 펌웨어가 게시한 실제 FDT와 SEC의 메모리 예약 완료 표식을
+확인한다. MPIDR·CPU·GIC·PSCI·CNTFRQ와 BGRA GOP를 검사하고, 프레임버퍼의 전체 페이지를
+현재 UEFI 메모리 맵에서 대조한다. 실기에서 이 검사를 통과하고 XNU의 메모리·스케줄러
+초기화까지 진행했다.
+
+실기 펌웨어에서 DarwinBoot가 EL2에서 실행되는 것을 확인했다. T70 부트 드라이버는
+지원되는 EL2 상태를 확인하고 UEFI 서비스가 종료된 뒤 EL1에서 커널을 시작한다.
+실기에서 읽은 HCR_EL2=0x8800003A의 SWIO 비트는 제어권을 넘길 때도 유지한다.
+빌드 중에는 고정한 DarwinBoot 소스에 T70용 진입 코드를 연결하고 생성한 입력은 지운다.
+
+실기에서 IOKit이 인터럽트를 매핑할 때 데이터 중단이 발생했다. T70 ADT의 GIC 노드에
+일반 FDT 핸들과 같은 값의 `AAPL,phandle`을 추가하고, ADT에 기록된 인터럽트 대상과 셀 수를
+검사한다. QEMU의 T70 인터럽트 시험은 가상 GIC 주소를 사용하면서 배치된 ADT에서
+인터럽트 대상과 명세를 읽어 동일한 IOKit 경로를 실행한다.
 
 DarwinBoot 프로토콜 v2의 `DeviceTree`는 NULL로 요청한다. 실제 ADT는 같은 볼륨의
 `xnu/kernel.macho.adt`에서 읽는다. 실행기는 자신이 실행된 이동식 매체만 사용하며
-X로 커널 진입을 요청하고 Esc로 펌웨어에 돌아간다. 로더 실패·종료 이벤트 이후의
+X 또는 Enter로 커널 진입을 요청하고 Esc로 펌웨어에 돌아간다. 태블릿의 KeypadDeviceLib은
+전원 키를 짧게 눌렀다 뗀 것을 Enter, 0.5초 이상 누른 것을 Esc로 보내므로 USB 키보드 없이도
+진입·복귀한다. 입력은 50ms마다 콘솔에서 읽는다. 로더가 오류를 반환하면 실패 단계와 상태를
+표시하고 Esc 또는 전원 키 길게 누르기를 기다린다. 로더 실패·종료 이벤트 이후의
 정리와 재호출 방지는 호스트 검사로 확인했다.
 
 ## 두 OS의 빌드
@@ -211,7 +225,7 @@ CPU/GIC 드라이버 시작 계수는 별개다. `bsd_init` 진입은 드라이�
 `root-entry`는 함수 진입만 확인하며, 아래 저장장치 시험의 `root`는 실제 반환까지
 확인한다.
 
-`verify.py`는 실제 실행기 31개 경우와 실제 libfdt를 연결한 플랫폼 검사 35개 경우를
+`verify.py`는 실제 실행기 40개 경우와 실제 libfdt를 연결한 플랫폼 검사 37개 경우를
 GCC의 ASan·UBSan·경고 오류 처리로 확인한다. 고정한 DarwinBoot의 실제 Mach-O·ADT·
 메모리·입력 버퍼·압축 ramdisk 검사와 무작위 메모리 표 2,200개도 통과했다.
 [run-upstream-check.py](run-upstream-check.py)는 호스트 검사 보조 함수의 인자 형식만

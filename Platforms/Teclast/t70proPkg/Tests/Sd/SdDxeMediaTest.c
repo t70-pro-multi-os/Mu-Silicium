@@ -1928,6 +1928,20 @@ TestCidResponseContract (
   FinishAndCheckNoLeaks ();
 }
 
+// The status that Block I/O may return for a PassThru status (UEFI 2.10, 13.9).
+static EFI_STATUS
+BlockIoStatus (
+  EFI_STATUS  Status
+  )
+{
+  if (Status == EFI_NOT_FOUND) {
+    return EFI_NO_MEDIA;
+  }
+
+  return ((Status == EFI_TIMEOUT) || (Status == EFI_NO_RESPONSE) ||
+          (Status == EFI_CRC_ERROR) || (Status == EFI_ABORTED)) ? EFI_DEVICE_ERROR : Status;
+}
+
 static TEST_EVENT *
 CreateUserEvent (
   VOID
@@ -2550,7 +2564,7 @@ TestAsyncBatchOwnership (VOID)
     CHECK (Event->Signals == 0 && CountPendingReads () == 1);
     CHECK (StopCurrentChild () == EFI_NOT_READY);
     CompletePendingRead (0, EFI_SUCCESS);
-    CHECK (Event->Signals == 1 && Token.TransactionStatus == Error);
+    CHECK (Event->Signals == 1 && Token.TransactionStatus == BlockIoStatus (Error));
     CHECK (IsListEmpty (&mDevice->Queue));
     FreePool (Buffer);
     FreePool (Event);
@@ -2724,7 +2738,7 @@ TestSynchronousTokenOutcomes (
   )
 {
   CONST EFI_STATUS Errors[] = {
-    EFI_SUCCESS, EFI_CRC_ERROR, EFI_TIMEOUT, EFI_DEVICE_ERROR,
+    EFI_SUCCESS, EFI_CRC_ERROR, EFI_TIMEOUT, EFI_NO_RESPONSE, EFI_ABORTED, EFI_DEVICE_ERROR,
     EFI_NO_MEDIA, EFI_NOT_FOUND, EFI_MEDIA_CHANGED
   };
   for (UINTN Probe = 0; Probe < 2; Probe++) {
@@ -2738,8 +2752,7 @@ TestSynchronousTokenOutcomes (
         EFI_BLOCK_IO2_TOKEN Token = { (EFI_EVENT)Event, EFI_ABORTED };
         if (Probe) mBuildStatus = Errors[Index];
         else mPassThruStatus = Errors[Index];
-        EFI_STATUS Expected = (!Probe && Zero) ? EFI_SUCCESS : Errors[Index];
-        if (Expected == EFI_NOT_FOUND) Expected = EFI_NO_MEDIA;
+        EFI_STATUS Expected = (!Probe && Zero) ? EFI_SUCCESS : BlockIoStatus (Errors[Index]);
         BOOLEAN Removed = (BOOLEAN)((Expected == EFI_NO_MEDIA) || (Expected == EFI_MEDIA_CHANGED));
         CHECK (mDevice->BlockIo2.ReadBlocksEx (&mDevice->BlockIo2, 7, 0, &Token,
                 Zero ? 0 : sizeof (Data), Data) == Expected);
@@ -2797,7 +2810,7 @@ TestPartialReadErrorIdentity (
     memset (Data, 0xa5, sizeof (Data));
     mPassThruStatus = Errors[Index];
     mCopyPrefixOnReadError = TRUE;
-    CHECK (mDevice->BlockIo.ReadBlocks (&mDevice->BlockIo, 7, 0, sizeof (Data), Data) == Errors[Index]);
+    CHECK (mDevice->BlockIo.ReadBlocks (&mDevice->BlockIo, 7, 0, sizeof (Data), Data) == EFI_DEVICE_ERROR);
     CHECK (mPassThruCalls == 1 && mRequestFrees == 1);
     CHECK (mDevice->BlockMedia.MediaId == 7 && mDevice->BlockMedia.MediaPresent);
     CHECK (!mDevice->MediaInvalidated && mDevice->BlockMedia.LastBlock == 31);
@@ -2839,7 +2852,7 @@ TestSynchronousReadChunkBoundaries (
         }
         Status = mDevice->BlockIo.ReadBlocks (&mDevice->BlockIo, 7,
                                              Start, Totals[Case] * 512, Buffer);
-        CHECK (Status == ((Failure == 0) ? EFI_SUCCESS : EFI_TIMEOUT));
+        CHECK (Status == ((Failure == 0) ? EFI_SUCCESS : EFI_DEVICE_ERROR));
         ExpectedCalls = (Failure == 0) ? ((Totals[Case] + 65534) / 65535) : Failure;
         CHECK (mPassThruCalls == ExpectedCalls);
         CHECK (mReadTraceCount == ExpectedCalls);
@@ -2953,7 +2966,7 @@ TestReadAddressBoundaries (
     SetupDevice ();
     mDevice->SectorAddressing = (BOOLEAN)Mode;
     mPassThruStatus = EFI_TIMEOUT;
-    CHECK (mDevice->BlockIo.ReadBlocks (&mDevice->BlockIo, 7, 1, sizeof (Data), Data) == EFI_TIMEOUT);
+    CHECK (mDevice->BlockIo.ReadBlocks (&mDevice->BlockIo, 7, 1, sizeof (Data), Data) == EFI_DEVICE_ERROR);
     CHECK (mPassThruCalls == 1);
     CHECK (IsListEmpty (&mDevice->Queue));
     CHECK (mDevice->ActiveOperations == 0);
@@ -3115,7 +3128,7 @@ TestWritePacketContract (
         mFailCommandOccurrence = 1;
         mCommandFailureStatus = Failures[Failure];
         Status = mDevice->BlockIo.WriteBlocks (&mDevice->BlockIo, 7, 3, Blocks * 512, Data);
-        CHECK (Status == Failures[Failure]);
+        CHECK (Status == BlockIoStatus (Failures[Failure]));
         CHECK (mWriteCalls == 1);
         CHECK (mWriteCommand == (Blocks == 1 ? SD_WRITE_SINGLE_BLOCK : SD_WRITE_MULTIPLE_BLOCK));
         CHECK (mWriteArgument == (Addressing ? 3U : 3U * 512));
@@ -3244,10 +3257,10 @@ TestWriteStatus (
         CompleteWriteTransfer (EFI_SUCCESS);
         CHECK (mCommandCount == 1 && Token.TransactionStatus == EFI_ABORTED && Event->Signals == 0);
         TickOrderedIo ();
-        CHECK (Event->Signals == 1 && Token.TransactionStatus == Expected[Case]);
+        CHECK (Event->Signals == 1 && Token.TransactionStatus == BlockIoStatus (Expected[Case]));
         CHECK (mArmedTimers == 0 && IsListEmpty (&mDevice->OrderedIo));
       } else {
-        CHECK (Status == Expected[Case]);
+        CHECK (Status == BlockIoStatus (Expected[Case]));
         CHECK (Event->Signals == (((Mode == 2) && !EFI_ERROR (Status)) ? 1U : 0U));
         CHECK (mArmedTimers == 0 && mPendingPacket == NULL);
       }
@@ -3419,13 +3432,13 @@ TestWriteTimeoutBlocksFollowingData (
       TickOrderedIo ();
       CompleteWriteTransfer (EFI_SUCCESS);
       TickOrderedIo ();
-      CHECK (WriteEvent->Signals == 1 && WriteToken.TransactionStatus == EFI_TIMEOUT);
+      CHECK (WriteEvent->Signals == 1 && WriteToken.TransactionStatus == EFI_DEVICE_ERROR);
       CHECK (ReadEvent->Signals == 0);
       TickOrderedIo ();
-      CHECK (ReadEvent->Signals == 1 && ReadToken.TransactionStatus == EFI_TIMEOUT);
+      CHECK (ReadEvent->Signals == 1 && ReadToken.TransactionStatus == EFI_DEVICE_ERROR);
     } else {
-      CHECK (mDevice->BlockIo.WriteBlocks (&mDevice->BlockIo, 7, 0, 512, Data) == EFI_TIMEOUT);
-      CHECK (mDevice->BlockIo.ReadBlocks (&mDevice->BlockIo, 7, 0, 512, Data) == EFI_TIMEOUT);
+      CHECK (mDevice->BlockIo.WriteBlocks (&mDevice->BlockIo, 7, 0, 512, Data) == EFI_DEVICE_ERROR);
+      CHECK (mDevice->BlockIo.ReadBlocks (&mDevice->BlockIo, 7, 0, 512, Data) == EFI_DEVICE_ERROR);
     }
 
     CHECK (mCommandCount == 201 && mReadTraceCount == 0);
@@ -3500,7 +3513,7 @@ TestWriteStopAndCancellation (
 
     CHECK (mStatusCalls == ((Case == DuringStatus) ? 1U : 0U));
     CHECK (Event->Signals == 1);
-    CHECK (Token.TransactionStatus == (Abort ? EFI_ABORTED : Reject ? EFI_DEVICE_ERROR : EFI_NO_MEDIA));
+    CHECK (Token.TransactionStatus == ((Abort || Reject) ? EFI_DEVICE_ERROR : EFI_NO_MEDIA));
     CHECK (mArmedTimers == 0);
     FreePool (Event);
     FinishAndCheckNoLeaks ();

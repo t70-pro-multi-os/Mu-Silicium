@@ -44,7 +44,8 @@ try:
     run("pinned sources", [sys.executable, str(package / "Xnu/prepare-sources.py"), "--check"])
     includes = ["Mu_Basecore/MdePkg/Include", "Mu_Basecore/MdePkg/Include/AArch64",
                 "Mu_Basecore/ArmPkg/Include", "Mu_Basecore/MdeModulePkg/Include",
-                "Mu_Basecore/EmbeddedPkg/Include", "Silicon/Silicium/SiliciumPkg/Include"]
+                "Mu_Basecore/EmbeddedPkg/Include", "Silicon/Silicium/SiliciumPkg/Include",
+                "Silicon/MediaTek/MediaTekPkg/Include"]
     with tempfile.TemporaryDirectory(prefix="xnu-test-", dir=OUT) as temporary:
         exe = Path(temporary) / "XnuBootTest"
         command = ["gcc", "-std=gnu11", "-O1", "-g", "-fshort-wchar", "-DMDEPKG_NDEBUG",
@@ -55,13 +56,31 @@ try:
         command += ["-I" + str(sources / "UniXNU/package/UniXNUPkg/Include"),
                     str(package / "Tests/XnuBootTest.c"), "-o", str(exe)]
         run("compile production launcher tests with sanitizers", command)
-        run("31 launcher scenarios", [str(exe)])
+        run("47 launcher scenarios", [str(exe)])
+        staged_kernel = output / f"XnuStage{os_suffix}/xnu/kernel.macho"
+        run("reject the actual kernel-only stage before handoff", [str(exe), "--kernel-only", str(staged_kernel)])
+        prelink_record = OUT / "analysis/xnu-ios-security-prelink-build.json"
+        if args.os == "ios" and prelink_record.is_file():
+            prelink = json.loads(prelink_record.read_text())
+            candidate = Path(prelink.get("path", "")).resolve()
+            if (str(prelink.get("status", "")).startswith("emitted") and
+                    prelink.get("native_sha256") == hashlib.sha256(staged_kernel.read_bytes()).hexdigest() and
+                    candidate.is_relative_to(OUT / "tools/xnu-prelink-ios") and candidate.is_file() and
+                    prelink.get("sha256") == hashlib.sha256(candidate.read_bytes()).hexdigest()):
+                run("check both providers in the actual linked candidate",
+                    [str(exe), "--with-providers", str(candidate)])
         platform_exe = Path(temporary) / "XnuPlatformTest"
         fdt = repo / "Mu_Basecore/MdePkg/Library/BaseFdtLib"
         libfdt = fdt / "libfdt/libfdt"
         platform_command = command[:command.index(str(package / "Tests/XnuBootTest.c"))]
-        platform_command += ["-I" + str(sources / "DarwinBoot"), "-idirafter", str(fdt), "-I" + str(libfdt),
-                             str(package / "Tests/XnuPlatformTest.c"), str(fdt / "FdtLib.c")]
+        platform_command += ["-I" + str(sources / "DarwinBoot"), "-idirafter", str(fdt), "-I" + str(libfdt)]
+        display_core = repo / "Silicon/MediaTek/MediaTekPkg/Library/FramebufferCoreLib/MtkDisplayCore.c"
+        display_object = Path(temporary) / "MtkDisplayCore.o"
+        # Use the firmware module's warning set for the shared display core.
+        display_command = [arg for arg in platform_command if arg not in ("-Wextra", "-Wl,--gc-sections")]
+        run("compile production display memory-map checks with sanitizers",
+            display_command + ["-c", str(display_core), "-o", str(display_object)])
+        platform_command += [str(package / "Tests/XnuPlatformTest.c"), str(fdt / "FdtLib.c"), str(display_object)]
         platform_command += [str(libfdt / name) for name in
                              ("fdt.c", "fdt_ro.c", "fdt_check.c", "fdt_addresses.c", "fdt_rw.c", "fdt_sw.c", "fdt_wip.c")]
         platform_command += ["-o", str(platform_exe)]

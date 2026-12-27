@@ -125,6 +125,18 @@ def modem_handoff(lk):
     return handoff
 
 
+# ---- the eFuse words of the tablet -----------------------------------------
+# The LVTS trim as the tablet's stock kernel module printed it on 12/25/2026: golden
+# temperature, count_r of 13 sensors and count_rc of 4 controllers. The other words
+# of the 220 were never recorded and read zero, as on a chip without those fuses.
+COUNT_R = (35210, 35267, 35231, 35197, 35281, 35243, 35263, 35235, 35380, 35419, 35347, 35395, 35343, 0)
+DEVINFO = {109: 60 << 24, **{110 + n: COUNT_R[2 * n + 1] << 16 | COUNT_R[2 * n] for n in range(7)},
+           117: 2715, 118: 2733, 119: 2702, 190: 2738}
+# The register LK reads each of them from (stock LK, table at 0xb2100). None is at the
+# device tree's offset, which counts bytes of LK's array, not of the eFuse block.
+EFUSE = {**{word: 0x11C101A4 + 4 * (word - 109) for word in range(109, 120)}, 190: 0x11C101D0}
+
+
 # ---- what LK hands over ----------------------------------------------------
 def lk_handoff(stock, lk, ram):
     """stock tree + LK's changes -> (tree, [(address, memory content)])"""
@@ -159,9 +171,8 @@ def lk_handoff(stock, lk, ram):
     chosen["atag,videolfb-fb_base_l"] = cells(video[0] & 0xFFFFFFFF)
     chosen["atag,videolfb-vramSize"] = cells(video[1])
     chosen["atag,boot"] = struct.pack("<4I", 16, 0x41000802, 0, 2)   # normal boot from UFS
-    # The 220 efuse words of this tablet were never recorded: all zero, a chip
-    # without calibration fuses. With the property the firmware installs \_SB.DVIF.
-    chosen["atag,devinfo"] = struct.pack("<221I", 220, *[0] * 220)
+    # With this property the firmware installs \_SB.DVIF.
+    chosen["atag,devinfo"] = struct.pack("<221I", 220, *(DEVINFO.get(n, 0) for n in range(220)))
     chosen["ccci,modem_info_v2"] = modem["info"]
     return fdt_write(root, reserve), modem["loads"]
 
@@ -304,6 +315,8 @@ def main():
     for address, content in loads:
         (run / f"lk-{address:x}.bin").write_bytes(content)
         board += ["-device", f"loader,file={run}/lk-{address:x}.bin,addr={address:#x},force-raw=on"]
+    for word, address in EFUSE.items():
+        board += ["-device", f"loader,addr={address:#x},data={DEVINFO[word]:#x},data-len=4"]
     (run / "board.json").write_text(json.dumps(board, indent=1) + "\n")
     print(f"hand-off in {run}: lk.dtb {len(tree)} bytes, " + ", ".join(f"lk-{x:x}.bin" for x, _ in loads), flush=True)
     if not a.seconds: return

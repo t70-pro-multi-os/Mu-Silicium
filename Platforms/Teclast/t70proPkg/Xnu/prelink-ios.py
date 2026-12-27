@@ -18,7 +18,7 @@ here = Path(__file__).resolve().parent
 mu = here.parents[3]
 project = mu.parent
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--kind", choices=("image4", "security", "security-virtio", "security-t70-ufs", "security-t70-ufs-hfs"), default="security")
+parser.add_argument("--kind", choices=("image4", "security", "security-virtio", "security-t70-ufs", "security-t70-ufs-hfs", "security-t70-ufs-apfs"), default="security")
 parser.add_argument("--locked", action="store_true", help=argparse.SUPPRESS)
 args = parser.parse_args()
 if not args.locked:
@@ -40,7 +40,7 @@ def git(path, *arguments):
 try:
     common = project / "xnu-sources/UniXNU"
     subprocess.run([sys.executable, str(here / "prepare-sources.py"), "--check"], check=True)
-    ufs_candidate = args.kind in ("security-t70-ufs", "security-t70-ufs-hfs")
+    ufs_candidate = args.kind in ("security-t70-ufs", "security-t70-ufs-hfs", "security-t70-ufs-apfs")
     virtio_candidate = args.kind == "security-virtio" or ufs_candidate
     variant = "t70-ufs" if ufs_candidate else "virtio"
     build_record_path = OUT / ("analysis/xnu-kernel-" + variant + "-build.json" if virtio_candidate else
@@ -184,6 +184,9 @@ try:
     if args.kind == "security-t70-ufs-hfs":
         roots.append("com.apple.filesystems.hfs.kext")
         report["filesystem_module"] = "com.apple.filesystems.hfs.kext"
+    if args.kind == "security-t70-ufs-apfs":
+        roots.append("com.apple.filesystems.apfs")
+        report["filesystem_module"] = "com.apple.filesystems.apfs"
     image, plan = emit(native.read_bytes(), original.read_bytes(), roots,
                        int(profile["kernel"]["prelink"]["slide"], 0), initializers)
     output = OUT / ("tools/xnu-prelink-ios/" + args.kind + "-" + native_digest[:12] + "/kernel.macho")

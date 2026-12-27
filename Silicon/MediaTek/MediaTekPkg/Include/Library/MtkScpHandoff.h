@@ -34,6 +34,12 @@
 #define MTK_SCP_FLAG_SLEEP_OFF  (1U << 7)  /* SCP sleep disabled and acknowledged */
 #define MTK_SCP_HANDOFF_REQUIRED 0xFFU
 
+/* Failure-only T7SC diagnostics. Bits 9:8 identify the failing calibration
+ * command (1/2/3 = 250/330/400 MHz, 0 = unspecified). On a timeout bit 10 indicates
+ * that the AP-to-SCP request was still pending at the deadline. */
+#define MTK_SCP_SYNC_INDEX_SHIFT 8U
+#define MTK_SCP_FLAG_TX_PENDING (1U << 10)
+
 /* Steps, recorded in Step; on failure Status holds a negative reason. */
 #define MTK_SCP_STEP_MAP        1U
 #define MTK_SCP_STEP_TABLE      2U

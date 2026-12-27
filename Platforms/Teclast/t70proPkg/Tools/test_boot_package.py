@@ -23,7 +23,25 @@ def expect_error(fn):
     raise AssertionError("Corruption was accepted")
 
 
+def check_uefi_payload():
+    import struct
+    header = bytearray(4096)
+    header[:8] = b"ANDROID!"
+    for offset, value in ((8, 24), (20, 1584), (40, 4), (1580, 4096)):
+        struct.pack_into("<I", header, offset, value)
+    kernel = b"x" * 24
+    original = bytes(header) + kernel + bytes(8192 - len(kernel))
+    assert mod.uefi_payload(original, header) == kernel
+    for position in (0, 11, 20, 40, 1580, 4096 + len(kernel), len(original) - 1):
+        changed = bytearray(original)
+        changed[position] ^= 1
+        expect_error(lambda: mod.uefi_payload(bytes(changed), header))
+    expect_error(lambda: mod.uefi_payload(original[:-4096], header))
+    expect_error(lambda: mod.uefi_payload(original + bytes(4096), header))
+
+
 def run(image, stock, avbtool):
+    check_uefi_payload()
     source_hash = mod.digest(stock.read_bytes())
     data = image.read_bytes()
     meta = mod.metadata(data)

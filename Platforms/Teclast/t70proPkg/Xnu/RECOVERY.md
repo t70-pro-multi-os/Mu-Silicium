@@ -68,6 +68,9 @@ Resources/Scripts/with-build-lock T70Pro "Verify XNU profile" -- \
 bash "$pkg/build.sh" xnuqemu
 bash "$pkg/build.sh" xnuboot
 bash "$pkg/build.sh" xnuboot-macos
+python3 "$x/test-el2-handoff.py"
+python3 "$x/qemu-check.py" --os ios --firmware-el 2
+python3 "$x/qemu-check.py" --os ios --firmware-el 2 --t70-interrupts
 for os in ios macos; do
   python3 "$x/qemu-check.py" --os "$os" --cpu cortex-a55
   python3 "$x/qemu-check.py" --os "$os" --cpu cortex-a76
@@ -79,13 +82,18 @@ for os in ios macos; do
 done
 ```
 
+위 A55 시험의 `--view`는 `analysis/qemu-view/index.html`에 QEMU 화면과 직렬 로그를 표시한다.
+시험 중에는 페이지를 갱신하며, 종료 뒤에는 마지막 화면과 실제 정지 지점을 보관한다.
+이 명령의 정지 지점은 `bsd_init`이고 시스템 볼륨과 사용자 공간 시험은 별도다.
+
 원본 모듈을 연결한 별도 iPadOS 시험에서만 아래 명령을 쓴다.
 비어 있는 시험 디스크 두 개는 처음 한 번만 생성한다. 이후에는 기록된 해시로 재검증한다.
 hfsprogs는 Ubuntu 26.04 arm64 패키지와 해시를 대조해 출력 폴더 안에만 푼다.
 
 ```sh
 python3 "$x/prelink-ios.py" --kind security
-python3 "$x/qemu-check.py" --prelink security --checkpoint root-entry
+python3 "$x/qemu-check.py" --prelink security --checkpoint bsd --t70-interrupts --firmware-el 2 --cpu cortex-a55 --view
+python3 "$x/qemu-check.py" --prelink security --checkpoint bsd --t70-interrupts --firmware-el 2 --cpu cortex-a76
 python3 "$x/qualify-storage-abi.py"
 python3 "$x/prepare-qemu-root-fixture.py"
 mkdir -p "$T70_BUILD_OUTPUT/tools/xnu-hfs-root-fixture/packages"
@@ -93,12 +101,15 @@ mkdir -p "$T70_BUILD_OUTPUT/tools/xnu-hfs-root-fixture/packages"
 python3 "$x/prepare-hfs-root-fixture.py"
 python3 "$x/build-kernel.py" --t70-ufs
 python3 "$x/prelink-ios.py" --kind security-t70-ufs-hfs
-python3 "$x/qemu-check.py" --prelink security-t70-ufs-hfs --checkpoint init
-for cpu in cortex-a55 cortex-a76; do
-  python3 "$x/qemu-check.py" --prelink security-t70-ufs-hfs --checkpoint init --expect-missing-init --cpu "$cpu"
-done
+python3 "$x/qemu-check.py" --prelink security-t70-ufs-hfs --checkpoint root-auth --cpu cortex-a55 --firmware-el 2 --view
+python3 "$x/prelink-ios.py" --kind security-t70-ufs-apfs
+python3 "$x/qemu-check.py" --prelink security-t70-ufs-apfs --checkpoint root-auth --cpu cortex-a55 --firmware-el 2 --view
 python3 "$x/verify-offline.py"
 ```
+
+APFS 시험은 기존 17.7.11 복원 이미지의 해시를 대조하고 읽기 전용으로 연결한다.
+루트 인증 반환값을 사용자 공간 진입 직전에 기록한다. HFS+ 대조군은 EOPNOTSUPP(102)로 거부됐다.
+원본 APFS에서는 Apple 루트 인증이 EAUTH(80)를 반환했다. 화면과 로그는 `analysis/qemu-view/index.html`에서 자동으로 갱신된다.
 
 마지막 명령이 `analysis/xnu-offline.json`을 쓴다. 초기화 결과는 `analysis/xnu-qemu*-execution.json`에 있다.
 `verify-storage.py`는 예전 종합 검사용으로 별도 VirtIO 빌드와 당시의 추가 보고서를 요구한다.

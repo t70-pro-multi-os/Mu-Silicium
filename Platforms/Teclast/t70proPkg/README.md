@@ -117,7 +117,7 @@ with-build-lock T70Pro "Check runtime DTB handoff" -- \
 
 macOS에서 builder의 원본 트리를 직접 사용할 때도 같은 `build.sh`를 쓴다. `tools/native-macos`의 별도 호스트 실행 파일과 기존 ACPICA 도구를 사용하며 Linux용 실행 파일은 보존한다. `T70_EDK_ZIG`에 기존 Zig 경로를 지정하고 GNU make를 설치해야 한다. Apple Clang의 LTO 형식이 대체 링커와 맞지 않아 이 경로에서만 `T70_NO_LTO`를 적용한다. 전체 RELEASE 빌드와 생성 이미지 검사를 통과했으며 소스·출력 경로는 같은 한 벌이다. 호스트 도구의 해시는 `analysis/native-macos-edk-tools.json`, 펌웨어 결과는 `analysis/build-summary.json`에 기록한다. `verify-boot.py`와 `verify-acpi.py`의 `--python-dtb`는 기존 순정 DT 파서를 사용하므로 fdtget 없이 같은 DT를 검사할 수 있다.
 
-MH248 자석식 덮개는 GPIO0 원시 입력 0이 열림·1이 닫힘이다. Linux의 별도 런타임 DTB에 `gpio-keys`의 `SW_LID`·열림 쪽 깨우기를 연결하고, Windows용 ACPI 덮개 상태·변화 통지도 구현·오프라인 검사했다. Linux 입력·센서 적재에서는 중복 GPIO 요청을 막도록 기존 hall 모듈을 제외한다. 같은 GPIO의 입력과 IRQ 공유, 덮개 인계 초기화·제공자·DSDT를 새 펌웨어에 포함했다. 절전 중 전원과 깨우기 경로는 [CHECKLIST.md](CHECKLIST.md#자석식-덮개-구현)에서 별도로 추적한다.
+MH248 자석식 덮개는 GPIO0 원시 입력 0이 열림·1이 닫힘이다. Linux의 별도 런타임 DTB에 `gpio-keys`의 `SW_LID`·열림 쪽 깨우기를 연결하고, Windows용 ACPI 덮개 상태·변화 통지도 구현·오프라인 검사했다. Linux 입력·센서 적재에서는 중복 GPIO 요청을 막도록 기존 hall 모듈을 제외한다. Windows에서는 GpioClx가 GPIO0 인터럽트를 관리하고 ACPI가 핀 입력을 직접 읽는다. [덮개 진단과 실기 확인 방법](RECOVERY-WOA.md#키보드-덮개-잠금)에 따라 입력 변화, Windows 알림, 절전·복귀를 각각 확인한다.
 
 ## 메모리 근거
 
@@ -240,7 +240,11 @@ PMIC AUXADC battery channel 0은 trigger `0x1108` bit 0/output `0x1088`,
 순정 DT의 변환표와 eFuse 보정값을 적용한다. [NTC 드라이버](../../../Windows/README.md#보드·lte·soc-온도-센서)에 사용 방법을 정리했다.
 
 이미 설정된 SoC LVTS의 CPU·GPU·모뎀 센서도 Windows에서 읽을 수 있게 연결했다.
-UEFI Device Check에서 `G`를 누르면 MT6366 배터리 게이지의 순간 전류와 PMIC ADC의 배터리 전압과 온도를 읽는다. 전압은 순정 DT가 지정한 MT6358 AUXADC eFuse 네 행과 PMIC 온도 보정값을 사용해 mV로 표시한다. 보정값 읽기나 변환에 실패하면 전압 원시 코드를 표시한다. ADC는 채널별 대기 후 준비 비트를 확인한다. 공유 PMIC 버스는 샘플 하나의 요청과 응답을 처리하는 동안 해당 요청이 소유한다. 전류 래치 해제를 확인할 수 없으면 다음 전류 요청을 막고 나머지 레지스터를 통한 요청은 계속 받는다. 배터리 온도는 순정 게이지의 21점 NTC 표에 배터리 온도·VBIF ADC와 순정 DT 초기값으로 환산한 순간 전류를 적용해 표시한다. VBIF 변환 뒤 제어 레지스터를 복원했는지 확인한다. 온도 계산에 실패하면 해당 ADC 원시 코드를 표시한다. Windows 열 구역은 순정 DT의 SoC 위험 온도 113.5°C와 NTC0의 최고 온도 응답에 연결했고, 85°C부터 수동 냉각한다. 보드 NTC(ap_ntc)의 피부 구역 `\_TZ.SKN0`은 순정 기본 열 정책대로 56°C 수동 냉각, 68°C `_HOT`, 85°C `_CRT`이다. 배터리 용량 산출과 Windows의 `_BST`, LVTS 초기화·전원 손실 복구는 남아 있다.
+UEFI Device Check에서 `G`를 누르면 MT6366 배터리 게이지의 순간 전류와 PMIC ADC의 배터리 전압과 온도를 읽는다. 전압은 순정 DT가 지정한 MT6358 AUXADC eFuse 네 행과 PMIC 온도 보정값을 사용해 mV로 표시한다. 보정값 읽기나 변환에 실패하면 전압 원시 코드를 표시한다. ADC는 채널별 대기 후 준비 비트를 확인한다. 공유 PMIC 버스는 샘플 하나의 요청과 응답을 처리하는 동안 해당 요청이 소유한다. 전류 래치 해제를 확인할 수 없으면 다음 전류 요청을 막고 나머지 레지스터를 통한 요청은 계속 받는다. 배터리 온도는 순정 게이지의 21점 NTC 표에 배터리 온도·VBIF ADC와 순정 DT 초기값으로 환산한 순간 전류를 적용해 표시한다. VBIF 변환 뒤 제어 레지스터를 복원했는지 확인한다. 온도 계산에 실패하면 해당 ADC 원시 코드를 표시한다.
+
+Windows는 13개 칩 센서의 온도와 보드 온도로 CPU 상한을 조절한다. 각 지점은 69°C를 넘으면 1°C당 4%포인트씩 상한을 낮춘다. 최고 온도 구역 `SOC0`은 85°C부터 두 클러스터를 최저 동작점으로 제한한다. `SKN0`은 별도의 보드 센서(`ap_ntc`)이며 순정 성능 정책의 61°C부터 CPU와 화면 밝기 상한을 1°C당 10%포인트씩 낮춘다. 두 제한은 중첩해서 더하지 않고 더 낮은 상한을 적용한다. 온도가 유지되면 제한을 계속 누적하지 않는다. 실제 주파수는 부하와 하드웨어 주파수 표에 따라 달라진다.
+
+비상 기준은 보드 68°C(`_HOT`) 및 85°C(`_CRT`), 칩 113.5°C(`_CRT`)다. 온도 시험은 [가상 Windows 절차](../../../Windows/Tests/VirtualPc/README.md#cpu-temperature-response)를 따른다. 실기에서는 `MtkThermal` 0.1.6.9 이상의 보정 상태와 온도별 클럭, 화면 밝기 제한 및 절전 복귀를 따로 확인한다. 배터리 용량 산출과 Windows `_BST`의 기존 확인 항목은 그대로다.
 PMIC 경로에는 공유 버스 소유권, 변환·정리 동작, 보정값 전달과 알림이 필요하다.
 
 ## XNU 초기 부팅 연결

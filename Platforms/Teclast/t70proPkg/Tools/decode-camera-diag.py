@@ -12,11 +12,11 @@ the value's bytes as hex, or read an offline SYSTEM hive:
                                                (hex:..), or PowerShell's
                                                decimal byte list
     decode-camera-diag.py --hive SYSTEM        every ControlSet, every
-                                               ACPI\\HANA67AB instance
+                                               HANA67AF or HANA67AB instance
                                                (needs regipy)
 
-On the device:
-    reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\HANA67AB\\0\\Device Parameters" /v MtkCameraHubDiag > camera.txt
+On the device (use HANA67AB for the original hub):
+    reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\HANA67AF\\0\\Device Parameters" /v MtkCameraHubDiag > camera.txt
 
 --json prints the decoded fields as JSON instead of the report.
 """
@@ -40,8 +40,10 @@ FLAGS = ["prepared", "in D0", "CAM lease held", "streaming", "flash on", "flash 
 STAGES = {0: "DeviceAdd", 1: "Resources", 2: "Mapped", 3: "Interrupt", 4: "Targets",
           5: "Lease", 6: "Quiesced", 7: "Probed", 8: "Buffers", 9: "Prepared",
           10: "D0Entry", 11: "Opened", 12: "Frame"}
+# The fixed CSI route replaced calibration with the first-frame wait.
+# Both implementations wrote version 2, so the record alone cannot distinguish them.
 HUB_STAGES = ["None", "Quiesce", "Probe", "SocPower", "SensorOpen", "Exposure", "StreamOn",
-              "Route", "Capture", "Calibrate", "Streaming", "Stop", "Flash"]
+              "Route", "Capture", "FirstFrame (legacy Calibrate)", "Streaming", "Stop", "Flash"]
 HUB_STATUS = ["Ok", "Invalid", "Busy", "NoSensor", "SensorFailed", "SocFailed", "NoSignal",
               "NoFrame", "NoEntries", "LineFailed"]
 SOC_STAGES = ["None", "SpmKey", "DisplayDomain", "CamClock", "CamOn", "CamOn2nd",
@@ -59,7 +61,7 @@ LINES = ["AVDD", "DVDD", "DOVDD", "AFVDD", "rear PDN", "rear RST", "front PDN", 
          "flash", "aux PDN", "aux RST", "aux AVDD", "aux DVDD"]
 SLOTS = {0: "rear", 1: "front", 2: "auxiliary", 0xFF: "-"}
 EVENT_KINDS = {1: "probe", 2: "start", 3: "stop", 4: "open", 5: "close", 6: "flash",
-               7: "lease", 8: "target", 9: "exposure", 10: "buffers", 11: "focus", 12: "presence"}
+               7: "lease", 8: "target", 9: "exposure", 10: "buffers", 11: "focus", 12: "presence", 13: "camsv"}
 STATUS = {0: "SUCCESS", 0x102: "TIMEOUT", 0xC000000D: "INVALID_PARAMETER",
           0xC00000A3: "DEVICE_NOT_READY", 0xC0000184: "INVALID_DEVICE_STATE",
           0xC00000B5: "IO_TIMEOUT", 0xC00000BB: "NOT_SUPPORTED",
@@ -117,7 +119,7 @@ def stage(v):
 
 def route(v):
     port, half, lanes, found = v & 0xFF, v >> 8 & 0xFF, v >> 16 & 0xFF, v >> 24 & 0xFF
-    if port == 0xFF:
+    if port == 0xFF or not lanes:
         return "none"
     return (f"CSI{port} {'4D1C' if half == 0 else 'A half' if half == 1 else 'B half'}, "
             f"{lanes} lanes{'' if found else ' (not confirmed)'}")
@@ -184,15 +186,26 @@ def event_line(e):
         return f"{head} {d} buffers of {v} bytes: {st(e['Status'])}"
     if kind == 12:
         return f"{head} ACPI presence {d} requested, {st(e['Status'])}"
+    if kind == 13:
+        bits = ((4, "TG_ERR"), (5, "TG_GBERR"), (16, "IMGO_ERR"), (17, "IMGO_OVERRUN"))
+        errors = ",".join(label for bit, label in bits if v & (1 << bit))
+        action = {0: "stop", 1: "retry", 2: "stream recovery"}.get(d, str(d))
+        return f"{head} {action} {v:#010x} {errors} {st(e['Status'])}"
     return f"{head} {st(e['Status'])}"
+
+
+def probe_ids(slot):
+    # MtkSensorProbe initializes the candidate IDs to UINT32_MAX. An ID
+    # read from an unsupported part does not identify the last address tried.
+    return ", ".join("unread" if v == 0xFFFFFFFF else f"{v:#x}"
+                     for v in (slot["ProbedId0"], slot["ProbedId1"]))
 
 
 def hints(r):
     out = []
     flags = r["Flags"]
-    if r["Reason"] == 7 and not flags & 0x100:
-        out.append(f"the last write was the start marker of {stage(r['StageNow'])}: if the "
-                   "system stopped here, that step hung")
+    if r["Reason"] == 7:
+        out.append(f"last saved marker before {stage(r['StageNow'])}, completion unknown")
     if r["FailStatus"]:
         out.append(f"failed in {stage(r['FailStage'])} with {st(r['FailStatus'])}")
     expected = {(5, 9, 2), (7, 9, 2)}
@@ -207,16 +220,20 @@ def hints(r):
         if i == 2 and not flags & 0x200:
             continue
         if not s["Probe"] & 0xFF and r["StageMask"] & (1 << 7):
-            ids = ", ".join(f"{x:#x}" for x in (s["ProbedId0"], s["ProbedId1"]))
-            out.append(f"{SLOTS[i]} sensor not found; IDs read per candidate: {ids}")
+            out.append(f"{SLOTS[i]} sensor not identified, candidate IDs {probe_ids(s)}")
         elif r["Version"] == 2 and s["Probe"] & 0xFF and not s["Reserved"]:
             out.append(f"{SLOTS[i]} sensor answered its chip ID and has no verified stream mode")
     soc = r["SocStage"]
     if soc >> 16 & 0xFF:
         out.append(f"SoC failed in {name(SOC_STAGES, soc >> 8 & 0xFF)}: "
                    f"{name(SOC_STATUS, soc >> 16 & 0xFF)} (value {r['SocFailedValue']:#x})")
-    if r["Starts"] and r["Sofs"] == 0 and r["IsrCalls"] == 0:
-        out.append("no camera interrupt arrived: check the CAMSV2 GSIV and its trigger mode")
+    # Starts includes attempts which returned before CAMSV was even armed.
+    # ISR counts span all slots, whereas SOF is reset on each capture.
+    hs = r["HubStage"]
+    failed_stage, status = (hs >> 8) & 0xFF, (hs >> 16) & 0xFF
+    if (failed_stage == 9 and name(HUB_STATUS, status) in ("NoFrame", "NoSignal")
+            and not r["Sofs"] and not r["IsrCalls"]):
+        out.append("no camera interrupt recorded by the failed frame wait (check CAMSV2 GSIV and trigger)")
     if r["Errors"] or r["Overruns"]:
         out.append(f"CAMSV reported {r['Errors']} errors and {r['Overruns']} overruns "
                    f"(status {r['CamsvStatus']:#x})")
@@ -242,17 +259,26 @@ def report(r, f):
         probe = s["Probe"]
         sensor = SENSORS.get(s["SensorId"], f"{s['SensorId']:#x}" if s["SensorId"] else "none")
         failed = s["Failed"]
-        p(f"{SLOTS[i]}: {'present' if probe & 0xFF else 'absent'} {sensor} at "
-          f"{probe >> 16 & 0xFF:#04x}, {name(BAYER, probe >> 24)}, "
-          f"{s['Size'] & 0xFFFF}x{s['Size'] >> 16}, probe {name(SENSOR_STATUS, probe >> 8 & 0xFF)}; "
-          f"IDs read {s['ProbedId0']:#x}, {s['ProbedId1']:#x}; route {route(s['Route'])}")
+        if not (r["StageMask"] & (1 << 7)) or (i == 2 and not (r["Flags"] & 0x200)):
+            p(f"{SLOTS[i]}: no completed probe recorded")
+            continue
+        status = name(SENSOR_STATUS, probe >> 8 & 0xFF)
+        if probe & 0xFF:
+            p(f"{SLOTS[i]}: present {sensor} at {probe >> 16 & 0xFF:#04x}, "
+              f"{name(BAYER, probe >> 24)}, {s['Size'] & 0xFFFF}x{s['Size'] >> 16}, "
+              f"probe {status}, candidate IDs {probe_ids(s)}, route {route(s['Route'])}")
+        else:
+            p(f"{SLOTS[i]}: unidentified, probe {status}, candidate IDs {probe_ids(s)}")
         if failed:
             p(f"    sensor failure in {name(SENSOR_STEPS, failed & 0xFF)}: "
               f"{name(SENSOR_STATUS, failed >> 8 & 0xFF)} at register {failed >> 16:#06x}")
     hs, soc = r["HubStage"], r["SocStage"]
-    p(f"hub: active {name(SLOTS, r['Active'] & 0xFF) if r['Active'] >= 0 else 'none'}, stage "
-      f"{name(HUB_STAGES, hs & 0xFF)}; failed {name(HUB_STAGES, hs >> 8 & 0xFF)} "
-      f"{name(HUB_STATUS, hs >> 16 & 0xFF)} slot {name(SLOTS, hs >> 24)}")
+    active = name(SLOTS, r["Active"]) if r["Flags"] & 8 and r["Active"] >= 0 else "none"
+    p(f"hub: active {active}, stage {name(HUB_STAGES, hs & 0xFF)}")
+    # The slot byte is filled at the start of every attempt, including successful ones.
+    if hs >> 16 & 0xFF:
+        p(f"  failure on {name(SLOTS, hs >> 24)} at {name(HUB_STAGES, hs >> 8 & 0xFF)} "
+          f"({name(HUB_STATUS, hs >> 16 & 0xFF)})")
     p(f"  SoC stage {name(SOC_STAGES, soc & 0xFF)}; failed {name(SOC_STAGES, soc >> 8 & 0xFF)} "
       f"{name(SOC_STATUS, soc >> 16 & 0xFF)} value {r['SocFailedValue']:#x}; "
       f"CAMSV status {r['CamsvStatus']:#x}")

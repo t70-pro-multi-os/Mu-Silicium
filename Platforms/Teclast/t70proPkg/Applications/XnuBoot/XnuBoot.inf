@@ -14,7 +14,7 @@
   MdeModulePkg/MdeModulePkg.dec
   EmbeddedPkg/EmbeddedPkg.dec
   ArmPkg/ArmPkg.dec
-  SiliciumPkg/SiliciumPkg.dec
+  MediaTekPkg/MediaTekPkg.dec
   UniXNUPkg/UniXNUPkg.dec
 [LibraryClasses]
   UefiApplicationEntryPoint
@@ -28,7 +28,7 @@
   FdtLib
   IoLib
   MemoryAllocationLib
-  MemoryMapLib
+  MtkDisplayCoreLib
 [Protocols]
   gEfiBlockIoProtocolGuid
   gEfiGraphicsOutputProtocolGuid

@@ -54,8 +54,8 @@ int main(void)
   FAKE_EVENT Repeat = {0}, Recovery = {0};
   EFI_EVENT OldEvent, NewEvent;
   EFI_INPUT_KEY Key;
-  const UINT8 Codes[] = {0x52U, 0x51U, 0x50U, 0x4fU, 0x28U, 0x29U, 0x43U};
-  const UINT16 Scans[] = {SCAN_UP, SCAN_DOWN, SCAN_LEFT, SCAN_RIGHT, SCAN_NULL, SCAN_ESC, SCAN_F10};
+  const UINT8 Codes[] = {0x52U, 0x51U, 0x50U, 0x4fU, 0x28U, 0x29U, 0x43U, 0x4cU, 0x29U};
+  const UINT16 Scans[] = {SCAN_UP, SCAN_DOWN, SCAN_LEFT, SCAN_RIGHT, SCAN_NULL, SCAN_ESC, SCAN_F10, SCAN_DELETE, SCAN_ESC};
 
   PrepareFixture(&Fixture);
   Bus.Registers[1U] = 0x10U; // High-speed hub upstream, full-speed keyboard on its TT.
@@ -173,6 +173,6 @@ int main(void)
   DestroyQueue(&Keyboard.EfiKeyQueue);
   DestroyQueue(&Keyboard.EfiKeyQueueForNotify);
   CleanupFixture(&Fixture);
-  printf("MUSB real keyboard path: %u checks PASS (32 idle polls, delayed reports through a hub, four arrows, Enter, Esc, F10, key release, delayed STALL recovery, DATA0 restart)\n", Checks);
+  printf("MUSB real keyboard path: %u checks PASS (32 idle polls, delayed reports through a hub, four arrows, Enter, Esc, F10, Delete, second Esc, key release, delayed STALL recovery, DATA0 restart)\n", Checks);
   return 0;
 }

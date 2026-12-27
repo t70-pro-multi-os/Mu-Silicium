@@ -130,7 +130,8 @@ case "${T70_GPU_POWER_ON:-1}" in
 esac
 build -p "Platforms/Teclast/t70proPkg/$platform" -a AARCH64 -t CLANGPDB -b "$mode" -n 6 ${host_args[@]+"${host_args[@]}"} ${xnu_args[@]+"${xnu_args[@]}"} ${module_args[@]+"${module_args[@]}"} ${output_args[@]+"${output_args[@]}"} "${BUILD_ACTION:-all}"
 if [[ $target == xnuboot || $target == xnuboot-macos || $target == xnuqemu ]]; then
-  build -p "Platforms/Teclast/t70proPkg/$platform" -a AARCH64 -t CLANGPDB -b "$mode" -n 6 ${host_args[@]+"${host_args[@]}"} ${xnu_args[@]+"${xnu_args[@]}"} -m DarwinBootPkg/Driver/DarwinBoot.inf "${output_args[@]}" "${BUILD_ACTION:-all}"
+  "$PYTHON_COMMAND" "$repo/Platforms/Teclast/t70proPkg/Xnu/build-darwinboot.py" build \
+    -p "Platforms/Teclast/t70proPkg/$platform" -a AARCH64 -t CLANGPDB -b "$mode" -n 6 ${host_args[@]+"${host_args[@]}"} ${xnu_args[@]+"${xnu_args[@]}"} -m DarwinBootPkg/Driver/DarwinBoot.inf "${output_args[@]}" "${BUILD_ACTION:-all}"
   [[ ${BUILD_ACTION:-all} == all && $target != xnuqemu ]] || exit 0
   output="$build_output/${mode}_CLANGPDB"
   stage="$output/$xnu_stage/EFI/Teclast"

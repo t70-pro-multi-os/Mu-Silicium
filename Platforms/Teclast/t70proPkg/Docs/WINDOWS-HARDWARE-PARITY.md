@@ -12,7 +12,7 @@ Android에서 사용하는 기능, 비활성 노드, Android가 노출하지 않
 |---|---|
 | 펌웨어·드라이버 | Mu-Silicium `woa/integration` `281ed05` |
 | ACPI | Silicium-ACPI `woa/integration` `379a06c`, `Platforms/Teclast/t70pro/*.asl` |
-| 기기 상태 | 위 기준으로 설치한 기기의 드라이버 연결·시작 상태 |
+| 기기 상태 | 위 기준으로 설치한 기기의 드라이버 연결·시작 상태. H4·H13·H16·H17은 2026-12-26 실기 `686ce7a2`와 Windows `20261226e` 결과로 갱신했다. C1·C3·H2에는 2026-12-27 사용자 제보와 배포본 대조 결과를 반영했다. 20261227e 관련 결과는 모의 시험과 배포 파일 검사다. |
 | GPU | GPU 가속(H13)은 GPU 세션 담당이라 적기만 하고 개수에서 뺀다. 화면·영상 코덱 항목은 담당만 GPU 세션이고 개수에 넣는다 |
 
 ### 근거 약어
@@ -51,9 +51,9 @@ Android에서 사용하는 기능, 비활성 노드, Android가 노출하지 않
 |---|---:|
 | 순정 기능 (GPU 제외) | 66 |
 | ● 동작 | 5 |
-| ◐ 일부 | 45 |
-| ○ 안 됨 | 16 |
-| ○ 중 제외(사용자 결정) | 1 |
+| ◐ 일부 | 48 |
+| ○ 안 됨 | 13 |
+| ◐ 중 하드웨어 보호 경로 미지원 | 1 |
 | 5절 해당 없음·실장 확인 필요 | 15 |
 
 - 동작하는 것: 화면 주사율(펌웨어가 켠 60 Hz 화면), 충전기 연결 표시, 꺼진 상태 충전 화면(UEFI), 내장 UFS, microSD.
@@ -92,11 +92,11 @@ Android에서 사용하는 기능, 비활성 노드, Android가 노출하지 않
 | B6 | 걸음 수·걸음 감지 | ◐ | SNS0 | MtkSensors 0.2.4.7, 실기 확인 전 | woa/sensors |
 | B7 | 방향·회전 벡터·중력(융합) | ◐ | SNS0 | MtkSensors 0.2.4.7, 실기 확인 전 | woa/sensors |
 | B8 | 움직임·기울기 감지(깨우기 센서) | ◐ | SNS0 | MtkSensors 0.2.4.7, 실기 확인 전 | woa/sensors |
-| C1 | 후면 주 카메라 | ○ | CAMS `HANA67AB`, CAM0 `HANA67A9` | MtkCameraHub 0.1.0.0 + MtkCamera 0.1.0.0 (빌드만, 미설치) | woa/camera |
-| C2 | 후면 보조 카메라 | ○ | CAMS `HANA67AF`, CAM2 `HANA67B1` | GC030A 영상 경로 소스와 모의 검증. GC6153은 칩 ID 확인 구현 | woa/camera |
-| C3 | 전면 카메라 | ○ | CAMS, CAM1 `HANA67AA` | C1과 같음 | woa/camera |
+| C1 | 후면 주 카메라 | ○ | CAMS `HANA67AF`, CAM0 `HANA67A9` | OV13855 인식, 장치 코드 0. 후면 전환 시 중단 제보 | woa/camera |
+| C2 | 후면 보조 카메라 | ○ | CAMS `HANA67AF`, CAM2 `HANA67B1` | 후보 ID 불일치로 CAM2 미노출. GC030A 영상 경로는 모의 검증 | woa/camera |
+| C3 | 전면 카메라 | ◐ | CAMS, CAM1 `HANA67AA` | OV08D10 인식, 장치 코드 0. 미리보기 표시, 전환·재개 미확인 | woa/camera |
 | C4 | 후면 자동 초점 | ◐ | CAMS | MtkCameraHub 0.1.2.0, 시작 시 탐색과 초점 재조정 | woa/camera |
-| C5 | 플래시·손전등 | ○ | CAMS (GPIO154) | C1과 같음 (손전등·사진 플래시) | woa/camera |
+| C5 | 플래시·손전등 | ○ | CAMS (GPIO154) | 손전등·사진 플래시 실기 확인 필요 | woa/camera |
 | C6 | 카메라 하드웨어 처리(ISP·JPEG·얼굴 검출) | ○ | 없음 | 없음 (MtkCamera 소프트웨어 ISP로 대신) | woa/camera |
 | D1 | 스피커 좌우 | ◐ | AFE0 `HANA6793` | MtkAudio 0.3.0.5 (설치, 재생됨) | woa/audio-diag |
 | D2 | 내장 마이크 | ○ | AFE0 | MtkAudio (녹음 끝점 없음) | woa/mic |
@@ -110,7 +110,7 @@ Android에서 사용하는 기능, 비활성 노드, Android가 노출하지 않
 | E4 | Bluetooth | ○ | BTI0 `HANA6795` | MtkBtif 1.0.3.1 (장치 열거 안 됨) | woa/radios |
 | E5 | GNSS | ◐ | WCN0 자식 `MTK\MT6789_GNSS` | MtkGnss 0.2.0.2, CONN 및 위치 응답 모의 시험 통과 | woa/radios |
 | E6 | FM 라디오 | ◐ | WCN0 자식 `MTK\MT6789_FM`, AFE0 | MtkFm, FM Radio 앱 및 FM 캡처 경로. 실기 청취 확인 필요 | woa/radios |
-| F1 | LTE 데이터 | ◐ | MDM0 `HANA67B8` | MtkMdm 0.1.5.5, ARM64 빌드 및 호스트 시험 통과, 통신사 망 실기 확인 필요 | woa/wwan |
+| F1 | LTE 데이터 | ◐ | MDM0 `HANA67B8` | MtkMdm·MtkMdmNet 0.1.5.41, 기동 복구 ARM64 모의 검사 통과. 실기 등록 확인 필요 | woa/wwan |
 | F2 | SIM 2개·SIM 감지 | ◐ | MDM0 | 활성 SIM 감지·PIN, 제거·재삽입 모의 시험 통과, 두 슬롯 선택 미구현 | woa/wwan |
 | F3 | SMS | ◐ | MDM0 | PDU 방식 송신·조회·삭제 및 수신 알림 구현, 실기 확인 필요 | woa/wwan |
 | F4 | 음성 통화·VoLTE·VoWiFi | ○ | MDM0 | 통화 제어와 음성 오디오 경로 미구현 | woa/wwan |
@@ -124,9 +124,9 @@ Android에서 사용하는 기능, 비활성 노드, Android가 노출하지 않
 | G8 | 고속 충전(PD 9 V) | ◐ | USB0·BAT0 | MtkUsb·MtkBattery | woa/power |
 | G9 | 꺼진 상태 충전 화면 | ● | — | UEFI 충전 모드 (펌웨어) | — |
 | H1 | 내장 UFS | ● | UFS0 `HANA678B` | MtkUfs 0.3.4.4·MtkUfsPower 0.2.6.2 소스, 전원 전환 모의 확인 | woa/storage |
-| H2 | microSD | ● | SDC1 `HANA6792` | MtkSd 0.2.15.1 소스, 카드 제거 알림 모의 확인 | woa/storage |
+| H2 | microSD | ● | SDC1 `HANA6792` | MtkSd 0.2.15.15 소스, 프로그램 동작 중 초기화 방지 모의 확인 | woa/storage |
 | H3 | 온도 관리·냉각 | ◐ | NTC0 `HANA6794`, 측정 지점 `HANA679C` | MtkThermal 0.1.6.1 소스, 이전 실기 0.1.2.0 | woa/power |
-| H4 | CPU 주파수 조절 | ◐ | CPFM `HANA6799` | MtkCpu 0.1.3.1 (설치, 실행) | woa/power (확인) |
+| H4 | CPU 주파수 조절 | ◐ | CPFM `HANA6799` | MtkCpu 0.1.5.11. 부하 시 양쪽 도메인의 선택값 확인 | woa/power |
 | H5 | CPU 유휴 상태 | ◐ | CPU0–7 `_LPI` | 기본 (WFI만) | woa/power |
 | H6 | 절전·대기 | ○ | SPM0 `HANA679A` | MtkSpm 0.1.0.0 (설치, 실행) | woa/power |
 | H7 | 깨우기 원인 | ◐ | GPO0 `_AEI`, PWK0 | 덮개·충전기 깨우기 마스크 유지, PMIC 이벤트 분배 | woa/power |
@@ -135,11 +135,11 @@ Android에서 사용하는 기능, 비활성 노드, Android가 노출하지 않
 | H10 | 하드웨어 워치독 | ○ | WDAT | Windows가 이 WDAT를 쓰지 않는다(최대 31초, 아래 H10). 멈춘 Windows는 스스로 재시작하지 않는다 | woa/power |
 | H11 | 진동 | — | 없음 | 없음 | 해당 없음(부품 없음, 5절) |
 | H12 | 충전·알림 LED | — | 없음 | 없음 | 해당 없음(부품 없음, 5절) |
-| H13 | GPU 가속 | (별도) | MFG0 `HANA678F`, GPU0 `HANA678E` | MtkMali* (GPU 세션) | GPU 세션 |
+| H13 | GPU 가속 | (별도) | GPU0 `HANA678E` | maliwddm 1.0.104.0. 실기 2D 경로 9개, 그리기 89개 통과 | GPU 세션 |
 | H14 | 하드웨어 영상 디코딩 | ◐ | VCU0 `HANA67C8`·SPM0 | mtkvcu 및 Vcore 요청 경로. 하드웨어 프레임 처리 검증 전 | GPU 세션 |
 | H15 | 하드웨어 영상 인코딩 | ◐ | VCU0 `HANA67C8`·SPM0 | mtkvcu 및 Vcore 요청 경로. Windows 인코더 MFT 미완 | GPU 세션 |
-| H16 | 보호 콘텐츠 재생 | ○ | 없음 | 없음 | 제외(사용자 결정) |
-| H17 | 하드웨어 키 저장소·TPM | ○ | 없음 (TPM2 표·`MSFT0101` 예정) | 없음 | woa/tpm |
+| H16 | 보호 콘텐츠 재생 | ◐ | GPU0·VCU0 | Edge Widevine 동작, PlayReady 프레임 미확인 | GPU·영상 |
+| H17 | 하드웨어 키 저장소·TPM | ◐ | TPM2·`MSFT0101`·`HANA67C0` | tpm.sys와 EmuTpmNv, 소프트웨어 TPM 준비 완료 | woa/tpm |
 
 ## 3. 항목별 상세
 
@@ -272,14 +272,23 @@ Android에서 사용하는 기능, 비활성 노드, Android가 노출하지 않
 - 모듈: `imgsensor_isp6s`(VD:126), `camera_isp`(130), `mainaf`(107), `subaf`(110), `flashlights-cp2155`(106), `camera_fdvt_isp51`(155), `mtk_jpeg`(76). HAL `camera.provider` (V `etc/vintf/manifest/manifest_cameraprovider.xml`).
 - 기능 선언 (V `etc/permissions/android.hardware.camera.xml`): `camera.autofocus`, `camera.flash`, `camera.front`, `capability.raw`, `manual_sensor`.
 - ACPI: `Camera.asl`(T70CAM 표). I²C4 `0x11eb1000`(전면)·I²C8 `0x11eb2000`(후면), CAMS `HANA67AF`(카메라 블록·센서 버스·전원·클록), CAM0 `HANA67A9`, CAM1 `HANA67AA`, CAM2 `HANA67B1`(각자 `_PLD`). CAM2는 지원하는 보조 센서가 응답한 경우 ACPI Device Check로 열거한다. CAMS 자원에는 ISP와 JPEG가 빠져 있다.
-- Windows: W `MtkCameraHub`(KMDF, 카메라 하드웨어 전부·원시 프레임 고리) + `MtkCamera`(AVStream, 카메라마다, 소프트웨어 ISP로 NV12·YUY2, 자동 노출·화이트 밸런스, 손전등·사진 플래시). 호스트 시험과 빌드만, 미설치. 기록 `MtkCameraHubDiag`, 해독 `Tools/decode-camera-diag.py`.
+- Windows: W `MtkCameraHub`(KMDF, 카메라 하드웨어 전부·원시 프레임 고리) + `MtkCamera`(AVStream, 카메라마다, 소프트웨어 ISP로 NV12·YUY2, 자동 노출·화이트 밸런스, 손전등·사진 플래시). 허브가 `MtkCameraHubDiag`에 상태를 기록한다. [기록 해석기](../Tools/decode-camera-diag.py)를 사용한다.
+- 2026-12-27 사용자 실기에서 전면 미리보기는 나왔다. 후면으로 전환할 때 오류와 재시작을 보고했다. 12:20 KST에 Windows에서 CAM0, CAM1, CAMS의 장치 문제 코드는 모두 0이었고 CAM2는 조회 결과에 없었다. 13시 14분경 카메라를 다시 열 때 Windows 전체가 멈췄다고 보고했다. 그 시점에 열린 센서와 스택을 직접 확인할 수 있는 덤프는 없었다. 재부팅하면 허브가 새 기록을 쓰므로 현재 부팅의 기록만으로는 이전 세션의 오류를 판단할 수 없다.
+- 2026-12-27 실기에서 CAMS `HANA67AF` 0.1.3.5와 두 캡처 장치 0.1.0.4를 확인했다. 592바이트 허브 기록의 CAM0은 OV13855(`0xd855`, I²C 주소 `0x10`, 2112×1568), CAM1은 OV08D10(`0x5608`, `0x36`, 1632×1224)이었다. 이전 허브 `HANA67AB`의 560바이트 기록도 같은 센서를 가리켰다. 현재 기록은 스트림 시작 0회여서 센서 식별까지만 확인된다.
+- CAM2의 GC6153 후보에서는 `0xba40`을 읽었고 GC030A 후보의 `0xffffffff`는 ID를 읽지 못했다는 표시다. 허브는 지원하는 센서를 찾지 못해 CAM2를 노출하지 않았다. 이 값으로 실장 여부나 다른 칩의 종류를 확정할 수 없다.
+- RAW10 버퍼 5개는 각각 4,141,056바이트다. 후면의 한 줄은 2,640바이트이며 1,568줄과 CAMSV 헤더 64바이트를 합하면 4,139,584바이트다. 1,472바이트의 여유가 있다. 이 계산으로 DMA 완료나 카메라 전환 시점의 버퍼 반환은 확인할 수 없다.
+- 2026-12-26 16:48:46 KST의 [0x133](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x133-dpc-watchdog-violation) 덤프는 높은 IRQL에서의 누적 시간 초과(인자 1)였다. ARM64 인터럽트 프레임의 PC는 `MtkCameraHub+0x5168`, LR은 `+0xc560`이었다. 배포본 0.1.3.5의 이미지 식별자 `68B7CA4419000`과 체크섬이 일치했다. CAMSV2(영역 5)의 `INT_STATUS`(0x1c)를 읽은 직후 값은 `0x10000`(`SV_IMGO_ERR`)이었다. 이 한 시점으로 최초 출력 오류의 원인이나 당시 슬롯을 결정할 수 없다.
+- 0.1.3.6은 오류가 반복돼도 다음 정상 SOF까지 해당 오류의 인터럽트만 제한한다. 이미지와 64바이트 헤더의 주소를 준비한 뒤 인터럽트를 켜고, 종료나 시작 실패 시 해당 장치의 DPC를 회수한다. 정상 프레임이 오면 재시작하지 않는다. IMGO 오류 후 첫 프레임 또는 촬영 중 완료 신호가 끊기면 400 ms 대기 후 각 경로에서 한 번만 재시도한다. 실제 센서 조합의 호스트 모의 검사에서 한 프레임 중 같은 오류가 4,096번 재발해도 인터럽트 처리에 한 번만 진입했고, 손상된 프레임을 버린 뒤 다음 프레임을 전달했다.
+- `20261226e`·`20261226f`·`20261227a` 세트 모두 `MtkCamera` 0.1.0.4와 `MtkCameraHub` 0.1.3.5를 포함한다. 각 드라이버의 SYS와 INF는 세 세트에서 각각 SHA-256이 같다.
+- 전면 OV08D10에서 흰 조명의 중심부만 자홍색으로 보였다. 화면의 중심부 RGB 중앙값은 234/55/247, 테두리는 227/237/239였다. 캡처 0.1.0.4에서 포화된 RAW10에 전면 D65 이득(491/256/350)을 적용하면 RGB 255/131/255가 된다. 빨강과 파랑이 흰색 기준을 넘고 색 보정 행렬의 음수 계수가 초록을 떨어뜨렸다. 당시 센서 원본과 자동 이득은 기록되지 않았다.
+- 20261227d의 `MtkCamera` 0.1.0.5는 화이트밸런스를 적용한 각 채널을 센서 흰색 기준까지로 제한한 뒤 행렬을 계산한다. 같은 합성 입력에서 RGB 255/255/255, 제한 범위 YUV 235/128/128을 얻었다. [ISP 검사](../../../../Windows/MtkCamera/CameraIspTest.c)는 전후면 프로필과 노출 20단계를 다룬다. 두 센서로 흰 조명과 자홍색 물체, 회색 배경을 함께 합성한 캡처 검사에서도 NV12·YUY2, 640×360·1280×720의 208프레임에서 두 색이 구분됐다. 실기 조명과 스트림 전환은 추가 확인이 필요하다.
 - 모델: [AVStream][avstream]. 규모: XL (ISP와 3A 튜닝이 순정 바이너리). 담당: woa/camera.
 
 | ID | 기능 | 순정 근거 | 빠진 것 |
 |---|---|---|---|
-| C1 | 후면 주 카메라 | `i2c@11eb2000/camera_main@1a` (DT:5093), EEPROM `@50` (5101) | 센서 ID 확정, CSI·ISP 수신, AVStream 끝점 |
+| C1 | 후면 주 카메라 | `i2c@11eb2000/camera_main@1a` (DT:5093), EEPROM `@50` (5101) | 전환 시 선택된 장치, 센서 시작과 첫 프레임, 앞 스트림 종료 상태 |
 | C2 | 후면 보조 카메라 | `i2c@11eb0000/camera_main_two@10` (DT:4726), `cam2` 후보 | 실기 칩 ID, CSI 경로·회전 확인과 GC6153 영상 모드 |
-| C3 | 전면 카메라 | `i2c@11eb1000/camera_sub@1a` (DT:4761), EEPROM `@51` (4769) | 같은 것 |
+| C3 | 전면 카메라 | `i2c@11eb1000/camera_sub@1a` (DT:4761), EEPROM `@51` (4769) | 흰 조명의 중심부 색, 미리보기 종료·재개와 후면 전환 |
 | C4 | 후면 자동 초점 | `camera_main_af@72` (DT:5086), `camera_af_hw_node` (DT:1639), `mainaf` | [초점 모드][focus] |
 | C5 | 플래시·손전등 | `flashlights_cp2155` (DT:1519), 켜기 핀 `hwen` = GPIO154 (pinmux `0x9a00`), `flashlights-cp2155.ko` (VD:106, GPIO 방식) | GPIO154 제어, [플래시][flash]·[손전등][torch] 속성 |
 | C6 | ISP·JPEG·얼굴 검출 | `camisp_legacy@1a000000`(DT:6796), `aie@1b001000`(6764), `jpgenc@17030000`(6718) | ISP 처리, JPEG 가속, 얼굴 검출 |
@@ -354,6 +363,10 @@ DT의 cam2 자원은 PDN GPIO21, RST GPIO22, MCLK GPIO129(CMMCLK3), AVDD GPIO150
 ### F. 셀룰러
 
 순정 DT는 `dpmaif@10014000`, `ccifdriver@10209000`, `mddriver`를 정의한다(DT:4227, 4240, 4256). Windows 포트의 ACPI는 `Modem.asl`에서 이 자원을 MDM0(`HANA67B8`)으로 묶는다. MtkMdm은 UEFI가 남긴 모뎀 이미지 인계 정보를 사용하며 CCIF의 CCCI 초기화, MBBCx 제어, DPMAIF의 IPv4/IPv6 데이터 전송을 처리한다. 작업 담당은 woa/wwan이다. [MtkMdm 빌드와 검증 범위](../../../../Windows/MtkWwan/README.md)
+
+2026-12-27 실기 0.1.5.39의 `MtkMdmExReason=2`는 13:18:01 KST에 HS2가 시간 초과됐음을 나타낸다. 13:18:09의 [0xCE](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0xce--driver-unloaded-without-cancelling-pending-operations) 덤프는 부팅 약 75초 뒤에 기록됐다. 실행이 중단된 위치는 이미 내려간 `MbbCx.sys+0x254e0`이며, 설치된 MbbCx 10.0.26100.9818의 공개 심볼에서 `McGenControlCallbackV2`에 해당한다. 이 덤프에서는 두 카메라 드라이버가 여전히 적재돼 있었다.
+
+0.1.5.41은 HS1·HS2 시간 초과 시 모뎀 전체를 PnP로 제거하는 대신 모뎀 스레드가 DMA·CCIF·전원을 정리한다. 정리 성공과 종료 요청 유무를 확인하고 동일 D0 구간에서 한 번만 다시 기동한다. 통합 세트는 본체와 두 자식 장치를 지원하는 네트워크 드라이버의 버전이 같아야 한다. 가상 검사에서는 연속 시간 초과, 두 번째 시도 성공, 전원 회수 실패와 정지 요청을 다뤘다. 실기 재발 여부는 별도 확인이 필요하다.
 
 | ID | 기능 | 순정 근거 | 빠진 것 | 모델 | 규모 |
 |---|---|---|---|---|---|
@@ -449,19 +462,23 @@ DT의 cam2 자원은 PDN GPIO21, RST GPIO22, MCLK GPIO129(CMMCLK3), AVDD GPIO150
 - 순정: `mmc@11240000` (DT:5490), 카드 감지 GPIO7, `mtk_mmc` (VB).
 - SDC1 `HANA6792`에는 MSDC1 자원만 선언해 microSD 부팅 의존성을 유지한다. GPO0가 시작되면 `_AEI`의 GPIO7 양엣지와 `_EVT`가 SDC1으로 카드 상태를 전달한다.
 - MtkSd 0.2.15.1은 카드가 빠지면 진행 중인 I/O를 중단한다. 빠르게 다시 꽂는 경우에도 기존 요청은 종료하고 다음 호스트 재설정에서 카드 상태를 확인한다.
+- 12월 26일과 27일의 기존 두 덤프에서 `MtkSd.sys`와 `dump_MtkSd.sys`의 PE 타임스탬프, 이미지 크기, 체크섬이 모두 0.2.15.13과 일치했다. 두 기록은 20261227b 전달 전이다. 사용자가 이후 SD 카드 손상을 보고했지만 손상 당시의 드라이버와 매체 상태, 파일 시스템 오류의 원인은 미확인이다.
+- 가상 카드에 30초 쓰기 지연을 주면 0.2.15.14에서 카드가 PRG를 보고한 뒤에도 복구 절차가 전원 차단 또는 CMD0으로 이어졌다. [SD 물리 계층 규격 7.10의 4.3절](https://www.sdcard.org/cms/wp-content/themes/sdcard-org/dl.php?f=Part1_Physical_Layer_Simplified_Specification_Ver7.10.pdf#page=64)은 저장 중인 카드에 CMD0·CMD15를 보내면 데이터가 손상될 수 있다고 설명한다.
+- 20261227e의 0.2.15.15는 요청 시간 초과와 카드의 쓰기 완료를 구분한다. 쓰기·지우기 후 DAT0과 CMD13 상태를 확인해 카드 초기화, 선택 해제, 전원 차단을 막는다. CMD8과 CMD7을 재시도할 때의 선행 명령도 검사한다. PRG 확인 후에는 TRAN과 READY_FOR_DATA를 새로 확인해야 한다. [가상 카드 시험](../../../../Windows/MtkSd/CardTest.c)에서 응답 유실, 절전 재시도, 감지 핀의 순간 변화, 제거·재삽입 후의 읽기와 쓰기를 확인했다. 이 시험은 실물 카드 손상에 대한 원인 판정이 아니다.
 - Windows에서 GPIO 알림이 전달되는지, 삽입 뒤 SDPORT가 카드 자식을 다시 열거하는지는 실기 검증이 남았다.
 - 모델: [SD][sd].
 
 #### H3 온도 관리·냉각 ◐
 - 순정: `lvts@1100B000` (DT:5431), `thermal-ntc1/2` (DT:500, 509), `mt6366_temp` (DT:518). 냉각 장치 `md-cooler`(528), `charger-cooler`(542), `backlight-cooler`(548). HAL `thermal-mediatek`.
 - `NTC0` (`HANA6794`)가 온도 레지스터를 관리한다. `SOC0`은 13개 지점의 최고 온도를 사용한다. `TSKN`과 `TPA1`은 각각 보드와 LTE 전력 증폭기의 온도를 `SKN0`과 `LTPA`에 제공한다.
-- `MtkThermal` 0.1.3.0부터 `HANA679C`의 `CHAN` 값 0과 1은 기존 AUXADC 채널을, 0x101~0x10D는 DT의 LVTS ID 1~13을 선택한다. `LV01`~`LV13`과 `TZ01`~`TZ13` 순서는 CPU little 1~4, CPU big 1~4, GPU 2, GPU 1, SoC 1, SoC 2, 모뎀이다. 개별 열 구역은 측정 전용이며 기존 `SOC0`과 `SKN0`의 냉각 정책을 유지한다.
+- `MtkThermal` 0.1.3.0부터 `HANA679C`의 `CHAN` 값 0과 1은 기존 AUXADC 채널을, 0x101~0x10D는 DT의 LVTS ID 1~13을 선택한다. `LV01`~`LV13`과 `TZ01`~`TZ13` 순서는 CPU little 1~4, CPU big 1~4, GPU 2, GPU 1, SoC 1, SoC 2, 모뎀이다. 각 구역은 자기 센서 하나에만 온도 대기를 걸고 69°C를 넘는 동안 온도 변화 1°C당 4%포인트씩 8코어의 상한을 조절한다.
 - 0.1.4.0은 MT6366의 PMU·VCORE·VPROC·VGPU를 `PT00`~`PT03`과 `TP00`~`TP03`에 연결한다. `CHAN` 0x200~0x203을 사용한다. 펌웨어 PRM의 배터리 측정과 같은 잠금으로 보정용 셀과 ADC를 읽는다. 측정 실패 시 가상의 온도를 반환하지 않는다. `Tests/test-mt6366-temperature.py`의 인수는 순서대로 pmic_temp.ko, mt635x-auxadc.ko, 병합 DTB다.
 - 0.1.6.0은 부팅 또는 절전 복귀에서 LVTS의 네 뱅크가 비어 있을 때 순정 MT6789 방식으로 초기화한다. 공장 eFuse와 실측 RCK로 13개 지점을 보정하고 하드웨어 재시작 임계값 113.5°C를 설정한다. 이미 작동 중인 센서의 설정과 보호를 보존한다.
 - 0.1.5.0은 `/thermal-zones/consys`를 `CNTS`와 `TCNS`로 연결한다. `MtkBtif` 1.0.9.0과 활성 공유 무선 세션이 필요하다. 무선 장치를 깨우거나 별도로 전원을 켜지는 않는다.
 - 순정 `imgsensor_isp6s.ko`의 카메라 기능 3063은 7개 구현 중 5개에서 측정 없이 끝나고 2개에서 20°C로 고정된다. 카메라 3개 열 구역은 실제 온도를 얻을 경로가 확인될 때까지 Windows에 등록하지 않는다. `Tests/test-stock-radio-thermal.py`로 두 순정 모듈과 DT를 대조한다.
 - 새 ACPI 적용 전에 0.1.6.0 드라이버를 설치한다. 이번 ACPI는 NTC0의 LVTS 레지스터를 읽기·쓰기 자원으로 선언한다. Windows 실기에서 열 구역 열거, 냉간·절전 복귀 온도 응답, 보호 동작을 확인해야 한다.
-- SKN0에 GPU0을 연결했다. 실제 화면 밝기 제한은 실기 확인이 남아 있다.
+- `SOC0`은 칩 13곳의 최고 온도가 85°C에 도달하면 최저 동작점을 강제한다. 85°C에 처음 도달할 때도 제한이 걸리도록 0.1 K 단위의 대기 경계를 3580에 둔다. 3582에서 0.2°C 차이에 응답한다. 위험 온도는 113.5°C로 유지한다.
+- `SKN0`은 61°C부터 보드 온도 1°C당 10%포인트씩 CPU와 GPU0의 백라이트 상한을 조절한다. 68°C 최대 절전 요청 및 85°C 긴급 종료는 유지한다. 실제 화면 밝기 제한은 실기 확인이 남아 있다.
 - LTPA는 DT ltepa_ntc의 113500 m°C 수동 냉각 임계값을 사용한다. Windows에서는 MDM0을 연결해 MtkMdm 0.1.5.4가 일반 데이터 처리량 제한 1~7단계를 요청한다. 통신 서비스가 제한되는 순정 8·9단계는 사용하지 않는다. 실제 모뎀 응답과 온도 변화는 실기 확인이 필요하다.
 - 모델: [Windows 열 관리][thermal].
 - 담당: woa/power.
@@ -469,8 +486,9 @@ DT의 cam2 자원은 PDN GPIO21, RST GPIO22, MCLK GPIO129(CMMCLK3), AVDD GPIO150
 #### H4 CPU 주파수 조절 ◐
 - 순정: `cpuhvfs@00114400` (DT:1227), `performance-controller@0011bc00` `mediatek,cpufreq-hw` (DT:1991), `mediatek_cpufreq_hw` (VB).
 - ACPI: CPFM `HANA6799` (`DSDT.asl:1502`).
-- Windows: W `MtkCpu` 0.1.3.1 실행(PEP).
-- 빠진 것: 실제 주파수 전환 측정 기록, 순정 전압·지속 성능 한계 근거.
+- MtkThermal 0.1.6.9는 LK devinfo의 보정값을 사용한다. 잘못된 LVTS 보정값으로 온도를 38.5°C 높게 읽어 최저 주파수를 계속 요청하던 문제가 있었다.
+- 실기 AC 전원 12초 동안 보드 47.000~47.266°C, 칩 61.445~63.952°C였다. 8코어 96행에서 파킹은 0회, CPFM 선택값은 A55 2000 MHz, A76 2200 MHz였다. 두 A76의 평균 사용률은 각각 54.2%, 55.6%여서 유휴 전환은 별도 확인이 필요하다.
+- 20261227e의 MtkCpu 0.1.5.12는 0.1.5.11의 실행 코드를 유지하고 INF에서 균형 조정과 절전 계획의 A55 최소 성능 기본값을 조정한다. 해당 세트의 Windows 소스에서 다시 만든 실행 코드와 설치 설정을 대조했다. 별도 진행 중인 깊은 유휴 상태 실험은 포함하지 않는다.
 - 모델: [PEP][pep].
 - 담당: woa/power (측정 확인).
 
@@ -528,8 +546,9 @@ DT의 cam2 자원은 PDN GPIO21, RST GPIO22, MCLK GPIO129(CMMCLK3), AVDD GPIO150
 
 #### H13 GPU 가속 (별도)
 - 순정: `mali@13000000` `arm,mali-valhall` (DT:5521), Vulkan 1.3·OpenGL ES AEP 기능 선언.
-- ACPI: MFG0 `HANA678F` (없앨 예정), GPU0 `HANA678E`. Windows: MtkMali*.
-- GPU 세션 담당이다. 개수에서 뺐다.
+- 실기 GPU0 `HANA678E`에서 104의 ARM64·x64·x86 사용자 모드 DLL이 각각 적재됐다. 세 아키텍처 모두 DirectDraw 7 Blt, D3D9 HAL, Direct2D에서 32×32 화면 밖 표면의 픽셀 불일치가 없었다.
+- Windows `da766fe`의 `T70GraphicsCheck`를 104가 설치된 태블릿의 잠금 해제된 로컬 데스크톱에서 실행했다. ARM64 29/29, x64 29/29, x86 31/31로 세 로그 모두 `UnconfirmedMask=0`이었다. 4배 다중 샘플링, YUY2 → RGB, D3D9Ex와 D3D11 간 양방향 표면 공유, D3D9Ex 창 플립이 포함된다. 105·106에서의 결과는 별도로 확인해야 한다.
+- 펌웨어 `FwGpuSegment=2048`, 드라이버 `SegmentMb=2048`, DXGI 공유 2048 MiB, 전용 0 MiB였다. 필요할 때 할당되는 공유 메모리다. 이 검사는 영상 디코더나 모든 그리기 호출의 하드웨어 실행을 입증하지 않는다.
 
 #### H14 하드웨어 영상 디코딩 ◐
 - 순정: `vdec@16000000` (DT:6978), `vcu@16000000` (6958), `vdec-fmt@16080000` (6689), `mtk-vcodec-dec` (VD:80). 코덱: H.264 (V `etc/media_codecs_c2.xml:138`), HEVC (171), VP9 (224), VP8 (210), MPEG-2 (256), MPEG-4 (117), H.263 (131), HEIF (203).
@@ -546,19 +565,19 @@ DT의 cam2 자원은 PDN GPIO21, RST GPIO22, MCLK GPIO129(CMMCLK3), AVDD GPIO150
 - 모델: [하드웨어 MFT][mft].
 - 규모·의존: L. H14와 같은 VCU 기반.
 
-#### H16 보호 콘텐츠 재생 ○
+#### H16 보호 콘텐츠 재생 ◐
 - 순정: `drm_wv` (DT:7458), `mtee_svp`·`SecureVideoPath` (DT:7464), `ro.vendor.mtk_sec_video_path_support=1` (`build.prop:156`), 보안 디코더 `c2.mtk.*.decoder.secure`, TEE `tkcore` (DT:4393).
-- Windows: 없음. 하드웨어 DRM(SL3000)은 TEE 기반 구현이 필요하다.
-- 제외(사용자 결정): TEE를 고치지 않으므로 SL3000은 만들지 않는다. 보호 콘텐츠는 Windows 소프트웨어 DRM(SL2000)으로 재생된다.
-- 모델: [PlayReady 보안 등급][playready].
+- Windows 11 ARM64, Edge 159, 그래픽 104의 공개 시험 영상 결과다. Widevine의 H.264 1920×818 영상은 6.125초 동안 148프레임을 표시했고 드롭은 없었다. 표시 폭은 1921픽셀로 보고됐다. AAC는 지원 여부만 조회했고 Netflix 계정·콘텐츠는 사용하지 않았다.
+- Microsoft PlayReady CENC와 CBCS는 모두 라이선스 상태 `usable`, 버퍼 8초 이상이었지만 디코딩된 프레임은 0개였다. 재생 시각에 `maliumd.dll` 페이지 해시가 없다는 Code Integrity 3002가 29회 기록됐다.
+- 105 시험 서명본은 11개 PE 파일의 SHA-256 페이지 해시를 포함한다. 105의 실기 재생 여부와 3002 해소 여부는 설치 후 `Diagnostics\Test-T70Media.cmd`로 각각 확인해야 한다. 시험 서명은 보호 미디어 경로 인증을 보장하지 않는다.
+- 20261227e의 그래픽 107에서도 maliwddm·mtkvcu 패키지의 PE 11개에서 SHA-256 페이지 해시를 확인했다. 이 파일 검사로 107의 실제 콘텐츠 재생 여부를 판정할 수 없다.
+- 하드웨어 PlayReady는 `NotSupported`였다. SL3000에는 [Windows용 하드웨어 DRM 구현](https://learn.microsoft.com/en-us/windows/uwp/audio-video-camera/hardware-drm)이 필요하다. [PlayReady 보안 등급][playready].
 
-#### H17 하드웨어 키 저장소·TPM ○
+#### H17 하드웨어 키 저장소·TPM ◐
 - 순정: KeyMint 4.0·Gatekeeper·SecureClock (V `etc/vintf/manifest/android.hardware.security.keymint@4.0-service.trustkernel.xml` 등), `android.hardware.hardware_keystore` 400, `tkcore`.
-- Windows: TPM 2.0이 없다.
-- 담당: woa/tpm. TEE는 고치지 않고, 보안 세계 밖의 펌웨어가 TPM 2.0을 흉내 낸다. Windows 기본 `tpm.sys`가 TPM2 ACPI 표와 `MSFT0101` 장치로 찾는다.
-- 빠진 것: 흉내 낸 TPM 2.0, TPM2 표와 `MSFT0101`, 측정 부팅, 꺼져도 남는 NV 저장.
-- 범위: Windows 11 설치 검사, Hello PIN, BitLocker가 동작하는 기능 수준이다. OS와 격리되지 않으므로 하드웨어 보안 경계는 주지 않는다.
-- 모델: [TPM][tpm].
+- Windows의 `MSFT0101`과 `HANA67C0`이 시작됐다. `IsReadyInformation`에서 `IsReady=True`, `Information=0x40000`을 확인했다. 제조사 EK 인증서는 없다. TBS 제조사 조회가 성공했고 SD 저장 순번과 RAM 순번은 모두 461이었다.
+- [소프트웨어 TPM](emulated-tpm.md)은 SD ESP의 평문 NV 파일을 사용한다. TrustKernel과 Android 보안 저장소를 변경하지 않는다. TPM 준비 여부와 보호 영상의 하드웨어 신뢰 경로는 별개다.
+- [TPM][tpm].
 
 ## 4. 기반 장치
 
@@ -659,7 +678,7 @@ DT의 cam2 자원은 PDN GPIO21, RST GPIO22, MCLK GPIO129(CMMCLK3), AVDD GPIO150
 
 | 항목 | 까닭 | 대신 |
 |---|---|---|
-| H16 하드웨어 보호 콘텐츠(SL3000) | TEE 기반 구현이 필요하고, TEE는 고치지 않는다 | Windows 소프트웨어 DRM(SL2000)으로 재생 |
+| H16 하드웨어 보호 콘텐츠(SL3000) | TEE 기반 구현이 필요하고, TEE는 고치지 않는다 | 서비스가 허용하는 Widevine 재생만 실기 확인 |
 
 ## 7. 근거 다시 만들기
 

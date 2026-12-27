@@ -2,6 +2,7 @@
 #include "XnuPlatform.h"
 #include <Library/BaseMemoryLib.h>
 #include <Library/FdtLib.h>
+#include <Library/MtkDisplayCore.h>
 #include <DarwinBootPkg/Driver/BootVideo.h>
 
 STATIC BOOLEAN StringIs(CONST VOID *Tree,INT32 Node,CONST CHAR8 *Key,CONST CHAR8 *Value,UINTN Bytes) {
@@ -22,10 +23,11 @@ STATIC BOOLEAN CellsAre(CONST VOID *Tree,INT32 Node,CONST CHAR8 *Key,CONST UINT3
   return TRUE;
 }
 EFI_STATUS T70XnuValidatePlatform(CONST VOID *Tree,UINTN Bytes,
-  CONST EFI_MEMORY_REGION_DESCRIPTOR *Regions,UINT8 Count,
+  CONST VOID *Map,UINTN MapBytes,UINTN MapStride,
   CONST EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,UINT64 Mpidr,UINT32 TimerFrequency) {
   INT32 Cpus,Node,Gic,Psci,Timer,Length;UINT32 Seen=0,Reg;
-  CONST VOID *Property;UINT64 Video[6],End;EFI_STATUS Status;BOOLEAN Protected=FALSE;
+  CONST VOID *Property;UINT64 Video[6];EFI_STATUS Status;
+  MTK_DISPLAY_FRAMEBUFFER FrameBuffer={0};
   STATIC CONST UINT32 One[]={1},Zero[]={0},Four[]={4};
   STATIC CONST UINT32 GicReg[]={0,0x0c000000,0,0x40000,0,0x0c040000,0,0x200000};
   STATIC CONST UINT32 GicIrq[]={1,9,4,0};
@@ -61,18 +63,18 @@ EFI_STATUS T70XnuValidatePlatform(CONST VOID *Tree,UINTN Bytes,
     return EFI_UNSUPPORTED;
   if (!Gop) return EFI_NOT_READY;
   Status=DarwinBootVideoFromGop(Gop,Video);if (EFI_ERROR(Status)) return Status;
-  if (!Regions || !Count || Count>=MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT) return EFI_NOT_READY;
-  End=Gop->Mode->FrameBufferBase+Gop->Mode->FrameBufferSize;
-  for (UINTN I=0;I<Count;I++) {
-    CONST EFI_MEMORY_REGION_DESCRIPTOR *R=&Regions[I];
-    if (!R->Length || R->Address>MAX_UINT64-R->Length) return EFI_COMPROMISED_DATA;
-    if (R->Address<End && Video[0]<R->Address+R->Length) {
-      // Only SEC's validated display reservation can authorize this scanout.
-      if (R->MemoryType!=EfiReservedMemoryType ||
-          CompareMem(R->Name,"Runtime FrameBuffer",sizeof("Runtime FrameBuffer"))!=0)
-        return EFI_ACCESS_DENIED;
-      if (R->Address<=Video[0] && R->Length>=End-R->Address) Protected=TRUE;
-    }
-  }
-  return Protected?EFI_SUCCESS:EFI_ACCESS_DENIED;
+  if (!Map || !MapBytes) return EFI_NOT_READY;
+  if (Video[2] > MAX_UINT32) return EFI_COMPROMISED_DATA;
+
+  // Match the check used by the T70 GOP driver at publication. The current
+  // page-rounded scanout range must remain outside allocatable RAM.
+  FrameBuffer.FrameBufferBase = Video[0];
+  FrameBuffer.FrameBufferRegionSize = Gop->Mode->FrameBufferSize;
+  FrameBuffer.Width = (UINT32)Video[3];
+  FrameBuffer.Height = (UINT32)Video[4];
+  FrameBuffer.StrideBytes = (UINT32)Video[2];
+  FrameBuffer.PixelFormat = Gop->Mode->Info->PixelFormat;
+  Status = MtkDisplayValidateLayout(&FrameBuffer);
+  if (EFI_ERROR(Status)) return Status;
+  return MtkDisplayValidateMemoryMap(&FrameBuffer, Map, MapBytes, MapStride);
 }

@@ -19,6 +19,13 @@ static UINTN DvfsrcCalls;
 #define FreePool TrackFreePool
 #include "../Library/DeviceBootManagerLib/DeviceBootManager.c"
 #undef FreePool
+// Check the application list in both read-only and Windows SD firmware.
+#include "../Library/DeviceBootManagerLib/PlatformBootOptions.c"
+#define T70_GPU_MEMORY_MENU 1
+#define GetPlatformBootOptions GetSdPlatformBootOptions
+#include "../Library/DeviceBootManagerLib/PlatformBootOptions.c"
+#undef GetPlatformBootOptions
+#undef T70_GPU_MEMORY_MENU
 VOID T70PrepareDvfsrc(VOID) {
   ++DvfsrcCalls;
 }
@@ -34,6 +41,7 @@ EFI_GUID gEfiEventExitBootServicesGuid = {8};
 EFI_GUID gEfiLoadedImageProtocolGuid = {9};
 EFI_GUID gT70UsbBootReadyProtocolGuid = {10};
 EFI_GUID gMediaTekGpioProtocolGuid = {11};
+EFI_GUID gEfiSimpleTextInputExProtocolGuid = {12};
 EFI_HANDLE gImageHandle = (EFI_HANDLE)0x1122;
 static EFI_SYSTEM_TABLE TestSystemTable;
 static EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL TraceConsole;
@@ -210,6 +218,7 @@ static EFI_LOADED_IMAGE_PROTOCOL RecoveryImage;
 static EFI_STATUS RecoveryLoadStatus,RecoveryProtocolStatus;
 static UINTN RecoveryLoads,RecoveryUnloads,LegacyBootCalls;
 static EFI_STATUS EFIAPI RecoveryProtocol(EFI_HANDLE Image,EFI_GUID *Guid,VOID **Out) {
+  if(Guid==&gEfiSimpleTextInputExProtocolGuid)return EFI_UNSUPPORTED;
   CHECK(mRecoveryShellActive && Image==(EFI_HANDLE)0x7788 && Guid==&gEfiLoadedImageProtocolGuid);
   if(EFI_ERROR(RecoveryProtocolStatus))return RecoveryProtocolStatus;
   *Out=&RecoveryImage;return EFI_SUCCESS;
@@ -220,7 +229,7 @@ EFI_STATUS EFIAPI GetFileDevicePathFromAnyFv(CONST EFI_GUID *Guid,
 {
   SetupLookup=Guid!=NULL && Guid->Data1==mSetupGuid.Data1;
   if(SetupLookup) {
-    CHECK(CompareGuid(Guid,&mSetupGuid) && mSetupAttempted && !mSetupActive);
+    CHECK(CompareGuid(Guid,&mSetupGuid) && !mSetupActive);
     CHECK(Type==EFI_SECTION_PE32 && Instance==0 && Path!=NULL && *Path==NULL);
     if(EFI_ERROR(SetupPathStatus)) return SetupPathStatus;
     ShellLookupAllocation=malloc(sizeof(EFI_DEVICE_PATH_PROTOCOL));CHECK(ShellLookupAllocation!=NULL);
@@ -246,7 +255,7 @@ EFI_STATUS EFIAPI EfiBootManagerInitializeLoadOption(
   static CONST CHAR16 ExpectedArguments[]=L"-nostartup";
   static CONST CHAR16 ExpectedDescription[]=L"UEFI Shell";
   if(SetupLookup) {
-    static CONST CHAR16 SetupName[]=L"UEFI Firmware Settings";
+    static CONST CHAR16 SetupName[]=L"UEFI Setup";
     CHECK(Option!=NULL && Number==LoadOptionNumberUnassigned && Type==LoadOptionTypeBoot);
     CHECK(Attributes==(LOAD_OPTION_ACTIVE|LOAD_OPTION_CATEGORY_APP));
     CHECK(Path==ShellLookupAllocation && Data==NULL && DataSize==0);
@@ -465,7 +474,8 @@ static VOID Reset(VOID)
   TrialCreateStatus=TrialTimerStatus=SetupPathStatus=SetupLoadStatus=SetupStartStatus=EFI_SUCCESS;
   SetupLoads=SetupUnloads=mSetupLaunchPhase=mSetupLaunchStatus=0;
   TrialNotify=NULL;TimeNs=0;
-  mSetupActive=mSetupAttempted=FALSE;
+  mSetupActive=mSetupAttempted=mSetupRequested=FALSE;
+  mSetupNotify=NULL;mSetupInput=NULL;
   FirmwareWatchdogStops=0;FirmwareWatchdogStatus=EFI_SUCCESS;
   Services.SetWatchdogTimer=StopFirmwareWatchdog;
   Services.CreateEvent=TestTrialCreate;Services.SetTimer=TestTrialSet;Services.CloseEvent=TestTrialClose;
@@ -477,65 +487,70 @@ static VOID Reset(VOID)
   GpioPresent=BacklightOn=FALSE;PanelWrites=PanelLookups=0;PanelWriteStatus=EFI_SUCCESS;
   RailLow=PinInput=PinReadFail=PinAlt=MAX_UINT32;
 }
-static CHAR16 DiagnosticLine[1024];
-static UINTN DiagnosticPrints, DiagnosticLength, DiagnosticColumns, DiagnosticLimit;
-static EFI_STATUS DiagnosticPrintStatus, DiagnosticQueryStatus;
-static BOOLEAN DiagnosticBeforeShell;
-static EFI_STATUS EFIAPI DiagnosticQuery(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, UINTN Mode, UINTN *Cols, UINTN *Rows) {
-  (VOID)This;CHECK(Mode==0);*Cols=DiagnosticColumns;*Rows=25;
-  return DiagnosticQueryStatus;
+static EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL InputEx;
+static EFI_KEY_NOTIFY_FUNCTION NotifyDelete;
+static EFI_STATUS EFIAPI GetKeyboard(EFI_HANDLE Handle,EFI_GUID *Guid,VOID **Out) {
+  CHECK(Handle==&InputEx && Guid==&gEfiSimpleTextInputExProtocolGuid);
+  *Out=&InputEx;
+  return EFI_SUCCESS;
 }
-static EFI_STATUS EFIAPI DiagnosticOutput(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, CHAR16 *Text) {
-  (VOID)This;DiagnosticPrints++;
-  if(DiagnosticBeforeShell)CHECK(ShellLookups==0 && ShellBoots==0);
-  UINTN n=0,col=0;
-  while(Text[n]){
-    CHECK(DiagnosticLength<ARRAY_SIZE(DiagnosticLine)-1);
-    if(Text[n]==L'\r'){CHECK(Text[n+1]==L'\n');col=0;}
-    else if(Text[n]!=L'\n'){col++;CHECK(col<DiagnosticLimit);}
-    DiagnosticLine[DiagnosticLength++]=Text[n++];
-  }
-  DiagnosticLine[DiagnosticLength]=0;
-  ShowBootDiagnostic();
-  return DiagnosticPrintStatus;
+static EFI_STATUS EFIAPI RegisterDelete(EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *This,
+  EFI_KEY_DATA *Key, EFI_KEY_NOTIFY_FUNCTION Callback, VOID **Handle) {
+  CHECK(This==&InputEx && Key->Key.ScanCode==SCAN_DELETE && !Key->Key.UnicodeChar);
+  CHECK(Callback && !NotifyDelete);
+  NotifyDelete=Callback;
+  *Handle=&NotifyDelete;
+  return EFI_SUCCESS;
 }
-static void TestBootDiagnostic(void) {
-  EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL Out={0};EFI_SIMPLE_TEXT_OUTPUT_MODE Mode={0};
-  Reset();DiagnosticPrints=DiagnosticLength=0;DiagnosticPrintStatus=DiagnosticQueryStatus=EFI_SUCCESS;
-  ShowBootDiagnostic();CHECK(DiagnosticPrints==0);
-  TestSystemTable.ConOut=&Out;ShowBootDiagnostic();CHECK(DiagnosticPrints==0);
-  Out.OutputString=DiagnosticOutput;Out.QueryMode=DiagnosticQuery;Out.Mode=&Mode;TraceEnabled=TRUE;
-  mRegisteredInputCount=3;mRegisteredOutputCount=1;mSetupLaunchPhase=4;mSetupLaunchStatus=0x10001;
-  CONST CHAR16 Expected[]=L"T70D1I=0003O=0001F=0001P=00000004E=00010001";
-  UINTN Widths[]={2,20,40,80,MAX_UINTN};
-  for(UINTN w=0;w<ARRAY_SIZE(Widths)+3;w++) {
-    DiagnosticPrints=DiagnosticLength=0;DiagnosticQueryStatus=EFI_SUCCESS;Out.Mode=&Mode;Out.QueryMode=DiagnosticQuery;
-    DiagnosticColumns=w<ARRAY_SIZE(Widths)?Widths[w]:MAX_UINTN;
-    DiagnosticLimit=w<ARRAY_SIZE(Widths)?Widths[w]:20;
-    if(w==ARRAY_SIZE(Widths))DiagnosticQueryStatus=EFI_DEVICE_ERROR;
-    if(w==ARRAY_SIZE(Widths)+1)Out.Mode=NULL;
-    if(w==ARRAY_SIZE(Widths)+2)Out.QueryMode=NULL;
-    ShowBootDiagnostic();
-    CHAR16 Compact[80];UINTN n=0;
-    for(UINTN i=0;i<DiagnosticLength;i++)if(DiagnosticLine[i]!=L' '&&DiagnosticLine[i]!=L'\r'&&DiagnosticLine[i]!=L'\n')Compact[n++]=DiagnosticLine[i];
-    Compact[n]=0;CHECK(!memcmp(Compact,Expected,sizeof Expected));
-    UINTN Lines=0;
-    for(UINTN i=0;i<DiagnosticLength;i++)if(DiagnosticLine[i]==L'\n')Lines++;
-    // Includes the initial blank line: one photo needs at most five rows at
-    // 20 columns, three at 40, or two at 80. All fields survive wrapping.
-    if(DiagnosticLimit==20)CHECK(Lines<=5);
-    if(DiagnosticLimit==40)CHECK(Lines<=3);
-    if(DiagnosticLimit==80)CHECK(Lines<=2);
-  }
-  Out.Mode=&Mode;Out.QueryMode=DiagnosticQuery;DiagnosticQueryStatus=EFI_SUCCESS;
-  DiagnosticColumns=1;DiagnosticPrints=DiagnosticLength=0;ShowBootDiagnostic();CHECK(DiagnosticPrints==0);
-  DiagnosticColumns=40;DiagnosticLimit=40;DiagnosticPrintStatus=EFI_DEVICE_ERROR;
-  ShowBootDiagnostic();CHECK(DiagnosticPrints==1); // Stop at first output failure.
-  DiagnosticPrintStatus=EFI_SUCCESS;mInputServicesEnded=TRUE;ShowBootDiagnostic();CHECK(DiagnosticPrints==1);
-  Reset();TraceEnabled=TRUE;TestSystemTable.ConOut=&Out;ShellLookupStatus=EFI_NOT_FOUND;
-  DiagnosticPrints=DiagnosticLength=0;DiagnosticBeforeShell=TRUE;
-  DeviceBootManagerUnableToBoot();CHECK(DiagnosticPrints>1&&ShellLookups==1);
-  DiagnosticBeforeShell=FALSE;
+static EFI_STATUS EFIAPI UnregisterDelete(EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *This,VOID *Handle) {
+  CHECK(This==&InputEx && Handle==&NotifyDelete && NotifyDelete);
+  NotifyDelete=NULL;
+  return EFI_SUCCESS;
+}
+static void TestSetupKey(void) {
+  EFI_BOOT_MANAGER_LOAD_OPTION Option;
+  EFI_KEY_DATA Key={.Key={SCAN_DELETE,CHAR_NULL}};
+  Reset();
+  RegisterSetupKey();
+  CHECK(!NotifyDelete && DeviceBootManagerPriorityBoot(&Option)==EFI_NOT_FOUND);
+  InputEx.RegisterKeyNotify=RegisterDelete;
+  InputEx.UnregisterKeyNotify=UnregisterDelete;
+  TestSystemTable.ConsoleInHandle=&InputEx;
+  Services.HandleProtocol=GetKeyboard;
+  RegisterSetupKey();
+  RegisterSetupKey();
+  CHECK(NotifyDelete!=NULL);
+  Key.KeyState.KeyShiftState=EFI_SHIFT_STATE_VALID|EFI_LEFT_CONTROL_PRESSED|EFI_LEFT_ALT_PRESSED;
+  CHECK(!NotifyDelete(&Key) && !mSetupRequested);
+  Key.KeyState.KeyShiftState=EFI_SHIFT_STATE_VALID;
+  Key.Key.ScanCode=SCAN_UP;
+  CHECK(!NotifyDelete(&Key) && !mSetupRequested);
+  CHECK(DeviceBootManagerPriorityBoot(&Option)==EFI_NOT_FOUND && !NotifyDelete);
+  RegisterSetupKey();
+  Key.Key.ScanCode=SCAN_DELETE;
+  CHECK(!NotifyDelete(&Key) && !NotifyDelete(&Key) && mSetupRequested);
+  CHECK(!SetupLoads && !ShellLookupAllocation);
+  CHECK(DeviceBootManagerPriorityBoot(&Option)==EFI_SUCCESS && !NotifyDelete);
+  CHECK(SetupLookup && !ShellLookupAllocation && Option.FilePath);
+  EfiBootManagerFreeLoadOption(&Option);
+  CHECK(SetupFrees==1 && DeviceBootManagerPriorityBoot(&Option)==EFI_NOT_FOUND);
+  RegisterSetupKey();
+  SetupPathStatus=EFI_NOT_FOUND;
+  CHECK(!NotifyDelete(&Key));
+  CHECK(DeviceBootManagerPriorityBoot(&Option)==EFI_NOT_FOUND && !NotifyDelete && !mSetupRequested);
+  Reset();
+}
+static EFI_STATUS EFIAPI UnexpectedOutput(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, CHAR16 *Text) {
+  CHECK(FALSE);
+  return EFI_DEVICE_ERROR;
+}
+static void TestQuietRecovery(void) {
+  EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL Out={.OutputString=UnexpectedOutput};
+  Reset();
+  TestSystemTable.ConOut=&Out;
+  ShellLookupStatus=EFI_NOT_FOUND;
+  DeviceBootManagerUnableToBoot();
+  CHECK(ShellLookups==1);
   Reset();
 }
 static UINT32 BdsWord(UINTN Index) {
@@ -764,6 +779,23 @@ VOID EFIAPI EfiBootManagerSortLoadOptionVariable(EFI_BOOT_MANAGER_LOAD_OPTION_TY
   for(I=0;I<3;I++) SortedOrder[I]=(UINT16)Options[I].OptionNumber;
 }
 
+static void TestSetupMenuOption(void)
+{
+  EFI_PLATFORM_BOOT_OPTION *Options;
+  UINT8 Count;
+  GetPlatformBootOptions(&Options, &Count);
+  CHECK(Options != NULL && Count == 1);
+  CHECK(CompareGuid(Options[0].AppGuid, &mSetupGuid));
+  CHECK(Options[0].LoadAttribute == (LOAD_OPTION_ACTIVE | LOAD_OPTION_CATEGORY_APP));
+  free(Options);
+  GetSdPlatformBootOptions(&Options, &Count);
+  CHECK(Options != NULL && Count == 1);
+  CHECK(CompareGuid(Options[0].AppGuid, &mSetupGuid));
+  CHECK(Options[0].LoadAttribute == (LOAD_OPTION_ACTIVE | LOAD_OPTION_CATEGORY_APP));
+  CHECK(!memcmp(Options[0].AppName, L"UEFI Setup", sizeof(L"UEFI Setup")));
+  free(Options);
+}
+
 static void TestUsbFirstRamTrial(void)
 {
   /* Normal boot: internal disks first, USB last; no setup browser. */
@@ -859,10 +891,12 @@ int main(void)
   DeviceBootManagerUnableToBoot();
   CHECK(ShellLookups==0 && ShellBoots==0);
   mRecoveryShellActive=FALSE;
-  TestBootDiagnostic();
+  TestQuietRecovery();
+  TestSetupKey();
   TestBdsProgress();
   TestInteractiveSetupSession();
   TestBootLogoDisplay();
+  TestSetupMenuOption();
   TestUsbFirstRamTrial();
   TestLateInputConsole();
   TestLateOutputConsole();

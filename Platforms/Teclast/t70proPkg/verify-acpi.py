@@ -13,6 +13,35 @@ import sys
 import runpy
 import uuid
 
+def verify_platform_osc(acpiexec, dsdt):
+    """Run both PRM negotiation passes against the shipped system bus."""
+    platform = uuid.UUID("0811B06E-4A27-44F9-8D60-3CBBC22E7B48").bytes_le
+    prm = 1 << 21
+    cases = [
+        # UUID, revision, count, input DWORDs, expected DWORDs
+        (platform, 1, 2, (1, prm), (1, prm)),
+        (platform, 1, 2, (0, prm), (0, prm)),
+        (platform, 1, 2, (1, 0xffffffff), (0x11, prm)),
+        (platform, 1, 2, (0, 0x10), (0x10, 0)),
+        (platform, 1, 2, (0, 0), (0, 0)),
+        (bytes(16), 1, 2, (0, prm), (4, 0)),
+        (platform, 2, 2, (1, prm), (9, 0)),
+        (platform, 1, 1, (0,), (2,)),
+        (platform, 1, 2, (1,), (3,)),
+    ]
+    commands = []
+    expected = []
+    for guid, revision, count, source, result in cases:
+        data = struct.pack(f"<{len(source)}I", *source)
+        commands.append(rf"evaluate \_SB._OSC ({guid.hex(' ')}) {revision} {count} ({data.hex(' ')})")
+        expected.append(struct.pack(f"<{len(result)}I", *result))
+    output = subprocess.check_output([acpiexec, "-b", ";".join(commands), str(dsdt)],
+                                     text=True, stderr=subprocess.STDOUT)
+    actual = [bytes.fromhex(row) for row in re.findall(r"0000:\s*([0-9A-F ]+)\s*//", output)]
+    assert actual == expected, output
+    return {"prm_support_bit": 21, "cases": len(cases)}
+
+
 def verify_rtc_timer_aml(acpiexec, iasl, rtc_aml, fixture, directory):
     """Verify the handoff on actual AML and substitute its PRM store for protocol tests."""
     group = r"\_SB.RTC0"
@@ -224,11 +253,11 @@ def verify_pmic_wake_aml(acpiexec, iasl, dsdt, rtc_aml, wake_aml):
         duplicate = run([
             r"evaluate \_SB.RCFG 0x54523754 0x20 0x48000000",
             r"evaluate \_SB.RTIR 1", r"evaluate \_SB.GSET 1 188 126 1",
-            *[f"evaluate {group}.PNTF {generation:#x}" for generation in (1, 1, 0, 0x80000000, 2, 1)],
+            *[f"evaluate {group}.PNTF {generation:#x}" for generation in (1, 1, 0, 1, 0x80000000, 2, 1)],
         ])
         assert not re.search(r"\bAE_[A-Z_]+\b", duplicate), duplicate
-        assert integers(duplicate) == [0, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0], duplicate
-        assert len(re.findall(r"Received a System Notify on \[RTC0\].*Value 0x0?2", duplicate)) == 2, duplicate
+        assert integers(duplicate) == [0, 0, 0, 0, 0xFFFFFFFF, 0, 0], duplicate
+        assert len(re.findall(r"Received a System Notify on \[RTC0\].*Value 0x0?2", duplicate)) == 3, duplicate
 
     return {"hid": "HANA67C9", "consumer": "\\_SB.PWK0", "gpio": 188, "s0w": 3,
             "resource_bytes": expected_resource.hex(), "readiness_cases": cases,
@@ -367,7 +396,7 @@ def main():
                         stack.pop()
             assert not stack, (stem, "unbalanced disassembly")
             # DevinfoAcpiDxe may publish DVIF at EndOfDxe. Its only uses
-            # must be guarded reads in the two DVIN methods. iASL can
+            # must be guarded reads in the three DVIN methods. iASL can
             # shorten Return's NamePath and infer a second external for it.
             dynamic = set()
             if stem == "DSDT":
@@ -378,7 +407,7 @@ def main():
                          r"If\s*\(CondRefOf\s*\(\\_SB_?\.DVIF\)\)\s*\{\s*"
                          r"Return\s*\((?:\\_SB_?\.)?DVIF\)\s*\}")
                 remaining, count = re.subn(guard, "", body)
-                assert count == 2 and "DVIF" not in remaining, "unguarded devinfo access"
+                assert count == 3 and "DVIF" not in remaining, "unguarded devinfo access"
             if stem == "WirelessReady" and "WRDY" in externals:
                 # Stand-alone iASL disassembly may infer an additional
                 # unqualified external for a shortened AML NameSeg.
@@ -480,6 +509,7 @@ def main():
     assert struct.unpack_from("<H", fadt, 109)[0] == 1 << 5, "The PMIC RTC does not use PC CMOS"
     assert fadt[45] == 8 and fadt[131] == 6
     assert fadt[116:129] == bytes(13), "No unverified reset register"
+    platform_osc = verify_platform_osc(acpiexec, paths["DSDT"])
     rtc_acpi = verify_rtc_aml(acpiexec, iasl, paths["T70RTC"])
     pmic_node = "/soc/pwrap@10026000/mt6366"
     gpio_node = "/soc/pinctrl"
@@ -884,38 +914,40 @@ def main():
             stem=str(Path(temp)/name)
             subprocess.run([iasl,"-p",stem,str(Path(__file__).resolve().parent/("Tests/"+name+"AcpiTest.asl"))],capture_output=True,text=True,check=True)
             overlays.append(stem+".aml")
-        # Exact-board handoff and controller guards, handler connect/disconnect,
-        # and both real input polarities run in AcpiExec virtual memory only.
+        # Both input levels must work with no GPIO _REG callback. Check the
+        # full register to catch accidental use of GPIO7 or another neighbour.
         valid=[1,0,0,1,1,188,126,1]
         wires=[valid]
         for index,value in [(0,0),(0,2),(1,1),(2,1),(3,0),(3,2),
                             (4,0),(4,2),(5,187),(6,125),(7,0),(7,2)]:
             wire=valid.copy();wire[index]=value;wires.append(wire)
         for wire in wires:
-            for connected,raw in [(1,0),(1,1),(0,1)]:
-                ready=wire==valid
-                command=("evaluate \\_SB.GPO0._REG 8 0;"
-                         "evaluate \\_SB.GSET %d %d %d %d;"
-                         "evaluate \\_SB.LSET %d %d %d %d;"
-                         "evaluate \\_SB.HRAW %d;evaluate \\_SB.GPO0._REG 8 %d;"
-                         "evaluate \\_SB.GPO0.HLRD;evaluate \\_SB.LID0._STA;"
-                         "evaluate \\_SB.LID0._LID;evaluate \\_SB.GPO0._AEI;"
-                         "evaluate \\_SB.GPO0._EVT 0;evaluate \\_SB.GPO0._EVT 1") % (*wire[4:],*wire[:4],raw,connected)
-                r=subprocess.run([acpiexec,"-b",command,str(paths["DSDT"]),*overlays],capture_output=True,text=True,check=True)
-                out=r.stdout+r.stderr
+            ready=wire==valid
+            setup=("evaluate \\_SB.GSET %d %d %d %d;evaluate \\_SB.LSET %d %d %d %d;"
+                   % (*wire[4:],*wire[:4]))
+            probes=[(0,0,0,0), (1,0,0,1), (0x80,0,0,0)]
+            if ready:
+                probes += [(0x81,2,0x10,1), (1,1,0,2), (1,0,1,2), (0xffffffff,0,0,2)]
+            for raw,direction,mux,level in probes:
+                command=setup+("evaluate \\_SB.HRAW 0x%x 0x%x 0x%x;"
+                         "evaluate \\_SB.GPO0.HLRD;evaluate \\_SB.GPO0.HLEV;"
+                         "evaluate \\_SB.LID0._STA;evaluate \\_SB.LID0._LID;evaluate \\_SB.GPO0._AEI;"
+                         "evaluate \\_SB.GPO0._EVT 0;evaluate \\_SB.GPO0._EVT 1") % (raw,direction,mux)
+                out=subprocess.check_output([acpiexec,"-b",command,str(paths["DSDT"]),*overlays],
+                                            text=True,stderr=subprocess.STDOUT)
                 values=[int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]
-                expected=[int(ready),15 if ready else 0,0 if ready and connected and raw else 1]
-                assert values==expected and not re.search(r"\bAE_[A-Z_]+\b",out),(wire,connected,raw,out)
+                expected=[int(ready),level if ready else 2,15 if ready else 0,0 if ready and level==1 else 1]
+                assert values==expected and not re.search(r"\bAE_[A-Z_]+\b",out),(wire,raw,direction,mux,out)
                 notifications=re.findall(r"Received a Device Notify on \[LID0\].*Value 0x80",out)
-                assert len(notifications)==(2 if ready and connected else 0),(wire,connected,out)
+                assert len(notifications)==int(ready and level!=2),(wire,raw,direction,mux,out)
                 rows=re.findall(r"^\s*[0-9A-F]{4}: ((?:[0-9A-F]{2} )+)",out,re.M)
                 inline=re.findall(r"\[Buffer\] Length [0-9A-F]+ =\s*(?:0000:\s*)?((?:[0-9A-F]{2} ?)+)",out)
                 resource=bytes.fromhex("".join(rows or inline))
                 expected_resource = (hall_irq if ready else b"")
                 expected_resource += (sd_cd_irq if wire[4:] == valid[4:] else b"") + b"\x79\x00"
-                assert resource == expected_resource, (wire, connected, resource.hex())
+                assert resource == expected_resource, (wire,raw,direction,mux,resource.hex())
                 hall_cases.append({"handoff":wire[:4],"gpio_handoff":wire[4:],
-                    "handler_connected":connected,"raw_gpio":raw,"results":values,
+                    "raw_gpio":raw,"direction":direction,"mux":mux,"results":values,
                     "lid_notifications":len(notifications),"aei_bytes":resource.hex()})
         hall_polarity_cases=[]
         for uuid_ok,revision,function in [(1,0,0),(1,0,1),(1,1,0),(1,1,1),(1,0,2),(0,0,0),(0,0,1)]:
@@ -930,13 +962,17 @@ def main():
                 assert re.findall(r"\[Buffer\] Length 01 =\s*(?:0000:\s*)?([0-9A-F]{2})",out)==[expected],out
                 returned=expected
             hall_polarity_cases.append({"uuid_match":uuid_ok,"revision":revision,"function":function,"result":returned})
-        command=("evaluate \\_SB.GPO0._REG 8 0;evaluate \\_SB.GPO0._REG 3 1;"
-                 "evaluate \\_SB.GPO0.HREG;evaluate \\_SB.LID0._DEP")
+        # Open -> closed -> open on the same boot, with no handler registration.
+        command=(r"evaluate \_SB.GSET 1 188 126 1;evaluate \_SB.LSET 1 0 0 1;"
+                 r"evaluate \_SB.HRAW 0 0 0;evaluate \_SB.LID0._LID;"
+                 r"evaluate \_SB.HRAW 1 0 0;evaluate \_SB.GPO0._EVT 0;evaluate \_SB.LID0._LID;"
+                 r"evaluate \_SB.HRAW 0 0 0;evaluate \_SB.GPO0._EVT 0;evaluate \_SB.LID0._LID;"
+                 r"evaluate \_SB.LID0._DEP")
         out=subprocess.check_output([acpiexec,"-b",command,str(paths["DSDT"]),*overlays],text=True,stderr=subprocess.STDOUT)
         assert not re.search(r"\bAE_[A-Z_]+\b",out),out
-        assert [int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]==[0],out
+        assert [int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]==[1,0,1],out
         assert re.findall(r"Name (\w+) Device",out)==["GPO0"],out
-        assert "Received a Device Notify on [LID0]" not in out,out
+        assert len(re.findall(r"Received a Device Notify on \[LID0\].*Value 0x80",out))==2,out
     charger = "/soc/i2c@1101a000/sc8989x@6A"
     assert cells(charger, "reg") == [0x6a]
     assert cells(charger, "sc,intr-gpio") == cells("/soc/pinctrl", "phandle") + [12,2]
@@ -1060,14 +1096,13 @@ def main():
 
         def deci_kelvin(millicelsius):
             return (millicelsius + 273150 + 50) // 100
-        # SOC0 goes passive at the stock GPU passive trip. The vendor thermal
-        # policy, which the DT does not carry, holds the junction at the same
-        # max_target_tj (85000) while the skin is cool.
+        # NTC0 completes a high-bound wait on a strictly higher reading.
+        # Reserve a two-decikelvin margin to reach the floor at the stock 85 C target.
         gpu_trip = "/thermal-zones/gpu1/trips/trip-point@0"
         assert raw_property(gpu_trip, "type") == b"passive\x00"
         gpu_passive, = cells(gpu_trip, "temperature")
         soc_passive, = integer_results(acpi(r"evaluate \_TZ.SOC0._PSV"))
-        assert soc_passive == deci_kelvin(gpu_passive) < critical, (soc_passive, gpu_passive)
+        assert soc_passive + 2 == deci_kelvin(gpu_passive) < critical, (soc_passive, gpu_passive)
 
         # The second thermistor shares NTC0 and has a distinct ACPI instance.
         assert cells("/thermal-zones/ltepa_ntc", "thermal-sensors") == cells("/thermal-ntc2", "phandle")
@@ -1092,11 +1127,15 @@ def main():
         absent = subprocess.run([acpiexec, "-b", r"evaluate \_SB.TSKN._CRS", *aml],
                                 capture_output=True, text=True)
         assert "AE_NOT_FOUND" in absent.stdout + absent.stderr, absent.stdout
-        # Default vendor policy: the skin controller's target_tpcb (56000),
-        # thermal HAL EMERGENCY (68000) and SHUTDOWN (85000) on ap_ntc.
-        skin_trips = [deci_kelvin(value) for value in (56000, 68000, 85000)]
+        # Vendor thermal_policy_{00,02,08}.conf: target_tpcb on ap_ntc.
+        # Keep both emergency trips and the independent junction limit.
+        skin_trips = [deci_kelvin(value) for value in (61000, 68000, 85000)]
         skin = acpi(r"evaluate \_TZ.SKN0._PSV;evaluate \_TZ.SKN0._HOT;evaluate \_TZ.SKN0._CRT")
         assert integer_results(skin) == skin_trips, skin
+        assert skin_trips[0] < skin_trips[1] < skin_trips[2] == soc_passive + 2 < critical
+        for zone, control in (("SOC0", [2, 500, 10]), ("SKN0", [10, 0, 10])):
+            limits = acpi(";".join(rf"evaluate \_TZ.{zone}.{name}" for name in ("_TC1", "_TC2", "_TSP")))
+            assert integer_results(limits) == control, (zone, limits)
         assert re.findall(r"Name (\w+) Device", acpi(r"evaluate \_TZ.SKN0._DEP")) == ["TSKN"]
         skin_dsm = r"evaluate \_TZ.SKN0._DSM "
         assert resource_bytes(acpi(skin_dsm + thermal_uuid + " 0 0 [0]")) == b"\x05"
@@ -1118,7 +1157,12 @@ def main():
             assert resource_bytes(acpi(dsm + " 0 0 [0]")) == b"\x05"
             assert json.dumps(path) in acpi(dsm + " 0 2 [0]")
             assert resource_bytes(acpi(dsm + " 1 2 [0]")) == b"\x00"
-            lvts_bindings[site] = dict(sensor=path, zone=zone_path, stock_id=index)
+            curve = acpi(";".join(f"evaluate {zone_path}.{name}" for name in
+                                  ("_PSV", "_TC1", "_TC2", "_TSP", "_PSL")))
+            assert integer_results(curve) == [deci_kelvin(69000), 4, 0, 10], (zone_path, curve)
+            assert re.findall(r"Name (\w+) Device", curve) == [f"CPU{uid}" for uid in range(8)], curve
+            lvts_bindings[site] = dict(sensor=path, zone=zone_path, stock_id=index,
+                                       passive_deci_kelvin=deci_kelvin(69000))
         pmic_bindings = {}
         pmic_temp = "/mt6366_temp"
         pmic_bus = "/soc/pwrap@10026000/mt6366/"
@@ -1151,6 +1195,9 @@ def main():
         assert throttled[0] == throttled[1] == ["CPU%d" % uid for uid in range(8)], throttled
         # The two INFRACFG_AO gate status words are read through NTC0.CKST,
         # not claimed: SPM0 owns that page and Windows rejects overlaps.
+        # The efuse ranges are the device tree's offsets taken as addresses,
+        # which older drivers need. The trim itself comes from NTC0.DVIN: LK's
+        # word offset / 4, as the stock devinfo provider reads it.
         ntc_resources = [(1, adc_reg[1], adc_reg[3]), (0, fuse_address, 4),
                          (1, lvts_reg[1], lvts_reg[3])]
         efuse_base = cells(fuse, "reg")[1]
@@ -2347,7 +2394,7 @@ def main():
                 i+=1+dt_cells(provider,"#interrupt-cells")[0]
     vcu_irq_nodes=["/soc/vdec@16000000","/soc/venc@17000000",gce_node,*iommu_nodes]
     assert [spi_users.get(n) for n in vcu_gsiv+bank_gsiv]==[[n] for n in vcu_irq_nodes],{n:spi_users.get(n) for n in vcu_gsiv+bank_gsiv}
-    # DVIN in VCU0 and GPU0 returns \_SB.DVIF, which only the SSDT that
+    # DVIN in VCU0, GPU0 and NTC0 returns \_SB.DVIF, which only the SSDT that
     # DevinfoAcpiDxe installs at boot defines; without it, an empty buffer.
     # The SSDT is built here from the driver's template the way the driver
     # builds it, with LK's layout: the count (220), then the words.
@@ -2370,7 +2417,7 @@ def main():
         dvif[9]=-sum(dvif)&0xFF
         Path(stem+"-filled.aml").write_bytes(dvif)
         dvin={}
-        for device in ("VCU0","GPU0"):
+        for device in ("VCU0","GPU0","NTC0"):
             for loaded,expected in ((static_aml,b""),(static_aml+[stem+"-filled.aml"],devinfo)):
                 out=subprocess.check_output([acpiexec,"-b","evaluate \\_SB.%s.DVIN;evaluate \\_SB.DVIF"%device,*loaded],
                                             text=True,stderr=subprocess.STDOUT)
@@ -2784,7 +2831,7 @@ def main():
                                     "lifecycle": aux_lifecycle, "notifications": events},
                        "scope": "Actual AML with simulated memory and stock tree values; no device or Windows execution."}
     print(json.dumps({
-        "status": "pass", "cpus": len(affinities),
+        "status": "pass", "cpus": len(affinities), "platform_osc": platform_osc,
         "mpidr": [hex(x) for x in affinities], "cluster_uids": topology,
         "cpu_efficiency_classes": [data[76] for data in gicc],
         "stock_cpu_performance_domains": {
@@ -2835,7 +2882,7 @@ def main():
                            *["/soc/smi-larb%d@%x"%(n,r[1]) for n,r in larb_regs.items()],"/soc/smi-disp-comm@14002000",
                            *iommu_nodes,gce_node],
             "ranges_overlap_other_devices":False,"gsiv_other_users":False,"resource_bytes":vcu_resource.hex(),
-            "DVIN":{"devices":["\\_SB.VCU0","\\_SB.GPU0"],"external":"\\_SB.DVIF BuffObj",
+            "DVIN":{"devices":["\\_SB.VCU0","\\_SB.GPU0","\\_SB.NTC0"],"external":"\\_SB.DVIF BuffObj",
                     "ssdt_template":str(template_asl.relative_to(Path(__file__).resolve().parent)),
                     "ssdt_oem_table_id":"T70DVINF","ssdt_bytes":len(template),"words_offset":fills[0],
                     "returned_bytes_without_and_with_ssdt":dvin}},
@@ -2860,7 +2907,7 @@ def main():
         "touch_resource_bytes":resource.hex(),
         "charger_acpi_cases": power_cases, "speaker_i2c_resource_cases": audio_cases,
         "dtb_reader": "bounded Python stock-module parser" if dt_reader else "fdtget",
-        "magnetic_cover_cases":hall_cases,"magnetic_cover_polarity_cases":hall_polarity_cases,"magnetic_cover_scope":"MH248 GPIO0; virtual GPIO/AML, no physical wake test",
+        "magnetic_cover_cases":hall_cases,"magnetic_cover_polarity_cases":hall_polarity_cases,"magnetic_cover_scope":"MH248 GPIO0; virtual MMIO and AML without a GPIO OpRegion handler, no physical wake test",
         "gpio_readiness_cases": gpio_cases, "gpio_resources_match_dtb": {"gpio":gpio_regs,"eint":eint_regs,"shared_gsiv":gpio_gsiv,"logical_banks":6},
         "i2c_readiness_cases": i2c_cases, "i2c_resources_match_dtb": resources,
         "i2c_retained_readiness_cases": i2c_retained_cases,

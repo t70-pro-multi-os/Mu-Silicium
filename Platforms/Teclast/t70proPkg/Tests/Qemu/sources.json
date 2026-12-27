@@ -87,7 +87,7 @@
     },
     {
       "path": "board-v10.2.0.patch",
-      "sha256": "ce11fcc24874fa2039b1d28bb269fe509b656c6c9bc3e9e0a7ab806804733354",
+      "sha256": "ea28796624d7134c033b09e529bd400f39c5743da24c18d3a1409890ed69105f",
       "files": [
         {
           "path": "include/system/hvf_int.h",
@@ -107,7 +107,7 @@
         {
           "path": "target/arm/hvf/hvf.c",
           "before_sha256": "79debb25d73f6487161f44ce77d87ef7d113c2e22d029c1c495514dd90bf8a2d",
-          "after_sha256": "32c48e4eef6a430ca7f403c8178435b67473bd7f8b2cedb61af0de4820815ea9"
+          "after_sha256": "dbe0460c431f17d55509d321f5f870e7070e1928d28fb4331bc2bee7f496c9e6"
         },
         {
           "path": "target/arm/tcg/psci.c",

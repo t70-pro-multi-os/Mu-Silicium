@@ -85,6 +85,7 @@ typedef struct {
     bool bgf, wlan;             /* GSIV 442 and 441 */
     GByteArray *rx;             /* BTIF receive FIFO */
     uint8_t rx_flag;
+    bool tx_flag;
     /* STP as the firmware runs it */
     GByteArray *in;
     bool full, asleep;
@@ -313,7 +314,7 @@ static void t70_btif_pump(T70Test *s)
     }
 }
 
-static bool t70_btif_tx_flag(T70Test *s)
+static bool t70_btif_tx_room(T70Test *s)
 {
     uint32_t threshold = t70_reg(s, CONN_APDMA_TX + 0x28) & 0xffff;
 
@@ -338,13 +339,19 @@ static void t70_conn_update_irqs(T70Test *s)
     if (threshold && t70_vff_valid(s, CONN_APDMA_RX) >= threshold) {
         c->rx_flag |= 1;
     }
+    /* INT_EN and the threshold raise the TX flag, and the channel clears INT_EN
+     * with it ("HW auto set to 0 when left size >= threshold", Linux
+     * mtk-uart-apdma.c). The flag alone then holds the line. */
+    if ((t70_reg(s, CONN_APDMA_TX + 4) & 1) && t70_btif_tx_room(s)) {
+        c->tx_flag = true;
+        t70_put(s, CONN_APDMA_TX + 4, t70_reg(s, CONN_APDMA_TX + 4) & ~1U);
+    }
     const bool level[] = {
         [CONN_IRQ_SCO] = false, /* no SCO link exists */
         [CONN_IRQ_WLAN] = on && c->wlan,
         [CONN_IRQ_BGF] = on && c->bgf,
         [CONN_IRQ_BTIF] = bt && ((c->rx->len && (ier & 1)) || (ier & 2)),
-        [CONN_IRQ_TX] = bt && t70_btif_tx_flag(s) &&
-                        (t70_reg(s, CONN_APDMA_TX + 4) & 1),
+        [CONN_IRQ_TX] = bt && c->tx_flag,
         [CONN_IRQ_RX] = bt && (c->rx_flag & t70_reg(s, CONN_APDMA_RX + 4) & 3),
     };
 
@@ -1240,6 +1247,7 @@ static void t70_conn_reset_fixture(T70Test *s)
     memset(s->registers + CONN_APDMA_TX, 0, 0x100);
     c->powered = c->released = c->wlan = false;
     c->fault = c->rx_flag = 0;
+    c->tx_flag = false;
     t70_conn_mcu_stop(s);
     /* As LK leaves it: island off and protected, MCU in reset, clocks gated. */
     t70_put(s, CONN_SPM + 0x304, 0x12);
@@ -1287,7 +1295,7 @@ static bool t70_conn_peripheral_read(T70Test *s, hwaddr off,
     } else if (off == CONN_BTIF + 0x14) { /* line status: TX empty, RX ready */
         *value = 0x60 | (c->rx->len ? 1 : 0);
     } else if (off == CONN_APDMA_TX) {
-        *value = t70_btif_tx_flag(s);
+        *value = c->tx_flag;
     } else if (off == CONN_APDMA_RX) {
         *value = c->rx_flag;
     } else if (!btif && (off & 0x7f) == 0x3c) {
@@ -1380,6 +1388,8 @@ static bool t70_conn_peripheral_write(T70Test *s, hwaddr off,
         }
     } else if (off == CONN_APDMA_RX) { /* flags: write one to clear */
         c->rx_flag &= ~value;
+    } else if (off == CONN_APDMA_TX) { /* flag: write zero to clear */
+        c->tx_flag = c->tx_flag && (value & 1);
     } else if ((off & 0x7f) == 0x0c) { /* warm reset, hard reset */
         if (value & 1) {
             t70_put(s, ch + 0x04, 0);
@@ -1389,6 +1399,8 @@ static bool t70_conn_peripheral_write(T70Test *s, hwaddr off,
             t70_put(s, ch + 0x30, 0);
             if (ch == CONN_APDMA_RX) {
                 c->rx_flag = 0;
+            } else {
+                c->tx_flag = false;
             }
         }
         t70_put(s, off, value & 2);
@@ -1400,8 +1412,7 @@ static bool t70_conn_peripheral_write(T70Test *s, hwaddr off,
         if (value & 1) {
             t70_put(s, off, t70_vff_valid(s, CONN_APDMA_TX) ? 1 : 0);
         }
-    } else if (off != CONN_APDMA_TX && (off & 0x7f) != 0x3c &&
-               (off & 0x7f) != 0x40) {
+    } else if ((off & 0x7f) != 0x3c && (off & 0x7f) != 0x40) {
         t70_put(s, off, value);
     }
     t70_btif_pump(s);

@@ -11,6 +11,7 @@ import subprocess
 import sys
 sys.dont_write_bytecode = True
 from xnu_paths import OUT, RELEASE
+from xnu_adt import interrupt_routes, with_iokit_phandle
 here = Path(__file__).resolve().parent
 mu = here.parents[3]
 project = mu.parent
@@ -53,11 +54,13 @@ children = [node("chosen", chosen, [node("memory-map")]), node("cpus", children=
             node("psci", hardware_properties(psci, handles)),
             node("arm-io", [("device_type", b"arm-io\0"), ("#address-cells", struct.pack("<I", 2)),
                             ("#size-cells", struct.pack("<I", 2)), ("ranges", struct.pack("<QQQ", 0, base, size))],
-                 [node(entry.strings("unixnu,adt-name")[0], hardware_properties(entry, handles, base)) for entry in hardware]),
+                 [node(entry.strings("unixnu,adt-name")[0],
+                       with_iokit_phandle(hardware_properties(entry, handles, base))) for entry in hardware]),
             node("defaults"), node("options"), node("product")]
 adt = node("device-tree", [("compatible", root.properties["compatible"]),
                           ("model", root.properties["model"]), ("#address-cells", struct.pack("<I", 2)),
                           ("#size-cells", struct.pack("<I", 2))], children)
+routes = interrupt_routes(adt)
 stage = RELEASE / f"XnuStage{os_suffix}/xnu/kernel.macho.adt"
 stage.parent.mkdir(parents=True, exist_ok=True)
 stage.write_bytes(adt)
@@ -66,7 +69,8 @@ report = {"status": "staged", "os_abi": args.os, "path": str(stage), "bytes": le
           "memory_policy": "entire_contiguous_window_allocated_by_DarwinBoot_from_live_UEFI_free_memory",
           "requested_window_bytes": window, "physical_dram_declared": False, "fixed_ram_or_reservations": False,
           "excluded_ranges_enabled": False, "framebuffer_policy": "live_GOP_validated_against_runtime_SEC_display_reservation",
+          "iokit_interrupt_routes": routes,
           "hardware_dtb_sha256": facts["dtb_sha256"], "generator_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
           "device_boot": "not_run", "userspace_supplied": False}
 (OUT / f"analysis/xnu-adt{os_suffix}-build.json").write_text(json.dumps(report, indent=2) + "\n")
-print("PASS: staged hardware ADT with 256 MiB full-allocation request; no physical RAM/reservation guesses")
+print(f"PASS: staged 256 MiB allocation ADT with {len(routes)} resolved IOKit interrupt routes")

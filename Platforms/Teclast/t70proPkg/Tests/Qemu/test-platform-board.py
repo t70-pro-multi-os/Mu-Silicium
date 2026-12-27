@@ -6,7 +6,7 @@ drivers.
 
 usage: test-platform-board.py <qemu-system-aarch64> [work folder]
 """
-import json, os, socket, struct, subprocess, sys, tempfile, time
+import json, os, runpy, socket, struct, subprocess, sys, tempfile, time
 from pathlib import Path
 
 
@@ -582,6 +582,51 @@ class Platform:
         assert self.i2c(I2C6, addr, bytes([reg, value]))[0] == 1
 
 
+def run_board_thermal(qemu, out):
+    """Exercise both board thermistors with and without a supplied curve."""
+    tablet = runpy.run_path(str(Path(__file__).with_name("virtual-tablet.py")))
+    stock = tablet["PROJECT"] / "analysis/stock-fdt/effective.dtb"
+    # A synthetic curve distinct from the fallback exercises DT loading,
+    # fractional degrees, saturation and both ends of the table.
+    curve = b"".join(struct.pack(">iI", t * 1000, 1400 - 10 * t) for t in range(-40, 126))
+    dt = out / "board.dtb"
+    cases = [
+        ("stock approximation", None, [(250, 900), (300, 796), (450, 523), (560, 372),
+                                       (610, 317), (680, 253), (-400, 1499)]),
+        ("table", curve, [(-400, 1499), (0, 1400), (585, 815), (610, 790), (1250, 150)]),
+        ("truncated", curve[:-8], [(250, 900)]),
+        ("bad last row", curve[:-4] + struct.pack(">I", 1800), [(250, 900)]),
+    ]
+    if stock.is_file():
+        cases.append(("G3D1", stock, [(250, 900), (300, 796), (450, 523), (560, 372),
+                                       (585, 344), (610, 317), (640, 288), (680, 253), (850, 147)]))
+    for kind, data, samples in cases:
+        args = []
+        tolerance = 0 if kind in ("table", "G3D1") else 3
+        if isinstance(data, Path):
+            args = ["-dtb", str(data)]
+        elif data is not None:
+            dt.write_bytes(tablet["fdt_write"](["", {}, [["thermal-ntc1", {"temperature-lookup-table": data}, []]]], []))
+            args = ["-dtb", str(dt)]
+        with Board(qemu, out, *args, machine="t70-test,tablet=off,platform-board=on") as b:
+            p = Platform(b)
+            b.w(INFRA + 0x84, 1 << 10)
+            b.w(ADC + 0x94, 1 << 14)
+            for dc, expected in samples:
+                p.set("board-dc", dc)
+                b.w(ADC + 0x0C, 3)
+                b.w(ADC + 0x08, 3)
+                b.step(120 * US)
+                for channel in range(2):
+                    raw = b.r(ADC + 0x14 + channel * 4)
+                    mv = (raw & 0xFFF) * 1500 // 4096
+                    assert raw >> 12 == 1 and abs(mv - expected) <= tolerance, (
+                        kind, dc, channel, raw, mv, expected)
+                    if dc == -400:
+                        assert raw == 0x1FFF, (kind, raw)
+        print("ok board-dc to AUXADC:", kind)
+
+
 def run_platform(qemu, out):
     args = ("-rtc", "base=2026-12-22T10:00:00,clock=vm")
     with Board(qemu, out, *args, machine="t70-test,tablet=off,platform-board=on") as b:
@@ -752,6 +797,31 @@ def run_platform(qemu, out):
         assert not b.r(GPIO + 0x320) >> 16 & 15
         print("ok GPIO: direction, output, input, mode with set, clear and field write; pads")
 
+        # GPIO0 shares RT SMT bit 25 with GPIO1..7. MtkGpio verifies it
+        # through the base address after writing +4, before enabling EINT0.
+        smt, ies, pull = 0x11EA0140, 0x11EA0070, 0x11EA00C0
+        assert not b.r(smt) and b.r(ies) == 0xFFFFFFFF and not b.r(pull)
+        b.w(smt + 4, 1 << 14)  # unrelated GPIO8
+        b.w(smt + 4, 1 << 25)
+        b.w(smt + 4, 1 << 25)
+        assert b.r(smt) == (1 << 25 | 1 << 14)
+        b.w(smt + 8, 1 << 14)
+        assert b.r(smt) == 1 << 25
+        b.w(ies + 8, 1 << 20)
+        assert b.r(ies) == 0xFFEFFFFF and b.r(smt) == 1 << 25
+        b.w(ies + 4, 1 << 20)
+        b.w(pull + 4, 1 << 20)
+        assert b.r(ies) == 0xFFFFFFFF and b.r(pull) == 1 << 20
+        b.w(pull + 8, 1 << 20)
+        assert not b.r(pull)
+        for reg in (0x11C30030, 0x11D10020, 0x11D40010, 0x11E200C0, 0x11E60050):
+            before = b.r(reg)
+            b.w(reg + 8, 1)
+            assert b.r(reg) == before & ~1
+            b.w(reg + 4, 1)
+            assert b.r(reg) == before and b.r(smt) == 1 << 25
+        print("ok IOCFG: shared cover SMT, pull and input enable via SET/CLR in all six banks")
+
         # EINT: edge with polarity flip, debounce, stuck and silent line
         b.w(EINT + 0x400, 0xFFFFFFFF)
         p.eint_w(0, 0x340)
@@ -799,6 +869,8 @@ def run_platform(qemu, out):
         assert b.pending(276)
         p.set("eint-fault", 0)
         assert not b.pending(276)
+        b.w(smt + 8, 1 << 25)
+        assert not b.r(smt)
         print("ok EINT: edge, polarity, acknowledge, mask, soft, debounce, domain enable, stuck line")
 
         # keypad
@@ -969,7 +1041,10 @@ def run_platform(qemu, out):
         assert b.r(ADC + 0x10) == 1 and not b.r(ADC + 0x14) >> 12
         b.step(120 * US)
         raw = b.r(ADC + 0x14)
-        assert raw >> 12 == 1 and 800 < raw & 0xFFF < 860 and b.r(ADC + 0x10) == 0, hex(raw)
+        assert raw >> 12 == 1 and b.r(ADC + 0x10) == 0, hex(raw)
+        # Stock ntc1 at 30 C is 796 mV. A 390k pull-up gave only 303 mV
+        # and made Windows throttle at a simulated room temperature.
+        assert abs((raw & 0xFFF) * 1500 // 4096 - 796) <= 3, hex(raw)
         b.w(ADC + 0x0C, 1)
         assert not b.r(ADC + 0x14) >> 12
         b.w(INFRA + 0x80, 1 << 10)
@@ -977,7 +1052,35 @@ def run_platform(qemu, out):
         b.step(120 * US)
         assert b.r(ADC + 0x14) == 0, "no answer behind a closed clock gate"
         b.w(INFRA + 0x84, 1 << 10)
+        # All four banks must make progress by their own deadlines, even
+        # if no timer callback runs between two reads of LVTS_CONFIG.
+        for n in range(4):
+            bank = LVTS + n * 0x100
+            b.w(bank + 0xE4, 1)
+            b.w(bank + 0x50, 0xC103FFFF)
+        b.step(59 * US)
+        for n in range(4):
+            assert b.r(LVTS + n * 0x100 + 0x50) == 0xC103FFFF
+        b.step(1 * US)
+        for n in range(4):
+            bank = LVTS + n * 0x100
+            assert b.r(bank + 0x50) == 0xC003FFFF
+            b.w(bank + 0x50, 0xC502FC00)
+        b.step(60 * US)
+        for n in range(4):
+            assert b.r(LVTS + n * 0x100 + 0x4C) == 0x81 + n
         bank = LVTS + 0x100
+        p.set("adc-fault", 0x101)
+        b.w(bank + 0x50, 0xC103FFFF)
+        b.step(300 * US)
+        assert b.r(bank + 0x50) == 0xC103FFFF, "a silent device must still time out"
+        p.set("adc-fault", 2 << 16 | 0x102)
+        b.w(bank + 0x50, 0xC103FFFF)
+        b.step(1 * MS)
+        assert b.r(bank + 0x50) == 0xC103FFFF
+        b.step(1 * MS)
+        assert b.r(bank + 0x50) == 0xC003FFFF
+        print("ok four LVTS deadlines, late and missing completions")
         b.w(bank + 0xE4, 1)
         b.w(bank + 0x50, 0xC1030000 | 0x0C << 8 | 0x7C)
         assert b.r(bank + 0x50) >> 24 & 1
@@ -1142,7 +1245,7 @@ def run_card_power(qemu, out):
 
 
 if __name__ == "__main__":
-    for test in (run_msdc, run_card_power, run_platform):
+    for test in (run_msdc, run_card_power, run_board_thermal, run_platform):
         with tempfile.TemporaryDirectory(dir=sys.argv[2] if len(sys.argv) > 2 else None) as d:
             try:
                 test(Path(sys.argv[1]), Path(d))

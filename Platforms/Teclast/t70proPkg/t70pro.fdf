@@ -97,6 +97,9 @@ APRIORI DXE {
   INF PcBdsPkg/MsBootPolicy/MsBootPolicy.inf
   INF MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
   INF MdeModulePkg/Application/UiApp/UiApp.inf
+!ifdef T70_DEVICE_CHECK
+  INF t70proPkg/Applications/DeviceCheck/T70DeviceCheck.inf
+!endif
   INF ShellPkg/Application/Shell/Shell.inf
   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
   INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf

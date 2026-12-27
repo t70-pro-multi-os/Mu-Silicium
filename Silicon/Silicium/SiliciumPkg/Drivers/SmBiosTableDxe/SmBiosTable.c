@@ -209,6 +209,11 @@ UpdateSmBiosType4 ()
   // Update Processor Family
   mSmBiosType4.Table.ProcessorFamily2 = Armv9 ? ProcessorFamilyARMv9 : ProcessorFamilyARMv8;
 
+#ifdef T70_PLATFORM_SETUP
+  // The soldered processor is present (bit 6) and enabled (status 1).
+  mSmBiosType4.Table.Status = BIT6 | BIT0;
+#endif
+
   // Update Processor Speeds (MHz, 0 = Unknown)
   mSmBiosType4.Table.MaxSpeed      = FixedPcdGet16 (PcdSmbiosProcessorMaxSpeed);
   mSmBiosType4.Table.CurrentSpeed  = FixedPcdGet16 (PcdSmbiosProcessorCurrentSpeed);

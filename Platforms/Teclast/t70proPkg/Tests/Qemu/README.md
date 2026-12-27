@@ -16,7 +16,7 @@ python3 $Q/virtual-tablet.py --build --scratch <이름> --run <결과 폴더> \
 ```
 
 - `prepare-qemu.py`: sources.json에 고정한 QEMU 10.2.0과 패치(`ufs-v10.2.1.patch`, `board-v10.2.0.patch`)로 빌드한다. 맥에서는 Homebrew의 glib, pixman, libpng, dtc를 쓰고 QEMU 빌드가 하이퍼바이저 권한으로 서명한다. builder에서는 `--work-dir` 없이 `tools/t70-qemu`에 TCG로 빌드한다(화면 저장은 PPM). 보드 소스나 설정 옵션이 바뀌었으면 같은 명령이 필요한 만큼만 다시 빌드한다.
-- `board-v10.2.0.patch`가 QEMU에 넣는 것: SiP 호출을 보드로 넘기는 훅, 그리고 HVF에서 태블릿처럼 보이게 하는 변경(호스트 카운터 주파수, EL1 물리 타이머, 명령 정보 없는 장치 접근의 처리, 답하는 장치가 없는 주소의 외부 중단, GICv3 표시). HVF에서는 CPU가 하나만 켜져 있는 동안 장치 접근 한 번에 QEMU가 쓴 시간을 손님 카운터에서 뺀다. 펌웨어의 MsdcDxe는 FIFO를 레지스터 읽기로 비우고 SdDxe는 읽기 한 번에 (크기 / 2MiB + 1)초만 주는데, 레지스터 읽기마다 수 µs가 드는 가상 기계에서는 그 시간 안에 부트 로더(3.1MB)를 다 읽지 못하기 때문이다. 두 번째 CPU가 켜진 뒤로는 보정하지 않는다.
+- `board-v10.2.0.patch`가 QEMU에 넣는 것: SiP 호출을 보드로 넘기는 훅, 그리고 HVF에서 태블릿처럼 보이게 하는 변경(호스트 카운터 주파수, EL1 물리 타이머, 명령 정보 없는 장치 접근의 처리, 답하는 장치가 없는 주소의 외부 중단, GICv3 표시). HVF에서는 CPU가 하나만 켜져 있는 동안 장치 접근 한 번에 QEMU가 쓴 시간을 손님 카운터에서 뺀다. 펌웨어의 MsdcDxe는 FIFO를 레지스터 읽기로 비우고 SdDxe는 읽기 한 번에 (크기 / 2MiB + 1)초만 주는데, 레지스터 읽기마다 수 µs가 드는 가상 기계에서는 그 시간 안에 부트 로더(3.1MB)를 다 읽지 못하기 때문이다. 두 번째 CPU가 켜진 뒤로는 보정하지 않는다. 타이머를 기다리는 CPU는 남은 시간이 2ms보다 짧아도 재운다. 원래 QEMU는 그때 바로 돌려보내서, 1ms 타이머를 받는 CPU가 한 번도 자지 못한다. Windows는 그 CPU를 35~47% 바쁜 것으로 세고, 할 일이 없어도 CPU 클럭을 최고에 두었다.
 - `--build`: 작업 트리를 builder의 `~/scratch/<이름>`에 복사해 거기서 `build.sh --locked firmware`를 돌린다(작업 4개, 두 번째부터 약 45초). 저장소의 Build 폴더와 `~/out/t70pro-firmware`는 건드리지 않는다. `--build`가 없으면 결과 폴더에 이미 있는 이미지나 `--firmware`의 이미지를 쓴다.
 - 결과 폴더: `T70Pro-UEFI-boot.img`, `built/`(그 빌드의 구성표), `lk.dtb`, `lk-48410000.bin`(LK가 채우는 모뎀 태그 블록, `test-modem-board.py`의 `handoff()`가 만든다), `board.json`(다른 실행기가 쓰는 QEMU 인자). `--seconds`를 주면 부팅하고 10초마다 `screen-N.png`, 끝에 `unmodelled.txt`, `tables/`, `tables.txt`를 남긴다.
 - `tables.txt`: 펌웨어가 메모리에 설치한 구성표를 `built/`와 바이트 단위로 비교한 결과다. Windows가 받은 구성표는 Windows에서 `reg export HKLM\HARDWARE\ACPI acpi.reg /y`로 뽑아 `virtual-tablet.py --run <결과 폴더> --windows-tables acpi.reg`로 같은 비교를 한다.
@@ -38,7 +38,7 @@ python3 $Q/virtual-tablet.py --build --scratch <이름> --run <결과 폴더> \
 
 `lk.dtb`는 순정 장치 트리(`analysis/stock-fdt/effective.dtb`)에 순정 LK의 고침을 적용한 것이다(`00-lk.bin` 0x15928, 0x44050): `/memory`, 예약마다 `/reserved-memory/mblock-<n>-<이름>`, consys와 Wi-Fi의 `emi-addr`와 `memory-region`, SCP의 `scp-dram-size`(0x33a70, 0x745b4), `/chosen`의 화면·부팅 모드·efuse·모뎀 정보. 예약 주소는 태블릿에서 Windows가 받은 메모리 맵의 구멍 그대로다(`virtual-tablet.py`의 RESERVED). 리셋 때 쓰는 LK 레지스터 상태는 `t70-test.c`의 `t70_lk_registers`에 근거와 함께 있다.
 
-태블릿의 인계 트리를 기록한 적이 없어서 다음은 실제 값이 아니다: efuse 220워드(전부 0), `vramSize`(예약 크기), 이름을 모르는 예약들의 이름, 모뎀 태그 블록 주소와 모뎀 영역 주소(크기로 추정), `/memory`의 `mblock_info`, `lcmname`, kaslr-seed, bootargs 추가분. LK가 SCP 이미지를 올려 둔 메모리와 SCP SRAM도 채우지 않는다. 태블릿을 Linux로 띄웠을 때의 `/sys/firmware/fdt` 한 파일이면 모두 정확해진다.
+태블릿의 인계 트리를 기록한 적이 없어서 다음은 실제 값이 아니다: efuse 220워드 중 LVTS 보정 12워드(태블릿 커널이 출력한 값)를 뺀 나머지(0), `vramSize`(예약 크기), 이름을 모르는 예약들의 이름, 모뎀 태그 블록 주소와 모뎀 영역 주소(크기로 추정), `/memory`의 `mblock_info`, `lcmname`, kaslr-seed, bootargs 추가분. LK가 SCP 이미지를 올려 둔 메모리와 SCP SRAM도 채우지 않는다. 태블릿을 Linux로 띄웠을 때의 `/sys/firmware/fdt` 한 파일이면 모두 정확해진다.
 
 ## 실행 경로
 
@@ -94,22 +94,18 @@ Q="$T70_PKG/Tests/Qemu"
 
 기본 시험판은 빈 UFS에서 디스크가 나타나지 않는지, 키보드를 분리했다가 다시 연결할 수 있는지 검사한다.
 `Tests/Ufs/test-app-ufs-unbound.py` 등 진단 앱 시험에는 별도의 가상 시험판이 필요하다.
-기본 펌웨어에 메뉴 항목이 있어도 앱 자체는 빠질 수 있다.
-
-진단판을 만들 때는 전용 작업 폴더에서만 `t70pro.fdf`를 바탕으로 임시 시험용 FDF를 생성한다.
-`UiApp.inf` 행 다음에 `INF t70proPkg/Applications/DeviceCheck/T70DeviceCheck.inf` 한 행만 추가한다.
-기본 `firmware-trial`과 같은 빌드 환경에서 다음처럼 EDK II에 시험용 FDF를 지정한다.
+진단 전용 빌드에서 `-D T70_DEVICE_CHECK=TRUE`를 지정하면 메뉴와 실행 파일이 함께 들어간다.
+일반 빌드에서는 둘 다 제외된다. 같은 EDK II 빌드 환경에서 아래 명령을 사용한다.
 
 ```sh
-build -p Platforms/Teclast/t70proPkg/t70pro.dsc -f Build/acpi-probe-test.fdf \
+build -p Platforms/Teclast/t70proPkg/t70pro.dsc \
     -a AARCH64 -t CLANGPDB -b RELEASE -n 6 -D T70_DEVICE_CHECK=TRUE \
-    -D T70_BUILD_OUTPUT_DIRECTORY=Build/acpi-probe-diag all
+    -D T70_BUILD_OUTPUT_DIRECTORY="$HOME/out/t70pro-firmware" all
 ```
 
-`build.sh`의 구성표 길이·체크섬 마무리와 시험판 조립(`T70_RAM_TRIAL=1`)을 해당 출력 경로에 적용한다.
-`AARCH64/T70DeviceCheck.efi`가 생성되고 구성표 파일들이 기본 시험판과 같은지 확인한다.
-진단 앱 실행은 `--ufs-no-lu --usb keyboard`를 그대로 사용하고 별도 결과 경로를 지정한다.
-진단판은 가상 시험 전용이다.
+`build.sh`의 구성표 길이와 체크섬 마무리, 시험판 조립(`T70_RAM_TRIAL=1`)을 같은 출력 경로에 적용한다.
+`AARCH64/T70DeviceCheck.efi`와 FV 내부 모듈을 확인한다. 진단판은 가상 시험에만 쓴다.
+일반 설정 화면과 키 입력은 `RECOVERY-WOA.md`의 `test-gpu-memory-menu.py` 명령으로 검사한다.
 
 ## 대체 응답과 한계
 
@@ -141,8 +137,32 @@ python3 $Q/test-conn-board.py --qemu <qemu-system-aarch64>
 python3 $Q/test-modem-board.py --qemu <qemu-system-aarch64>
 ```
 
-- `t70-platform-board.inc`: PWRAP 뒤의 MT6366, 감시 타이머, GPIO와 EINT, 키패드, I2C와 그 칩들, 클록·전원 영역, AUXADC. SD 전원은 PMIC 모델을 거친다. 자극과 고장은 QMP `qom-set /machine`의 `power-key`, `lid-closed`, `vbus-mv`, `pmic-fault` 등이다.
+- `t70-platform-board.inc`: PWRAP 뒤의 MT6366, 감시 타이머, GPIO와 EINT, 키패드, I2C와 그 칩들, 클록·전원 영역, AUXADC. SD 전원은 PMIC 모델을 거친다. 자극과 고장은 QMP `qom-set /machine`의 `power-key`, `lid-closed`, `vbus-mv`, `pmic-fault` 등이다. `vbus-source`는 읽기용이다. 태블릿이 Type-C로 5V를 내보내는 동안 1이므로, 전원이 있을 때만 응답하는 USB 장치를 흉내 낼 때 쓴다.
+  - `board-dc`는 보드 온도를 0.1°C 단위로 받는다. 가상 태블릿은 LK 기기 트리의 `/thermal-ntc1` 온도표를 거꾸로 적용해 두 보드 채널의 ADC 값을 만든다. 기기 트리 없이 실행하는 시험에서는 25°C에서 900mV가 되는 근사 곡선을 쓴다. 1.5V 이상은 12비트 최댓값으로 제한된다. 칩 온도는 `soc-dc`로 따로 지정한다.
 - `t70-conn-board.inc`: CONN 섬과 0x18000000 창, A-die, BTIF와 APDMA, STP·WMT 대화, 블루투스 컨트롤러. 자극용 레지스터는 없다. 고장은 `conn-fault`로 넣고, 칩이 드라이버에게서 거부한 것은 `conn-report`와 `conn-errors`로 읽는다.
 - `t70-modem-board.inc`: 모뎀 전원과 BL31의 CCCI 서비스, CCIF, 핸드셰이크, 파일·RPC 요청, 지어낸 카드와 망의 AT 포트, 예외 흐름. 상태는 `modem-state`, 고장은 `modem-fault`다.
 
 펌웨어 탐침은 `verify-qemu.py`에 `--conn-board`를 주고 `WirelessReady.aml`이 든 시험판으로 돌린다. 이것은 Windows 드라이버 적재나 PRM 서비스 시험이 아니다.
+
+## Windows 덮개 알림
+
+`test-platform-board.py`는 MT6789의 IOCFG 뱅크 6개에서 SET과 CLR로 값을 바꾸고
+기본 레지스터를 다시 읽는다. GPIO0의 슈미트 입력 설정이 반영되지 않으면 Windows
+`MtkGpio`가 0xC0000185를 반환한다. 이 경우 DIN에서 덮개 신호가 변해도
+Windows에 인터럽트가 전달되지 않는다.
+
+Windows가 설치된 가상 SD는 [VirtualPc](../../../../../Windows/Tests/VirtualPc/README.md)에서 만든다.
+`MtkGpio`를 설치하고 배터리에서도 시험 에이전트가 실행되는 카드를 종료한 뒤 사용한다.
+`--board`는 저장 장치가 없는 LK 인계 정보, `--firmware`는 확인할 부팅 이미지다.
+
+```sh
+python3 -B "$Q/test-windows-lid.py" --board "$BOARD/board.json" --qemu "$QEMU" \
+    --card "$INSTALLED_CARD" --firmware "$BOOT" --sha256 "$BOOT_SHA256"
+```
+
+호스트는 일회용 qcow2 위에서만 실행한다. 가상 Windows가 알림을 받는 동안에는
+덮개로 절전하지 않도록 이 가상 디스크에서만 설정한다. 호스트는 각 알림 뒤
+GPIO0 입력, 인터럽트 마스크와 다음 극성을 확인하고 덮개 상태를 바꾼다.
+[Windows 덮개 알림](https://learn.microsoft.com/en-us/windows/win32/power/power-setting-guids#guid_lidswitch_state_change)이
+초기 열림, 닫힘, 열림, 닫힘, 열림(`10101`) 순서로 들어와야 통과한다.
+실제 대기·복귀와 백라이트 동작은 [기기 기록](../../RECOVERY-WOA.md#키보드-덮개-잠금)에서 구분한다.

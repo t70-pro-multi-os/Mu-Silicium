@@ -12,6 +12,10 @@
 #include <Library/MtkPanelCore.h>
 #include "../PlatformSecLib/RamBootWatchdog.h"
 #include "DvfsrcStartup.h"
+#include "T70Setup.h"
+#ifdef T70_GPU_MEMORY_MENU
+#include "GpuMemoryPolicy.h"
+#endif
 #ifdef T70_WINDOWS_URS_AUTO
 #include <Library/PcdLib.h>
 #include "UsbBootProfile.h"
@@ -21,6 +25,7 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
 #include <Protocol/SimpleTextIn.h>
+#include <Protocol/SimpleTextInEx.h>
 #include <Protocol/SimpleTextOut.h>
 #include <Protocol/AbsolutePointer.h>
 #include <Protocol/SimplePointer.h>
@@ -45,9 +50,7 @@ STATIC VOID *mInputRegistration;
 STATIC BOOLEAN mRecoveryShellActive;
 STATIC BOOLEAN mSetupActive, mSetupAttempted;
 STATIC UINT32 mSetupLaunchPhase, mSetupLaunchStatus;
-STATIC CONST EFI_GUID mSetupGuid = {
-  0x462caa21, 0x7614, 0x4503, {0x83,0x6e,0x8a,0xb6,0xf4,0x66,0x23,0x31}
-};
+STATIC CONST EFI_GUID mSetupGuid = T70_SETUP_FILE_GUID;
 STATIC VOID LaunchRamTrialSetup (VOID);
 STATIC CONST EFI_GUID mRecoveryShellGuid = {
   0x7c04a583, 0x9e3e, 0x4f1c, {0xad,0x65,0xe0,0x52,0x68,0xd0,0xb4,0xd1}
@@ -70,62 +73,6 @@ ProtocolHandleCount (EFI_GUID *Protocol)
   if (EFI_ERROR (Status)) return 0;
   if (Handles != NULL) FreePool (Handles);
   return (UINT32)(Count > MAX_UINT16 ? MAX_UINT16 : Count);
-}
-
-// A photo-sized diagnostic, using only an already available text console.
-// No files, variables, device writes, key data, addresses or serials are saved.
-STATIC VOID
-WriteDiagnosticHex (CHAR16 *Text, UINT32 Value, UINTN Digits)
-{
-  CONST CHAR16 Hex[] = L"0123456789ABCDEF";
-  while (Digits != 0) {
-    Text[--Digits] = Hex[Value & 15U];
-    Value >>= 4;
-  }
-}
-
-STATIC VOID
-ShowBootDiagnostic (VOID)
-{
-  STATIC BOOLEAN Printing;
-  CHAR16 Line[] = L"\r\nT70 D1 I=0000 O=0000 F=0000 P=00000000 E=00000000\r\n";
-  if (Printing || mInputServicesEnded || gST == NULL || gST->ConOut == NULL ||
-      gST->ConOut->OutputString == NULL) return;
-  Printing = TRUE;
-  WriteDiagnosticHex (&Line[11], mRegisteredInputCount, 4);
-  WriteDiagnosticHex (&Line[18], mRegisteredOutputCount, 4);
-  WriteDiagnosticHex (&Line[25], ProtocolHandleCount (&gEfiSimpleFileSystemProtocolGuid), 4);
-  WriteDiagnosticHex (&Line[32], mSetupLaunchPhase, 8);
-  WriteDiagnosticHex (&Line[43], mSetupLaunchStatus, 8);
-  if (!mInputServicesEnded) {
-    EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *Out = gST->ConOut;
-    UINTN Columns = 20, Rows, ReportedColumns;
-    CHAR16 Chunk[80];
-    UINTN Position = 2, End = ARRAY_SIZE (Line) - 3;
-    if (Out->Mode != NULL && Out->Mode->Mode >= 0 && Out->QueryMode != NULL &&
-        !EFI_ERROR (Out->QueryMode (Out, (UINTN)Out->Mode->Mode, &ReportedColumns, &Rows))) {
-      if (ReportedColumns < 2) { Printing = FALSE; return; }
-      Columns = ReportedColumns;
-    }
-    // Leave the last column unused to avoid firmware auto-wrap plus CR/LF.
-    UINTN Width = MIN (Columns - 1, ARRAY_SIZE (Chunk) - 3);
-    if (!mInputServicesEnded && !EFI_ERROR (Out->OutputString (Out, L"\r\n"))) {
-      while (Position < End && !mInputServicesEnded) {
-        UINTN Count = MIN (Width, End - Position);
-        if (Position + Count < End) {
-          UINTN Boundary = Count;
-          while (Boundary != 0 && Line[Position + Boundary] != L' ') Boundary--;
-          if (Boundary != 0) Count = Boundary;
-        }
-        for (UINTN Index = 0; Index < Count; Index++) Chunk[Index] = Line[Position + Index];
-        Chunk[Count] = L'\r'; Chunk[Count + 1] = L'\n'; Chunk[Count + 2] = 0;
-        if (EFI_ERROR (Out->OutputString (Out, Chunk))) break;
-        Position += Count;
-        while (Line[Position] == L' ') Position++;
-      }
-    }
-  }
-  Printing = FALSE;
 }
 
 STATIC VOID
@@ -517,9 +464,47 @@ RestoreLkLogoBacklight (VOID)
   (VOID)Gpio->SetState (MTK_PANEL_GPIO_BACKLIGHT, TRUE);
 }
 
+// This platform uses on-demand ConIn, which disables BDS Key####. Register
+// on the console splitter so USB keyboards attached during the logo also work.
+// The notification runs at TPL_CALLBACK. Only BDS may launch the application.
+STATIC EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *mSetupInput;
+STATIC VOID *mSetupNotify;
+STATIC BOOLEAN mSetupRequested;
+
+STATIC EFI_STATUS EFIAPI
+SetupKey (IN EFI_KEY_DATA *Key)
+{
+  if (Key->Key.ScanCode == SCAN_DELETE && Key->Key.UnicodeChar == CHAR_NULL &&
+      !(Key->KeyState.KeyShiftState & (EFI_LEFT_CONTROL_PRESSED | EFI_RIGHT_CONTROL_PRESSED |
+        EFI_LEFT_ALT_PRESSED | EFI_RIGHT_ALT_PRESSED | EFI_LEFT_SHIFT_PRESSED |
+        EFI_RIGHT_SHIFT_PRESSED | EFI_LEFT_LOGO_PRESSED | EFI_RIGHT_LOGO_PRESSED)))
+    mSetupRequested = TRUE;
+  return EFI_SUCCESS;
+}
+
+STATIC VOID
+RegisterSetupKey (VOID)
+{
+  EFI_KEY_DATA Delete = { .Key = { SCAN_DELETE, CHAR_NULL } };
+  EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *Input;
+  EFI_STATUS Status;
+
+  if (mSetupNotify != NULL || gST == NULL || gST->ConsoleInHandle == NULL) return;
+  Status = gBS->HandleProtocol (gST->ConsoleInHandle, &gEfiSimpleTextInputExProtocolGuid,
+                  (VOID **)&Input);
+  if (EFI_ERROR (Status)) return;
+  Status = Input->RegisterKeyNotify (Input, &Delete, SetupKey, &mSetupNotify);
+  if (EFI_ERROR (Status)) {
+    mSetupNotify = NULL;
+    return;
+  }
+  mSetupInput = Input;
+}
+
 EFI_DEVICE_PATH_PROTOCOL ** EFIAPI
 DeviceBootManagerAfterConsole (VOID)
 {
+  RegisterSetupKey ();
   RecordBdsProgress (4);
   if (gST != NULL && gST->ConOut != NULL && gST->ConOut->ClearScreen != NULL)
     (VOID)gST->ConOut->ClearScreen (gST->ConOut);
@@ -538,6 +523,13 @@ DeviceBootManagerAfterConsole (VOID)
   // boots directly; the setup browser opens only when no USB option exists.
   // Volume Up still opens the one-time boot menu.
   mUsbFirst = ValidRamTrial ();
+#ifdef T70_GPU_MEMORY_MENU
+  // The SD ESP is available now. A missing setting must never stop boot.
+  if (!mUsbFirst) {
+    UINT32 Limit;
+    (VOID)T70GpuLoadPolicy (&Limit, NULL);
+  }
+#endif
   EfiBootManagerSortLoadOptionVariable (LoadOptionTypeBoot, CompareBootPriority);
   RecordBdsProgress (5);
   if (!mUsbFirst || !HaveUsbBootOption ()) LaunchRamTrialSetup ();
@@ -555,7 +547,7 @@ DeviceBootManagerOnDemandConInConnect (VOID)
 VOID EFIAPI DeviceBootManagerBdsEntry (VOID)
 {
   // A prior boot's RAM snapshot must not remain valid if this boot cannot
-  // publish a fresh record. The HII reader rejects the cleared signature.
+  // publish a fresh record.
   if (MmioRead64 (0x43F7F000) == 0x0000000148303754ULL) {
     MmioWrite64 (0x43F7F800, 0);
     MemoryFence ();
@@ -574,7 +566,28 @@ VOID EFIAPI DeviceBootManagerProcessBootCompletion (IN EFI_BOOT_MANAGER_LOAD_OPT
 #endif
 }
 EFI_STATUS EFIAPI DeviceBootManagerPriorityBoot (IN EFI_BOOT_MANAGER_LOAD_OPTION *BootOption)
-{ (VOID)BootOption; return EFI_NOT_FOUND; }
+{
+  EFI_DEVICE_PATH_PROTOCOL *Path = NULL;
+  EFI_STATUS Status;
+
+  if (mSetupNotify != NULL) {
+    mSetupInput->UnregisterKeyNotify (mSetupInput, mSetupNotify);
+    mSetupNotify = NULL;
+    mSetupInput = NULL;
+  }
+  if (!mSetupRequested) return EFI_NOT_FOUND;
+  mSetupRequested = FALSE;
+  if (BootOption == NULL) return EFI_INVALID_PARAMETER;
+  if (mSetupAttempted || mSetupActive) return EFI_NOT_FOUND;
+  Status = GetFileDevicePathFromAnyFv (&mSetupGuid, EFI_SECTION_PE32, 0, &Path);
+  if (EFI_ERROR (Status)) return Status;
+  Status = EfiBootManagerInitializeLoadOption (
+             BootOption, LoadOptionNumberUnassigned, LoadOptionTypeBoot,
+             LOAD_OPTION_ACTIVE | LOAD_OPTION_CATEGORY_APP, T70_SETUP_NAME, Path, NULL, 0);
+  FreePool (Path);
+  return Status;
+}
+
 VOID EFIAPI
 DeviceBootManagerUnableToBoot (VOID)
 {
@@ -588,7 +601,6 @@ DeviceBootManagerUnableToBoot (VOID)
 #ifdef T70_WINDOWS_URS_AUTO
   T70UsbBootProfileFinish ();
 #endif
-  ShowBootDiagnostic ();
   Path = NULL;
   Status = GetFileDevicePathFromAnyFv (&mRecoveryShellGuid, EFI_SECTION_PE32, 0, &Path);
   if (EFI_ERROR (Status)) {

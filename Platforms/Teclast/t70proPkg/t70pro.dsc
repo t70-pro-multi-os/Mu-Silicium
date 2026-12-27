@@ -29,6 +29,13 @@
 !include SiliciumPkg/SiliciumPkg.dsc.inc
 
 [BuildOptions]
+  *_CLANGPDB_AARCH64_CC_FLAGS = -DT70_PLATFORM_SETUP
+!ifdef T70_DEVICE_CHECK
+  *_CLANGPDB_AARCH64_CC_FLAGS = -DT70_DEVICE_CHECK
+!endif
+!ifdef T70_WINDOWS_SD
+  *_CLANGPDB_AARCH64_CC_FLAGS = -DT70_GPU_MEMORY_MENU=1
+!endif
 !ifdef T70_DISABLE_MODEM
   *_*_*_ASLPP_FLAGS = -DT70_DISABLE_MODEM=1
   *_CLANGPDB_AARCH64_CC_FLAGS = -DT70_DISABLE_MODEM=1
@@ -110,6 +117,12 @@
   gEfiSecurityPkgTokenSpaceGuid.PcdTpmInstanceGuid|{GUID("286bf25a-c2c3-408c-b3b4-25e6758b7317")}
 
 [PcdsDynamicDefault]
+  # Use the panel's native 2x text mode for Setup only. UiApp keeps the
+  # boot console if the requested mode is unavailable.
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupVideoHorizontalResolution|2240
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupVideoVerticalResolution|1400
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupConOutColumn|140
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupConOutRow|36
   # The SHA-1 and SHA-256 banks the emulated TPM's engine starts with.
   gEfiSecurityPkgTokenSpaceGuid.PcdTpm2HashMask|0x00000003
 
@@ -125,6 +138,7 @@
   UefiScsiLib|MdePkg/Library/UefiScsiLib/UefiScsiLib.inf
   BootLogoLib|MdeModulePkg/Library/BootLogoLib/BootLogoLib.inf
   DeviceBootManagerLib|t70proPkg/Library/DeviceBootManagerLib/DeviceBootManagerLib.inf
+  PlatformBootOptionsLib|t70proPkg/Library/DeviceBootManagerLib/PlatformBootOptionsLib.inf
   KeypadDeviceLib|t70proPkg/Library/KeypadDeviceLib/KeypadDeviceLib.inf
   MtkDisplayCoreLib|MediaTekPkg/Library/FramebufferCoreLib/FramebufferCoreLib.inf
   MusbHostCoreLib|MediaTekPkg/Library/MusbHostCoreLib/MusbHostCoreLib.inf
@@ -155,6 +169,7 @@
   MdeModulePkg/Application/UiApp/UiApp.inf {
     <LibraryClasses>
       NULL|MdeModulePkg/Library/DeviceManagerUiLib/DeviceManagerUiLib.inf
+      NULL|t70proPkg/Library/T70DeviceSettingsLib/T70DeviceSettingsLib.inf
       NULL|MdeModulePkg/Library/BootManagerUiLib/BootManagerUiLib.inf
       NULL|MdeModulePkg/Library/BootMaintenanceManagerUiLib/BootMaintenanceManagerUiLib.inf
       FileExplorerLib|MdeModulePkg/Library/FileExplorerLib/FileExplorerLib.inf

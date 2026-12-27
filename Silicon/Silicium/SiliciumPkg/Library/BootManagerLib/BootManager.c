@@ -34,7 +34,11 @@ STATIC UINTN YPos = 0;
 //
 // BDS Combo Message
 //
+#ifdef T70_PLATFORM_SETUP
+STATIC CONST CHAR8 *ComboMessage = "[Del] UEFI Setup    [Volume Up] Boot Manager";
+#else
 STATIC CONST CHAR8 *ComboMessage = "[Volume Up] Boot Manager";
+#endif
 
 VOID
 EFIAPI
@@ -132,13 +136,19 @@ PlatformBootManagerAfterConsole ()
 
   // Register Key Callback
   Status = RegisterKeyCallback ((EFI_DEVICE_PATH_PROTOCOL *)&KeypadDevicePath);
+#ifdef T70_PLATFORM_SETUP
+  // An external keyboard can enter setup even if the tablet keypad is absent.
+  if (GopProtocol != NULL) {
+#else
   if (!EFI_ERROR (Status) && GopProtocol != NULL) {
+#endif
     // Set Screen Resolution
     UINT32 ScreenWidth  = GopProtocol->Mode->Info->HorizontalResolution;
     UINT32 ScreenHeight = GopProtocol->Mode->Info->VerticalResolution;
 
     // Set Combo Message Position
-    XPos = (ScreenWidth - AsciiStrLen (ComboMessage) * EFI_GLYPH_WIDTH) / 2;
+    UINTN Width = AsciiStrLen (ComboMessage) * EFI_GLYPH_WIDTH;
+    XPos = (ScreenWidth > Width) ? (ScreenWidth - Width) / 2 : 0;
     YPos = ScreenHeight * 48 / 50;
   }
 
@@ -171,6 +181,15 @@ PlatformBootManagerPriorityBoot (IN OUT UINT16 **BootNext)
 
   // Unregister Key Callback
   UnregisterKeyCallback ();
+
+#ifdef T70_PLATFORM_SETUP
+  Status = DeviceBootManagerPriorityBoot (&LoadOption);
+  if (!EFI_ERROR (Status)) {
+    EfiBootManagerBoot (&LoadOption);
+    EfiBootManagerFreeLoadOption (&LoadOption);
+    return;
+  }
+#endif
 
   // Get Boot Manager Flag
   BootManagerFlag = EnterBootManager ();

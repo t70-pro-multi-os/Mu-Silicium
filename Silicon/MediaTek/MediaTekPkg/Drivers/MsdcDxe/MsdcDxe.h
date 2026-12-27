@@ -54,6 +54,10 @@
 
 #define BLOCK_SIZE 512
 
+// Media polls, 20 ms apart, after which a driver that stopped calling the
+// pass-through is not in its Start any more.
+#define MSDC_START_QUIET_POLLS (50)
+
 //
 // Registers
 //
@@ -259,6 +263,8 @@ typedef struct {
   UINT8 StableSamples;
   UINT8 ChildRetryCountdown;
   UINT8 ChildRetryDelay;
+  // Media polls without a pass-through call while the SD driver starts.
+  UINT8 StartQuietPolls;
   UINT8 IdentifyRetryCountdown;
   UINT8 IdentifyRetryDelay;
   // SdSwitchTo18V is sending CMD11; nobody else may.

@@ -5,10 +5,9 @@ TPM 엔진은 보안 영역이 아닌 일반 펌웨어(UEFI 실행 중 드라이
 
 ## 0. 먼저 밝혀 둘 한계
 
-**이 TPM은 동작하지만 격리되지 않았다. 보안 장치가 아니다.**
+**현재 TPM 엔진은 일반 UEFI 메모리에서 실행된다. 커널 권한으로 그 상태에 접근할 수 있다.**
 
 - 엔진 상태(시드, 키, 사전 공격 잠금 횟수)는 OS가 읽고 쓸 수 있는 메모리에 있다.
-  커널 권한을 가진 코드는 TPM 비밀을 모두 읽고 바꿀 수 있다.
 - NV 사본은 ESP의 `\EFI\EmuTpm\nv-a.bin`·`nv-b.bin`에 평문으로 있다.
   디스크를 읽을 수 있는 사람은 이 TPM을 통째로 복제할 수 있다.
   사건 기록으로 PCR 값을 다시 만들 수 있으므로, 디스크만으로 BitLocker 키도 풀 수 있다.
@@ -19,7 +18,7 @@ TPM 엔진은 보안 영역이 아닌 일반 펌웨어(UEFI 실행 중 드라이
 - PCR0의 측정자는 펌웨어 자신이다. 하드웨어 신뢰 뿌리가 없으므로, PCR 값은 펌웨어가 정직한 만큼만 의미가 있다.
 - EK 인증서가 없다. 제조사 인증 기관이 없으므로 원격 증명(attestation)은 되지 않는다.
 
-얻는 것은 "기능"이다.
+실기에서 확인할 목표는 다음과 같다.
 - Windows 11 설치 조건을 통과한다.
 - `tpm.msc`에서 준비된 TPM으로 보인다.
 - Windows Hello PIN과 BitLocker가 TPM을 쓴다.
@@ -114,25 +113,34 @@ Windows tpm.sys ── CRB 영역(명령·응답 버퍼) ── _DSM(시작) ─
   - OS가 바꾼 가상 주소를 처리기가 받는다.
   - 처리기는 고정 물리 주소·길이와 맞는 범위 하나만 받아들인다.
   - 공유 영역은 캐시하지 않고, 정렬된 32비트 접근만 한다.
-- Windows `acpi.sys`에 PRM OpRegion 처리기(`PrmOpregionHandler`)가 있다는 것은 기호로 확인했다(`acpi-normalization-20261201.md`).
-  이 플랫폼의 UFS·PMIC PRM 처리기는 드라이버가 직접 부른다. AML OpRegion 경로를 쓰는 것은 이것이 처음이다.
-- `\_SB._OSC`는 추가하지 않는다.
-  - PRM 비트(21)는 OS가 PRM 지원을 알리는 용도다. 대체 경로가 없으니 협상할 것이 없다.
-  - 플랫폼 전체 `_OSC`는 다른 비트에도 영향을 주므로 전원 작업 쪽과 함께 정할 일이다.
+- Windows는 시스템 버스 `\_SB._OSC`가 PRM 지원을 승인한 뒤 AML의 PRM 호출을 허용한다.
+  DSDT는 운영체제가 요청한 기능 중 DWORD 2의 비트 21만 승인하고 나머지는 마스킹한다.
+  `verify-acpi.py`가 조회와 확정, 잘못된 UUID·개정·크기를 검사한다.
+  [ACPI 6.6 시스템 버스 기능 협상](https://uefi.org/specs/ACPI/6.6/06_Device_Configuration.html)
+- 첫 TPM 이벤트에서 `0xC0140018`이 나오면 ACPI 영역 접근 실패다. 그 뒤 `Start=1`이 남으면
+  후속 명령은 `0xC0000708`로 거부된다. 두 번째 오류만으로 메모리 자원 충돌을 단정할 수 없다.
 - 커밋이 일어나면 처리기가 메일박스 `NOTIFY`를 세운다.
   AML은 이를 지우고 저장 장치(`\_SB.TPMS`)에 `Notify(0x80)`를 보낸다.
 
-### 4.3 버린 다른 방법
+### 4.3 다른 구현 방식
 
 | 방법 | 판단 |
 |---|---|
-| TEE 안의 fTPM(OP-TEE·MTK TEE) | 진짜 격리가 되지만 `tee_a/b`를 바꿔야 한다. 금지. |
+| TrustKernel T6 안의 fTPM | 기기가 허용하는 서명으로 배포되는 TPM 앱, 부팅 전 호출 경로와 독립 저장소가 필요하다(4.4절). |
 | ATF/SMC 처리기 | 보안 펌웨어 변경. 금지. |
 | 시작 방식 7(CRB만, 하드웨어 트랩) | `Start` 쓰기를 가로챌 하드웨어가 없다. 하이퍼바이저(`gz`)는 MTK 것이라 바꿀 수 없다. |
 | AML만으로 TPM 구현 | AML로 RSA·ECC를 할 수 없다. |
 | Windows 드라이버가 TPM 행세(가상 TPM 드라이버) | 기본 드라이버 `tpm.sys`를 대체해야 한다. 설치 환경(WinPE)에는 드라이버가 없어 설치 검사도 통과하지 못한다. Windows 구성 요소를 바꾸는 셈이다. |
 | 엔진을 Windows 도우미에 두고 ACPI가 도우미를 깨움 | 도우미가 뜨기 전(부팅 관리자, WinPE)에는 TPM이 없다. 시드가 OS 쪽 파일 하나뿐이다. |
 | **ACPI 시작 + `_DSM` → PRM(선택)** | 엔진이 펌웨어에 있어 첫 명령부터 쓸 수 있다. Windows 쪽은 기본 드라이버뿐이다. 도우미는 저장만 맡는다. |
+
+### 4.4 T70 Pro에서 AP 보안 영역을 쓰는 조건
+
+순정 DT의 TEE는 TrustKernel이다. 순정 vendor의 VINTF에는 KeyMint·Gatekeeper·SecureClock·SharedSecret 서비스가 있다. `/vendor/app/t6`의 앱 목록과 DT에서 표준 OP-TEE fTPM을 확인할 수 없었다. T6는 서명을 확인한 뒤 보안 앱(TA)을 동적으로 불러올 수 있다. 이 기기가 허용하는 서명과 TPM 서비스의 제공 여부는 제조사 확인이 필요하다. [TrustKernel T6](https://www.trustkernel.com/en/products/device/tee/t6.html)
+
+- Windows용 TA가 TPM 명령을 받아 PCR, 봉인 정책, 잠금 횟수와 영구 키를 관리해야 한다. UEFI의 TCG2 경로와 Windows의 ACPI 시작 경로가 같은 인스턴스를 사용해야 한다. [Microsoft의 fTPM 구현](https://github.com/microsoft/MSRSec/blob/master/TAs/optee_ta/fTPM/README.md)
+- 순정 `/vendor/etc/init/trustkernel.rc`는 `teed`를 통해 T6 파일 저장소와 RPMB에 접근한다. Ubuntu Touch의 `t70pro.config`도 TrustKernel RPMB 경로를 켠다. Windows 부팅 전부터 쓸 수 있는 저장 경로와 TA별 접근 권한, 이전 상태로 되돌리는 것을 막는 기능이 필요하다. TPM 초기화와 키 교체의 범위는 Windows용 TA로 한정한다.
+- Android KeyMint는 부팅 검증 키와 잠금 상태에 키를 결속한다. 같은 칩을 쓰는 세 OS의 독립성을 확인하려면 OS를 오가며 Android 잠금 해제와 기존 키 사용, Ubuntu Touch의 TEE 서비스, Windows 재부팅 뒤의 TPM 영구 객체와 측정 기록을 각각 검사한다. [Android 키 결속 규칙](https://source.android.com/docs/security/features/keystore/features#root-of-trust-binding)
 
 ## 5. 측정 부팅과 사건 기록
 
@@ -203,7 +211,7 @@ RAM 슬롯과 ESP 파일은 모두 두 칸이다. 새 이미지는 가장 새 �
 ### 7.3 누가 어디에 쓰나
 
 - 엔진 커밋: 실행 중 드라이버가 RAM 슬롯에 쓴다.
-- ESP 파일: Windows 도우미만 쓴다. 펌웨어의 저장 장치는 읽기 전용이라, 펌웨어는 ESP를 쓰지 않는다.
+- SD 카드의 GPT EFI 시스템 파티션(ESP)만 쓴다. 펌웨어는 SD 장치 경로와 ESP 유형을 확인한 뒤 NV 파일을 읽는다. Windows 도우미가 파일 저장을 맡는다.
 - 부팅 때 선택(`EmuTpmNvChoose`):
   - 디스크 이미지가 기준이다.
   - RAM 사본은 같은 인스턴스의 더 큰 순번일 때(저장 전 따뜻한 재시작)만 쓴다. 디스크 이미지가 없을 때도 쓴다.
@@ -223,7 +231,8 @@ RAM 슬롯과 ESP 파일은 모두 두 칸이다. 새 이미지는 가장 새 �
 | 최대 절전(전원 끊김) 직전 커밋 | 위와 같다. 절전 전환 중에는 디스크가 꺼지고 있을 수 있어 도우미가 파일을 쓰지 않는다. |
 | 파일 손상 | CRC가 걸러 낸다. 다른 파일, 그다음 RAM 사본, 마지막으로 새 제조 순이다. |
 
-새 제조로 바뀐 TPM을 받아들이려면 `\EFI\EmuTpm\nv-*.bin`을 지운다. 그러면 도우미가 새 인스턴스를 저장한다.
+다른 인스턴스가 검출되면 `\EFI\EmuTpm\nv-*.bin`을 보존하고 부팅한 SD와 저장 결과를 확인한다.
+NV 파일 삭제나 TPM 초기화로 기존 키에 접근할 수 없게 될 수 있다. 장치 경고를 해소하기 위해 초기화하지 않는다.
 
 ## 8. 기기마다 다른 시드
 
@@ -257,21 +266,21 @@ RAM 슬롯과 ESP 파일은 모두 두 칸이다. 새 이미지는 가장 새 �
 - 가져다 쓰는 것은 `ntoskrnl.exe`와 `WDFLDR.SYS`뿐이다.
 - 저장 시점은 다음과 같다.
   - Notify 0x80
-  - 10초마다
   - D0 진입
   - 시스템이 계속 도는 동안의 D0 이탈(비활성화·제거)
   - 종료 IRP(파일 시스템이 내려가기 전)
-- 알림·타이머 콜백은 작업 항목을 넣기만 한다. 파일 작업은 모두 PASSIVE 수준이다.
+- 알림 콜백은 작업 항목을 넣기만 한다. 파일 작업은 모두 PASSIVE 수준이다.
 - 저장 순서
   1. 맵된 슬롯을 정렬된 32비트 읽기로 복사한다.
   2. 가장 새 유효 이미지를 고른다.
   3. ESP의 두 파일과 비교한다.
   4. 7.3의 규칙대로 쓴다. 파일은 `FILE_WRITE_THROUGH`로 열고, 쓰기마다 비운다.
-- ESP 경로는 `HKLM\SYSTEM\Setup\SystemPartition`이다.
+- `HKLM\SYSTEM\Setup\SystemPartition`에 기록된 볼륨의 버스가 SD이고 GPT 유형이 ESP인지 파일 생성 전에 확인한다. 대상이 다르면 저장을 중단하고 상태를 기록한다.
 - RAM 슬롯에는 쓰지 않는다. 펌웨어의 RAM 슬롯과 엔진은 건드리지 않는다.
 - 기록: 장치 하드웨어 키의 `Device Parameters`에 남는다. 결과가 바뀔 때와 저장할 때만 쓴다.
   - `Result`: 1 저장, 2 이미 같음, 3 이미지 없음, 4 거절, 5 입출력 오류
   - `Status`, `RamSequence`, `FileSequence`, `WrittenFile`, `Saves`, `Refusals`, `Errors`, `Time`
+  - 저장 직후의 `FileSequence`는 쓰기 전에 확인한 파일 순번이다. 다른 인스턴스 또는 더 최신 파일을 발견하면 기존 파일을 보존하며 후속 알림에도 거절 상태를 유지한다.
 - 설치 환경(WinPE)에서는 도우미가 없다. TPM은 동작하고, 그 사이 커밋은 RAM 슬롯에 남는다.
   설치된 Windows에 키트가 도우미를 넣은 뒤부터 ESP에 저장된다.
 
@@ -304,12 +313,42 @@ RAM 슬롯과 ESP 파일은 모두 두 칸이다. 새 이미지는 가장 새 �
 `aeregion.c`가 37바이트 UUID 문자열을 27바이트 배열에 넣기 때문이다.
 그래서 시험은 전송 문장 하나(`PRMF = Local0`)만 시험용 메서드(`TPRM`)로 바꾸어 나머지 AML을 그대로 돌린다.
 
-QEMU 시험은 하지 않았다.
-QEMU에는 Windows `acpi.sys`의 PRM 처리가 없다. 펌웨어만 띄워서는 이 경로의 핵심(OS가 부르는 PRM)을 볼 수 없다.
+### Windows ARM64 가상 태블릿 시험
 
-## 13. 기기에서만 확인할 수 있는 것
+2026-12-26 `t70-test`에서 Windows ARM64와 제품 펌웨어를 함께 부팅해 `acpi.sys`의 PRM 경로를 시험했다.
+시스템 버스 `_OSC`를 추가하기 전에는 첫 명령이 `0xC0140018`로 실패하고 장치가 Code 10으로 멈췄다.
+변경 뒤에는 `MSFT0101`과 `HANA67C0` 모두 문제 코드 0, TBS 제조사 조회 결과 `TPM_RC=0`과
+`0x454D5520`을 확인했다.
 
-1. Windows `acpi.sys`가 `_OSC` 없이도 이 장치의 PRM OpRegion을 처리하는지, 상태 바이트의 뜻이 규약대로인지.
+EmuTpmNv 0.1.0.2를 사용해 새 SD의 첫 부팅에서 저장 1회, 오류·거절 0회를 확인했다.
+Windows 종료 뒤 같은 가상 SD로 새 QEMU 프로세스를 시작했다. `LOAD_SOURCE=2`로 ESP에서
+복원했고 두 번째 Windows에서 `RamSequence`와 `FileSequence`가 모두 31이었다.
+TPM 본체의 NV 데이터는 읽지 않았다. 이 시험으로 실기기의 영구 키 유지나 장치 암호화 동작을 판정하지 않는다.
+
+### 2026-12-26 통합 이미지 대조
+
+`boot_b`의 64 MiB 개발 이미지 `686ce7a2`는 SHA-256
+`520ee29d1d849fb3c349b0636f992eea89ce84edb0a903bfdc37f4c9c1c513eb`이다.
+패키징 전후에 같은 978944바이트 부팅 원본을 사용했다.
+
+| 환경 | 확인한 결과 |
+|---|---|
+| 가상 Windows ARM64 | EmuTpmNv 0.1.0.2, MtkUfs 0.3.4.9로 부팅했다. 첫 판정과 전원을 끊은 다음 시작 모두 `IsReady=True`였고, 두 번째 시작 때 `LOAD_SOURCE=2`였다. Android 파티션 61개의 UFS는 두 번 모두 읽기 전용이었다. QEMU가 받은 쓰기·UNMAP은 각각 0건이었다. |
+| 실기 12:42 부팅, Windows 드라이버 갱신 전 | `MSFT0101`의 시작 실패가 사라져 본체와 도우미가 모두 `CM_PROB_NONE`이었다. `tpmtool getdeviceinformation`은 TPM 2.0, EMU, 사양 1.83을 반환했다. 도우미 0.1.0.1은 `Result=2`, `Status=0`, 저장 5회, 거절·오류 0건이었다. UFS 0.3.4.8은 아직 쓰기 가능했다. |
+| 실기에서 남은 확인 | 권한 제한으로 WMI 준비 상태는 확인하지 못했다. 새 드라이버 적용 후 실제 UFS 쓰기 보호, SD 상태 복원, 영구 키 보존을 확인해야 한다. |
+
+재부팅한 가상 Windows의 `Information=0x00040000`과 실기 `tpmtool`의
+`INFORMATION_EK_CERTIFICATE`는 제조사 EK 인증서를 읽어 등록하지 못했다는 뜻이다.
+이 소프트웨어 TPM에는 제조사 인증서를 제공하지 않는다. 이 표시는 장치 시작 오류와 구분한다.
+`IsReadyInformation` 조회는 로컬 관리자 권한이 필요하다.
+[Microsoft의 상태 비트 정의](https://learn.microsoft.com/en-us/windows/win32/secprov/win32-tpm-isreadyinformation)
+
+## 13. 실기 검증 절차
+
+Windows의 `Tools/T70TpmCheck.c`를 ARM64로 빌드해 실행하면 실행 파일 옆에 `T70TpmCheck.txt`가 생긴다.
+`MSFT0101`은 TPM 본체, `HANA67C0`은 저장 도우미다. 각 장치의 문제 코드와 상태, TPM2 시작 방식, PRMT의 START·SYNC 등록 수와 TBS 제조사 조회 결과를 함께 본다. 이 엔진의 제조사 응답은 `0x454D5520`이다. 응답 성공 뒤에도 재부팅 후 영구 키가 유지되는지 확인해야 한다.
+
+1. 펌웨어 변경 뒤 Windows의 MSFT0101 문제 코드가 0이고 TBS의 제조사 조회가 성공하는지.
 2. PRM 문맥으로 넘어오는 공유 영역 가상 주소.
 3. 기기에서 RSA 2048 키 생성 시간. `tpm.sys` 명령 시간 제한 안에 드는지.
 4. 처리기 스택 사용량(호스트 측정 최대 약 14 KiB)이 PRM 실행 스택 안에 드는지.
@@ -337,7 +376,7 @@ QEMU에는 Windows `acpi.sys`의 PRM 처리가 없다. 펌웨어만 띄워서는
 - Silicium-ACPI `AcpiTables.inf`: `TPM2.aslc`, `Tpm.asl`
 - `HANA67C0`: 새 하드웨어 id(다른 가지에서 쓰지 않음을 확인)
 - `Windows/build.py`: `--tpm-nv` 대상
-- 플랫폼 `_OSC`: 넣지 않았다. 전원 작업이 넣을 때 비트 21을 함께 정한다.
+- 플랫폼 `_OSC`는 시스템 버스에 하나만 둔다. 기능을 추가할 때 PRM 지원과 마스크 응답을 함께 검사한다.
 
 ## 15. 다시 만들기
 

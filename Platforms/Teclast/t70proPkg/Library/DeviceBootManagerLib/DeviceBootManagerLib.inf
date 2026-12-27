@@ -9,6 +9,8 @@
 
 [Sources]
   DeviceBootManager.c
+  T70Setup.h
+  GpuMemoryPolicy.h
   UsbBootProfile.c
   UsbBootProfile.h
   DvfsrcStartup.c
@@ -41,11 +43,14 @@
   UefiRuntimeServicesTableLib
 
 [Guids]
+  gEfiPartTypeSystemPartGuid
   gEfiEventExitBootServicesGuid
   gEfiEventPreReadyToBootGuid
   gFdtTableGuid
 
 [Protocols]
+  gEfiDevicePathProtocolGuid
+  gEfiPartitionInfoProtocolGuid
   gEfiLoadedImageProtocolGuid
   gEfiLoadedImageDevicePathProtocolGuid
   gEfiFirmwareVolume2ProtocolGuid

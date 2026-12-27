@@ -14,6 +14,7 @@
  * 15:8 how often (0 = until cleared), bits 31:16 delay in ms for "late".
  */
 #include <math.h>
+#include <libfdt.h>
 #include "qemu/cutils.h"
 #include "qemu/timer.h"
 #include "system/rtc.h"
@@ -72,11 +73,13 @@ static struct {
     /* I2C */
     T70pI2c i2c[T70P_BUSES];
     /* stimuli */
-    int32_t power_key, home_key, lid_closed, vbus_mv, typec;
+    int32_t power_key, home_key, lid_closed, vbus_mv, typec, vbus_source;
     int32_t battery_mv, battery_ma, battery_dc, board_dc, soc_dc, pad_set;
     /* ADC, thermal controllers, MCUPM mailbox */
     uint32_t auxadc_con1, auxadc_dat[16], auxadc_busy, auxadc_misc;
+    uint16_t board_mv[166]; /* -40 to 125 C, one sample per degree */
     uint8_t lvts_device[4][0x100];
+    int64_t lvts_due[4];
     uint32_t csram[0x10000 / 4];
     /* fault switches */
     uint32_t pmic_fault, adc_fault, eint_fault, i2c_fault, i2c_fault_at;
@@ -1014,6 +1017,53 @@ static const uint32_t t70p_ies[][2] = {
     { 0x1e60050, 0x3fffffff }, { 0x1ea0070, 0xffffffff }, { 0x1ea0080, 0x0000007f },
 };
 
+/*
+ * IOCFG pad words from MT6789 pinctrl (Windows/MtkGpio/PinMap.h). One bit
+ * per 0x10-byte register group. Do not claim holes or unrelated peripherals.
+ * MtkGpio enables a shared Schmitt input with SET and verifies the base word
+ * before unmasking the EINT. Plain storage at base + 4 loses that write.
+ */
+static const struct {
+    hwaddr base;
+    uint32_t words;
+} t70p_iocfg[] = {
+    { 0x1c30000, 0x000000bf }, { 0x1d10000, 0x0000005d },
+    { 0x1d40000, 0x0000013b }, { 0x1e20000, 0xe0fff37f },
+    { 0x1e60000, 0x000037eb }, { 0x1ea0000, 0x0018ffaf },
+};
+
+static bool t70p_pad_word(hwaddr off)
+{
+    if (off < 0x1c30000 || off >= 0x1ea0200) {
+        return false;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(t70p_iocfg); i++) {
+        hwaddr at = off - t70p_iocfg[i].base;
+
+        if (at < 0x200) {
+            return (t70p_iocfg[i].words >> (at / 0x10)) & 1;
+        }
+    }
+    return false;
+}
+
+static bool t70p_iocfg_write(hwaddr off, uint32_t value)
+{
+    hwaddr base = off & ~(hwaddr)0xf;
+    unsigned alias = off & 0xf;
+
+    if (alias == 0xc || !t70p_pad_word(base)) {
+        return false;
+    }
+    if (alias == 4) {
+        value |= t70_reg(t70p.s, base);
+    } else if (alias == 8) {
+        value = t70_reg(t70p.s, base) & ~value;
+    }
+    t70_put(t70p.s, base, value);
+    return true;
+}
+
 static void t70p_gpio_reset(void)
 {
     T70Test *s = t70p.s;
@@ -1029,6 +1079,13 @@ static void t70p_gpio_reset(void)
                 t70_reg(s, 0x5000 + bank) | (boot >> 3 & 1) << pin % 32);
         t70_put(s, 0x5100 + bank,
                 t70_reg(s, 0x5100 + bank) | (boot >> 4 & 1) << pin % 32);
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(t70p_iocfg); i++) {
+        for (unsigned bit = 0; bit < 32; bit++) {
+            if (t70p_iocfg[i].words & (1U << bit)) {
+                t70_put(s, t70p_iocfg[i].base + bit * 0x10, 0);
+            }
+        }
     }
     for (unsigned i = 0; i < ARRAY_SIZE(t70p_ies); i++) {
         t70_put(s, t70p_ies[i][0], t70p_ies[i][1]);
@@ -1131,7 +1188,8 @@ static void t70p_sc_status(uint32_t detected, uint32_t b)
     reg[0x11] = (input ? 0x80 : 0) |
                 (t70p.vbus_mv >= 2600 ? MIN(127, (t70p.vbus_mv - 2600) / 100)
                                       : 0);
-    qemu_set_irq(t70p.s->usb_vbus, t70p_boost());
+    t70p.vbus_source = t70p_boost();
+    qemu_set_irq(t70p.s->usb_vbus, t70p.vbus_source);
     t70p_tcpc_update(0, 0);
     if (status != reg[0x0b]) {
         reg[0x0b] = status;
@@ -1767,18 +1825,73 @@ static void t70p_soc_reset(void)
  * 0x04 (+4 set, +8 clear) samples the channel, CON2 0x10 bit 0 is busy, the
  * result is DAT 0x14 + 4n with bit 12 = ready until the channel bit drops.
  * Nothing answers while its clock gate (INFRACFG_AO 0x90 bit 10) is closed.
- * The inputs are the board thermistors: 100 kOhm (B 4250) against 390 kOhm
- * to 1.8 V, twelve bits over 1.5 V.
+ * Both board inputs use the same voltage curve on G3D1. Invert the
+ * table from LK's device tree so board-dc denotes the temperature seen
+ * by the guest, independent of its ACPI policy.
  */
+static void t70p_board_curve(const char *path)
+{
+    g_autofree char *dt = NULL;
+    gsize size;
+    const fdt32_t *table;
+    int node, length;
+
+    if (!path || !g_file_get_contents(path, &dt, &size, NULL) ||
+        fdt_check_full(dt, size)) {
+        return;
+    }
+    node = fdt_path_offset(dt, "/thermal-ntc1");
+    if (node < 0) {
+        return;
+    }
+    table = fdt_getprop(dt, node, "temperature-lookup-table", &length);
+    if (!table || length != 2 * ARRAY_SIZE(t70p.board_mv) * sizeof(*table)) {
+        return;
+    }
+    /* Validate the entire curve before making it visible to the ADC. */
+    for (int i = 0; i < ARRAY_SIZE(t70p.board_mv); i++) {
+        uint32_t mv = fdt32_to_cpu(table[2 * i + 1]);
+
+        if ((int32_t)fdt32_to_cpu(table[2 * i]) != (i - 40) * 1000 ||
+            !mv || mv > 1800 || (i && mv >= fdt32_to_cpu(table[2 * i - 1]))) {
+            return;
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(t70p.board_mv); i++) {
+        t70p.board_mv[i] = fdt32_to_cpu(table[2 * i + 1]);
+    }
+}
+
+static uint32_t t70p_board_adc(int32_t dc)
+{
+    int temp = CLAMP(dc, -400, 1250);
+    unsigned mv;
+
+    if (t70p.board_mv[0]) {
+        unsigned i = (temp + 400) / 10;
+        unsigned f = (temp + 400) % 10;
+
+        mv = t70p.board_mv[i];
+        if (f) {
+            mv = (mv * (10 - f) + t70p.board_mv[i + 1] * f + 5) / 10;
+        }
+    } else {
+        /* Without a DT (qtest), approximate the stock curve by a 4250 K
+         * thermistor. The 25 C point is 900 mV, half the 1.8 V supply. */
+        double ratio = exp(4250 * (1 / (273.15 + temp / 10.0) - 1 / 298.15));
+
+        mv = (unsigned)(1800 * ratio / (ratio + 1) + 0.5);
+    }
+    /* The driver converts with floor(raw * 1500 / 4096). Take the first
+     * code for this mV and saturate rather than wrapping in the cold. */
+    return MIN(4095u, DIV_ROUND_UP(mv * 4096u, 1500u));
+}
+
 static void t70p_auxadc_done(uint32_t channel, uint32_t b)
 {
-    double ntc = 100000 * exp(4250 * (1 / (273.15 + t70p.board_dc / 10.0) -
-                                      1 / 298.15));
-
     t70p.auxadc_busy--;
     if (t70p.auxadc_con1 >> channel & 1) {
-        t70p.auxadc_dat[channel] =
-            0x1000 | (unsigned)(1800 * ntc / (ntc + 390000) * 4096 / 1500);
+        t70p.auxadc_dat[channel] = 0x1000 | t70p_board_adc(t70p.board_dc);
     }
 }
 
@@ -1858,6 +1971,21 @@ static void t70p_lvts_done(uint32_t bank, uint32_t command)
     t70_put(s, base + 0x50, command & ~(1U << 24));
 }
 
+/* No interrupt is raised for a device command. Complete it on the next
+ * register access once the virtual deadline has passed. With HVF, a vCPU
+ * polling LVTS_CONFIG can exhaust the entire 200 us guest timeout before
+ * the main loop dispatches a timer for the 60 us command. */
+static void t70p_lvts_sync(unsigned bank)
+{
+    if (t70p.lvts_due[bank] &&
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= t70p.lvts_due[bank]) {
+        hwaddr config = 0x100b050 + bank * 0x100;
+
+        t70p.lvts_due[bank] = 0;
+        t70p_lvts_done(bank, t70_reg(t70p.s, config));
+    }
+}
+
 static bool t70p_lvts_write(hwaddr off, uint64_t value)
 {
     unsigned bank = (off - 0x100b000) / 0x100;
@@ -1866,10 +1994,13 @@ static bool t70p_lvts_write(hwaddr off, uint64_t value)
     if (bank >= 4 || (off & 0xff) != 0x50) {
         return false;
     }
+    t70p_lvts_sync(bank);
+    t70p.lvts_due[bank] = 0;
     t70_put(t70p.s, off, value);
     if ((value >> 24 & 1) && !t70_fault(&t70p.thermal_fault, T70P_SILENT)) {
         late = t70_fault_late(&t70p.thermal_fault);
-        t70p_after(late ?: 60 * T70P_US, t70p_lvts_done, bank, value);
+        t70p.lvts_due[bank] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                              (late ?: 60 * T70P_US);
     }
     return true;
 }
@@ -1881,7 +2012,15 @@ static bool t70p_lvts_read(hwaddr off, uint64_t *value)
     unsigned at = off & 0xff, point = (at - 0x90) / 4;
     int64_t raw = ((int64_t)t70p.soc_dc * 100 - 30000 - 250460) * 16384 / -250460;
 
-    if (off >= 0x100b400 || at < 0x90 || at >= 0xa0) {
+    if (off >= 0x100b400) {
+        return false;
+    }
+    t70p_lvts_sync((off - 0x100b000) / 0x100);
+    if (at == 0x50) {
+        *value = t70_reg(s, off);
+        return true;
+    }
+    if (at < 0x90 || at >= 0xa0) {
         return false;
     }
     *value = (t70_reg(s, base + 0xe4) & 1) && (t70_reg(s, base) >> point & 1) ?
@@ -1957,6 +2096,7 @@ static void t70p_misc_reset(void)
     }
     memset(t70p.auxadc_dat, 0, sizeof(t70p.auxadc_dat));
     t70p.auxadc_con1 = t70p.auxadc_busy = t70p.auxadc_misc = 0;
+    memset(t70p.lvts_due, 0, sizeof(t70p.lvts_due));
     memset(t70p.lvts_device, 0, sizeof(t70p.lvts_device));
     for (unsigned bank = 0; bank < 4; bank++) {
         t70p.lvts_device[bank][0x14] = 0xbe;
@@ -2301,7 +2441,7 @@ static bool t70p_read(hwaddr off, unsigned size, uint64_t *value)
     case 0x26:
         return t70p_pwrap_read(off, value);
     }
-    if (t70p_stored(off)) {
+    if (t70p_stored(off) || (word && !(off & 0xf) && t70p_pad_word(off))) {
         *value = 0;
         memcpy(value, t70p.s->registers + off, size);
         return true;
@@ -2337,8 +2477,8 @@ static bool t70p_write(hwaddr off, uint64_t value, unsigned size)
     case 0x26:
         return t70p_pwrap_write(off, value);
     }
-    return t70p_i2c_write(off, value) || (word && t70p_wrapper_write(off, value)) ||
-           t70p_soc_write(off, value, size);
+    return (word && t70p_iocfg_write(off, value)) || t70p_i2c_write(off, value) ||
+           (word && t70p_wrapper_write(off, value)) || t70p_soc_write(off, value, size);
 }
 
 static bool t70_platform_read(T70Test *s, hwaddr off, unsigned size,
@@ -2431,9 +2571,11 @@ static void t70_platform_init(T70Test *s, MachineState *machine,
         { "lid-closed", &t70p.lid_closed, t70p_lid_changed },
         /* any pad: pin number, +0x100 = high */
         { "pad", &t70p.pad_set, t70p_pad_changed },
-        /* USB-C: input voltage; partner 1 source, 2 sink, +0x10 on CC2 */
+        /* USB-C: input voltage; partner 1 source, 2 sink, +0x10 on CC2; reads
+         * 1 while the tablet feeds VBUS, for a test that plugs the device */
         { "vbus-mv", &t70p.vbus_mv, t70p_charger_input },
         { "typec", &t70p.typec, t70p_charger_input },
+        { "vbus-source", &t70p.vbus_source },
         /* battery: voltage, current into it, temperature in 0.1 degrees */
         { "battery-mv", &t70p.battery_mv },
         { "battery-ma", &t70p.battery_ma },
@@ -2460,6 +2602,7 @@ static void t70_platform_init(T70Test *s, MachineState *machine,
     t70p.battery_mv = 3900;
     t70p.battery_ma = -300;
     t70p.battery_dc = 250;
+    t70p_board_curve(machine->dtb);
     t70p.board_dc = 300;
     t70p.soc_dc = 450;
     t70p.rtc_tick = timer_new_ns(rtc_clock, t70p_rtc_second, NULL);

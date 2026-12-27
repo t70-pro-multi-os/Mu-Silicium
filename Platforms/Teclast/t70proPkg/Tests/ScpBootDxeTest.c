@@ -107,9 +107,20 @@ static UINT32 Con[3];
 static BOOLEAN Released, ReadyCleared, Locked, Requested;
 static UINT64 ReleaseUs, ReadyDelayUs = 80000;
 static UINT32 Mbox1[0x40], Mbox1Pending, AwakeReq, SpmClearWrites[8], SpmCount;
+// Stock G3D1 V1.08 sends IPI 22 on mailbox 3, slot 15. The stock
+// kernel also accepts IPI 9 on mailbox 1. Model these physical addresses
+// independently of the driver's choice of receive mailbox.
+#define STOCK_READY_BOX 0x107FE000UL
+#define OTHER_READY_BOX 0x107FC000UL
+#define READY_BIT       (1U << 15)
+static UINTN ReadyBox, ReadBox;
+static UINT32 ReadyWord, OtherPending;
+static BOOLEAN Mapped3;
 static BOOLEAN AwakeStuck, SpmClear;
 static unsigned SleepSends, SyncSends, AckDrop, LockWrites, NoReadyAck, DropSleepAck;
 static UINT32 SyncWords[3];
+static UINT32 SyncDelayMs[3], BlockRequest;
+static UINT64 AckDueUs;
 // struct scp_region_info_st as LK registers it: loader at 0 (8 KiB), firmware at 2.
 static UINT32 RegionInfo[14];
 // SMC results to inject.
@@ -145,9 +156,17 @@ static UINT32 *Rec32 (UINTN A) {
   return NULL;
 }
 
-static UINT32 PendingBits (void) {
-  UINT32 Bits = Mbox1Pending;
-  if (Released && !ReadyCleared && TimeUs - ReleaseUs >= ReadyDelayUs && !NoReadyAck) Bits |= 1U << SLOT_READY;
+static UINT32 PendingBits (UINTN Box) {
+  UINT32 Bits = Box == OTHER_READY_BOX ? Mbox1Pending : OtherPending;
+  if (Box == STOCK_READY_BOX) MUST (Mapped3);
+  if (Box == OTHER_READY_BOX && AckDueUs && TimeUs >= AckDueUs) {
+    MUST (Locked);
+    Mbox1Pending |= 1U << 21;
+    AckDueUs = 0;
+    Bits = Mbox1Pending;
+  }
+  if (Box == ReadyBox && Released && !ReadyCleared && TimeUs - ReleaseUs >= ReadyDelayUs && !NoReadyAck)
+    Bits |= READY_BIT;
   return Bits;
 }
 
@@ -176,10 +195,16 @@ UINT32 EFIAPI MmioRead32 (UINTN A) {
     case ULPOSC2_CON1: return Con[1];
     case ULPOSC2_CON2: return Con[2];
     case AWAKE_REQ: return AwakeStuck ? AwakeReq : AwakeReq & ~(BIT0 | BIT1);
-    case MBOX1_SET: ScpBus (); return 0;
-    case MBOX1_CLR: ScpBus (); return PendingBits ();
+    case MBOX1_SET: ScpBus (); return BlockRequest && BlockRequest == SyncSends ? BIT2 : 0;
+    case OTHER_READY_BOX + 0x10C:
+    case STOCK_READY_BOX + 0x10C: ScpBus (); return PendingBits (A - 0x10C);
+    case OTHER_READY_BOX + 0x78:
+    case STOCK_READY_BOX + 0x78:
+      ScpBus ();
+      ReadBox = A - 0x78;
+      MUST (ReadBox == ReadyBox && (PendingBits (ReadBox) & READY_BIT));
+      return ReadyWord;
   }
-  if (A == MBOX1 + SLOT_READY * 8U) { ScpBus (); return PendingBits () & (1U << SLOT_READY) ? READY_WORD : 0; }
   fprintf (stderr, "read %lx\n", (unsigned long)A);
   MUST (0);
   return 0;
@@ -218,19 +243,30 @@ UINT32 EFIAPI MmioWrite32 (UINTN A, UINT32 V) {
       MUST (SpmCount < 8);
       SpmClearWrites[SpmCount++] = V;
       if (V == 0xFF) { MUST (!(ClkCfg0 & SCP_SEL_PDN)); Note (EvSpmFF); }
-      else { ScpBus (); SpmClear = PendingBits () != 0; }
+      else {
+        ScpBus ();
+        MUST (V == 1 && (ReadyCleared || ReadBox == ReadyBox));
+        SpmClear = TRUE;
+      }
       return V;
-    case MBOX1_CLR:
-      // mtk_mbox_isr: scp_clr_spm_reg runs while the message is still pending.
+    case OTHER_READY_BOX + 0x10C:
+    case STOCK_READY_BOX + 0x10C:
+      // Only acknowledge the consumed pin, after its payload and SPM clear.
       ScpBus ();
-      MUST (SpmClear && V == PendingBits ());
+      MUST (SpmClear && (PendingBits (A - 0x10C) & V) == V);
       SpmClear = FALSE;
-      if (V & (1U << SLOT_READY)) { ReadyCleared = TRUE; Note (EvReady); }
-      Mbox1Pending &= ~V;
+      if (V == READY_BIT) {
+        MUST (A == ReadBox + 0x10C && !ReadyCleared);
+        ReadyCleared = TRUE;
+        Note (EvReady);
+      } else {
+        MUST (A == OTHER_READY_BOX + 0x10C && V == (1U << 21));
+        Mbox1Pending &= ~V;
+      }
       return V;
     case MBOX1_SET:
       // Mailbox SRAM and doorbell only under the awake lock.
-      MUST (Locked && V == (1U << SLOT_C_SLEEP));
+      MUST (Locked && V == BIT2 && !AckDueUs);
       if (Mbox1[SLOT_C_SLEEP * 2] == SCP_SYNC_ULPOSC) {
         MUST (SyncSends < 3);
         SyncWords[SyncSends++] = Mbox1[SLOT_C_SLEEP * 2 + 1];
@@ -242,7 +278,10 @@ UINT32 EFIAPI MmioWrite32 (UINTN A, UINT32 V) {
         if (DropSleepAck) return V;
       }
       if (AckDrop) AckDrop--;
-      else Mbox1Pending |= 1U << SLOT_C_SLEEP_ACK;
+      else if (!SleepSends && BlockRequest && BlockRequest == SyncSends) return V;
+      else if (!SleepSends && SyncDelayMs[SyncSends - 1U])
+        AckDueUs = TimeUs + (UINT64)SyncDelayMs[SyncSends - 1U] * 1000;
+      else Mbox1Pending |= 1U << 21;
       return V;
   }
   if (A >= MBOX1 && A < MBOX1 + 0x100) {
@@ -377,7 +416,11 @@ static EFI_STATUS EFIAPI FakeDescriptor (EFI_PHYSICAL_ADDRESS B, EFI_GCD_MEMORY_
 static EFI_STATUS EFIAPI FakeAdd (EFI_GCD_MEMORY_TYPE T, EFI_PHYSICAL_ADDRESS B, UINT64 L, UINT64 C) {
   MUST (T == EfiGcdMemoryTypeMemoryMappedIo && B == SCP_CFG && L == SIZE_4KB && C == EFI_MEMORY_UC); return EFI_SUCCESS;
 }
-static EFI_STATUS EFIAPI FakeAttr (EFI_PHYSICAL_ADDRESS B, UINT64 L, UINT64 A) { (void)B; MUST (L == SIZE_4KB && A == EFI_MEMORY_UC); return EFI_SUCCESS; }
+static EFI_STATUS EFIAPI FakeAttr (EFI_PHYSICAL_ADDRESS B, UINT64 L, UINT64 A) {
+  MUST (L == SIZE_4KB && A == EFI_MEMORY_UC);
+  if (B == STOCK_READY_BOX) Mapped3 = TRUE;
+  return EFI_SUCCESS;
+}
 
 static void Reset (void) {
   memset (&Diagnostic, 0, sizeof (Diagnostic));
@@ -389,9 +432,11 @@ static void Reset (void) {
   TimeUs = 0; ClkCfg0 = (2U << 16) | SCP_SEL_PDN; ClkUpdates = 0; Cali0 = 0x8000; Metering = MeterStuck = Ulposc = FALSE;
   memset (Con, 0, sizeof (Con));
   Released = ReadyCleared = Locked = Requested = AwakeStuck = SpmClear = FALSE; ReadyDelayUs = 80000;
+  ReadyBox = STOCK_READY_BOX; ReadBox = 0; ReadyWord = READY_WORD; OtherPending = 0; Mapped3 = FALSE;
   memset (Mbox1, 0, sizeof (Mbox1)); Mbox1Pending = 0; AwakeReq = 0; SpmCount = 0;
   SleepSends = SyncSends = AckDrop = LockWrites = NoReadyAck = DropSleepAck = 0;
   FailRelease = FailReq = FailOp12 = 0; Done5 = 0;
+  memset (SyncDelayMs, 0, sizeof (SyncDelayMs)); AckDueUs = BlockRequest = 0;
   memset (RegionInfo, 0, sizeof (RegionInfo)); RegionInfo[1] = 0x2000; RegionInfo[3] = 0xB0000;
   TableData2 = 0x100000; TableAlign9 = 0; ShareOffset = 0; NoShareNode = BadKey = 0;
   ShareLength = SHARE_BYTES; DramDumpSize = 0x100000;
@@ -430,6 +475,9 @@ static UINT32 BestCode (UINT32 Mhz, UINT32 Con0) {
 static void Success (void) {
   Reset ();
   Run ();
+  if (Diagnostic.Step != MTK_SCP_STEP_DONE)
+    fprintf (stderr, "IPI 22: stage=%u status=%d flags=0x%02x, waited %llu us\n",
+             Diagnostic.Step, Diagnostic.Status, Diagnostic.Flags, (unsigned long long)(TimeUs - ReleaseUs));
   CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (4) == (MTK_SCP_HANDOFF_VERSION | (0x40U << 16)));
   CHECK (R (8) == MTK_SCP_HANDOFF_REQUIRED && R (0x0C) == MTK_SCP_STEP_DONE && R (0x10) == 0);
   CHECK (R (0x14) == SHARE_BASE && R (0x18) == SHARE_BYTES);
@@ -458,13 +506,62 @@ static void Success (void) {
   CHECK (SpmCount == 6 && SpmClearWrites[0] == 1 && SpmClearWrites[1] == 0xFF && SpmClearWrites[5] == 1);
   // scp_sel left on 26 MHz and gated, as stock.
   CHECK ((ClkCfg0 & SCP_SEL_MASK) == 0 && (ClkCfg0 & SCP_SEL_PDN) && ClkUpdates == 2);
-  CHECK (Mbox1Pending == 0 && ReadyCleared && Dropped ());
+  CHECK (Mbox1Pending == 0 && ReadyCleared && ReadBox == STOCK_READY_BOX && Dropped ());
+}
+
+static void ReadyRoutes (void) {
+  Reset (); ReadyBox = OTHER_READY_BOX; ReadyDelayUs = 1000; Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (0x30) == 1 && ReadBox == OTHER_READY_BOX);
+  CHECK (SyncSends == 3 && SleepSends == 1 && Dropped ());
+
+  // The logger (pin 12) and error channel (pin 10 on mailbox 1) are
+  // independent. Neither may satisfy READY or be cleared as a side effect.
+  Reset (); OtherPending = BIT12; Mbox1Pending = BIT10; Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (0x30) == 80 && ReadyCleared);
+  CHECK (OtherPending == BIT12 && Mbox1Pending == BIT10 && Dropped ());
+
+  Reset (); ReadyDelayUs = 10000000; Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (0x30) == 10000 && ReadBox == STOCK_READY_BOX);
 }
 
 static void ExpectFail (UINT32 Step, INT32 Reason, BOOLEAN Release) {
   CHECK (R (0) == 0 && R (0x0C) == Step && (INT32)R (0x10) == Reason);
   CHECK (Released == Release);
   CHECK ((R (8) & MTK_SCP_HANDOFF_REQUIRED) != MTK_SCP_HANDOFF_REQUIRED);
+}
+
+static void DelayedReplies (void) {
+  // The observed T7SC had READY at 772 ms. These reply delays are
+  // simulated: the original table did not distinguish the three sends.
+  Reset (); ReadyDelayUs = 772000; SyncDelayMs[0] = 350; Run ();
+  if (Diagnostic.Step != MTK_SCP_STEP_DONE)
+    fprintf (stderr, "delayed IPI 5: stage=%u status=%d flags=0x%x ready=%ums\n",
+             Diagnostic.Step, Diagnostic.Status, Diagnostic.Flags, Diagnostic.ReadyMs);
+  CHECK (Diagnostic.Step == MTK_SCP_STEP_DONE && Diagnostic.ReadyMs == 772);
+  CHECK (TimeUs - ReleaseUs == 1122000 && SyncSends == 3 && SleepSends == 1 && Dropped () && !Locked);
+
+  // A completion exactly at each deadline is valid. Command timeouts
+  // are independent, with no unbounded retry or duplicate command.
+  Reset (); SyncDelayMs[0] = 5000; SyncDelayMs[1] = SyncDelayMs[2] = 500; Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (8) == MTK_SCP_HANDOFF_REQUIRED);
+  CHECK (TimeUs - ReleaseUs == 6080000 && SyncSends == 3 && SleepSends == 1 && Dropped ());
+  for (UINT32 I = 0; I < 3; ++I) {
+    Reset (); SyncDelayMs[I] = I ? 501 : 5001;
+    Run (); ExpectFail (MTK_SCP_STEP_SYNC, E_TIMEOUT, TRUE);
+    CHECK (Diagnostic.Flags == (0x1FU | ((I + 1U) << 8)) && Dropped () && !Locked);
+    CHECK (SyncSends == I + 1 && !SleepSends && !Seen (EvOp12));
+    CHECK (TimeUs - ReleaseUs == (I ? 580000U : 5080000U));
+
+    Reset (); BlockRequest = I + 1;
+    Run (); ExpectFail (MTK_SCP_STEP_SYNC, E_TIMEOUT, TRUE);
+    CHECK (Diagnostic.Flags == (0x41FU | ((I + 1U) << 8)) && Dropped () && !Locked);
+    CHECK (SyncSends == I + 1 && !SleepSends && !Seen (EvOp12));
+  }
+  // Stale ACK and an unrelated pin may be asserted together before the
+  // first send. The stale bit must not turn a lost first reply into success.
+  Reset (); Mbox1Pending = BIT21 | BIT10; AckDrop = 1;
+  Run (); ExpectFail (MTK_SCP_STEP_SYNC, E_TIMEOUT, TRUE);
+  CHECK (Mbox1Pending == BIT10 && SyncSends == 1 && !SleepSends && Dropped () && !Locked);
 }
 
 static void Failures (void) {
@@ -506,9 +603,24 @@ static void Failures (void) {
   Reset (); FailRelease = 1; Run (); ExpectFail (MTK_SCP_STEP_READY, E_TIMEOUT, FALSE); CHECK (R (0x38) == 1 && SyncSends == 0);
   CHECK (Dropped ());
   // READY never comes: bounded wait, nothing sent to the SCP.
-  Reset (); NoReadyAck = 1; Run (); ExpectFail (MTK_SCP_STEP_READY, E_TIMEOUT, TRUE);
+  Reset (); NoReadyAck = 1; OtherPending = BIT12; Mbox1Pending = BIT10; Run ();
+  ExpectFail (MTK_SCP_STEP_READY, E_TIMEOUT, TRUE);
+  CHECK (!ReadBox && !SpmCount && TimeUs - ReleaseUs == 10000000U);
   CHECK (TimeUs - ReleaseUs <= 10001000U && SyncSends == 0 && SleepSends == 0);
   CHECK (Dropped () && Seen (EvHoldOff) && Seen (EvReq0) && !Seen (EvOp12));
+  CHECK (Diagnostic.Step == 8 && Diagnostic.Status == -11 && Diagnostic.Flags == 0x0F);
+  Reset (); MapFail = 6; Run (); ExpectFail (MTK_SCP_STEP_MAP, E_MAP, FALSE);
+  CHECK (RailOps == 0 && !Released && !Mapped3);
+  // A bit alone (including an all-ones read) cannot establish a running SCP.
+  Reset (); ReadyWord = 0xFFFFFFFFU; Run (); ExpectFail (MTK_SCP_STEP_READY, E_IMAGE, TRUE);
+  CHECK (!ReadyCleared && !SpmCount && SyncSends == 0 && Dropped ());
+  Reset (); ReadyBox = OTHER_READY_BOX; ReadyWord = 0; Run ();
+  ExpectFail (MTK_SCP_STEP_READY, E_IMAGE, TRUE);
+  CHECK (ReadBox == OTHER_READY_BOX && !ReadyCleared && !SpmCount && Dropped ());
+  // An inaccessible mailbox must never look like a completed request.
+  Reset (); Mbox1Pending = MAX_UINT32; ReadyDelayUs = 0; Run ();
+  ExpectFail (MTK_SCP_STEP_SYNC, E_MAP, TRUE);
+  CHECK (SyncSends == 0 && SpmCount == 2 && !Locked && Dropped ());
   // A sync acknowledgement is missing.
   Reset (); AckDrop = 1; Run (); ExpectFail (MTK_SCP_STEP_SYNC, E_TIMEOUT, TRUE);
   CHECK (SyncSends == 1 && !Locked && (R (8) & MTK_SCP_FLAG_READY));
@@ -590,8 +702,10 @@ int main (void) {
   Dxe.GetMemorySpaceDescriptor = FakeDescriptor;
   Dxe.AddMemorySpace = FakeAdd;
   Dxe.SetMemorySpaceAttributes = FakeAttr;
-  PowerTest ();
   Success ();
+  ReadyRoutes ();
+  DelayedReplies ();
+  PowerTest ();
   Failures ();
   RealTable ();
   printf ("ScpBootDxeTest: %u checks passed\n", Checks);

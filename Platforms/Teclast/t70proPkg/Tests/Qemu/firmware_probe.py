@@ -537,16 +537,9 @@ class Probe:
             launch="real CoreLoadImage from removable-media device path + CoreStartImage; no source buffer",
             kernel_booted=False)
 
-def diagnostic_rows(p):
-    # The optional LTE radio action comes after the six RAM rows. Count it
-    # in the built UiApp so the same check covers firmware without a modem.
-    ui = (p.b / "AARCH64/UiApp.efi").read_bytes()
-    return 6 + int("LTE radio: ".encode("utf-16le") in ui)
-
-
 def select_device_check(p):
     # Device Check follows Reset. Require the firmware to repaint each move.
-    for i in range(diagnostic_rows(p) + 6):
+    for i in range(6):
         latency = p.key("down")
         assert latency is not None, ("no menu response", i)
 
@@ -561,8 +554,8 @@ def check_front_page_keys(p):
 
     assert formset()==front_page,"fixture should begin in the front page"
     keys=[]
-    # Boot Manager follows the diagnostic rows, language and Device Manager.
-    for code in ("down",) * (diagnostic_rows(p) + 2) + ("ret", "esc"):
+    # Boot Manager follows language and Device Manager.
+    for code in ("down", "down") + ("ret", "esc"):
         latency=p.key(code)
         current=formset()
         expected=boot_manager if code=="ret" else front_page

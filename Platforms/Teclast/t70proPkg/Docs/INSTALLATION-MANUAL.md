@@ -2,6 +2,15 @@
 
 2026년 11월 16일 기준. **Android를 보존하는 공통 UEFI 첫 시험용 설치 묶음을 준비했다.** 현재 사용자가 선택한 순서는 Android를 유지한 채 외장 매체의 새 OS를 시험하고, 안정성과 Android 복귀를 확인한 뒤 내장 설치로 넘어가는 것이다. 시험할 OS는 아직 정하지 않았으며 Linux로 고정하지 않는다. 실기기 설치·원본 복구는 미실행이다.
 
+## 2026-12-26 microSD의 Windows를 사용하는 경우
+
+현재 Windows 설치 대상과 EFI 시스템 파티션은 같은 microSD에 둔다. 아래 내장 설치 구상은
+Android 복귀를 유지하는 구성에 적용하지 않는다. MtkUfs 0.3.4.9부터 `super`나 `userdata`가
+남아 있으면 내장 UFS의 쓰기와 TRIM을 거부한다. 이 보호는 Windows의 해당 드라이버를 거치는
+요청에 적용되며 순정 Android 이미지와 사용자 데이터의 복구 가능 여부는 따로 확인해야 한다.
+EmuTpmNv 0.1.0.2는 이 SD의 EFI 시스템 파티션만 사용한다.
+[Windows 복구 안내](../RECOVERY-WOA.md)와 [TPM 검증 기록](emulated-tpm.md)을 참고한다.
+
 ## 현재 가능한 범위
 
 설치 파일은 `/Users/you/.tmp/teclast-t70pro/install-ready/`에 있다. 최종 선택기·원본 LK 분기·압축 해제·AVB·일반 파일 대상 설치/원복 검사와 Mac의 `plan`·`doctor`를 통과했다. 기기 쓰기·부팅·원본 복구는 아직 확인하지 않았다.

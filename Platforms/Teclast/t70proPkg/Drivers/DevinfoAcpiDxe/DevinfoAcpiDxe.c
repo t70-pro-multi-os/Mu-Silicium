@@ -4,7 +4,8 @@
 // /chosen atag,devinfo: a little-endian word count (220), then the words.
 // BootStatusDxe keeps that tree and publishes a validated copy. At EndOfDxe
 // this driver installs one SSDT, built from DevinfoSsdt.asl, that defines
-// \_SB.DVIF as those 884 bytes unchanged; VCU0 and GPU0 return it from DVIN.
+// \_SB.DVIF as those 884 bytes unchanged; VCU0, GPU0 and NTC0 return it
+// from DVIN.
 // When the published copy or the property is not exactly what LK writes, no
 // table is installed and DVIN returns an empty buffer.
 #include <Uefi.h>

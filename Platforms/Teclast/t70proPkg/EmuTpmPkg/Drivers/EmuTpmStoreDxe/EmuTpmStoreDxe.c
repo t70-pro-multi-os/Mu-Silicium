@@ -3,13 +3,12 @@
  * Starts the firmware TPM from its stored state.
  *
  * Runs once file systems are connected. It reads the NV image the Windows
- * helper saved on the ESP (\EFI\EmuTpm\nv-a.bin and nv-b.bin, two slots of
+ * helper saved on the SD card ESP (\EFI\EmuTpm\nv-a.bin and nv-b.bin, two slots of
  * the crash-safe store) and the copy left in the reserved RAM slots, picks
  * one by EmuTpmNvChoose(), and starts the engine from it, or manufactures a
  * new TPM when neither is valid. It then sends TPM2_Startup, carries out a
  * pending physical-presence request, and installs the ready protocol that
- * lets Tcg2Dxe start. Firmware never writes the ESP: storage is read-only
- * in this firmware, and the helper writes the image from Windows.
+ * lets Tcg2Dxe start. The helper is the only writer of TPM files.
  *
  * Once Tcg2Dxe is up it measures the S-CRTM version and the main firmware
  * volume into PCR0. At ReadyToBoot the platform hierarchy gets a random
@@ -20,6 +19,7 @@
 #include <IndustryStandard/Tpm20.h>
 #include <IndustryStandard/UefiTcgPlatform.h>
 #include <Guid/FileInfo.h>
+#include "../../../Library/T70SdEsp.h"
 #include <Protocol/EmuTpmEngine.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/Tcg2Protocol.h>
@@ -187,7 +187,7 @@ ReadDisk (
   Scratch   = AllocatePool (EMU_TPM_NV_IMAGE_SIZE);
   for (Index = 0; Candidate != NULL && Scratch != NULL && Index < Count; Index++) {
     BOOLEAN  Better;
-    if (!ReadVolume (Handles[Index], Candidate, Scratch)) {
+    if (!T70IsSdEsp (Handles[Index]) || !ReadVolume (Handles[Index], Candidate, Scratch)) {
       continue;
     }
 

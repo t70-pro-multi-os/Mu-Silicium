@@ -10,7 +10,7 @@ INTN EFIAPI CompareMem(CONST VOID *A,CONST VOID *B,UINTN N) { return memcmp(A,B,
 static EFI_GRAPHICS_OUTPUT_MODE_INFORMATION Info;
 static EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE Mode;
 static EFI_GRAPHICS_OUTPUT_PROTOCOL Gop;
-static EFI_MEMORY_REGION_DESCRIPTOR Regions[2];
+static EFI_MEMORY_DESCRIPTOR Regions[2];
 static unsigned Checks;
 static void Reset(void) {
   memset(&Info,0,sizeof(Info));memset(&Mode,0,sizeof(Mode));memset(&Gop,0,sizeof(Gop));
@@ -18,12 +18,11 @@ static void Reset(void) {
   Info.HorizontalResolution=1280;Info.VerticalResolution=800;Info.PixelsPerScanLine=1280;
   Info.PixelFormat=PixelBlueGreenRedReserved8BitPerColor;Mode.Info=&Info;Mode.SizeOfInfo=sizeof(Info);
   Mode.FrameBufferBase=0x80000000;Mode.FrameBufferSize=0x800000;Gop.Mode=&Mode;
-  Regions[0].Address=0x50000000;Regions[0].Length=0x20000000;Regions[0].MemoryType=EfiConventionalMemory;
-  Regions[1].Address=0x80000000;Regions[1].Length=0x1000000;Regions[1].MemoryType=EfiReservedMemoryType;
-  memcpy(Regions[1].Name,"Runtime FrameBuffer",sizeof("Runtime FrameBuffer"));
+  Regions[0].PhysicalStart=0x50000000;Regions[0].NumberOfPages=0x20000;Regions[0].Type=EfiConventionalMemory;
+  Regions[1].PhysicalStart=0x80000000;Regions[1].NumberOfPages=0x1000;Regions[1].Type=EfiReservedMemoryType;
 }
 static EFI_STATUS Check(const void *Tree,UINTN Size) {
-  return T70XnuValidatePlatform(Tree,Size,Regions,2,&Gop,0,13000000);
+  return T70XnuValidatePlatform(Tree,Size,Regions,sizeof(Regions),sizeof(Regions[0]),&Gop,0,13000000);
 }
 static void Result(EFI_STATUS Actual,EFI_STATUS Expected) {
   Checks++;if(Actual!=Expected) fprintf(stderr,"check %u actual=%llx expected=%llx\n",Checks,(unsigned long long)Actual,(unsigned long long)Expected);
@@ -41,11 +40,11 @@ int main(int Argc,char **Argv) {
   UINT8 *Original=malloc(Size),*Tree=malloc(Size+4096);assert(Original && Tree);
   assert(fread(Original,1,Size,File)==(size_t)Size);fclose(File);UINTN Capacity=Size+4096;
   Reset();Result(Check(Original,Size),EFI_SUCCESS);
-  Result(T70XnuValidatePlatform(Original,Size,Regions,2,&Gop,0x80000000,13000000),EFI_SUCCESS);
+  Result(T70XnuValidatePlatform(Original,Size,Regions,sizeof(Regions),sizeof(Regions[0]),&Gop,0x80000000,13000000),EFI_SUCCESS);
   Result(Check(NULL,Size),EFI_COMPROMISED_DATA);Result(Check(Original,39),EFI_COMPROMISED_DATA);
   Result(Check(Original,Size-1),EFI_COMPROMISED_DATA);
-  Result(T70XnuValidatePlatform(Original,Size,Regions,2,&Gop,0x100,13000000),EFI_UNSUPPORTED);
-  Result(T70XnuValidatePlatform(Original,Size,Regions,2,&Gop,0,24000000),EFI_UNSUPPORTED);
+  Result(T70XnuValidatePlatform(Original,Size,Regions,sizeof(Regions),sizeof(Regions[0]),&Gop,0x100,13000000),EFI_UNSUPPORTED);
+  Result(T70XnuValidatePlatform(Original,Size,Regions,sizeof(Regions),sizeof(Regions[0]),&Gop,0,24000000),EFI_UNSUPPORTED);
   for (unsigned Fault=0;Fault<15;Fault++) {
     assert(FdtOpenInto(Original,Tree,Capacity)==0);INT32 N;
     if(Fault==0) Text(Tree,0,"compatible","other,board");
@@ -71,20 +70,26 @@ int main(int Argc,char **Argv) {
     if(Fault==14) Cell(Tree,FdtPathOffset(Tree,"/interrupt-controller"),"interrupts",0);
     Result(Check(Tree,Capacity),EFI_UNSUPPORTED);
   }
-  Result(T70XnuValidatePlatform(Original,Size,Regions,0,&Gop,0,13000000),EFI_NOT_READY);
-  Result(T70XnuValidatePlatform(Original,Size,Regions,MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT,&Gop,0,13000000),EFI_NOT_READY);
-  Result(T70XnuValidatePlatform(Original,Size,Regions,2,NULL,0,13000000),EFI_NOT_READY);
+  Result(T70XnuValidatePlatform(Original,Size,Regions,0,sizeof(Regions[0]),&Gop,0,13000000),EFI_NOT_READY);
+  Result(T70XnuValidatePlatform(Original,Size,Regions,sizeof(Regions),sizeof(Regions[0])-1,&Gop,0,13000000),EFI_INVALID_PARAMETER);
+  Result(T70XnuValidatePlatform(Original,Size,Regions,sizeof(Regions),sizeof(Regions[0]),NULL,0,13000000),EFI_NOT_READY);
   Info.PixelFormat=PixelRedGreenBlueReserved8BitPerColor;Result(Check(Original,Size),EFI_UNSUPPORTED);Reset();
   Mode.FrameBufferSize=4096;Result(Check(Original,Size),EFI_COMPROMISED_DATA);Reset();
-  Regions[1].MemoryType=EfiConventionalMemory;Result(Check(Original,Size),EFI_ACCESS_DENIED);Reset();
-  Regions[1].Name[0]='x';Result(Check(Original,Size),EFI_ACCESS_DENIED);Reset();
-  Regions[1].Length=4096;Result(Check(Original,Size),EFI_ACCESS_DENIED);Reset();
-  Regions[1].Address=MAX_UINT64-1;Result(Check(Original,Size),EFI_COMPROMISED_DATA);Reset();
+  Regions[1].Type=EfiConventionalMemory;Result(Check(Original,Size),EFI_ACCESS_DENIED);Reset();
+  Regions[1].Type=EfiBootServicesData;Result(Check(Original,Size),EFI_ACCESS_DENIED);Reset();
+  Regions[1].NumberOfPages=1;Result(Check(Original,Size),EFI_ACCESS_DENIED);Reset();
+  Regions[1].PhysicalStart=MAX_UINT64-1;Result(Check(Original,Size),EFI_COMPROMISED_DATA);Reset();
   Mode.SizeOfInfo=1;Result(Check(Original,Size),EFI_COMPROMISED_DATA);Reset();
   Gop.Mode=NULL;Result(Check(Original,Size),EFI_COMPROMISED_DATA);Reset();
   Mode.FrameBufferBase=MAX_UINT64-3;Result(Check(Original,Size),EFI_COMPROMISED_DATA);Reset();
   Info.HorizontalResolution=0;Result(Check(Original,Size),EFI_COMPROMISED_DATA);Reset();
+  // Framebuffer pages may be split across reserved and MMIO descriptors.
+  Regions[0].PhysicalStart=0x80000000;Regions[0].NumberOfPages=0x400;Regions[0].Type=EfiMemoryMappedIO;
+  Regions[1].PhysicalStart=0x80400000;
+  Result(Check(Original,Size),EFI_SUCCESS);
+  Regions[1].PhysicalStart+=EFI_PAGE_SIZE;
+  Result(Check(Original,Size),EFI_ACCESS_DENIED);
   free(Tree);free(Original);
-  printf("PASS: %u production runtime platform checks with stock CPU/GIC/timer input and synthetic GOP reservations\n",Checks);
+  printf("PASS: %u production runtime platform checks with stock CPU/GIC/timer input and EFI framebuffer reservations\n",Checks);
   return 0;
 }

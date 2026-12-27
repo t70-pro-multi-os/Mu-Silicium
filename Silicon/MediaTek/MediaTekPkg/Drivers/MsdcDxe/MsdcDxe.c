@@ -243,6 +243,7 @@ MsdcInvalidateMedia (MSDC_PRIVATE_DATA *Private)
 typedef enum {
   MsdcChildUnknown,
   MsdcChildAbsent,
+  MsdcChildStarting,
   MsdcChildUnusable,
   MsdcChildReady
 } MSDC_CHILD_STATE;
@@ -288,6 +289,7 @@ MsdcGetChildState (
   EFI_HANDLE RelatedChild;
   UINTN OpenInfoCount;
   UINTN Index;
+  BOOLEAN HasDriver;
   BOOLEAN HasChildRelation;
   BOOLEAN HasMatchingRelation;
   BOOLEAN AmbiguousChild;
@@ -304,6 +306,7 @@ MsdcGetChildState (
   LocatedChild = NULL;
   RelatedChild = NULL;
   OpenInfoCount = 0;
+  HasDriver = FALSE;
   HasChildRelation = FALSE;
   HasMatchingRelation = FALSE;
   AmbiguousChild = FALSE;
@@ -344,6 +347,9 @@ MsdcGetChildState (
   }
 
   for (Index = 0; Index < OpenInfoCount; Index++) {
+    if ((OpenInfo[Index].Attributes & EFI_OPEN_PROTOCOL_BY_DRIVER) != 0) {
+      HasDriver = TRUE;
+    }
     if ((OpenInfo[Index].Attributes & EFI_OPEN_PROTOCOL_BY_CHILD_CONTROLLER) == 0) {
       continue;
     }
@@ -387,6 +393,13 @@ MsdcGetChildState (
     goto Cleanup;
   }
 
+  // The SD driver opens the controller first and links the child last.
+  if (HasDriver && !HasChildRelation) {
+    *ChildState = MsdcChildStarting;
+    Status = EFI_SUCCESS;
+    goto Cleanup;
+  }
+
   if (!PathExists && !HasChildRelation) {
     *ChildState = MsdcChildAbsent;
     Status = EFI_SUCCESS;
@@ -427,6 +440,27 @@ Cleanup:
     FreePool (ExpectedPath);
   }
   return Status;
+}
+
+// The code which the media timer interrupted may be the Start of the SD driver.
+// A reinstall now stops that driver: Start then goes on with freed memory, or
+// publishes a second child for the card. Start keeps calling the pass-through,
+// so a driver that has not done so for a second will not link a child any more.
+STATIC
+BOOLEAN
+MsdcStartInProgress (MSDC_PRIVATE_DATA *Private, MSDC_CHILD_STATE ChildState)
+{
+  if (ChildState != MsdcChildStarting) {
+    Private->StartQuietPolls = 0;
+    return FALSE;
+  }
+
+  if (Private->StartQuietPolls >= MSDC_START_QUIET_POLLS) {
+    return FALSE;
+  }
+
+  Private->StartQuietPolls++;
+  return TRUE;
 }
 
 STATIC
@@ -569,6 +603,7 @@ MsdcPassThru (
   // The media timer runs at TPL_CALLBACK. Keep synchronous PIO and slot
   // identification serialized with it, including the final presence sample.
   OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+  Private->StartQuietPolls = 0;
   if (Private->CommandActive) {
     Status = EFI_NOT_READY;
   } else {
@@ -627,6 +662,7 @@ MsdcBuildDevicePath (
     return EFI_NOT_FOUND;
   }
   OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+  Private->StartQuietPolls = 0;
   Status = MsdcCheckMedia (Private);
   if (EFI_ERROR (Status)) {
     DiagnosticStatus = Status;
@@ -1042,6 +1078,9 @@ MsdcPioRead (
       ByteBuffer += ChunkSize;
       RemainSize -= ChunkSize;
       DrainPolls = 0;
+      // SD limits the wait for each block (100 ms), not the whole transfer. A
+      // slow card or host that still delivers data has not stalled.
+      Private->StartNs = GetTimeInNanoSecond (GetPerformanceCounter ());
     }
 
     if (IntStatus & MSDC_INT_XFER_COMPL) {
@@ -1098,10 +1137,12 @@ MsdcPioWrite (
 
     MsdcFifoTxBytes (Private, &TxBytes);
     if (TxBytes > MSDC_FIFO_SIZE) { return EFI_DEVICE_ERROR; }
-    if (MSDC_FIFO_SIZE - TxBytes >= ChunkSize) {
+    if ((ChunkSize != 0) && (MSDC_FIFO_SIZE - TxBytes >= ChunkSize)) {
       MsdcFifoWrite (Private, ByteBuffer, ChunkSize);
       ByteBuffer += ChunkSize;
       RemainSize -= ChunkSize;
+      // As in MsdcPioRead: a card that still takes data has not stalled.
+      Private->StartNs = GetTimeInNanoSecond (GetPerformanceCounter ());
     }
   }
 
@@ -2392,6 +2433,10 @@ MsdcPollMedia (EFI_EVENT Event, VOID *Context)
       goto Done;
     }
 
+    if (!EFI_ERROR (ChildStatus) && MsdcStartInProgress (Private, ChildState)) {
+      goto Done;
+    }
+
     if (!MsdcChildRetryDue (Private)) {
       goto Done;
     }
@@ -2445,6 +2490,9 @@ MsdcPollMedia (EFI_EVENT Event, VOID *Context)
   }
 
   Private->ChildConnectionPending = TRUE;
+  if (!EFI_ERROR (ChildStatus) && MsdcStartInProgress (Private, ChildState)) {
+    goto Done;
+  }
   if (!MsdcChildRetryDue (Private)) {
     goto Done;
   }

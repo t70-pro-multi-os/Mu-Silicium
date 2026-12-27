@@ -3,8 +3,9 @@ Changes of QEMU 10.2.0 for the T70 board (t70-test.c):
 - HVF: counter rate from mach_timebase_info() (CNTFRQ_EL0 of a process is
   1 GHz on recent Macs, a guest reads 24 MHz), an EL1 physical timer, device
   accesses with writeback, pairs and SIMD registers, an external abort where
-  no device answers, GICv3 in ID_AA64PFR0_EL1, and a counter that does not
-  count the time QEMU needs for a device access while one CPU runs alone.
+  no device answers, GICv3 in ID_AA64PFR0_EL1, a counter that does not count
+  the time QEMU needs for a device access while one CPU runs alone, and a
+  waiting CPU that sleeps even when its timer is less than 2 ms away.
 
 diff --color -ruN a/include/system/hvf_int.h b/include/system/hvf_int.h
 --- a/include/system/hvf_int.h
@@ -180,7 +181,26 @@ diff --color -ruN a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
          return 0;
      case SYSREG_OSDLR_EL1:
          /* Dummy register */
-@@ -1805,6 +1865,95 @@
+@@ -1765,14 +1825,11 @@
+     nanos = ticks_to_sleep * cntfrq;
+ 
+     /*
+-     * Don't sleep for less than the time a context switch would take,
+-     * so that we can satisfy fast timer requests on the same CPU.
+-     * Measurements on M1 show the sweet spot to be ~2ms.
++     * Sleep until the timer, however near it is. Upstream returns at once when
++     * less than 2 ms are left. The CPU that takes a 1 ms clock tick then never
++     * sleeps, the turns of its idle loop count as work, and a guest that sets
++     * the clock by the load keeps it up while it has nothing to do.
+      */
+-    if (!seconds && nanos < (2 * SCALE_MS)) {
+-        return;
+-    }
+-
+     ts = (struct timespec) { seconds, nanos };
+     hvf_wait_for_ipi(cpu, &ts);
+ }
+@@ -1805,6 +1862,95 @@
      }
  }
  
@@ -276,7 +296,7 @@ diff --color -ruN a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
  static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
  {
      CPUARMState *env = cpu_env(cpu);
-@@ -1869,6 +2018,7 @@
+@@ -1869,6 +2015,7 @@
          uint32_t srt = (syndrome >> 16) & 0x1f;
          uint32_t cm = (syndrome >> 8) & 0x1;
          uint64_t val = 0;
@@ -284,7 +304,7 @@ diff --color -ruN a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
  
          trace_hvf_data_abort(excp->virtual_address,
                               excp->physical_address, isv,
-@@ -1880,23 +2030,40 @@
+@@ -1880,23 +2027,40 @@
              break;
          }
  
@@ -335,7 +355,7 @@ diff --color -ruN a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
          advance_pc = true;
          break;
      }
-@@ -1954,7 +2121,8 @@
+@@ -1954,7 +2118,8 @@
              /* Secure Monitor Call exception, we need to advance $pc */
              advance_pc = true;
  
@@ -345,7 +365,7 @@ diff --color -ruN a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
                  trace_hvf_unknown_smc(env->xregs[0]);
                  /* SMCCC 1.3 section 5.2 says every unknown SMCCC call returns -1 */
                  env->xregs[0] = -1;
-@@ -2029,8 +2197,33 @@
+@@ -2029,8 +2194,33 @@
      return ret;
  }
  
@@ -379,7 +399,7 @@ diff --color -ruN a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
      int ret;
      hv_return_t r;
  
-@@ -2046,14 +2239,22 @@
+@@ -2046,14 +2236,22 @@
              return EXCP_INTERRUPT;
          }
  

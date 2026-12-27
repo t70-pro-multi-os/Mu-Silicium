@@ -144,6 +144,29 @@ KeyUpdateStatus (
   }
 }
 
+// LK may leave the keypad disabled. Before registering Volume Up, use the
+// same debounce and enable sequence as the stock mtk_kpd probe and MtkButtons.
+// Leave a configured keypad alone. Never write on the periodic sample path.
+STATIC VOID
+PrepareKeypad (
+  IN UINTN Base
+  )
+{
+  UINT16 Enable   = MmioRead16 (Base + T70_KPD_ENABLE);
+  UINT16 Debounce = MmioRead16 (Base + T70_KPD_DEBOUNCE_MS);
+
+  if (Enable == MAX_UINT16 || Debounce == MAX_UINT16) return;
+  if ((Debounce & T70_KPD_DEBOUNCE_MASK) != T70_KPD_DEBOUNCE_VALUE) {
+    MmioWrite16 (Base + T70_KPD_DEBOUNCE_MS,
+                 (UINT16)((Debounce & ~T70_KPD_DEBOUNCE_MASK) | T70_KPD_DEBOUNCE_VALUE));
+    if ((MmioRead16 (Base + T70_KPD_DEBOUNCE_MS) & T70_KPD_DEBOUNCE_MASK) != T70_KPD_DEBOUNCE_VALUE)
+      return;
+  }
+  if ((Enable & T70_KPD_ENABLE_BIT) == 0)
+    MmioWrite16 (Base + T70_KPD_ENABLE, (UINT16)(Enable | T70_KPD_ENABLE_BIT));
+  // GetKeys verifies both registers on every sample, including the first.
+}
+
 RETURN_STATUS
 EFIAPI
 KeypadDeviceConstructor (
@@ -193,6 +216,7 @@ KeypadDeviceConstructor (
 
   mPmicWrapper = PmicWrapper;
   mKpdBase     = (UINTN)Region.Address;
+  PrepareKeypad (mKpdBase);
   mVolumeUpContext.KeyData.Key.ScanCode   = SCAN_UP;
   mVolumeDownContext.KeyData.Key.ScanCode = SCAN_DOWN;
   mPowerContext.KeyData.Key.UnicodeChar   = CHAR_CARRIAGE_RETURN;

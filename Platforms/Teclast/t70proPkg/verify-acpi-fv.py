@@ -66,11 +66,28 @@ def verify_gpu_power_driver(packaged, build=None):
                 gpu_sta_record='0x43F7F500')
 
 
+def verify_scp_boot_driver(packaged, build):
+    """SNS0 needs the sensor-hub handoff created by this exact DXE image."""
+    records = list(sections(packaged['6f3b0e52-8d1c-4a57-9e2b-31c7a4d05b86']))
+    images = [data for kind, data in records if kind == 0x10]
+    dependencies = [data for kind, data in records if kind == 0x13]
+    assert images == [(build / 'AARCH64/ScpBootDxe.efi').read_bytes()]
+    # PMIC AND (ACPI table AND PCD). EDK2 adds the PCD dependency.
+    protocols = ('b6028a3a-8a09-428a-9533-09ab688f4004',
+                 'ffe06bdd-6107-46a6-7bb2-5a9c7ec5275c',
+                 '13a3f0f6-264a-3ef0-f2e0-dec512342f34')
+    assert dependencies == [b''.join(b'\x02' + uuid.UUID(p).bytes_le for p in protocols) + b'\x03\x03\x08']
+    return dict(module='ScpBootDxe', embedded_pe_matches_build=True, depex=dependencies[0].hex(),
+                sns_sta_record='0x43F7F6C0')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', type=Path, required=True)
     parser.add_argument('--tables-dir', type=Path, required=True)
     parser.add_argument('--gpu-accelerated', action='store_true')
+    parser.add_argument('--windows-sd', action='store_true',
+                        help='also require GPU memory in the Device Manager form')
     args = parser.parse_args()
     build, tables = args.build_dir, args.tables_dir
     fd = (build/'FV/SILICIUM_UEFI.fd').read_bytes()
@@ -88,9 +105,11 @@ def main():
     raws = [d for k, d in sections(packaged['dc48e1ab-ed92-4cb3-a12f-8149619187ef']) if k == 0x19]
     # C tables are named by file; every one the host build produced (TPM2
     # included) is packaged.
-    names = {path.read_bytes()[:4]: path.name for path in sorted(tables.glob("*.acpi"))}
+    # EDK2 keeps SoC tables in MT6789/, while build-acpi-host.py writes a flat directory.
+    fixed = sorted(tables.rglob("*.acpi"))
+    names = {path.read_bytes()[:4]: str(path.relative_to(tables)) for path in fixed}
     assert {b'FACP', b'APIC', b'GTDT', b'PPTT', b'WDAT'} <= names.keys(), names
-    assert len(names) == len(list(tables.glob("*.acpi"))), names
+    assert len(names) == len(fixed), names
     for path in sorted(tables.glob("*.aml")):
         table = path.read_bytes()
         signature = table[:4]
@@ -124,6 +143,15 @@ def main():
         result.append(dict(signature=signature.decode(), oem_table_id=data[16:24].decode().rstrip("\x00 "),
                            bytes=size, raw_bytes=len(data), ignored_header_offsets=ignored))
     drivers = []
+    # A stale standalone GPU app or a detached UiApp build must not pass.
+    assert '4f12c592-e4d8-4aa3-88de-a9c297f04056' not in packaged
+    ui = (build / 'AARCH64/UiApp.efi').read_bytes()
+    assert [d for k, d in sections(packaged['462caa21-7614-4503-836e-8ab6f4662331']) if k == 0x10] == [ui]
+    assert all(s.encode('utf-16le') not in ui for s in ('T70 D1', 'I=0000', 'press Enter to toggle'))
+    if args.windows_sd:
+        for text in ('LTE Radio', 'GPU Memory', 'Driver Default', '2048 MiB', r'\EFI\T70GPU.CFG'):
+            assert text.encode('utf-16le') in ui, text
+    drivers.append(dict(module='UiApp', embedded_pe_matches_build=True))
     for guid, name in [('cb933912-df8f-4305-b1f9-7b44fa11395c','AcpiPlatform'), ('9622e42c-8e38-4a08-9e8f-54f784652f6b','AcpiTableDxe')]:
         records = list(sections(packaged[guid]))
         images = [d for k,d in records if k == 0x10]
@@ -155,6 +183,8 @@ def main():
     assert all(d == template for k,d in records if k == 0x19)
     drivers.append(dict(module='DevinfoAcpiDxe', embedded_pe_matches_build=True, depex=dependencies[0].hex(),
                         ssdt_template_bytes=len(template), ssdt_template_in_image=True))
+    if b'T70SENS' in names:
+        drivers.append(verify_scp_boot_driver(packaged, build))
     # GPU0._STA is gated by the record GpuPowerDxe publishes at ReadyToBoot.
     # Checking only the DSDT would let a perfectly matched GPU INF disappear
     # from PnP when that DXE is absent from the shipped firmware volume.

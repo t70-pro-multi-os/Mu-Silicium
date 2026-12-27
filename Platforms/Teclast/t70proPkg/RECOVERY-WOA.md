@@ -305,6 +305,20 @@ WinPE 시험은 합성 디스크에서 순정 배치의 61개 이름을 사용�
 `--tpm-nv --test`로 저장 도우미를 검사한다. 실제 부팅 후에는 `Get-Disk`에서 SD가
 부팅·시스템 디스크인지, Android가 있는 UFS가 읽기 전용인지 확인한다. 디스크 번호는 고정하지 않는다.
 
+### 20261227g 자동 회전과 후면 카메라 선택
+
+`T70-Update-20261227g.zip`은 f의 드라이버 26개에 `MtkSensors` 0.2.4.13을 합쳤다. 그래픽은 f와 같은 108이고, SD 보호 0.2.15.15와 카메라 색 보정 0.1.0.5를 포함한다. Windows 소스는 `8a152ca`이다. 기준 `boot_b`는 `82df7aaf`이고 ZIP에는 Windows 업데이트만 들어 있다.
+
+```sh
+out="$HOME/out/t70-woaupdate-20261227g"
+python3 -B Windows/MtkSensors/build.py --output-dir "$out/build/MtkSensors"
+python3 -B Windows/Tools/build-checks.py --only T70CameraPreference.c --output-dir "$out/build/camera"
+```
+
+센서 INF와 DLL은 기존 시험 인증서로 서명한다. f의 `AllFiles.sha256`과 인증서를 확인하고 `Drivers/MtkSensors`를 교체한다. `Diagnostics`에 `T70CameraPreference.exe`와 `Set-T70RearCamera.cmd`를 추가한다. `Checks.sha256`과 `Files.sha256`, `AllFiles.sha256`을 다시 만든다. f의 원본 ZIP SHA-256은 `edfcbb23a5c8382b99c776b5029891295b93e98a95bda06236e9052588a73096`이다. g의 ZIP SHA-256은 `2be18237c47195982f98eef4705a724b7454ab3910d88e1c551904755887f096`이다.
+
+가상 Windows ARM64에서 새 설치와 e·f에서 직접 갱신한 뒤 INF 27개와 주요 SYS·DLL 8개를 확인했다. 회전 실기 점검에는 `Diagnostics\Collect-T70Display.cmd`를 사용한다. 후면을 기본값으로 정하려면 `Diagnostics\Set-T70RearCamera.cmd`를 관리자 권한으로 실행한다. 이 도구는 Windows SetupAPI로 시스템의 비디오 카메라 인터페이스 기본값을 설정한다. 카메라를 직접 선택하는 앱에서는 해당 앱의 카메라 선택을 사용한다.
+
 ### 20261227e SD 쓰기 복구와 카메라 통합본
 
 `T70-Update-20261227e.zip`은 [Windows 소스 b5de7f5](https://github.com/t70-pro-multi-os/windows-t70pro/commit/b5de7f595ccd178b8b8507b027da7de30b961b3e)에 대응한다. 20261227b·c·d의 SD 드라이버에는 쓰기가 끝나기 전에 카드 초기화를 시도할 수 있는 경로가 있다. 아래 이전 세트의 설명은 이력 확인용이다.

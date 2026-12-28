@@ -4,9 +4,9 @@
 //
 // Sequence, not just outcome: the model checks the stock order (calibration,
 // 26 MHz hold, SCP_REQ_26M, region query, release; READY, SPM clear, ULPOSC
-// sync under the awake lock, hold dropped, op 12, request dropped,
-// SCP_SLEEP_OFF), every poll's time budget, and that the record's signature
-// appears only after a complete start. The secure monitor is the stock ATF
+// sync; hold dropped; sensor READY post, op 12, bounded reply collection,
+// request dropped, SCP_SLEEP_OFF), every poll's time budget, and that the
+// record's signature appears only after a complete start. The secure monitor is the stock ATF
 // after LK: it has the two calls below and refuses an EMI MPU set (0xC200050B
 // command 0) with -2, so a start that needs one fails here.
 #include <stdio.h>
@@ -93,7 +93,8 @@ EFI_DXE_SERVICES *gDS = &Dxe;
 
 // ---- Model ----------------------------------------------------------------
 typedef enum { EvCal, EvHold, EvReq1, EvRegion, EvRelease, EvReady, EvSpmFF,
-               EvSync, EvHoldOff, EvOp12, EvReq0, EvSleep } EVENT;
+               EvSync, EvSensorReadySend, EvSensorReadyReply, EvHoldOff,
+               EvOp12, EvReq0, EvSleep } EVENT;
 static unsigned Order[64], OrderCount;
 static void Note (EVENT E) { MUST (OrderCount < 64); Order[OrderCount++] = E; }
 static BOOLEAN Seen (EVENT E) { for (unsigned I = 0; I < OrderCount; ++I) if (Order[I] == E) return TRUE; return FALSE; }
@@ -112,12 +113,18 @@ static UINT32 Mbox1[0x40], Mbox1Pending, AwakeReq, SpmClearWrites[8], SpmCount;
 // independently of the driver's choice of receive mailbox.
 #define STOCK_READY_BOX 0x107FE000UL
 #define OTHER_READY_BOX 0x107FC000UL
+#define SENSOR_BOX      0x107FD000UL
 #define READY_BIT       (1U << 15)
+#define SENSOR_OUT_BIT  (1U << 8)
+#define SENSOR_IN_BIT   (1U << 14)
 static UINTN ReadyBox, ReadBox;
 static UINT32 ReadyWord, OtherPending;
 static BOOLEAN Mapped3;
 static BOOLEAN AwakeStuck, SpmClear;
 static unsigned SleepSends, SyncSends, AckDrop, LockWrites, NoReadyAck, DropSleepAck;
+static UINT32 Mbox2[0x40], Mbox2Pending, Mbox2OutPending, SensorReplyMode;
+static unsigned SensorSends, SensorReplyAcks;
+static BOOLEAN SensorConsumed, SensorReplyScheduled, Mapped2, SensorStuckBusy;
 static UINT32 SyncWords[3];
 static UINT32 SyncDelayMs[3], BlockRequest;
 static UINT64 AckDueUs;
@@ -133,6 +140,11 @@ static UINT32 ShareLength, DramDumpSize;
 static BOOLEAN UseNamedDump, IncompleteNamedDump, BadNamedDump, NoLegacyDump;
 static unsigned MapCalls, MapFail;
 #define READY_WORD 0xC0000U   // the SCP reports its TCM size
+#define SENSOR_REPLY_VALID 0U
+#define SENSOR_REPLY_NONE  1U
+#define SENSOR_REPLY_CRC   2U
+#define SENSOR_REPLY_CMD   3U
+#define SENSOR_REPLY_SEQUENCE 4U
 
 // ULPOSC2 frequency for the current settings: slope over the 7-bit code,
 // centred near code 70 for each target.
@@ -196,6 +208,8 @@ UINT32 EFIAPI MmioRead32 (UINTN A) {
     case ULPOSC2_CON2: return Con[2];
     case AWAKE_REQ: return AwakeStuck ? AwakeReq : AwakeReq & ~(BIT0 | BIT1);
     case MBOX1_SET: ScpBus (); return BlockRequest && BlockRequest == SyncSends ? BIT2 : 0;
+    case SENSOR_BOX + 0x100: ScpBus (); return Mbox2OutPending | (SensorStuckBusy ? SENSOR_OUT_BIT : 0U);
+    case SENSOR_BOX + 0x10C: ScpBus (); return Mbox2Pending;
     case OTHER_READY_BOX + 0x10C:
     case STOCK_READY_BOX + 0x10C: ScpBus (); return PendingBits (A - 0x10C);
     case OTHER_READY_BOX + 0x78:
@@ -204,6 +218,12 @@ UINT32 EFIAPI MmioRead32 (UINTN A) {
       ReadBox = A - 0x78;
       MUST (ReadBox == ReadyBox && (PendingBits (ReadBox) & READY_BIT));
       return ReadyWord;
+  }
+  if (A >= SENSOR_BOX + SLOT_SENSOR_READY_IN * 8U &&
+      A < SENSOR_BOX + SLOT_SENSOR_READY_IN * 8U + 7U * sizeof (UINT32)) {
+    ScpBus ();
+    MUST (Mbox2Pending & SENSOR_IN_BIT);
+    return Mbox2[(A - SENSOR_BOX) / sizeof (UINT32)];
   }
   fprintf (stderr, "read %lx\n", (unsigned long)A);
   MUST (0);
@@ -245,7 +265,7 @@ UINT32 EFIAPI MmioWrite32 (UINTN A, UINT32 V) {
       if (V == 0xFF) { MUST (!(ClkCfg0 & SCP_SEL_PDN)); Note (EvSpmFF); }
       else {
         ScpBus ();
-        MUST (V == 1 && (ReadyCleared || ReadBox == ReadyBox));
+        MUST (V == 1 && (ReadyCleared || ReadBox == ReadyBox || (Mbox2Pending & SENSOR_IN_BIT)));
         SpmClear = TRUE;
       }
       return V;
@@ -263,6 +283,14 @@ UINT32 EFIAPI MmioWrite32 (UINTN A, UINT32 V) {
         MUST (A == OTHER_READY_BOX + 0x10C && V == (1U << 21));
         Mbox1Pending &= ~V;
       }
+      return V;
+    case SENSOR_BOX + 0x10C:
+      ScpBus ();
+      MUST (SpmClear && V == SENSOR_IN_BIT && (Mbox2Pending & V));
+      SpmClear = FALSE;
+      Mbox2Pending &= ~V;
+      SensorReplyAcks++;
+      Note (EvSensorReadyReply);
       return V;
     case MBOX1_SET:
       // Mailbox SRAM and doorbell only under the awake lock.
@@ -283,10 +311,27 @@ UINT32 EFIAPI MmioWrite32 (UINTN A, UINT32 V) {
         AckDueUs = TimeUs + (UINT64)SyncDelayMs[SyncSends - 1U] * 1000;
       else Mbox1Pending |= 1U << 21;
       return V;
+    case SENSOR_BOX + 0x100:
+      MUST (Mapped2 && Locked && V == SENSOR_OUT_BIT && SensorSends == 0);
+      for (UINTN Index = 0; Index < 7; ++Index) {
+        UINT32 Expected = Index == 0 ? 0x00040000U : Index == 1 ? 0x3BU : 0U;
+        MUST (Mbox2[(SLOT_SENSOR_READY_OUT * 8U) / sizeof (UINT32) + Index] == Expected);
+      }
+      SensorSends++;
+      SensorConsumed = TRUE;
+      SensorReplyScheduled = TRUE;
+      Mbox2OutPending &= ~SENSOR_OUT_BIT;
+      Note (EvSensorReadySend);
+      return V;
   }
   if (A >= MBOX1 && A < MBOX1 + 0x100) {
     MUST (Locked);
     Mbox1[(A - MBOX1) / 4] = V;
+    return V;
+  }
+  if (A >= SENSOR_BOX && A < SENSOR_BOX + 0x100) {
+    MUST (Mapped2 && Locked);
+    Mbox2[(A - SENSOR_BOX) / sizeof (UINT32)] = V;
     return V;
   }
   fprintf (stderr, "write %lx\n", (unsigned long)A);
@@ -305,6 +350,24 @@ VOID *EFIAPI ZeroMem (VOID *B, UINTN L) { return memset (B, 0, L); }
 VOID *EFIAPI SetMem (VOID *B, UINTN L, UINT8 V) { return memset (B, V, L); }
 INTN EFIAPI AsciiStrCmp (CONST CHAR8 *A, CONST CHAR8 *B) { return strcmp (A, B); }
 UINT64 EFIAPI DivU64x32 (UINT64 D, UINT32 S) { return D / S; }
+
+static void DeliverSensorReply (void) {
+  UINT8 Header[4];
+  UINTN Word = (SLOT_SENSOR_READY_IN * 8U) / sizeof (UINT32);
+  if (!SensorReplyScheduled) return;
+  SensorReplyScheduled = FALSE;
+  if (SensorReplyMode == SENSOR_REPLY_NONE) return;
+  UINT32 First = SensorReplyMode == SENSOR_REPLY_CMD ? 0x00050000U :
+                 SensorReplyMode == SENSOR_REPLY_SEQUENCE ? 0x00040007U : 0x00040000U;
+  Mbox2[Word] = First;
+  Header[0] = (UINT8)First;
+  Header[1] = (UINT8)(First >> 8);
+  Header[2] = (UINT8)(First >> 16);
+  Header[3] = (UINT8)(First >> 24);
+  Mbox2[Word + 1] = SensorReadyCrc8 (Header, sizeof (Header));
+  if (SensorReplyMode == SENSOR_REPLY_CRC) Mbox2[Word + 1] ^= 1U;
+  Mbox2Pending |= SENSOR_IN_BIT;
+}
 
 VOID EFIAPI ArmCallSmc (ARM_SMC_ARGS *Args) {
   UINTN F = Args->Arg0, Op = Args->Arg1;
@@ -342,7 +405,13 @@ VOID EFIAPI ArmCallSmc (ARM_SMC_ARGS *Args) {
       ReleaseUs = TimeUs;
       return;
     }
-    if (Op == SCP_START_DONE) { MUST (Released && ReadyCleared); Note (EvOp12); if (FailOp12) Args->Arg0 = FailOp12; return; }
+    if (Op == SCP_START_DONE) {
+      MUST (Released && ReadyCleared);
+      Note (EvOp12);
+      DeliverSensorReply ();
+      if (FailOp12) Args->Arg0 = FailOp12;
+      return;
+    }
     MUST (0);
   }
   Args->Arg0 = (UINTN)-2;
@@ -419,6 +488,7 @@ static EFI_STATUS EFIAPI FakeAdd (EFI_GCD_MEMORY_TYPE T, EFI_PHYSICAL_ADDRESS B,
 static EFI_STATUS EFIAPI FakeAttr (EFI_PHYSICAL_ADDRESS B, UINT64 L, UINT64 A) {
   MUST (L == SIZE_4KB && A == EFI_MEMORY_UC);
   if (B == STOCK_READY_BOX) Mapped3 = TRUE;
+  if (B == SENSOR_BOX) Mapped2 = TRUE;
   return EFI_SUCCESS;
 }
 
@@ -434,6 +504,9 @@ static void Reset (void) {
   Released = ReadyCleared = Locked = Requested = AwakeStuck = SpmClear = FALSE; ReadyDelayUs = 80000;
   ReadyBox = STOCK_READY_BOX; ReadBox = 0; ReadyWord = READY_WORD; OtherPending = 0; Mapped3 = FALSE;
   memset (Mbox1, 0, sizeof (Mbox1)); Mbox1Pending = 0; AwakeReq = 0; SpmCount = 0;
+  memset (Mbox2, 0, sizeof (Mbox2)); Mbox2Pending = Mbox2OutPending = 0;
+  SensorReplyMode = SENSOR_REPLY_VALID; SensorSends = SensorReplyAcks = 0;
+  SensorConsumed = SensorReplyScheduled = Mapped2 = SensorStuckBusy = FALSE;
   SleepSends = SyncSends = AckDrop = LockWrites = NoReadyAck = DropSleepAck = 0;
   FailRelease = FailReq = FailOp12 = 0; Done5 = 0;
   memset (SyncDelayMs, 0, sizeof (SyncDelayMs)); AckDueUs = BlockRequest = 0;
@@ -479,7 +552,8 @@ static void Success (void) {
     fprintf (stderr, "IPI 22: stage=%u status=%d flags=0x%02x, waited %llu us\n",
              Diagnostic.Step, Diagnostic.Status, Diagnostic.Flags, (unsigned long long)(TimeUs - ReleaseUs));
   CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (4) == (MTK_SCP_HANDOFF_VERSION | (0x40U << 16)));
-  CHECK (R (8) == MTK_SCP_HANDOFF_REQUIRED && R (0x0C) == MTK_SCP_STEP_DONE && R (0x10) == 0);
+  CHECK (R (8) == (MTK_SCP_HANDOFF_REQUIRED | MTK_SCP_FLAG_SENSOR_READY_SENT |
+                   MTK_SCP_FLAG_SENSOR_READY) && R (0x0C) == MTK_SCP_STEP_DONE && R (0x10) == 0);
   CHECK (R (0x14) == SHARE_BASE && R (0x18) == SHARE_BYTES);
   CHECK (R (0x1C) == SHARE_BASE + 0x2CA700U && R (0x20) == MTK_SCP_DATA_BYTES);
   CHECK (R (0x24) == SHARE_BASE + 0x76D800U && R (0x28) == MTK_SCP_AUX_BYTES);
@@ -495,18 +569,74 @@ static void Success (void) {
   CHECK (!Ulposc && Done5 == 1 && Cali0 == 0x8000 && Dbg == 0x12345 && Misc == 0x00ABCDEF);
   // Stock order of the whole start-up.
   static CONST EVENT Expect[] = { EvCal, EvHold, EvReq1, EvRegion, EvHold, EvRelease, EvReady, EvSpmFF,
-                                  EvSync, EvSync, EvSync, EvHoldOff, EvOp12, EvReq0, EvSleep };
+                                  EvSync, EvSync, EvSync, EvHoldOff, EvSensorReadySend, EvOp12,
+                                  EvSensorReadyReply, EvReq0, EvSleep };
   CHECK (OrderCount == ARRAY_SIZE (Expect));
   for (unsigned I = 0; I < ARRAY_SIZE (Expect) && I < OrderCount; ++I) CHECK (Order[I] == Expect[I]);
   // Sync payloads: MHz | code << 16.
   CHECK (SyncWords[0] == (250U | ((Codes & 0x7F) << 16)) && SyncWords[1] == (330U | (((Codes >> 8) & 0x7F) << 16)) &&
          SyncWords[2] == (400U | (((Codes >> 16) & 0x7F) << 16)));
-  CHECK (SleepSends == 1 && !Locked && LockWrites == 8);
-  // SPM clear after the READY receive (1), on READY (0xFF), after each ack (1).
-  CHECK (SpmCount == 6 && SpmClearWrites[0] == 1 && SpmClearWrites[1] == 0xFF && SpmClearWrites[5] == 1);
+  CHECK (SleepSends == 1 && !Locked && LockWrites == 10);
+  CHECK (SensorSends == 1 && SensorReplyAcks == 1 && SensorConsumed && Mapped2 &&
+         !Mbox2OutPending && Mbox2Pending == 0);
+  // SPM clear after READY, the 0xFF startup clear, each sync ack, sensor READY,
+  // and sleep-off ack. Every mailbox clear writes only its consumed pin.
+  CHECK (SpmCount == 7 && SpmClearWrites[0] == 1 && SpmClearWrites[1] == 0xFF && SpmClearWrites[6] == 1);
   // scp_sel left on 26 MHz and gated, as stock.
   CHECK ((ClkCfg0 & SCP_SEL_MASK) == 0 && (ClkCfg0 & SCP_SEL_PDN) && ClkUpdates == 2);
   CHECK (Mbox1Pending == 0 && ReadyCleared && ReadBox == STOCK_READY_BOX && Dropped ());
+}
+
+static void SensorReadyCases (void) {
+  static CONST UINT8 DallasVector[] = "123456789";
+  static CONST UINT8 ReadyHeader[] = { 0, 0, 4, 0 };
+  CHECK (SensorReadyCrc8 (DallasVector, sizeof (DallasVector) - 1) == 0xA1U);
+  CHECK (SensorReadyCrc8 (ReadyHeader, sizeof (ReadyHeader)) == 0x3BU);
+
+  // The Android receiver accepts a CRC-valid READY command with a nonzero
+  // sequence; it does not require the SCP to echo the AP's sequence zero.
+  Reset (); SensorReplyMode = SENSOR_REPLY_SEQUENCE; Mbox2Pending = BIT13; Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE &&
+         (R (8) & (MTK_SCP_FLAG_SENSOR_READY_SENT | MTK_SCP_FLAG_SENSOR_READY)) ==
+           (MTK_SCP_FLAG_SENSOR_READY_SENT | MTK_SCP_FLAG_SENSOR_READY));
+  CHECK (SensorSends == 1 && SensorReplyAcks == 1 && Mbox2Pending == BIT13 && !Locked);
+  CHECK (Order[OrderCount - 5] == EvSensorReadySend && Order[OrderCount - 4] == EvOp12 &&
+         Order[OrderCount - 3] == EvSensorReadyReply && Order[OrderCount - 2] == EvReq0);
+
+  // SCP consumes the outbound notify but sends no reply: startup completes,
+  // the optional SENT bit remains diagnostic, and only pin 14 is considered.
+  Reset (); SensorReplyMode = SENSOR_REPLY_NONE; Mbox2Pending = BIT13; Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE &&
+         (R (8) & (MTK_SCP_FLAG_SENSOR_READY_SENT | MTK_SCP_FLAG_SENSOR_READY)) ==
+           MTK_SCP_FLAG_SENSOR_READY_SENT);
+  CHECK (SensorConsumed && SensorSends == 1 && SensorReplyAcks == 0 &&
+         Mbox2Pending == BIT13 && !Locked && TimeUs - ReleaseUs == 5080000U);
+
+  // Never consume an inbound pin that pre-dates this post; skip the optional
+  // vote and preserve both it and unrelated mailbox state for its owner.
+  Reset (); Mbox2Pending = BIT13 | SENSOR_IN_BIT; Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (8) == MTK_SCP_HANDOFF_REQUIRED &&
+         !SensorSends && SensorReplyAcks == 0 && Mbox2Pending == (BIT13 | SENSOR_IN_BIT) && !Locked);
+
+  // Reject bad Dallas CRC and a different command, while preserving the
+  // unrelated mailbox-2 ACK pin and completing normal boot.
+  for (UINT32 Mode = SENSOR_REPLY_CRC; Mode <= SENSOR_REPLY_CMD; ++Mode) {
+    Reset (); SensorReplyMode = Mode; Mbox2Pending = BIT13; Run ();
+    CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE &&
+           (R (8) & (MTK_SCP_FLAG_SENSOR_READY_SENT | MTK_SCP_FLAG_SENSOR_READY)) ==
+             MTK_SCP_FLAG_SENSOR_READY_SENT);
+    CHECK (SensorSends == 1 && SensorReplyAcks == 1 && Mbox2Pending == BIT13 &&
+           !Locked && TimeUs - ReleaseUs == 5080000U);
+  }
+
+  // An optional mailbox mapping or a busy notify pin cannot fail the base
+  // handoff; the acquired awake vote is returned when transmit cannot start.
+  Reset (); MapFail = 7; Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (8) == MTK_SCP_HANDOFF_REQUIRED &&
+         !SensorSends && !Mapped2 && !Locked);
+  Reset (); SensorStuckBusy = TRUE; Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (8) == MTK_SCP_HANDOFF_REQUIRED &&
+         !SensorSends && !Locked && AwakeReq == 0);
 }
 
 static void ReadyRoutes (void) {
@@ -543,7 +673,9 @@ static void DelayedReplies (void) {
   // A completion exactly at each deadline is valid. Command timeouts
   // are independent, with no unbounded retry or duplicate command.
   Reset (); SyncDelayMs[0] = 5000; SyncDelayMs[1] = SyncDelayMs[2] = 500; Run ();
-  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && R (8) == MTK_SCP_HANDOFF_REQUIRED);
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE &&
+         R (8) == (MTK_SCP_HANDOFF_REQUIRED | MTK_SCP_FLAG_SENSOR_READY_SENT |
+                  MTK_SCP_FLAG_SENSOR_READY));
   CHECK (TimeUs - ReleaseUs == 6080000 && SyncSends == 3 && SleepSends == 1 && Dropped ());
   for (UINT32 I = 0; I < 3; ++I) {
     Reset (); SyncDelayMs[I] = I ? 501 : 5001;
@@ -703,6 +835,7 @@ int main (void) {
   Dxe.AddMemorySpace = FakeAdd;
   Dxe.SetMemorySpaceAttributes = FakeAttr;
   Success ();
+  SensorReadyCases ();
   ReadyRoutes ();
   DelayedReplies ();
   PowerTest ();

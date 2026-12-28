@@ -40,6 +40,24 @@ def build(command):
                              "BOOLEAN EFIAPI T70DarwinHandoffAllowed (VOID);")
         loader = replace_one(loader, "(DarwinCurrentEl () != 4)",
                              "(!T70DarwinHandoffAllowed ())")
+        # VMA2 filesets have separate collection and com.apple.kernel entry PCs.
+        # ParseKernelHeader validates each PC against executable mapped segments.
+        loader = replace_one(loader, "if (EFI_ERROR (Status) || (Member.Entry != Kernel->Entry)) { return EFI_LOAD_ERROR; }",
+                             "if (EFI_ERROR (Status)) { return EFI_LOAD_ERROR; }")
+        # Fileset root/member subtype capability bits may differ on arm64e.
+        loader = replace_one(loader, "(U32 (Data + Header + 8) != U32 (Data + 8))",
+                             "((U32 (Data + Header + 8) & 0x00ffffff) != (U32 (Data + 8) & 0x00ffffff))")
+        # The outer fileset entry is the handoff PC. A member PC may carry auth bits.
+        loader = replace_one(loader, "if (!Executable || (Kernel->Entry & 3) ||",
+                             "if (((Header == 0) && !Executable) || (Kernel->Entry & 3) ||")
+        loader = replace_one(loader, "Status = ParseKernel (Image, ImageSize, &Kernel);\n  if (EFI_ERROR (Status)) { goto Fail; }",
+                             "Status = ParseKernel (Image, ImageSize, &Kernel);\n  Print (L\"DARWINBOOT: ParseKernel returned %r\\n\", Status);\n  if (EFI_ERROR (Status)) { goto Fail; }")
+        loader = replace_one(loader, "Status = ParseKernelHeader (Data, Size, 0, Kernel);\n  if (EFI_ERROR (Status) || (U32 (Data + 12) != 12)) { return Status; }",
+                             "Status = ParseKernelHeader (Data, Size, 0, Kernel);\n  if (EFI_ERROR (Status)) { Print (L\"DARWINBOOT: fileset root parse failed %r\\n\", Status); return Status; }\n  if (U32 (Data + 12) != 12) { return Status; }")
+        loader = loader.replace("if (!Covered) { return EFI_LOAD_ERROR; }",
+                                "if (!Covered) { Print (L\"DARWINBOOT: fileset coverage failed\\n\"); return EFI_LOAD_ERROR; }")
+        loader = replace_one(loader, "Status = ParseKernelHeader (Data, Size, Header, &Member);\n        if (EFI_ERROR (Status)) { return EFI_LOAD_ERROR; }",
+                             "Status = ParseKernelHeader (Data, Size, Header, &Member);\n        if (EFI_ERROR (Status)) { Print (L\"DARWINBOOT: com.apple.kernel parse failed %r\\n\", Status); return EFI_LOAD_ERROR; }")
         loader = replace_one(loader, '    Print (L"DARWINBOOT: unsupported inputs or exception level; firmware retained\\n");',
                              '    Print (L"DARWINBOOT: unsupported inputs or EL%u boot state; firmware retained\\n",\n'
                              '           (UINT32)(DarwinCurrentEl () >> 2));\n'

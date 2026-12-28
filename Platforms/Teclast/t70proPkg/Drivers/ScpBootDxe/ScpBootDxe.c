@@ -12,7 +12,8 @@
 //     SCP_REQ_26M, region query, then the reset release;
 //   stock scp_A_notify_ws, as soon as the SCP reports READY (IPI 22 or 9)
 //     SPM clear 0xFF, ULPOSC code sync (IPI 5) under the awake lock,
-//     scp_sel gated, secure op 12, SCP_REQ_26M dropped.
+//     scp_sel gated, sensor READY notify (mailbox 2) under the awake lock,
+//     secure op 12, optional reply collection, then SCP_REQ_26M dropped.
 //
 // Stock set_scp_mpu has no counterpart here: LK's scp_sharedram_alloc reserves
 // scp_share and opens EMI MPU region 7 over it for domains 0 and 3. The kernel
@@ -66,6 +67,8 @@
 #define SCP_CFG_SPM_CLEAR   (SCP_CFG + 0x94)
 #define MBOX1               0x107FC000UL
 #define MBOX1_SET           (MBOX1 + 0x100)
+#define MBOX2               0x107FD000UL
+#define MBOX2_SET           (MBOX2 + 0x100)
 #define MBOX3               0x107FE000UL
 #define MBOX_CLR(Base)      ((Base) + 0x10C)
 // Stock send/recv tables allocate 8-byte slots. Both READY routes
@@ -73,6 +76,8 @@
 #define SLOT_C_SLEEP        2U    // mailbox 1, IPI 5 out, 2 words
 #define SLOT_READY          15U   // mailbox 3, IPI 22 or mailbox 1, IPI 9
 #define SLOT_C_SLEEP_ACK    21U   // mailbox 1, IPI 5 ack in, 1 word
+#define SLOT_SENSOR_READY_OUT 8U  // mailbox 2, IPI 31 out, 7 words
+#define SLOT_SENSOR_READY_IN  14U // mailbox 2, IPI 32 in, 7 words
 #define SCP_TCM_BYTES       0xC0000U
 
 // Clocks (clk-mt6789 scp_sel, clk-fmeter-mt6789).
@@ -128,6 +133,7 @@
 #define FIRST_SYNC_ACK_MS   5000U
 #define SYNC_ACK_MS         500U
 #define SLEEP_ACK_MS        500U
+#define SENSOR_READY_ACK_MS 5000U
 #define MBOX_BUSY_US        10000U
 
 // Failure reasons recorded in Status.
@@ -586,6 +592,103 @@ SendCSleep (UINT32 Word0, UINT32 Word1, UINT32 AckMs)
   return Reason;
 }
 
+// Stock sensorhub READY is a 28-byte IPI 31 notify: {seq=0, type=0,
+// command=4, length=0, Dallas CRC-8}, followed by zeroed padding. The SCP
+// answers with the same READY command on IPI 32. This optional early exchange
+// runs while SCP_REQ_26M is still held, before START_DONE releases startup.
+STATIC UINT8
+SensorReadyCrc8 (CONST UINT8 *Bytes, UINTN Count)
+{
+  UINT8 Crc = 0;
+  for (UINTN Index = 0; Index < Count; ++Index) {
+    Crc ^= Bytes[Index];
+    for (UINTN Bit = 0; Bit < 8; ++Bit) {
+      Crc = (UINT8)((Crc >> 1) ^ ((Crc & 1U) ? 0x8CU : 0U));
+    }
+  }
+  return Crc;
+}
+
+STATIC BOOLEAN
+SensorReadyFrameValid (CONST UINT32 *Words)
+{
+  UINT8 Header[4] = {
+    (UINT8)Words[0], (UINT8)(Words[0] >> 8),
+    (UINT8)(Words[0] >> 16), (UINT8)(Words[0] >> 24)
+  };
+
+  return Header[2] == 4U && (UINT8)Words[1] == SensorReadyCrc8 (Header, sizeof (Header));
+}
+
+// Post stock scp_A_notify_ws's sensor-ready notify before START_DONE. Keep the
+// awake vote across START_DONE so a reply scheduled by the running task remains
+// readable. A failed post drops the vote here and leaves Windows as fallback.
+STATIC BOOLEAN
+BeginSensorReady (VOID)
+{
+  STATIC CONST UINT32 Frame[7] = { 0x00040000U, 0x3BU, 0, 0, 0, 0, 0 };
+  UINT32 Pending;
+  UINT32 Waited;
+
+  if (EFI_ERROR (MapMmio (MBOX2, SIZE_4KB))) return FALSE;
+  if (!AwakeRequest (AWAKE_LOCK, BIT0)) return FALSE;
+
+  // Do not replace an unconsumed notify. Bound both the old transmit and the
+  // reply wait; only mailbox-2 notify pins owned by this exchange are touched.
+  for (Waited = 0; MmioRead32 (MBOX2_SET) & (1U << SLOT_SENSOR_READY_OUT); Waited += 10U) {
+    if (Waited >= MBOX_BUSY_US) goto Unlock;
+    MicroSecondDelay (10);
+  }
+
+  Pending = MmioRead32 (MBOX_CLR (MBOX2));
+  // A pre-existing inbound pin is not ours to consume. Skip the optional
+  // exchange in that case and leave every existing mailbox-2 message intact.
+  if (Pending == MAX_UINT32 || (Pending & (1U << SLOT_SENSOR_READY_IN))) goto Unlock;
+
+  for (UINTN Index = 0; Index < ARRAY_SIZE (Frame); ++Index) {
+    MmioWrite32 (MBOX2 + SLOT_SENSOR_READY_OUT * 8U + Index * sizeof (UINT32), Frame[Index]);
+  }
+  MemoryFence ();
+  MmioWrite32 (MBOX2_SET, 1U << SLOT_SENSOR_READY_OUT);
+  mFlags |= MTK_SCP_FLAG_SENSOR_READY_SENT;
+  return TRUE;
+
+Unlock:
+  (VOID)AwakeRequest (AWAKE_UNLOCK, BIT1);
+  return FALSE;
+}
+
+STATIC VOID
+CollectSensorReady (VOID)
+{
+  UINT32 Pending, Words[7];
+
+  for (UINT32 Waited = 0; ; ++Waited) {
+    Pending = MmioRead32 (MBOX_CLR (MBOX2));
+    if (Pending == MAX_UINT32) break;
+    if (Pending & (1U << SLOT_SENSOR_READY_IN)) {
+      for (UINTN Index = 0; Index < ARRAY_SIZE (Words); ++Index) {
+        Words[Index] = MmioRead32 (MBOX2 + SLOT_SENSOR_READY_IN * 8U + Index * sizeof (UINT32));
+      }
+      Acknowledge (MBOX2, SLOT_SENSOR_READY_IN);
+      if (SensorReadyFrameValid (Words)) {
+        mFlags |= MTK_SCP_FLAG_SENSOR_READY;
+        break;
+      }
+    }
+    if (Waited >= SENSOR_READY_ACK_MS) break;
+    MicroSecondDelay (1000);
+  }
+}
+
+STATIC VOID
+EndSensorReady (VOID)
+{
+  // Always release the optional vote, including malformed and timeout paths.
+  // This exchange never resets the SCP or changes interrupt routing.
+  (VOID)AwakeRequest (AWAKE_UNLOCK, BIT1);
+}
+
 
 // /soc/scp-dvfs: pmic-sshub-support, no-pmic-rg-access, dvfs-opp[0].
 // scp_dvfs.c scp_get_vcore_table returns the tuned voltage in a1 on
@@ -658,6 +761,7 @@ Start (VOID)
   INT32 Reason;
   UINT32 Value;
   UINT64 Released;
+  BOOLEAN SensorVote;
 
   for (UINTN Index = 0; Index < ARRAY_SIZE (Windows); ++Index) {
     if (EFI_ERROR (MapMmio (Windows[Index].Base, Windows[Index].Bytes))) {
@@ -719,7 +823,14 @@ Start (VOID)
 
   Step (MTK_SCP_STEP_RUNNING);
   Hold26M (FALSE);
+  // Linux posts sensor READY before START_DONE. Its reply may be scheduled by
+  // the newly running task, so retain the optional awake vote across the SMC.
+  SensorVote = BeginSensorReady ();
   SmcLogged (SIP_TINYSYS_SCP, SCP_START_DONE, 0);
+  if (SensorVote) {
+    CollectSensorReady ();
+    EndSensorReady ();
+  }
   SmcLogged (SIP_SCP_DVFS, DVFS_RESOURCE_REQ, 0);
   mFlags |= MTK_SCP_FLAG_RUNNING;
 

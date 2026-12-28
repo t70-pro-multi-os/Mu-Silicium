@@ -17,7 +17,7 @@ import struct
 import sys
 
 MAGIC = 0x44534E53
-LAYOUTS = {1: 0xA0, 2: 0xB0, 3: 0xC0}
+LAYOUTS = {1: 0xA0, 2: 0xB0, 3: 0xC0, 4: 0xC8, 5: 0xE0}
 STAGES = ["none", "resources mapped", "interrupt created", "READY answered", "memory shared",
           "time synchronised", "sensor list read", "calibration restored", "sensors created",
           "D0", "left D0", "released"]
@@ -42,7 +42,7 @@ HUB_TYPES = {1: "accelerometer", 2: "magnetometer", 3: "orientation", 4: "gyrosc
 COMMANDS = {0: "DISABLE", 1: "ENABLE", 2: "FLUSH", 3: "CALI", 4: "CONFIG", 5: "SELFTEST",
             8: "MASK_NOTIFY", 9: "UNMASK_NOTIFY", 10: "TIMESYNC", 11: "SHARE_MEMORY"}
 NOTIFIES = {0: "DATA", 1: "FULL", 2: "SUPER_DATA", 3: "SUPER_FULL", 4: "READY", 5: "LIST"}
-STATUS = {0: "STATUS_SUCCESS", 0xC00000B5: "STATUS_IO_TIMEOUT", 0xC00000A3: "STATUS_DEVICE_NOT_READY",
+STATUS = {0: "STATUS_SUCCESS", 0x80070005: "E_ACCESSDENIED", 0xC00000B5: "STATUS_IO_TIMEOUT", 0xC00000A3: "STATUS_DEVICE_NOT_READY",
           0xC0000186: "STATUS_DEVICE_PROTOCOL_ERROR", 0xC0000182: "STATUS_DEVICE_CONFIGURATION_ERROR",
           0xC000009A: "STATUS_INSUFFICIENT_RESOURCES", 0x80000011: "STATUS_DEVICE_BUSY",
           0xC000000D: "STATUS_INVALID_PARAMETER", 0xC00000E5: "STATUS_INTERNAL_ERROR",
@@ -116,6 +116,12 @@ def decode(d):
     if version >= 3:
         print(f"SCP awake transactions {u32(0xb0)}, errors {u32(0xbc)}, "
               f"acquire {status(u32(0xb4))}, release {status(u32(0xb8))}")
+    if version >= 4:
+        print(f"SCP target open {status(u32(0xc0))}, acquire requests {u32(0xc4)}")
+    if version >= 5:
+        print(f"SCP READY sends {u32(0xc8)}, send status {status(u32(0xcc))}, header {u32(0xd0):#010x}, "
+              f"pending after send {u32(0xd4):#010x}, after wait {u32(0xd8):#010x}, "
+              f"inbound after wait {u32(0xdc):#010x}")
     print("counters are written when they reach a power of two; the last write may be older than the counts")
 
 

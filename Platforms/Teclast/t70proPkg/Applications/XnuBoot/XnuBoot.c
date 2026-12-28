@@ -28,7 +28,7 @@
 STATIC BOOLEAN mExited;
 STATIC CHAR16 mDriverPath[]=L"\\EFI\\Teclast\\DarwinBoot.efi";
 STATIC CONST CHAR16 mKernelPath[]=L"\\xnu\\kernel.macho";
-STATIC CONST CHAR16 mBootArgs[]=L"-v keepsyms=1 debug=0x14e";
+STATIC CONST CHAR16 mBootArgs[]=L"-v keepsyms=1 debug=0x14e maxcpus=6";
 
 STATIC VOID EFIAPI ExitBoot(EFI_EVENT Event,VOID *Context) {
   (VOID)Event;(VOID)Context;mExited=TRUE;
@@ -113,12 +113,12 @@ STATIC EFI_STATUS ValidateRuntimeTree(CONST CHAR16 **Step) {
 }
 
 
-// This checks whether the staged Mach-O declares the required components.
+// Accept MH_EXECUTE and MH_FILESET kernels, then require their Image4 and AMFI providers.
 // DarwinBoot and XNU remain responsible for validating the boot image.
 #define MACHO_HEADER_BYTES 32U
 #define MACHO_SEGMENT_BYTES 72U
 #define MAX_MACHO_COMMAND_BYTES (64U * 1024U)
-#define MAX_PRELINK_INFO_BYTES (2U * 1024U * 1024U)
+#define MAX_PRELINK_INFO_BYTES (4U * 1024U * 1024U)
 #define MAX_KERNEL_IMAGE_BYTES (256U * 1024U * 1024U)
 
 STATIC EFI_STATUS ReadKernelExactly(EFI_FILE_PROTOCOL *File, VOID *Buffer, UINTN Bytes) {
@@ -159,7 +159,7 @@ STATIC EFI_STATUS CheckKernelComponents(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs) {
   Status = EFI_COMPROMISED_DATA;
   if (ReadUnaligned32((Header + 0)) != 0xfeedfacf ||
       ReadUnaligned32((Header + 4)) != 0x0100000c ||
-      ReadUnaligned32((Header + 12)) != 2) goto Done;
+      (ReadUnaligned32((Header + 12)) != 2 && ReadUnaligned32((Header + 12)) != 12)) goto Done;
   Count = ReadUnaligned32((Header + 16));
   CommandBytes = ReadUnaligned32((Header + 20));
   if (Count == 0 || Count > CommandBytes / 8 || CommandBytes > MAX_MACHO_COMMAND_BYTES) goto Done;

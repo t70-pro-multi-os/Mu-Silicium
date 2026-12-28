@@ -294,7 +294,7 @@ static EFI_STATUS EFIAPI Boot(UNIXNU_LOADER_PROTOCOL *This,CONST UNIXNU_LOADER_B
   Active();Boots++;
   assert(This==&Loader && Request && Request->Volume==(EFI_HANDLE)2);
   assert(Same16(Request->KernelPath,L"\\xnu\\kernel.macho"));
-  assert(Same16(Request->BootArgs,L"-v keepsyms=1 debug=0x14e"));
+  assert(Same16(Request->BootArgs,L"-v keepsyms=1 debug=0x14e maxcpus=6"));
   assert(!Request->DeviceTree && !Request->DeviceTreeSize && !Request->Ramdisk &&
          !Request->RamdiskSize && !Request->Kexts && !Request->KextCount);
   if (Fault==BOOT_RETURNS_AFTER_EXIT) SimulateExit();

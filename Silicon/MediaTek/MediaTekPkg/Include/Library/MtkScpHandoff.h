@@ -33,6 +33,8 @@
 #define MTK_SCP_FLAG_RUNNING    (1U << 6)  /* 26 MHz hold dropped, start-up SMCs done */
 #define MTK_SCP_FLAG_SLEEP_OFF  (1U << 7)  /* SCP sleep disabled and acknowledged */
 #define MTK_SCP_HANDOFF_REQUIRED 0xFFU
+#define MTK_SCP_FLAG_SENSOR_READY_SENT (1U << 11) /* optional mailbox-2 READY notify posted */
+#define MTK_SCP_FLAG_SENSOR_READY      (1U << 12) /* CRC-valid mailbox-2 READY reply received */
 
 /* Failure-only T7SC diagnostics. Bits 9:8 identify the failing calibration
  * command (1/2/3 = 250/330/400 MHz, 0 = unspecified). On a timeout bit 10 indicates

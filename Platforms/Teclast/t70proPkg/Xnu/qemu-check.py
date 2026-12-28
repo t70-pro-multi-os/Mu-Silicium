@@ -174,10 +174,11 @@ here = Path(__file__).resolve().parent
 mu = here.parents[3]
 project = mu.parent
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--cpu", choices=("cortex-a76", "cortex-a55"), default="cortex-a76")
+parser.add_argument("--cpu", choices=("cortex-a76", "cortex-a55", "cortex-a710"), default="cortex-a76")
 parser.add_argument("--expect-missing-init", action="store_true",
                     help="Continue from PID 1 to the expected ENOENT on the blank HFS+ volume")
 parser.add_argument("--os", choices=("ios", "macos"), default="ios")
+parser.add_argument("--pauth", action="store_true", help="Enable QEMU TCG FEAT_PAuth and test the PACIBSP/RETAB return path")
 parser.add_argument("--t70-interrupts", action="store_true",
                     help="Use the staged T70 interrupt references with QEMU GIC addresses")
 parser.add_argument("--firmware-el", choices=(1, 2), type=int, default=1,
@@ -190,9 +191,11 @@ parser.add_argument("--checkpoint", choices=("crypto", "bsd", "root-entry", "blo
 args = parser.parse_args()
 if args.expect_missing_init and args.checkpoint != "init":
     parser.error("--expect-missing-init requires --checkpoint init")
-part, cluster = {"cortex-a55": (0xd05, "E"), "cortex-a76": (0xd0b, "P")}[args.cpu]
+part, cluster = {"cortex-a55": (0xd05, "E"), "cortex-a76": (0xd0b, "P"), "cortex-a710": (0xd47, "P")}[args.cpu]
 counter_hz = 13_000_000
-qemu_cpu = f"{args.cpu},cntfrq={counter_hz}"
+if args.pauth and args.cpu != "cortex-a710":
+    parser.error("--pauth requires --cpu cortex-a710 in this QEMU build")
+qemu_cpu = f"{args.cpu},cntfrq={counter_hz}" + (",pauth=on" if args.pauth else "")
 qemu_machine = "virt,gic-version=3,acpi=off,virtualization=" + ("on" if args.firmware_el == 2 else "off")
 ufs_candidate = args.prelink in ("security-t70-ufs", "security-t70-ufs-hfs", "security-t70-ufs-apfs")
 hfs_candidate = args.prelink == "security-t70-ufs-hfs"
@@ -219,8 +222,12 @@ if args.expect_missing_init:
     case_suffix += "-enoent"
 if args.cpu == "cortex-a55":
     case_suffix += "-a55"
+elif args.cpu == "cortex-a710":
+    case_suffix += "-a710"
 if args.firmware_el == 2:
     case_suffix += "-el2"
+if args.pauth:
+    case_suffix += "-pauth"
 if args.t70_interrupts:
     case_suffix += "-t70-interrupts"
 if not args.locked:
@@ -704,7 +711,7 @@ if virtio_runtime:
                     "-device", "virtio-blk-device,drive=root,bus=" + virtio_runtime["bus"]])
 command.extend(["-gdb", "tcp:127.0.0.1:" + str(port), "-S"])
 report = {"status": "running", "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "scope": "T70PRO kernel and DarwinBoot on QEMU virt",
-           "cpu": args.cpu, "counter_hz": counter_hz, "expect_missing_init": args.expect_missing_init,
+           "cpu": args.cpu, "counter_hz": counter_hz, "expect_missing_init": args.expect_missing_init, "pauth_enabled": args.pauth,
            "os_abi": args.os, "kernel_sha256": original_digest, "negative_post": args.negative_post,
            "native_kernel_sha256": native_digest, "native_build_record": str(build_record_path), "prelink_kind": args.prelink, "prelink_record": prelink_record,
            "executed_kernel_sha256": hashlib.sha256((esp / "xnu/kernel.macho").read_bytes()).hexdigest(), "adt_sha256": hashlib.sha256(adt).hexdigest(),
@@ -764,6 +771,11 @@ try:
             if not cpu_info:
                 raise RuntimeError("Missing VM CPU/counter observation from UEFI")
             midr, freq = int(cpu_info[1], 16), int(cpu_info[2])
+            retab_passed = "T70-QEMU: PAC-RETAB=ok" in serial
+            report["pauth_probe"] = {"requested": args.pauth, "retab_round_trip": retab_passed}
+            if args.pauth and not retab_passed:
+                raise RuntimeError("QEMU PAuth RETAB probe did not complete successfully")
+
             report["uefi_cpu"] = {"midr": hex(midr), "counter_hz": freq}
             if midr >> 24 != 0x41 or (midr >> 4) & 0xfff != part or freq != counter_hz:
                 raise RuntimeError("UEFI CPU/counter differs from the VM ADT")

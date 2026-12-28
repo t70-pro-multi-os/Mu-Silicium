@@ -124,3 +124,15 @@ APFS 시험은 기존 17.7.11 복원 이미지의 해시를 대조하고 읽기 
 3. 화면 방향과 터치 네 모서리, 다중 CPU 기동과 인터럽트, 충전과 온도, 절전 복귀를 차례대로 시험한다.
 4. macOS 경로에서는 같은 XNU 세대와 호환되는 구성 요소, 사용자 주소 범위와 CPU 기능을 먼저 검증한다.
    원본 ABI가 일치하고 정식 로딩이 가능한 경우에만 동일한 단계로 진행한다.
+
+
+## PAC/RETAB QEMU 검사
+
+EFI 시험기는 ID_AA64ISAR1_EL1에서 주소 PAC 지원을 확인한 뒤
+PACIBSP로 LR을 서명하고 RETAB으로 되돌아오는지 검사한다.
+현재 QEMU에서는 A710 모델과 pauth=on을 사용한다.
+
+python3 "$x/qemu-check.py" --prelink security-t70-ufs-apfs --checkpoint root-auth --cpu cortex-a710 --firmware-el 2 --pauth --view
+
+PAC-RETAB=ok는 QEMU 가상 CPU의 서명된 복귀 경로가 동작했음을 뜻한다.
+이 결과는 T70 실기 CPU 지원을 의미하지 않는다. XNU는 이어서 기존 APFS 루트 인증 지점까지 진행한다.

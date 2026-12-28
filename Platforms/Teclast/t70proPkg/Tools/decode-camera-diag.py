@@ -61,7 +61,7 @@ LINES = ["AVDD", "DVDD", "DOVDD", "AFVDD", "rear PDN", "rear RST", "front PDN", 
          "flash", "aux PDN", "aux RST", "aux AVDD", "aux DVDD"]
 SLOTS = {0: "rear", 1: "front", 2: "auxiliary", 0xFF: "-"}
 EVENT_KINDS = {1: "probe", 2: "start", 3: "stop", 4: "open", 5: "close", 6: "flash",
-               7: "lease", 8: "target", 9: "exposure", 10: "buffers", 11: "focus", 12: "presence", 13: "camsv"}
+               7: "lease", 8: "target", 9: "exposure", 10: "buffers", 11: "focus", 12: "presence", 13: "camsv", 14: "csi-trim"}
 STATUS = {0: "SUCCESS", 0x102: "TIMEOUT", 0xC000000D: "INVALID_PARAMETER",
           0xC00000A3: "DEVICE_NOT_READY", 0xC0000184: "INVALID_DEVICE_STATE",
           0xC00000B5: "IO_TIMEOUT", 0xC00000BB: "NOT_SUPPORTED",
@@ -186,6 +186,9 @@ def event_line(e):
         return f"{head} {d} buffers of {v} bytes: {st(e['Status'])}"
     if kind == 12:
         return f"{head} ACPI presence {d} requested, {st(e['Status'])}"
+    if kind == 14:
+        ports = ", ".join(f"CSI{port}" for port in range(3) if v & (1 << port))
+        return f"{head} calibration {ports or 'none'}, {st(e['Status'])}"
     if kind == 13:
         bits = ((4, "TG_ERR"), (5, "TG_GBERR"), (16, "IMGO_ERR"), (17, "IMGO_OVERRUN"))
         errors = ",".join(label for bit, label in bits if v & (1 << bit))

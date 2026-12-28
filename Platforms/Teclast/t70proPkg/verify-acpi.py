@@ -395,19 +395,27 @@ def main():
                     elif char == "}":
                         stack.pop()
             assert not stack, (stem, "unbalanced disassembly")
-            # DevinfoAcpiDxe may publish DVIF at EndOfDxe. Its only uses
-            # must be guarded reads in the three DVIN methods. iASL can
-            # shorten Return's NamePath and infer a second external for it.
+            # DevinfoAcpiDxe may publish DVIF at EndOfDxe. Allow only the
+            # guarded methods with runtime coverage below. iASL can shorten
+            # a NamePath and infer a second external for it.
             dynamic = set()
-            if stem == "DSDT":
+            if stem in ("DSDT", "Camera"):
                 dynamic = {"_SB.DVIF", "DVIF"}
                 assert "_SB.DVIF" in externals and not local.intersection(dynamic)
                 body = re.sub(r"(?m)^\s*External \(.*$|//.*$|/\*.*?\*/", "", listing)
-                guard = (r"Method\s*\(DVIN,\s*0,\s*NotSerialized\)\s*\{\s*"
-                         r"If\s*\(CondRefOf\s*\(\\_SB_?\.DVIF\)\)\s*\{\s*"
-                         r"Return\s*\((?:\\_SB_?\.)?DVIF\)\s*\}")
+                if stem == "DSDT":
+                    guard = (r"Method\s*\(DVIN,\s*0,\s*NotSerialized\)\s*\{\s*"
+                             r"If\s*\(CondRefOf\s*\(\\_SB_?\.DVIF\)\)\s*\{\s*"
+                             r"Return\s*\((?:\\_SB_?\.)?DVIF\)\s*\}")
+                    guarded_methods = 3
+                else:
+                    guard = (r"(?ms)^(?P<indent>[ \t]*)Method\s*\(CTRM,\s*0,\s*Serialized\)\s*\{\s*"
+                             r"If\s*\(!CondRefOf\s*\(\\_SB_?\.DVIF\)\)\s*\{\s*"
+                             r"Return\s*\(Buffer\s*\(Zero\)\s*\{\s*\}\)\s*\}"
+                             r".*?^(?P=indent)\}")
+                    guarded_methods = 1
                 remaining, count = re.subn(guard, "", body)
-                assert count == 3 and "DVIF" not in remaining, "unguarded devinfo access"
+                assert count == guarded_methods and "DVIF" not in remaining, (stem, "unguarded devinfo access")
             if stem == "WirelessReady" and "WRDY" in externals:
                 # Stand-alone iASL disassembly may infer an additional
                 # unqualified external for a shortened AML NameSeg.
@@ -2428,6 +2436,25 @@ def main():
                 returned=bytes.fromhex("".join(re.findall(r"^\s*[0-9A-F]{4}: ((?:[0-9A-F]{2} )+)",out,re.M)))
                 assert returned==expected*(2 if expected else 1),(device,returned[:16].hex())
                 dvin.setdefault(device,[]).append(len(returned)//(2 if expected else 1))
+
+        camera_trim_lengths = {}
+        if "T70CAM" in ssdts:
+            invalid = bytearray(dvif)
+            invalid[fills[0]:fills[0]+4] = struct.pack("<I", 219)
+            invalid[9] = 0
+            invalid[9] = -sum(invalid) & 0xFF
+            Path(stem+"-invalid.aml").write_bytes(invalid)
+            for label, extra, expected in (("absent", [], b""),
+                    ("invalid_count", [stem+"-invalid.aml"], b""),
+                    ("valid", [stem+"-filled.aml"], devinfo[0x1a8:0x1a8+12])):
+                out = subprocess.check_output(
+                    [acpiexec, "-b", r"evaluate \_SB.CAMS.CTRM", *static_aml, *extra],
+                    text=True, stderr=subprocess.STDOUT)
+                assert not re.search(r"\bAE_[A-Z_]+\b", out), out
+                assert re.findall(r"\[Buffer\] Length ([0-9A-F]+) =", out) == [f"{len(expected):02X}"], out
+                returned = bytes.fromhex("".join(re.findall(r"\b[0-9A-F]{4}: ((?:[0-9A-F]{2} )+)", out)))
+                assert returned == expected, (label, returned.hex())
+                camera_trim_lengths[label] = len(returned)
     gpio_regs = cells("/soc/pinctrl","reg")
     eint_regs = cells("/soc/apirq@1000b000","reg")
     for reg in [gpio_regs[i:i+4] for i in range(0,len(gpio_regs),4)]+[eint_regs]:
@@ -2885,7 +2912,8 @@ def main():
             "DVIN":{"devices":["\\_SB.VCU0","\\_SB.GPU0","\\_SB.NTC0"],"external":"\\_SB.DVIF BuffObj",
                     "ssdt_template":str(template_asl.relative_to(Path(__file__).resolve().parent)),
                     "ssdt_oem_table_id":"T70DVINF","ssdt_bytes":len(template),"words_offset":fills[0],
-                    "returned_bytes_without_and_with_ssdt":dvin}},
+                    "returned_bytes_without_and_with_ssdt":dvin,
+                    "camera_trim_returned_bytes":camera_trim_lengths}},
         "sd_acpi":sd_acpi,
         "ntc_acpi": {"hid": "HANA6794", "resources": ntc_resources, "gate_script": ntc_gate_checks,
                      "soc_critical_deci_kelvin": critical, "soc_passive_deci_kelvin": soc_passive,

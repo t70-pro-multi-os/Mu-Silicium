@@ -305,6 +305,35 @@ WinPE 시험은 합성 디스크에서 순정 배치의 61개 이름을 사용�
 `--tpm-nv --test`로 저장 도우미를 검사한다. 실제 부팅 후에는 `Get-Disk`에서 SD가
 부팅·시스템 디스크인지, Android가 있는 UFS가 읽기 전용인지 확인한다. 디스크 번호는 고정하지 않는다.
 
+### 20261228b 그래픽과 모뎀 갱신
+
+`~/out/t70-woaupdate-20261228b/T70-Update-20261228b.zip`은 20261228a를 바탕으로
+`maliwddm`·`mtkvcu` 1.0.111.0(`wddm-mali-g52`의 `134cb42`)과
+`MtkMdm`·`MtkMdmNet` 0.1.5.43(Windows `c81545f`)을 합친 28개 패키지다.
+가상 Windows ARM64에서 새 설치와 20261228a에서의 갱신을 시험했다.
+다시 시작한 뒤 그래픽과 모뎀 버전, 커널 바이너리와 카탈로그 8개 서명을 확인했다.
+카메라 보정용 UEFI 빌드는 20261228a 출력의 `Firmware/`에 있다.
+
+### 20261228a 카메라 CSI 보정과 상시 타이머
+
+빌더의 `~/out/t70-woaupdate-20261228a/T70-Update-20261228a.zip`은
+20261227h의 그래픽 109 세트에 MtkCameraHub 0.1.3.7과 MtkSystTimer 0.1.0.1을 합친
+시험 서명 통합본이다. Windows 변경은 `fa79402`, 카메라 ACPI는 `0fcb694`다.
+가상 Windows에서 28개 패키지를 설치하고 재시작 뒤 새 두 버전을 드라이버 저장소에서 확인했다.
+ZIP 135개 파일의 해시를 확인했다.
+다음 통합 소스 빌드에는 `build-signed-update.py --with-systimer`와 HAL 확장 시험 인증서를 지정한다.
+
+후면 OV13855는 CSI1에 붙는다. 기존 기기의 기록에서 CAMSV2 `IMGO_ERR`와 첫 프레임
+시간 초과가 발생했고 Windows 카메라가 전면 OV08D10을 열었다. 순정 MT6789 카메라 HAL의
+`getCsiEfuseData`에 맞춰 `CAMS.CTRM`이 LK devinfo의 `0x1A8`부터 세 보정 워드를 내준다.
+새 펌웨어와 허브가 함께 있어야 보정값을 적용한다. 허브 진단 이벤트 14로 적용한 CSI 포트를 확인한다.
+
+`ACPI\HANA67D0`은 MT6789 상시 깨우기 타이머의 설치 장치다. 패키지가 `HalExtMtkSyst.dll`과
+CSRT의 MTKS 그룹에 맞는 등록 정보를 설치한다. 카탈로그 및 DLL 시험 서명을 검증했다.
+가상 T70의 UEFI 부팅 선택까지 확인했다. 전후면 첫 프레임과 Windows 부팅 후 타이머 등록은
+기기 확인이 남았다. 가상 부팅용 UEFI 빌드는 같은 출력의 `Firmware/`에 있다.
+설치용 `boot_b`를 만들려면 직전 개발용 64 MiB 이미지가 필요하다.
+
 ### 20261227g 자동 회전과 후면 카메라 선택
 
 `T70-Update-20261227g.zip`은 f의 드라이버 26개에 `MtkSensors` 0.2.4.13을 합쳤다. 그래픽은 f와 같은 108이고, SD 보호 0.2.15.15와 카메라 색 보정 0.1.0.5를 포함한다. Windows 소스는 `8a152ca`이다. 기준 `boot_b`는 `82df7aaf`이고 ZIP에는 Windows 업데이트만 들어 있다.

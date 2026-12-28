@@ -17,7 +17,7 @@ import struct
 import sys
 
 MAGIC = 0x44534E53
-LAYOUTS = {1: 0xA0, 2: 0xB0}
+LAYOUTS = {1: 0xA0, 2: 0xB0, 3: 0xC0}
 STAGES = ["none", "resources mapped", "interrupt created", "READY answered", "memory shared",
           "time synchronised", "sensor list read", "calibration restored", "sensors created",
           "D0", "left D0", "released"]
@@ -113,6 +113,9 @@ def decode(d):
     if version >= 2:
         print(f"wake requested: {sensors(u32(0xa0))}")
         print(f"wake armed: {sensors(u32(0xa4))}, last arm {status(u32(0xa8))}, wake signals {u32(0xac)}")
+    if version >= 3:
+        print(f"SCP awake transactions {u32(0xb0)}, errors {u32(0xbc)}, "
+              f"acquire {status(u32(0xb4))}, release {status(u32(0xb8))}")
     print("counters are written when they reach a power of two; the last write may be older than the counts")
 
 

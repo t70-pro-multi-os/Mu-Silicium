@@ -17,7 +17,7 @@ import struct
 import sys
 
 MAGIC = 0x44534E53
-LAYOUTS = {1: 0xA0, 2: 0xB0, 3: 0xC0, 4: 0xC8, 5: 0xE0}
+LAYOUTS = {1: 0xA0, 2: 0xB0, 3: 0xC0, 4: 0xC8, 5: 0xE0, 6: 0x120}
 STAGES = ["none", "resources mapped", "interrupt created", "READY answered", "memory shared",
           "time synchronised", "sensor list read", "calibration restored", "sensors created",
           "D0", "left D0", "released"]
@@ -45,6 +45,7 @@ NOTIFIES = {0: "DATA", 1: "FULL", 2: "SUPER_DATA", 3: "SUPER_FULL", 4: "READY", 
 STATUS = {0: "STATUS_SUCCESS", 0x80070005: "E_ACCESSDENIED", 0xC00000B5: "STATUS_IO_TIMEOUT", 0xC00000A3: "STATUS_DEVICE_NOT_READY",
           0xC0000186: "STATUS_DEVICE_PROTOCOL_ERROR", 0xC0000182: "STATUS_DEVICE_CONFIGURATION_ERROR",
           0xC000009A: "STATUS_INSUFFICIENT_RESOURCES", 0x80000011: "STATUS_DEVICE_BUSY",
+          0x80070079: "HRESULT_FROM_WIN32(ERROR_SEM_TIMEOUT)",
           0xC000000D: "STATUS_INVALID_PARAMETER", 0xC00000E5: "STATUS_INTERNAL_ERROR",
           0xC00000BB: "STATUS_NOT_SUPPORTED"}
 
@@ -73,6 +74,17 @@ def sensors(mask):
     return ", ".join(n for b, n in enumerate(SENSORS) if mask >> b & 1) or "none"
 
 
+def wire_types(d, offset):
+    """Return set wire IDs from the three-word type bitset at offset."""
+    words = struct.unpack_from("<III", d, offset)
+    return [wire_id for wire_id in range(1, 69)
+            if words[wire_id // 32] >> (wire_id % 32) & 1]
+
+
+def format_wire_types(types):
+    return ", ".join(f"{t} {HUB_TYPES.get(t, '?')}" for t in types) or "none"
+
+
 def command(value, table):
     return f"type {value >> 8} ({HUB_TYPES.get(value >> 8, 'hub') if value >> 8 else 'hub'}) " \
            f"{table.get(value & 0xFF, value & 0xFF)}"
@@ -92,10 +104,27 @@ def decode(d):
     print(f"stage {stage(u32(0x0c))}, status {status(u32(0x10))}")
     if u32(0x14):
         print(f"FIRST FAILURE: stage {stage(u32(0x14))}, status {status(u32(0x18))}")
-    listed = [t for t in range(96) if u32(0x1c + 4 * (t // 32)) >> (t % 32) & 1]
+    if version >= 6:
+        listed = wire_types(d, 0x1c)
+    else:
+        listed = [t for t in range(96) if u32(0x1c + 4 * (t // 32)) >> (t % 32) & 1]
     print(f"hub list ({u32(0x74)} entries):", ", ".join(f"{t} {HUB_TYPES.get(t, '?')}" for t in listed) or "none")
     print("created:", sensors(u32(0x28)))
-    created = {t for i, t in enumerate(HUB_BY_KIND) if u32(0x28) & (1 << i)}
+    if version >= 6:
+        created = set(wire_types(d, 0xf4))
+        reported = wire_types(d, 0x100)
+        failed = wire_types(d, 0x10c)
+        zero_gain = wire_types(d, 0xe8)
+        last_type = u32(0x11c)
+        print("created by wire type:", format_wire_types(sorted(created)))
+        print("reported by wire type:", format_wire_types(reported))
+        print("registration failed by wire type:", format_wire_types(failed))
+        print("ever observed zero gain:", format_wire_types(zero_gain))
+        print(f"sensor list requests {u32(0xe0)}, replies {u32(0xe4)}")
+        print(f"last registration type {last_type} {HUB_TYPES.get(last_type, '?')}, "
+              f"status {status(i32(0x118))}")
+    else:
+        created = {t for i, t in enumerate(HUB_BY_KIND) if u32(0x28) & (1 << i)}
     for label, types in (("listed without a Windows object", set(listed) - created),
                          ("existing objects absent from latest list", created - set(listed))):
         if types:

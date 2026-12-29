@@ -49,7 +49,7 @@ public:
   IOReturn doFormatMedia(UInt64) override { return kIOReturnNotWritable; }
   UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
   char *getVendorString() override { return const_cast<char *>("MediaTek"); }
-  char *getProductString() override { return const_cast<char *>("T70 UFS LU2 read-only"); }
+  char *getProductString() override { return const_cast<char *>("MT6789 UFS LU2 read-only"); }
   char *getRevisionString() override { return const_cast<char *>("1.0"); }
   char *getAdditionalDeviceInfoString() override {
     return const_cast<char *>("READ(16), private provider DMA, read-only");

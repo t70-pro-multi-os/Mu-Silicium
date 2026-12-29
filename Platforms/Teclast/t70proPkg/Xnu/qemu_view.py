@@ -85,7 +85,7 @@ class QemuView:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {refresh}
-<title>T70 Pro · QEMU</title>
+<title>MT6789 · QEMU</title>
 <style>
 :root {{ color-scheme:dark; background:#11151a; color:#e2e8ef; font:16px system-ui,sans-serif }}
 body {{ max-width:1550px; margin:0 auto; padding:28px }}
@@ -101,7 +101,7 @@ pre {{ overflow:auto; max-height:42vh; margin:0 0 10px; padding:10px; background
       color:#d6e1ea; font:12px/1.45 "IBM Plex Mono",ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere }}
 @media(max-width:900px) {{ main {{ grid-template-columns:1fr }} }}
 </style>
-<h1>T70 Pro · QEMU</h1>
+<h1>MT6789 · QEMU</h1>
 <p><strong>{escape(state)}</strong> · {escape(self.cpu)} · {escape(self.checkpoint)}</p>
 <p>{escape(detail)}</p>
 <main>
@@ -147,6 +147,9 @@ pre {{ overflow:auto; max-height:42vh; margin:0 0 10px; padding:10px; background
             errno = auth["error"]
             code = errno_names.get(errno, "errno")
             detail += f" · {auth.get('filesystem')} · {code} ({errno}) · 사용자 공간 진입 전"
+            missing = auth.get("missing_dt_inputs_reported_by_apfs", [])
+            if missing:
+                detail += " · APFS가 찾지 못한 기기 트리 속성 " + ", ".join(missing)
         if report.get("error"):
             detail += " · " + str(report["error"])
         if not self.captured and self.screen_error:

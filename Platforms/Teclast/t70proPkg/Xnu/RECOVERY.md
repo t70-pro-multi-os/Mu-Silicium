@@ -7,6 +7,7 @@
 | 공통 | T70 Pro 순정 DTB와 오버레이를 재합성하고 CPU 8개, GICv3, PSCI SMC, 타이머 13 MHz를 확인했다. | 실기기의 런타임 예약 메모리, GOP, GIC와 타이머를 검증해야 한다. |
 | iPadOS 17 계열과 macOS 14 기본 커널 | ARM64 커널 두 개를 링크했다. QEMU에서 Cortex-A55와 A76을 각각 한 개씩 사용해 4 KiB MMU, POST와 PRNG 준비를 확인했다. | 두 기본 커널은 Image4 공급자가 없어 BSD 진입 전에 멈춘다. |
 | iPadOS 17.7.11 (21H461) 모듈 시험 | 가상 디스크에서 HFS+를 읽기 전용으로 연결했다. PID 1이 /sbin/launchd를 실행하려다 빈 볼륨에서 ENOENT로 중단됐다. | 사용자 프로그램을 실행하지 못했다. 빈 루트에는 /dev 마운트 지점도 없다. |
+| T70 가상 보드와 21H461 외장 이미지 | USB와 SD에서 펌웨어 종료 후 부트 섹터를 대조하고 동일한 APFS 루트를 마운트했다. | 두 경로 모두 루트 인증에서 중단됐다. 새 커널의 실기기 검증이 남아 있다. |
 | macOS 27.2.1 (26B131) 참조 | 보관한 원본의 제품 식별자, BuildManifest, 구성 파일 해시와 arm64e 커널 버전을 대조했다. | 일반 arm64의 Darwin 23 커널과 원본의 ABI가 다르다. 해당 macOS를 부팅하지 않았다. |
 
 `verify-offline.py`는 현재 빌드 결과와 같은 해시의 VM 기록을 대조하고 UFS 호스트 검사 다섯 가지를 실행한다.
@@ -113,6 +114,184 @@ APFS 시험은 기존 17.7.11 복원 이미지의 해시를 대조하고 읽기 
 
 마지막 명령이 `analysis/xnu-offline.json`을 쓴다. 초기화 결과는 `analysis/xnu-qemu*-execution.json`에 있다.
 `verify-storage.py`는 예전 종합 검사용으로 별도 VirtIO 빌드와 당시의 추가 보고서를 요구한다.
+
+## 실기기 USB OTG와 SD
+
+첫 실기기 회차의 외장 루트는 USB OTG 저장장치다. UEFI가 부팅 볼륨의 MUSB 경로를 확인하고
+같은 디스크의 용량과 부트 섹터 CRC를 넘긴다. XNU는 펌웨어의 호스트 인계 기록을 확인한 뒤
+USB를 다시 열고, 용량과 부트 섹터를 대조한 후 읽기 전용 디스크로 등록한다. USB 2.0 BOT
+저장장치의 LUN 0을 직접 연결하거나 고속 허브 하나를 거쳐 연결할 수 있다. SD의 후속 경로는
+기존 UEFI BlockIo에서 인계받은 MSDC1 카드를 같은 방식으로 대조한다.
+
+21H461의 원본 `044-76040-038.dmg`와 `044-76034-038.dmg`를
+`$T70_BUILD_OUTPUT/tools/xnu-os-ios/ipsw/21H461`에 둔다. 입력 해시는 UniXNU의 21H461
+프로필과 대조한다. 이미 준비한 ABI 검사 결과와 순정 커널 캐시를 재사용한다.
+별도 `t70-pro-multi-os/t70pro-himax-touch` 저장소의 `t70pro` 브랜치를
+`~/src/t70pro-himax-touch`에 둔다. iPadOS용 `xnu/T70HimaxDevice.cpp`와
+공통 터치 소스의 검증 버전은 `0ae976a`다. 빌더에는 `llvm-objcopy`가 필요하다.
+
+```sh
+bash "$pkg/build.sh" xnuboot
+python3 "$x/prelink-ios.py" --kind security
+python3 "$x/qemu-check.py" --prelink security --checkpoint root-entry
+python3 "$x/qualify-storage-abi.py"
+python3 "$x/build-kernel.py" --t70-external
+python3 "$x/prelink-ios.py" --kind security-t70-external-apfs
+python3 "$x/stage-external-boot.py" --root-volume-uuid 04769D26-2CA0-4825-B443-E2E5F88300F2
+python3 "$x/stage-external-boot.py" --root-volume-uuid 04769D26-2CA0-4825-B443-E2E5F88300F2 --check-inputs
+```
+
+빌더에 `sfdisk`, `mkfs.fat`, `mcopy`, `mmd`가 필요하다. 출력
+`external-usb/t70pro-usb.img`의 GPT에는 FAT EFI, 원본 OS APFS 컨테이너와 원본 SystemOS
+Cryptex 컨테이너가 들어간다. `boot-files/`의 네 파일과 파티션별 해시는
+`external-usb/boot-media.json`에 기록한다. 생성한 이미지보다 큰 512바이트 섹터 USB에는
+보조 GPT 헤더를 실제 마지막 섹터에 배치해야 한다. `stage-external-boot.py --layout-bytes <장치의 정확한 바이트 수>`는
+실제 장치에 접근하지 않고 그 용량에 맞춘 GPT 배치와 복사할 범위를 생성한다.
+
+Mac에서는 `diskutil list external physical`과 `diskutil info -plist <볼륨 경로>`로 USB 장치
+번호, 전체 장치 용량과 섹터 크기를 대조한다. `write-external-usb.py`에 `--volume`,
+`--disk`, `--bytes`, `--package`를 넘기면 대상과 이미지 해시를 확인한다. 쓰기 회차에는
+같은 인자를 관리자 권한으로 실행하고 `--write`를 붙인다. 이 동작은 해당 USB의 파티션
+구성을 덮어쓰고 EFI와 두 APFS 파티션을 다시 읽어 검증한 뒤 USB를 꺼낸다.
+
+이미 이 레이아웃으로 준비한 USB의 부팅 파일을 갱신하려면 빌더에서
+`python3 "$x/stage-external-boot.py" --boot-update`를 실행한다. 이 명령은
+`boot-media.json`과 외장 ADT의 APFS 루트 UUID를 대조하고 `external-usb/boot-update/`에
+`EFI/BOOT/BOOTAA64.EFI`, `EFI/Teclast/DarwinBoot.efi`, `xnu/kernel.macho`,
+`xnu/kernel.macho.adt`를 준비한다. 외장 ADT를 다시 만들려면 위와 같은 루트 UUID로
+`prepare-adt.py --external-stage --root-volume-uuid`를 실행한다.
+
+Mac에서 `write-external-usb.py --boot-update --disk <장치 번호> --bytes <전체 바이트 수>
+--package <external-usb 경로>`를 실행해 파티션 UUID와 파일 해시를 확인한다. 같은 명령에
+`--write`를 붙이면 FAT EFI의 네 파일을 갱신하고 다시 읽어 확인한다. macOS가 EFI 마운트에
+관리자 권한을 요구할 수 있다. 이 갱신은 기존 GPT와 두 APFS 파티션을 보존한다.
+
+화면에 `MT6789 MUSB: matched UEFI sector`가 나타나면 XNU의 USB 블록 읽기가 시작된 것이다.
+그 다음에 지정한 APFS 볼륨 발견, 루트 인증, Data 볼륨 연결, `launchd` 실행을 순서대로 확인한다.
+현재 이미지에는 Data 볼륨이 없다.
+
+### T70 컨트롤러와 외장 부팅 재현
+
+XNU `13cead7`과 함께 사용한다. `prepare-adt.py`는 순정 오버레이를 적용한
+`stock-fdt/effective.dtb`에서 장치 주소와 I²C 별칭을 읽고 21개 컨트롤러의 물리 주소를
+변환 후 대조한다. 인터럽트 경로는 23개다. USB는 `usb0`, SD는 `msdc1`의
+IOPlatformDevice에 연결한다. IORegistry에서 USB 저장장치는 `MT6789 MUSB`,
+SD는 `MT6789 MSDC1`, 시계는 `MT6366 RTC`, 디지타이저는 `Himax HX83132`로 표시한다.
+컨트롤러가 없는 구형 ADT만 기존 IOResources 경로를 쓴다.
+
+빌더에서 위의 외장 커널 및 `--boot-update` 준비를 마친 후 실행한다. 테스트에는
+기존 제품 펌웨어, LK 입력, qemu-utils, mtools와 T70 전용 QEMU가 필요하다.
+공용 빌드 잠금은 각 실행기가 잡는다.
+
+```sh
+board="$T70_BUILD_OUTPUT/tools/t70-board"
+Resources/Scripts/with-build-lock T70Pro "Build T70 QEMU" -- python3 -B \
+  "$pkg/Tests/Qemu/prepare-qemu.py" --work-dir "$board" --downloads ../tools/t70-qemu
+python3 -B "$x/qemu-board-check.py" --medium usb
+python3 -B "$x/qemu-board-check.py" --medium sd
+python3 -B "$x/qemu-board-check.py" --medium usb --touch
+python3 -B "$x/qemu-board-check.py" --medium sd --touch
+```
+
+두 실행은 각자 임시 qcow2 디스크에서 EFI 네 파일을 교체해 다시 읽는다. SD 시험은
+16 GiB SDHC 용량에 맞춘 GPT를 사용한다. `--firmware` 기본값은
+`~/out/t70pro-firmware/RELEASE_CLANGPDB/T70Pro-UEFI-boot.img`다.
+`analysis/t70-native-{usb,sd}/state.json`의 `storage_match`는 부팅 매체 인계,
+`mount_observed`는 장치 경로와 UUID, 마운트 완료 로그의 일치를 뜻한다.
+`panic`에는 커널 패닉의 형식 문자열이 들어간다. 실제 오류 번호는 같은 폴더의
+`screen.ppm`에서 읽을 수 있다. 패닉이 있으면 시험은 실패로 종료한다.
+
+두 매체에서 SCPSYS 상태, GPIO 188개, 볼륨 키, 2240×1400 콘솔, I²C6의
+HUSB311과 SC89890H, MT6366의 UTC 달력 읽기를 확인했다. 시계가 게시되기 전에는
+XNU가 IORTC를 30초 기다린 뒤 UTC 0을 사용했다. 이번 시험에서 ApplePMGR의 시작 상태는
+1이고 ApplePMGRNub의 조회 결과는 0이다. 가상 패널을 연결하지 않은 경우 Himax 인계는 0이다.
+화면 모드 조회, GPIO 읽기, 전원 도메인 상태 조회의 검증 범위는 부팅 시점이다.
+
+`--touch`는 가상 HX83132를 I²C0의 0x48에 연결한다. 펌웨어에서 칩과 실행 상태를
+확인하고 GPIO·I²C·패널 인계를 모두 완료한 뒤 가상 패널의 두 접점을 누르고 뗀다.
+XNU 드라이버는 GPIO9를 주기적으로 읽고 APDMA로 받은 68바이트 보고서를 검사한다.
+`analysis/t70-native-{usb,sd}-touch/state.json`에서 `touch_verified`와
+`touch_reports`를 확인한다. 원본 IOHIDFamily가 받은 활성 접점 수는 1, 2, 1, 0이다.
+실물 패널과 사용자 공간 제스처 검증이 남았다.
+
+루트 볼륨 UUID는 `04769D26-2CA0-4825-B443-E2E5F88300F2`다. APFS에서
+`system-volume-auth-blob`과 `root-snapshot-name` 조회 실패 후 마운트를 완료했다.
+VirtIO 대조 시험은 실제 루트 vnode의 `FSIOC_KERNEL_ROOTAUTH` 호출과 반환을 관찰해
+`EAUTH (80)`을 확인했다. 21H461 BuildManifest의 SystemVolume 항목은
+`Firmware/044-76040-038.dmg.root_hash`이며 Personalize가 참인 IM4P다.
+실제 USB의 OS 컨테이너에서 이 UUID의 볼륨이 System 역할이며 `Sealed: No`,
+스냅샷 0개임을 확인했다. 재검사할 때 Mac에서 `diskutil apfs list`로 외장 물리
+파티션과 연결된 System 볼륨을 찾고 `diskutil info -plist <볼륨>`의 VolumeUUID와
+Sealed, `diskutil apfs listSnapshots <볼륨>`의 스냅샷 목록을 확인한다.
+EFI 파일 갱신은 시스템 볼륨의 봉인이나 스냅샷 생성 절차를 수행하지 않는다.
+
+장치 상태와 날짜 변환 회귀 검사는 빌더에서 실행한다.
+
+```sh
+g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  "$pkg/Tests/XnuBoardStateTest.cpp" -o "$T70_BUILD_OUTPUT/test-xnu-board"
+"$T70_BUILD_OUTPUT/test-xnu-board"
+rm "$T70_BUILD_OUTPUT/test-xnu-board"
+```
+
+### 2026-12-29 USB OTG 실기기 결과
+
+Mac에서 EFI, OS, SystemOS와 두 GPT의 쓰기 후 읽기 검증이 완료됐다. T70 Pro는 USB EFI에서
+XNU에 진입해 AppleImage4와 AMFI 초기화 및 BSD 초기화 일부까지 진행했다. 화면에서 확인한
+중단 원인은 `AMFI: No PMGR?`다. 같은 문구가 USB 커널
+`8a919c38bec378718abb479897b59c4f961b85e91018327d12005b27b58cbc84`의 원본 AMFI에 있다.
+빌드에는 ApplePMGR 모듈이 들어갔지만, 실기기에서 AMFI가 필요한 PMGR 서비스는 게시되지 않았다.
+사진에는 XNU의 USB 섹터 일치나 루트 마운트 성공이 기록되지 않았다.
+
+패닉 출력에서 화면과 직렬 출력 대체 경로가 같은 콘솔을 쓸 때 한 글자가 두 번 나오는 문제는
+XNU 소스에서 수정했다. 패닉 경로와 로그 저장은 유지한다.
+
+### 펌웨어 종료 뒤 USB 읽기 검사
+
+기존 USB의 FAT EFI 볼륨에서 `EFI/BOOT/BOOTAA64.EFI` 한 파일을
+빌더의 `external-usb/usb-read-test/BOOTAA64.EFI`로 교체한다. 같은 런처는
+`build.sh xnuboot`의 `XnuStage/EFI/Teclast/T70XnuBoot.efi`에서 만들 수 있다.
+부트 메뉴의 볼륨 위 또는 U로 읽기 검사를 시작한다.
+
+UEFI에서 부팅 USB의 GPT CRC 및 두 APFS 컨테이너 헤더를 확인한다. ExitBootServices 뒤에는
+커널과 동일한 MUSB 호스트 인계 검사와 USB BOT 전송 코드로 장치를 다시 열고, EFI·OS·SystemOS
+섹터의 CRC를 앞서 읽은 값과 비교한다. 화면 아래 여섯 칸은 차례로 펌웨어 종료, 호스트 인계,
+USB 디스크 재연결, EFI, OS, SystemOS다. 통과는 초록색이고 실패는 X로 표시된다.
+결과를 찍은 뒤 전원 버튼을 길게 눌러 재시작하면 된다. 이 검사는 실제 APFS 마운트나
+iPadOS의 서명 검증 결과를 판정하지 않는다.
+
+### 이전 패닉과 2026-12-29 재검증
+
+- 12월 27일 사진에는 주소 0을 읽다가 난 `Kernel data abort`가 있다
+  (`ESR=0x96000005`, `FAR=0`). 같은 날의 `937efba8` 기록에서 당시 T70 ADT의 GIC
+  노드에 `AAPL,phandle`이 빠졌던 사실을 확인했다. 원래 XNU는 이 인터럽트 공급자를 찾지
+  못하면 NULL을 통해 셀 수를 읽었다. 당시 바이너리 해시가 없어 사진의 명령어 주소까지
+  확정할 수는 없다. ADT의 참조를 고친 데 이어 XNU `3ca5eb0`에서 공급자 누락과 잘린
+  인터럽트 경로를 커널에서 직접 거부하도록 수정했다. 올바른 직결 및 매핑 경로와 오류
+  반환을 모의 입력으로 확인했다.
+- `failed to get manifest properties`가 보였던 초기 빌드에는 Image4에 필요한 ADT 노드가
+  빠져 있었다. 현재 장비용 ADT에서 Image4와 AMFI 초기화까지 진행되는 것을 확인했다.
+- `IOCPUInterruptController: not registry member at registerService()`는 컨트롤러가
+  플랫폼 공급자에 연결되기 전에 등록을 시도해서 발생했다. XNU `554b898`에서 등록 순서와
+  인터럽트 벡터 범위 검사를 수정했다. 새 QEMU 기록에서 등록 오류 없이 GIC 및 타이머 초기화와 루트 선택을 확인했다.
+- 실기기의 `AMFI: No PMGR?`는 여전히 남아 있다. 순정 MT6789 장치 트리에서는
+  PSCI와 SCPSYS가 확인되지만, 원본 AMFI가 요구하는 동작을 제공하는 공급자는 확인되지 않았다.
+
+외장 USB에 기록했던 동일한 GPT 이미지 파일을 QEMU의 VirtIO 디스크에 읽기 전용으로 연결하면,
+APFS 시스템 볼륨 UUID와 읽기 전용 마운트가 확인된다. 원본 Apple APFS 루트 인증 결과는
+`EAUTH (80)`이며, 이 단계에서 사용자 공간에 진입하지 않았다. 이미지의 앞뒤 해시는 같다.
+이 결과는 QEMU의 저장장치·인증 검증이며 실기기의 MUSB 읽기나 AMFI 통과는 별도다.
+
+T70 ADT의 인터럽트 참조를 옮긴 QEMU 시험에서 타이머 인터럽트와 루트 선택을 확인했다.
+캡처한 콘솔에 인터럽트 매핑 오류나 패닉은 없었다. 가상 GIC를 사용하므로 이 결과는
+T70 실기기 재시험과 구분한다.
+
+```sh
+python3 "$x/qemu-check.py" --prelink security --checkpoint root-entry --cpu cortex-a55 --firmware-el 2 --t70-interrupts
+python3 "$x/qemu-check.py" --prelink security-t70-external-apfs --checkpoint root-auth --cpu cortex-a55 --firmware-el 2
+```
+
+결과는 `analysis/xnu-qemu-prelink-security-t70-external-apfs-root-auth-a55-el2-execution.json`에 있다.
 
 ## 후속 단계와 통과 조건
 

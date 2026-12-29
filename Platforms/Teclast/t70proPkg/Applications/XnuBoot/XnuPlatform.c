@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "XnuPlatform.h"
+#include "../../Library/T70ExternalBootMedia.h"
 #include <Library/BaseMemoryLib.h>
 #include <Library/FdtLib.h>
 #include <Library/MtkDisplayCore.h>
@@ -21,6 +22,24 @@ STATIC BOOLEAN CellsAre(CONST VOID *Tree,INT32 Node,CONST CHAR8 *Key,CONST UINT3
     if (Fdt32ToCpu(Value)!=Values[I]) return FALSE;
   }
   return TRUE;
+}
+BOOLEAN T70XnuHasSdController(CONST VOID *Tree) {
+  STATIC CONST UINT32 Registers[] = {0, T70_SD_MSDC_BASE, 0, T70_SD_MSDC_SIZE,
+                                    0, 0x11ef0000U, 0, 0x1000U};
+  STATIC CONST UINT32 HostId[] = {1};
+  INT32 Node = FdtPathOffset(Tree, "/soc/mmc@11240000");
+  return Node >= 0 && Enabled(Tree, Node) &&
+         StringIs(Tree, Node, "compatible", "mediatek,mt6789-mmc", sizeof("mediatek,mt6789-mmc")) &&
+         CellsAre(Tree, Node, "reg", Registers, ARRAY_SIZE(Registers)) &&
+         CellsAre(Tree, Node, "host-index", HostId, ARRAY_SIZE(HostId));
+}
+BOOLEAN T70XnuHasUsbController(CONST VOID *Tree) {
+  STATIC CONST UINT32 Registers[] = {0, T70_USB_MUSB_BASE, 0, T70_USB_MUSB_SIZE,
+                                    0, T70_USB_PHY_BASE, 0, T70_USB_PHY_SIZE};
+  INT32 Node = FdtPathOffset(Tree, "/soc/usb0@11200000");
+  return Node >= 0 && Enabled(Tree, Node) &&
+         StringIs(Tree, Node, "compatible", "mediatek,mt6789-usb20", sizeof("mediatek,mt6789-usb20")) &&
+         CellsAre(Tree, Node, "reg", Registers, ARRAY_SIZE(Registers));
 }
 EFI_STATUS T70XnuValidatePlatform(CONST VOID *Tree,UINTN Bytes,
   CONST VOID *Map,UINTN MapBytes,UINTN MapStride,

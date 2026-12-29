@@ -1370,7 +1370,11 @@ static void t70p_charger_input(void)
     t70p_pmic_event(53, t70p.vbus_mv >= 3900);
 }
 
-static T70pChip *const t70p_chips[] = { &t70p_sc.chip, &t70p_tcpc.chip };
+#include "t70-himax-board.inc"
+
+static T70pChip *const t70p_chips[] = {
+    &t70p_sc.chip, &t70p_tcpc.chip, &t70_hx.chip
+};
 
 /*
  * I2C controllers (stock i2c-mt65xx.c, mt6983 register layout with 32-bit
@@ -1581,6 +1585,7 @@ static void t70p_i2c_reset(void)
                                 t70p_sc_reset }, t70p_sc_poke, t70p_sc_peek };
         t70p_tcpc = (T70pFile){ { 6, 0x4e, t70p_file_write, t70p_file_read,
                                   t70p_tcpc_reset }, t70p_tcpc_poke, NULL };
+        t70_hx.chip = (T70pChip){ 0, 0x48, t70_hx_write, t70_hx_read, t70_hx_reset };
         wired = true;
     }
     memset(t70p.i2c, 0, sizeof(t70p.i2c));
@@ -2571,6 +2576,9 @@ static void t70_platform_init(T70Test *s, MachineState *machine,
         { "lid-closed", &t70p.lid_closed, t70p_lid_changed },
         /* any pad: pin number, +0x100 = high */
         { "pad", &t70p.pad_set, t70p_pad_changed },
+        { "himax-present", &t70_hx.present, t70_hx_present },
+        { "himax-contact0", &t70_hx.contact[0], t70_hx_changed },
+        { "himax-contact1", &t70_hx.contact[1], t70_hx_changed },
         /* USB-C: input voltage; partner 1 source, 2 sink, +0x10 on CC2; reads
          * 1 while the tablet feeds VBUS, for a test that plugs the device */
         { "vbus-mv", &t70p.vbus_mv, t70p_charger_input },

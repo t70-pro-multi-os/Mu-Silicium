@@ -4,6 +4,7 @@
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include "../Applications/XnuBoot/XnuBoot.c"
 
@@ -11,10 +12,24 @@ EFI_BOOT_SERVICES Services;EFI_BOOT_SERVICES *gBS=&Services;
 EFI_SYSTEM_TABLE System;EFI_SYSTEM_TABLE *gST=&System;
 EFI_GUID gFdtTableGuid,gEfiLoadedImageProtocolGuid,gEfiBlockIoProtocolGuid;
 EFI_GUID gEfiSimpleFileSystemProtocolGuid,gUniXNULoaderProtocolGuid,gEfiEventExitBootServicesGuid,gEfiGraphicsOutputProtocolGuid;
+EFI_GUID gEfiDevicePathProtocolGuid,gEfiUsbIoProtocolGuid;
 static EFI_LOADED_IMAGE_PROTOCOL Own;
 static EFI_BLOCK_IO_PROTOCOL Block;static EFI_BLOCK_IO_MEDIA Media;
 static EFI_SIMPLE_FILE_SYSTEM_PROTOCOL Fs;static EFI_SIMPLE_TEXT_INPUT_PROTOCOL Console;
 static UNIXNU_LOADER_PROTOCOL Loader;
+static EFI_BLOCK_IO_PROTOCOL RawCard;
+static EFI_BLOCK_IO_MEDIA RawMedia;
+static struct {
+  VENDOR_DEVICE_PATH Host;
+  union { SD_DEVICE_PATH Sd; USB_DEVICE_PATH Usb; } Slot;
+  HARDDRIVE_DEVICE_PATH Partition;
+  EFI_DEVICE_PATH_PROTOCOL End;
+} VolumePath;
+static EFI_USB_IO_PROTOCOL UsbIo;
+static unsigned RawReads;
+static unsigned UsbProbes;
+static UINTN PathPrefix;
+static UINT8 VolumePathBytes[sizeof(VolumePath)];
 static EFI_DEVICE_PATH_PROTOCOL EndPath={END_DEVICE_PATH_TYPE,END_ENTIRE_DEVICE_PATH_SUBTYPE,{4,0}};
 static UINT8 Tree[256];
 static EFI_EVENT_NOTIFY Notify;
@@ -31,7 +46,10 @@ enum {
   OK, BAD_MAGIC, BAD_HANDOFF, WRONG_TREE, BAD_SIZE, BAD_FDT,
   BAD_RESERVATIONS, BAD_SEC_MARKER, BAD_MAP_VERSION, GROW_MAP,
   NO_OWN, INTERNAL_MEDIA, NO_MEDIA, NO_FS, NO_KERNEL_FILE, OPEN_VOLUME_ERROR,
-  NO_PRELINK, NO_IMAGE4, NO_AMFI, MALFORMED_COMMAND, TRUNCATED_PRELINK, EXISTING_LOADER, LOCATE_ERROR,
+  NO_PRELINK, NO_IMAGE4, NO_AMFI, MALFORMED_COMMAND, TRUNCATED_PRELINK,
+  FOREIGN_REMOVABLE, SD_NOT_READY, BAD_SD_GEOMETRY, WRONG_SD_PARENT,
+  SD_READ_ERROR, SD_MEDIA_CHANGED, USB_FIXED, USB_BAD_CLASS, USB_4K,
+  EXISTING_LOADER, LOCATE_ERROR,
   NO_PATH_MEMORY, LOAD_ERROR, LOAD_SECURITY, EVENT_ERROR, START_ERROR,
   NO_PROTOCOL, OLD_REVISION, NO_BOOT, WATCHDOG_ERROR, BOOT_RETURNS_SUCCESS,
   BOOT_RETURNS_AFTER_EXIT, START_RETURNS_AFTER_EXIT, CLOSE_EVENT_ERROR, UNLOAD_ERROR, NO_GOP, BAD_PLATFORM
@@ -45,12 +63,38 @@ EFI_STATUS T70XnuValidatePlatform(CONST VOID *P,UINTN N,CONST VOID *Map,UINTN By
   assert(Stride==sizeof(EFI_MEMORY_DESCRIPTOR) && G && M==0 && F==13000000);
   return Fault==BAD_PLATFORM?EFI_UNSUPPORTED:EFI_SUCCESS;
 }
+BOOLEAN T70XnuHasSdController(CONST VOID *P) {
+  assert(P == Tree);
+  return TRUE;
+}
+BOOLEAN T70XnuHasUsbController(CONST VOID *P) {
+  assert(P == Tree);
+  return TRUE;
+}
+static BOOLEAN UsesUsb(void) {
+  return Fault == USB_FIXED || Fault == USB_BAD_CLASS || Fault == USB_4K;
+}
 static BOOLEAN Same16(CONST CHAR16 *A,CONST CHAR16 *B) {
   while (*A && *A==*B) { A++;B++; }return *A==*B;
 }
 static VOID Active(VOID) { assert(!Exited); }
+
+VOID *EFIAPI CopyMem(VOID *Destination, CONST VOID *Source, UINTN Length) {
+  Active();
+  return memmove(Destination, Source, Length);
+}
+
+VOID *EFIAPI ZeroMem(VOID *Buffer, UINTN Length) {
+  Active();
+  return memset(Buffer, 0, Length);
+}
 UINT32 EFIAPI ReadUnaligned32(CONST VOID *Pointer) {
   UINT32 Value;
+  memcpy(&Value, Pointer, sizeof(Value));
+  return Value;
+}
+UINT16 EFIAPI ReadUnaligned16(CONST VOID *Pointer) {
+  UINT16 Value;
   memcpy(&Value, Pointer, sizeof(Value));
   return Value;
 }
@@ -232,6 +276,9 @@ static EFI_STATUS EFIAPI Protocol(EFI_HANDLE Handle,EFI_GUID *Guid,VOID **Out) {
     if (Fault==NO_OWN) { return EFI_NOT_FOUND; }*Out=&Own;return EFI_SUCCESS;
   }
   if (Handle==(EFI_HANDLE)2 && Guid==&gEfiBlockIoProtocolGuid) { *Out=&Block;return EFI_SUCCESS; }
+  if (Handle==(EFI_HANDLE)2 && Guid==&gEfiDevicePathProtocolGuid) { *Out=VolumePathBytes;return EFI_SUCCESS; }
+  if (Handle==(EFI_HANDLE)8 && Guid==&gEfiUsbIoProtocolGuid) { *Out=&UsbIo;return EFI_SUCCESS; }
+  if (Handle==(EFI_HANDLE)7 && Guid==&gEfiBlockIoProtocolGuid) { *Out=&RawCard;return EFI_SUCCESS; }
   if (Handle==(EFI_HANDLE)2 && Guid==&gEfiSimpleFileSystemProtocolGuid) {
     if (Fault==NO_FS) { return EFI_NOT_FOUND; }*Out=&Fs;return EFI_SUCCESS;
   }
@@ -240,6 +287,90 @@ static EFI_STATUS EFIAPI Protocol(EFI_HANDLE Handle,EFI_GUID *Guid,VOID **Out) {
   }
   assert(0);return EFI_NOT_FOUND;
 }
+static EFI_STATUS EFIAPI LocateSdCard(EFI_GUID *Guid, EFI_DEVICE_PATH_PROTOCOL **Path,
+                                         EFI_HANDLE *Card) {
+  Active();
+  assert(!memcmp(*Path, VolumePathBytes, PathPrefix));
+  if (Guid == &gEfiUsbIoProtocolGuid) {
+    assert(UsesUsb());
+    *Path = (EFI_DEVICE_PATH_PROTOCOL *)((UINT8 *)*Path + PathPrefix);
+    *Card = (EFI_HANDLE)8;
+    return EFI_SUCCESS;
+  }
+  assert(Guid == &gEfiBlockIoProtocolGuid);
+  if (Fault != WRONG_SD_PARENT)
+    *Path = (EFI_DEVICE_PATH_PROTOCOL *)((UINT8 *)*Path + PathPrefix);
+  assert(Fault == WRONG_SD_PARENT || IsPathNode(*Path, END_DEVICE_PATH_TYPE,
+                                               END_ENTIRE_DEVICE_PATH_SUBTYPE, sizeof(**Path)));
+  *Card = (EFI_HANDLE)7;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI ReadSdBlock(EFI_BLOCK_IO_PROTOCOL *Io, UINT32 Id, EFI_LBA Lba,
+                                       UINTN Bytes, VOID *Buffer) {
+  Active();
+  assert(Io == &RawCard && Id == 9 && Lba == 2048 && Bytes == RawMedia.BlockSize);
+  RawReads++;
+  if (Fault == SD_READ_ERROR) return EFI_DEVICE_ERROR;
+  if (Fault == SD_MEDIA_CHANGED) RawMedia.MediaId++;
+  memset(Buffer, 0x70, Bytes);
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI Crc32(VOID *Buffer, UINTN Bytes, UINT32 *Crc) {
+  Active();
+  assert(RawReads == 1 && Bytes == RawMedia.BlockSize);
+  for (UINTN I = 0; I < Bytes; I++) assert(((UINT8 *)Buffer)[I] == 0x70);
+  *Crc = 0xa1020304;
+  return EFI_SUCCESS;
+}
+
+EFI_STATUS T70RunUsbProbe(EFI_HANDLE Image, CONST EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,
+                          CONST T70_EXTERNAL_MEDIA *Media) {
+  Active();
+  assert(Image == (EFI_HANDLE)1 && Gop && Media->Io == &RawCard);
+  assert(Media->Kind == T70_DISK_USB && Media->LastBlock == 0x12345678U &&
+         Media->ProbeLba == 2048 && Media->ProbeCrc == 0xa1020304 &&
+         Media->Interface == 2 && Media->BlockSize == 512);
+  UsbProbes++;
+  return EFI_LOAD_ERROR;
+}
+
+static EFI_STATUS EFIAPI UsbDescriptor(EFI_USB_IO_PROTOCOL *Io, EFI_USB_INTERFACE_DESCRIPTOR *Desc) {
+  Active();
+  assert(UsesUsb() && Io == &UsbIo);
+  *Desc = (EFI_USB_INTERFACE_DESCRIPTOR){.InterfaceNumber = 2, .InterfaceClass = 8,
+    .InterfaceSubClass = 6, .InterfaceProtocol = Fault == USB_BAD_CLASS ? 0x62 : 0x50};
+  return EFI_SUCCESS;
+}
+
+UINTN EFIAPI UnicodeSPrint(CHAR16 *Buffer, UINTN BufferSize, CONST CHAR16 *Format, ...) {
+  char Format8[224], Text8[224];
+  UINTN Index = 0, Capacity = BufferSize / sizeof(CHAR16);
+  int Written;
+  va_list Arguments;
+  va_start(Arguments, Format);
+  assert(Format[0] == '%' && Format[1] == 's');
+  CONST CHAR16 *Prefix = va_arg(Arguments, CONST CHAR16 *);
+  while (Prefix[Index]) {
+    assert(Index + 1 < sizeof(Format8) && Prefix[Index] <= 0x7f);
+    Format8[Index] = (char)Prefix[Index];
+    Index++;
+  }
+  Format += 2;
+  for (; *Format; Format++, Index++) {
+    assert(Index + 1 < sizeof(Format8) && *Format <= 0x7f);
+    Format8[Index] = (char)*Format;
+  }
+  Format8[Index] = 0;
+  Written = vsnprintf(Text8, sizeof(Text8), Format8, Arguments);
+  va_end(Arguments);
+  if (Written < 0 || (UINTN)Written >= Capacity || (UINTN)Written >= sizeof(Text8)) return 0;
+  for (Index = 0; Index < (UINTN)Written; Index++) Buffer[Index] = (UINT8)Text8[Index];
+  Buffer[Written] = 0;
+  return (UINTN)Written;
+}
+
 static EFI_STATUS EFIAPI Locate(EFI_GUID *Guid,VOID *Registration,VOID **Out) {
   Active();
   if (Guid==&gEfiGraphicsOutputProtocolGuid) {
@@ -294,7 +425,17 @@ static EFI_STATUS EFIAPI Boot(UNIXNU_LOADER_PROTOCOL *This,CONST UNIXNU_LOADER_B
   Active();Boots++;
   assert(This==&Loader && Request && Request->Volume==(EFI_HANDLE)2);
   assert(Same16(Request->KernelPath,L"\\xnu\\kernel.macho"));
-  assert(Same16(Request->BootArgs,L"-v keepsyms=1 debug=0x14e maxcpus=6"));
+  if (Fault == FOREIGN_REMOVABLE) {
+    assert(!RawReads && Same16(Request->BootArgs, mBootArgs));
+  } else {
+    assert(RawReads == 1);
+    CONST CHAR16 *Expected = Fault == USB_4K
+      ? L"-v keepsyms=1 debug=0x14e maxcpus=6 t70-media=2 t70-last=0x12345678 t70-lba=0x00000800 t70-crc=0xa1020304 t70-bs=4096 t70-port=0 t70-if=2"
+      : UsesUsb()
+        ? L"-v keepsyms=1 debug=0x14e maxcpus=6 t70-media=2 t70-last=0x12345678 t70-lba=0x00000800 t70-crc=0xa1020304 t70-bs=512 t70-port=0 t70-if=2"
+        : L"-v keepsyms=1 debug=0x14e maxcpus=6 t70-media=1 t70-last=0x12345678 t70-lba=0x00000800 t70-crc=0xa1020304 t70-bs=512 t70-port=0 t70-if=0";
+    assert(Same16(Request->BootArgs, Expected));
+  }
   assert(!Request->DeviceTree && !Request->DeviceTreeSize && !Request->Ramdisk &&
          !Request->RamdiskSize && !Request->Kexts && !Request->KextCount);
   if (Fault==BOOT_RETURNS_AFTER_EXIT) SimulateExit();
@@ -349,6 +490,44 @@ static VOID Reset(int Scenario) {
   Media.RemovableMedia=Scenario!=INTERNAL_MEDIA;Block.Media=&Media;
   Loader.Revision=Scenario==OLD_REVISION?UNIXNU_LOADER_REVISION_1:UNIXNU_LOADER_REVISION;
   Loader.Boot=Scenario==NO_BOOT?NULL:Boot;
+  VolumePath.Host = (VENDOR_DEVICE_PATH){
+    {HARDWARE_DEVICE_PATH, HW_VENDOR_DP, {sizeof(VENDOR_DEVICE_PATH), 0}},
+    {0xb615f1f5, 0x5088, 0x43cd, {0x80, 0x9c, 0xa1, 0x6e, 0x52, 0x48, 0x7d, 1}}
+  };
+  if (Fault == FOREIGN_REMOVABLE) VolumePath.Host.Guid.Data4[7] = 0;
+  VolumePath.Slot.Sd = (SD_DEVICE_PATH){{MESSAGING_DEVICE_PATH, MSG_SD_DP, {sizeof(SD_DEVICE_PATH), 0}}, 0};
+  if (UsesUsb()) {
+    const EFI_GUID Guid = MTK_MUSB_HOST_PLATFORM_READY_PROTOCOL_GUID;
+    VolumePath.Host.Guid = Guid;
+    VolumePath.Slot.Usb = (USB_DEVICE_PATH){{MESSAGING_DEVICE_PATH, MSG_USB_DP, {sizeof(USB_DEVICE_PATH), 0}}, 0, 2};
+    UsbIo.UsbGetInterfaceDescriptor = UsbDescriptor;
+    Media.RemovableMedia = FALSE;
+  }
+  VolumePath.Partition = (HARDDRIVE_DEVICE_PATH){
+    .Header = {MEDIA_DEVICE_PATH, MEDIA_HARDDRIVE_DP, {sizeof(HARDDRIVE_DEVICE_PATH), 0}},
+    .PartitionNumber = 1,
+    .PartitionStart = 2048,
+    .PartitionSize = Fault == BAD_SD_GEOMETRY ? 0 : 0x8000,
+  };
+  VolumePath.End = EndPath;
+  const UINTN SlotBytes = UsesUsb() ? sizeof(VolumePath.Slot.Usb) : sizeof(VolumePath.Slot.Sd);
+  PathPrefix = sizeof(VolumePath.Host) + SlotBytes;
+  memcpy(VolumePathBytes, &VolumePath.Host, sizeof(VolumePath.Host));
+  memcpy(VolumePathBytes + sizeof(VolumePath.Host), &VolumePath.Slot, SlotBytes);
+  memcpy(VolumePathBytes + PathPrefix, &VolumePath.Partition, sizeof(VolumePath.Partition));
+  memcpy(VolumePathBytes + PathPrefix + sizeof(VolumePath.Partition), &VolumePath.End, sizeof(VolumePath.End));
+  Media.LogicalPartition = TRUE;
+  Media.LastBlock = 0x7fff;
+  Media.BlockSize = Fault == USB_4K ? T70_DISK_MAX_BLOCK_BYTES : T70_SD_BLOCK_BYTES;
+  RawMedia = (EFI_BLOCK_IO_MEDIA){
+    .MediaId = 9, .RemovableMedia = !UsesUsb(), .MediaPresent = Fault != SD_NOT_READY,
+    .BlockSize = Media.BlockSize, .LastBlock = 0x12345678U
+  };
+  RawCard.Media = &RawMedia;
+  RawCard.ReadBlocks = ReadSdBlock;
+  RawReads = UsbProbes = 0;
+  Services.LocateDevicePath = LocateSdCard;
+  Services.CalculateCrc32 = Crc32;
   Services.HandleProtocol=Protocol;Services.LocateProtocol=Locate;Services.LoadImage=Load;
   Services.StartImage=Start;Services.UnloadImage=Unload;Services.CreateEventEx=Event;
   Services.CloseEvent=Close;Services.SetWatchdogTimer=Watchdog;Services.WaitForEvent=Wait;
@@ -398,6 +577,15 @@ int main(int Argc, char **Argv) {
     {NO_AMFI,EFI_NOT_FOUND,0,0,0,0,0,0},
     {MALFORMED_COMMAND,EFI_COMPROMISED_DATA,0,0,0,0,0,0},
     {TRUNCATED_PRELINK,EFI_COMPROMISED_DATA,0,0,0,0,0,0},
+    {FOREIGN_REMOVABLE,EFI_LOAD_ERROR,1,1,1,1,1,1},
+    {SD_NOT_READY,EFI_NO_MEDIA,0,0,0,0,0,0},
+    {BAD_SD_GEOMETRY,EFI_COMPROMISED_DATA,0,0,0,0,0,0},
+    {WRONG_SD_PARENT,EFI_NOT_READY,0,0,0,0,0,0},
+    {SD_READ_ERROR,EFI_DEVICE_ERROR,0,0,0,0,0,0},
+    {SD_MEDIA_CHANGED,EFI_MEDIA_CHANGED,0,0,0,0,0,0},
+    {USB_FIXED,EFI_LOAD_ERROR,1,1,1,1,1,1},
+    {USB_BAD_CLASS,EFI_UNSUPPORTED,0,0,0,0,0,0},
+    {USB_4K,EFI_LOAD_ERROR,1,1,1,1,1,1},
     {EXISTING_LOADER,EFI_ALREADY_STARTED,0,0,0,0,0,0},
     {LOCATE_ERROR,EFI_DEVICE_ERROR,0,0,0,0,0,0},
     {NO_PATH_MEMORY,EFI_OUT_OF_RESOURCES,0,0,0,0,0,0},
@@ -416,7 +604,7 @@ int main(int Argc, char **Argv) {
   };
   for (unsigned I=0;I<sizeof(Cases)/sizeof(Cases[0]);I++) {
     CONST CHAR16 *Step;
-    Reset(Cases[I].Scenario);EFI_STATUS S=BootXnu((EFI_HANDLE)1, &Step);
+    Reset(Cases[I].Scenario);EFI_STATUS S=BootXnu((EFI_HANDLE)1, &Step, FALSE);
     assert(Step != NULL);
     if (Cases[I].Scenario == GROW_MAP) assert(MapReads == 2);
     if (Cases[I].Scenario >= NO_KERNEL_FILE && Cases[I].Scenario <= TRUNCATED_PRELINK) {
@@ -433,7 +621,7 @@ int main(int Argc, char **Argv) {
     Reset(I);
     if (setjmp(HaltJump)==0) {
       CONST CHAR16 *Step;
-      (void)BootXnu((EFI_HANDLE)1, &Step);
+      (void)BootXnu((EFI_HANDLE)1, &Step, FALSE);
       assert(0);
     }
     assert(Halted && Notify && !Unloads && LiveAllocations==1);
@@ -456,9 +644,14 @@ int main(int Argc, char **Argv) {
     assert(KeyIndex == KeyCount && PollOpens == 2 && PollCloses == 2);
     assert(StartMessages == 1 && FailureMessages == 1);
   }
-  // The tablet's volume keys (up/down) never start the launcher.
-  Reset(OK);KeyCount=KeyIndex=0;PushKey(SCAN_UP,0);PushKey(SCAN_DOWN,0);PushKey(SCAN_ESC,0);
-  assert(UefiMain((EFI_HANDLE)1,&System)==EFI_ABORTED && Loads==0);
+  // Volume down leaves the boot menu idle; volume up selects only the USB test.
+  Reset(OK);KeyCount=KeyIndex=0;PushKey(SCAN_DOWN,0);PushKey(SCAN_ESC,0);
+  assert(UefiMain((EFI_HANDLE)1,&System)==EFI_ABORTED && Loads==0 && UsbProbes==0);
+  Reset(USB_FIXED);KeyCount=KeyIndex=0;PushKey(SCAN_UP,0);PushKey(SCAN_ESC,0);
+  assert(UefiMain((EFI_HANDLE)1,&System)==EFI_LOAD_ERROR && Loads==0 &&
+         RawReads==1 && UsbProbes==1 && KernelCloses==0);
+  Reset(OK);KeyCount=KeyIndex=0;PushKey(SCAN_NULL,L'u');PushKey(SCAN_ESC,0);
+  assert(UefiMain((EFI_HANDLE)1,&System)==EFI_UNSUPPORTED && Loads==0 && UsbProbes==0);
   // Input arrives on a later poll even without a WaitForKey event.
   Reset(BAD_HANDOFF);
   Console.WaitForKey = NULL;
@@ -474,6 +667,6 @@ int main(int Argc, char **Argv) {
   PollSetupStatus = EFI_DEVICE_ERROR;
   assert(UefiMain((EFI_HANDLE)1, &System) == EFI_DEVICE_ERROR && Loads == 0);
   assert(PollOpens == 1 && PollCloses == 1 && PollWaits == 0);
-  puts("PASS: 47 launcher cases (runtime DT, removable volume, loader lifecycle, exit guard, console polling, visible failure)");
+  puts("PASS: 58 launcher cases (runtime DT, external volume, USB and SD handoff, loader lifecycle, exit guard, console polling, visible failure)");
   return 0;
 }

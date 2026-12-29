@@ -19,6 +19,25 @@ sys.dont_write_bytecode = True
 from xnu_paths import KERNEL, LOGS, OUT, RELEASE
 from xnu_adt import read_nodes
 import uuid
+
+# Darwin 23 bsd/sys/fsctl.h, FSIOC_KERNEL_ROOTAUTH = _IOW('h', 51, uint32_t).
+ROOT_AUTH_IOCTL = 0x80046833
+
+
+def root_input_evidence(adt, log):
+    nodes = read_nodes(adt)
+    missing = []
+    for name, message in (
+        ("system-volume-auth-blob", "could not retrieve system-volume-auth-blob from device tree"),
+        ("root-snapshot-name", "failed to get root-snapshot-name from DT"),
+    ):
+        if message in log and not any(props.get(name) for props in nodes.values()):
+            missing.append(name)
+    return {"missing_dt_inputs_reported_by_apfs": missing,
+            "manifest_lookup_enoent": "apfs_extract_root_hash_and_manifest failed with error: No such file or directory (2)" in log,
+            "snapshot_lookup_enoent": "failed to retrieve default root snapshot xid: No such file or directory (2)" in log}
+
+
 def parse_root_matching_log(kernel_log):
     waiting = list(re.finditer(r"Waiting on\s*(<dict\b[^>]*>)", kernel_log))
     if not waiting:
@@ -183,7 +202,7 @@ parser.add_argument("--t70-interrupts", action="store_true",
                     help="Use the staged T70 interrupt references with QEMU GIC addresses")
 parser.add_argument("--firmware-el", choices=(1, 2), type=int, default=1,
                     help="Start the EFI firmware at EL1 or EL2 and check the EL1 kernel checkpoint")
-parser.add_argument("--prelink", choices=("image4", "security", "security-virtio", "security-t70-ufs", "security-t70-ufs-hfs", "security-t70-ufs-apfs"), help="Execute an isolated, pinned iOS module candidate")
+parser.add_argument("--prelink", choices=("image4", "security", "security-virtio", "security-t70-ufs", "security-t70-ufs-hfs", "security-t70-ufs-apfs", "security-t70-external-apfs"), help="Execute an isolated, pinned iOS module candidate")
 parser.add_argument("--negative-post", action="store_true", help="Corrupt only the VM copy of the POST integrity field")
 parser.add_argument("--view", action="store_true", help="Save a live read-only boot view and the final QEMU frame")
 parser.add_argument("--locked", action="store_true", help=argparse.SUPPRESS)
@@ -199,9 +218,11 @@ qemu_cpu = f"{args.cpu},cntfrq={counter_hz}" + (",pauth=on" if args.pauth else "
 qemu_machine = "virt,gic-version=3,acpi=off,virtualization=" + ("on" if args.firmware_el == 2 else "off")
 ufs_candidate = args.prelink in ("security-t70-ufs", "security-t70-ufs-hfs", "security-t70-ufs-apfs")
 hfs_candidate = args.prelink == "security-t70-ufs-hfs"
-apfs_candidate = args.prelink == "security-t70-ufs-apfs"
+external_candidate = args.prelink == "security-t70-external-apfs"
+apfs_candidate = external_candidate or args.prelink == "security-t70-ufs-apfs"
 root_media_key = "restore_root" if apfs_candidate else "synthetic_root"
-storage_candidate = args.prelink == "security-virtio" or ufs_candidate
+storage_candidate = args.prelink == "security-virtio" or ufs_candidate or external_candidate
+storage_variant = "t70-external" if external_candidate else "t70-ufs" if ufs_candidate else "virtio"
 if args.t70_interrupts and storage_candidate:
     parser.error("--t70-interrupts cannot be combined with the VirtIO storage fixture")
 if args.checkpoint in ("mount", "root-vnode", "init") and not hfs_candidate:
@@ -246,11 +267,11 @@ build = RELEASE / "AARCH64"
 stage = RELEASE / ("XnuStage" + os_suffix)
 build_record_path = OUT / ("analysis/xnu-kernel" + os_suffix + "-build.json")
 if storage_candidate:
-    build_record_path = OUT / ("analysis/xnu-kernel-t70-ufs-build.json" if ufs_candidate else "analysis/xnu-kernel-virtio-build.json")
+    build_record_path = OUT / f"analysis/xnu-kernel-{storage_variant}-build.json"
 build_record = json.loads(build_record_path.read_text())
 if storage_candidate:
     native_kernel = Path(build_record["image"]["stage"]).resolve()
-    expected_variant_kernel = (OUT / ("tools/xnu-prelink-ios/" + ("t70-ufs" if ufs_candidate else "virtio") + "-native/kernel.macho")).resolve()
+    expected_variant_kernel = (OUT / f"tools/xnu-prelink-ios/{storage_variant}-native/kernel.macho").resolve()
     if native_kernel != expected_variant_kernel:
         raise RuntimeError("VirtIO build record names the wrong isolated native image stage")
 else:
@@ -284,19 +305,20 @@ if args.prelink:
                 not prepared_driver.get("original_import_bindings") or
                 prepared_driver.get("unresolved_original_imports")):
             raise RuntimeError("VirtIO prelink provenance does not match the linked kernel build")
-if ufs_candidate:
-    ufs = build_record.get("t70_ufs", {})
-    if (not ufs.get("linked_into_kernel") or ufs.get("linked_kernel_sha256") != native_digest or
-            prelink_record.get("ufs_driver_metadata") != ufs):
-        raise RuntimeError("T70 UFS prelink provenance differs from the linked kernel")
-    for item in ufs["files"] + ufs["generated_fdt_files"]:
+if ufs_candidate or external_candidate:
+    hardware_key, report_key = (("t70_external", "external_driver_metadata") if external_candidate
+                                else ("t70_ufs", "ufs_driver_metadata"))
+    hardware_driver = build_record.get(hardware_key, {})
+    if (not hardware_driver.get("linked_into_kernel") or hardware_driver.get("linked_kernel_sha256") != native_digest or
+            prelink_record.get(report_key) != hardware_driver):
+        raise RuntimeError("T70 storage prelink provenance differs from the linked kernel")
+    for item in hardware_driver["files"] + hardware_driver.get("generated_fdt_files", []):
         path = Path(item["path"]).resolve()
-        if not any(path.is_relative_to(root) for root in (project, OUT, KERNEL)) or hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
-            raise RuntimeError("T70 UFS source changed after kernel build")
-    for path_key, hash_key in (("archive","archive_sha256"),("bindings","bindings_sha256"),
-                               ("catalogue_source","catalogue_source_sha256"),("catalogue_object","catalogue_object_sha256")):
-        if hashlib.sha256(Path(ufs[path_key]).read_bytes()).hexdigest() != ufs[hash_key]:
-            raise RuntimeError("T70 UFS archive or IOKit registration changed")
+        if not any(path.is_relative_to(root) for root in (project, OUT, KERNEL, KERNEL.parent / "t70pro-himax-touch")) or hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
+            raise RuntimeError("T70 storage source changed after kernel build")
+    for path_key in ("archive", "bindings", "catalogue_source", "catalogue_object"):
+        if hashlib.sha256(Path(hardware_driver[path_key]).read_bytes()).hexdigest() != hardware_driver[path_key + "_sha256"]:
+            raise RuntimeError("T70 storage archive or IOKit registration changed")
 for source, destination in ((build / "T70QemuXnu.efi", esp / "EFI/BOOT/BOOTAA64.EFI"),
                             (stage / "EFI/Teclast/DarwinBoot.efi", esp / "EFI/Teclast/DarwinBoot.efi"),
                             (kernel, esp / "xnu/kernel.macho")):
@@ -325,7 +347,24 @@ root_fixture = None
 root_fixture_sha256 = None
 root_matching_uuid = None
 if storage_candidate:
-    if apfs_candidate:
+    if external_candidate:
+        # Attach the same verified GPT and restore bytes as the physical USB.
+        # QEMU uses VirtIO for this test. The production USB driver is not active.
+        fixture_report_path = OUT / "external-usb/boot-media.json"
+        fixture_report = json.loads(fixture_report_path.read_text())
+        root_fixture = OUT / "external-usb/t70pro-usb.img"
+        root_fixture_sha256 = file_digest(root_fixture)
+        if (Path(fixture_report["image"]).resolve() != root_fixture.resolve() or
+                root_fixture_sha256 != fixture_report["image_sha256"] or
+                root_fixture.stat().st_size != fixture_report["image_bytes"] or
+                fixture_report.get("usb_block_bytes") != 512 or root_fixture.stat().st_size % 512 or
+                [p.get("name") for p in fixture_report.get("partitions", [])] != ["EFI", "OS", "SystemOS"]):
+            raise RuntimeError("The read-only USB image differs from the staged media report")
+        root_matching_uuid = str(uuid.UUID(fixture_report["root_volume_uuid"])).upper()
+        if root_matching_uuid != "04769D26-2CA0-4825-B443-E2E5F88300F2":
+            raise RuntimeError("The USB image does not select the verified iPadOS 17.7.11 system volume")
+        print("Verified the staged T70 USB image for read-only attachment through QEMU VirtIO", flush=True)
+    elif apfs_candidate:
         # Pin the restore disk for reproducibility. XNU independently asks
         # Apple's APFS driver to authenticate the mounted root.
         fixture_report_path = OUT / "analysis/xnu-ipados-qemu-disks.json"
@@ -515,6 +554,8 @@ root_layout_names = ("mount_devvp_offset", "mnt_rootfs_flag", "proc_pid_offset",
     "proc_cdir_offset", "proc_rdir_offset", "proc_fd_flags_offset", "proc_fd_flags_bytes", "fd_chroot_flag",
     "vnode_mount_offset", "vnode_type_offset", "vnode_type_bytes", "vnode_flags_offset", "vnode_flags_bytes",
     "vdir_type", "vroot_flag")
+if args.checkpoint == "root-auth" and apfs_candidate:
+    required_symbols += ("_VNOP_IOCTL", "_rootvnode")
 if args.checkpoint in ("root-vnode", "init"):
     required_symbols += ("_devfs_kernel_mount", "_rootvnode", "_rootvp", "_kernproc", "_initproc", "_load_init_program")
     required_symbols += tuple("_t70_ufs_" + name for name in root_layout_names)
@@ -559,7 +600,21 @@ gdb_script.write_text("\n".join([
     "if " + repr(args.checkpoint == "root-auth") + " and out.get('mount_return_x0') == 0:",
     "    gdb.execute('disable 2 3')",
     "    gdb.execute('hbreak *' + hex(" + str(root_auth_symbol) + "))",
+    "    if " + repr(apfs_candidate) + ":",
+    "        _entry = " + str(symbols.get("_VNOP_IOCTL", 0)),
+    "        _ioctl = gdb.Breakpoint('*' + hex(_entry), type=gdb.BP_HARDWARE_BREAKPOINT)",
+    "        _ioctl.condition = '$x1 == " + hex(ROOT_AUTH_IOCTL) + "'",
     "    gdb.execute('continue')",
+    "    if " + repr(apfs_candidate) + " and int(gdb.parse_and_eval('$pc')) == _entry:",
+    "        _ioctl.enabled = False",
+    "        _root = int.from_bytes(gdb.selected_inferior().read_memory(" + str(symbols.get("_rootvnode", 0)) + ", 8), 'little')",
+    "        _return = int(gdb.parse_and_eval('$x30')) & ((1<<64)-1)",
+    "        out['root_ioctl'] = {'command':int(gdb.parse_and_eval('$x1')), 'root_vnode':bool(_root and _root == (int(gdb.parse_and_eval('$x0')) & ((1<<64)-1)))}",
+    "        _returned = gdb.Breakpoint('*' + hex(_return), type=gdb.BP_HARDWARE_BREAKPOINT, temporary=True)",
+    "        gdb.execute('continue')",
+    "        if int(gdb.parse_and_eval('$pc')) == _return:",
+    "            out['root_ioctl']['errno'] = int(gdb.parse_and_eval('$x0')) & 0xffffffff",
+    "            gdb.execute('continue')",
     "out['root_setup_entry_observed'] = False",
     "out['init_entry_observed'] = False",
     "if " + repr(root_vnode_probe) + " and out.get('mount_return_pc') == out.get('mount_return_address') and out.get('mount_return_x0') == 0:",
@@ -705,7 +760,10 @@ if virtio_runtime:
 command.extend(["-cpu", qemu_cpu, "-smp", "1", "-m", "1024", "-bios", str(firmware), "-display", "none",
                 "-serial", "file:" + str(logs / "serial.log"), "-monitor", "none", "-nic", "none", "-device", "ramfb",
                 "-drive", "if=none,id=esp,format=raw,readonly=on,file=fat:ro:" + str(esp),
-                "-device", "virtio-blk-pci,drive=esp"])
+                "-device", "virtio-blk-pci,drive=esp" + (",bootindex=1" if external_candidate else "")])
+if external_candidate:
+    # The physical image contains a bootable ESP too. Start the VM's launcher first.
+    command.extend(["-boot", "strict=on"])
 if virtio_runtime:
     command.extend(["-drive", "if=none,id=root,format=raw,readonly=on,file=" + str(root_fixture),
                     "-device", "virtio-blk-device,drive=root,bus=" + virtio_runtime["bus"]])
@@ -925,7 +983,14 @@ try:
                     }
                     if hfs_candidate and auth_error != 102:
                         raise RuntimeError("The HFS control did not receive the expected EOPNOTSUPP refusal")
-                    report["root_authentication"]["apple_apfs_ioctl_observed"] = apfs_candidate
+                    ioctl = observed.get("root_ioctl", {})
+                    direct = (ioctl.get("command") == ROOT_AUTH_IOCTL and ioctl.get("root_vnode") is True
+                              and ioctl.get("errno") == auth_error)
+                    report["root_authentication"]["apple_apfs_ioctl_observed"] = direct
+                    if apfs_candidate:
+                        report["root_authentication"].update(root_input_evidence(adt, observed.get("kernel_log_tail", "")))
+                        if not direct:
+                            raise RuntimeError("APFS root vnode ioctl and final authentication result do not agree")
                     report["filesystem_mount"]["volume_authentication"] = "accepted" if auth_error == 0 else "refused"
                 if root_vnode_probe:
                     vnode_proof = root_vnode_evidence(observed)
@@ -973,6 +1038,11 @@ try:
                 ("armdt_platform_configured", "armdt_platform_cpu_count", "armdt_platform_nvram_proxy",
                  "armcpu_registered", "armcpu_gic_ready"))
             report["timer_interrupt_observed"] = observed["armcpu_timer_interrupts"] > 0
+            if report["platform_driver_initialization_complete"]:
+                missing_attachment = "IOCPUInterruptController: not registry member at registerService()"
+                report["cpu_interrupt_registration_warning"] = missing_attachment in observed["kernel_log_tail"]
+                if report["cpu_interrupt_registration_warning"]:
+                    raise RuntimeError("The CPU interrupt controller was published before its service-plane attachment")
             if args.checkpoint == "init" and not report["timer_interrupt_observed"]:
                 raise RuntimeError("No architectural timer interrupt observed by PID 1")
             # bsd_init entry can precede asynchronous CPU driver matching.

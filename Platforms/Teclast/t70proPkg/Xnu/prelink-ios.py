@@ -18,7 +18,7 @@ here = Path(__file__).resolve().parent
 mu = here.parents[3]
 project = mu.parent
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--kind", choices=("image4", "security", "security-virtio", "security-t70-ufs", "security-t70-ufs-hfs", "security-t70-ufs-apfs"), default="security")
+parser.add_argument("--kind", choices=("image4", "security", "security-virtio", "security-t70-ufs", "security-t70-ufs-hfs", "security-t70-ufs-apfs", "security-t70-external-apfs"), default="security")
 parser.add_argument("--locked", action="store_true", help=argparse.SUPPRESS)
 args = parser.parse_args()
 if not args.locked:
@@ -41,8 +41,9 @@ try:
     common = project / "xnu-sources/UniXNU"
     subprocess.run([sys.executable, str(here / "prepare-sources.py"), "--check"], check=True)
     ufs_candidate = args.kind in ("security-t70-ufs", "security-t70-ufs-hfs", "security-t70-ufs-apfs")
-    virtio_candidate = args.kind == "security-virtio" or ufs_candidate
-    variant = "t70-ufs" if ufs_candidate else "virtio"
+    external_candidate = args.kind == "security-t70-external-apfs"
+    virtio_candidate = args.kind == "security-virtio" or ufs_candidate or external_candidate
+    variant = "t70-external" if external_candidate else "t70-ufs" if ufs_candidate else "virtio"
     build_record_path = OUT / ("analysis/xnu-kernel-" + variant + "-build.json" if virtio_candidate else
                                    "analysis/xnu-kernel-build.json")
     build = json.loads(build_record_path.read_text())
@@ -77,7 +78,7 @@ try:
             raise RuntimeError("The pinned VirtIO driver source changed after the kernel build")
         def project_file(value):
             path = Path(value).resolve()
-            if not any(path.is_relative_to(root) for root in (project, OUT, KERNEL)):
+            if not any(path.is_relative_to(root) for root in (project, OUT, KERNEL, KERNEL.parent / "t70pro-himax-touch")):
                 raise RuntimeError("VirtIO build metadata points outside the project")
             return path
         generated_source = project_file(driver["generated_source"])
@@ -109,21 +110,22 @@ try:
         driver_report["linked_into_kernel"] = True
         driver_report["linked_kernel_sha256"] = native_digest
         driver_report["unresolved_original_imports"] = binding_record.get("unresolved_original_imports", [])
-    if ufs_candidate:
-        ufs = build.get("t70_ufs", {})
-        if (not ufs.get("linked_into_kernel") or ufs.get("linked_kernel_sha256") != native_digest or
-                not set(ufs.get("required_symbols", [])) or set(ufs["required_symbols"]) - names or
-                ufs.get("storage_abi_audit_sha256") != driver["storage_abi_audit_sha256"] or
-                ufs.get("virtual_methods_checked") != 190 or
-                digest(project_file(ufs["archive"])) != ufs.get("archive_sha256") or
-                digest(project_file(ufs["bindings"])) != ufs.get("bindings_sha256") or
-                digest(project_file(ufs["catalogue_source"])) != ufs.get("catalogue_source_sha256") or
-                digest(project_file(ufs["catalogue_object"])) != ufs.get("catalogue_object_sha256")):
-            raise RuntimeError("T70 UFS kernel archive, registration, symbols or storage ABI changed")
-        for item in ufs["files"] + ufs["generated_fdt_files"]:
+    if ufs_candidate or external_candidate:
+        kind = "t70_external" if external_candidate else "t70_ufs"
+        physical = build.get(kind, {})
+        required = set(physical.get("required_symbols", []))
+        if (not physical.get("linked_into_kernel") or physical.get("linked_kernel_sha256") != native_digest or
+                not required or required - names or
+                physical.get("storage_abi_audit_sha256") != driver["storage_abi_audit_sha256"] or
+                physical.get("virtual_methods_checked") != 190):
+            raise RuntimeError(kind + " kernel registration, symbols or storage ABI changed")
+        for field in ("archive", "bindings", "catalogue_source", "catalogue_object"):
+            if digest(project_file(physical[field])) != physical.get(field + "_sha256"):
+                raise RuntimeError(kind + " build input changed: " + field)
+        for item in physical["files"] + physical.get("generated_fdt_files", []):
             if digest(project_file(item["path"])) != item["sha256"]:
-                raise RuntimeError("T70 UFS source changed after the complete kernel build: " + item["path"])
-        report["ufs_driver_metadata"] = ufs
+                raise RuntimeError(kind + " source changed after the complete kernel build: " + item["path"])
+        report["external_driver_metadata" if external_candidate else "ufs_driver_metadata"] = physical
     kernel = KERNEL
     for name, expected in build["kernel_source_sha256"].items():
         if digest(kernel / name) != expected:
@@ -184,11 +186,17 @@ try:
     if args.kind == "security-t70-ufs-hfs":
         roots.append("com.apple.filesystems.hfs.kext")
         report["filesystem_module"] = "com.apple.filesystems.hfs.kext"
-    if args.kind == "security-t70-ufs-apfs":
+    if args.kind == "security-t70-ufs-apfs" or external_candidate:
         roots.append("com.apple.filesystems.apfs")
         report["filesystem_module"] = "com.apple.filesystems.apfs"
+    if external_candidate:
+        sys.path.insert(0, str(here / "Drivers"))
+        from build_t70_hid import HID, HID_ROOTS
+        roots.extend(HID_ROOTS)
     image, plan = emit(native.read_bytes(), original.read_bytes(), roots,
                        int(profile["kernel"]["prelink"]["slide"], 0), initializers)
+    if external_candidate and plan["original_executable_sha256"][HID] != physical["hid_abi"]["original_text_sha256"]:
+        raise RuntimeError("The final IOHIDFamily differs from the qualified input")
     output = OUT / ("tools/xnu-prelink-ios/" + args.kind + "-" + native_digest[:12] + "/kernel.macho")
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists() and output.read_bytes() != image:

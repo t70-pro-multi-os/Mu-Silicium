@@ -9,6 +9,8 @@
 [Sources]
   XnuBoot.c
   XnuPlatform.c
+  UsbProbe.c
+  ../../Xnu/Drivers/T70ExternalStorage/T70UsbDisk.c
 [Packages]
   MdePkg/MdePkg.dec
   MdeModulePkg/MdeModulePkg.dec
@@ -28,12 +30,16 @@
   FdtLib
   IoLib
   MemoryAllocationLib
+  PrintLib
   MtkDisplayCoreLib
+  MusbHostCoreLib
 [Protocols]
   gEfiBlockIoProtocolGuid
   gEfiGraphicsOutputProtocolGuid
   gEfiLoadedImageProtocolGuid
   gEfiSimpleFileSystemProtocolGuid
+  gEfiDevicePathProtocolGuid
+  gEfiUsbIoProtocolGuid
   gUniXNULoaderProtocolGuid
 [Guids]
   gEfiEventExitBootServicesGuid

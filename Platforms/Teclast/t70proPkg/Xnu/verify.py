@@ -56,7 +56,7 @@ try:
         command += ["-I" + str(sources / "UniXNU/package/UniXNUPkg/Include"),
                     str(package / "Tests/XnuBootTest.c"), "-o", str(exe)]
         run("compile production launcher tests with sanitizers", command)
-        run("47 launcher scenarios", [str(exe)])
+        run("58 launcher scenarios", [str(exe)])
         staged_kernel = output / f"XnuStage{os_suffix}/xnu/kernel.macho"
         run("reject the actual kernel-only stage before handoff", [str(exe), "--kernel-only", str(staged_kernel)])
         prelink_record = OUT / "analysis/xnu-ios-security-prelink-build.json"
@@ -122,6 +122,8 @@ try:
         for p in [package / "t70pro.dsc", package / "build.sh", package / "Tests/XnuBootTest.c", package / "Tests/XnuPlatformTest.c",
                   package / "Applications/XnuBoot/XnuBoot.c", package / "Applications/XnuBoot/XnuPlatform.c",
                   package / "Applications/XnuBoot/XnuPlatform.h", package / "Applications/XnuBoot/XnuBoot.inf",
+                  package / "Library/T70ExternalBootMedia.h",
+                  package / "Applications/XnuBoot/UsbProbe.c", package / "Applications/XnuBoot/UsbProbe.h",
                   package / "Xnu/sources.json", package / "Xnu/prepare-sources.py",
                   package / "Xnu/run-upstream-check.py", Path(__file__).resolve()]
     }

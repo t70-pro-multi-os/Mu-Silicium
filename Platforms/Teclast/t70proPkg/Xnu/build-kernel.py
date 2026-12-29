@@ -22,19 +22,23 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--os", choices=("ios", "macos"), default="ios")
 parser.add_argument("--virtio", action="store_true", help="Build isolated iOS QEMU VirtIO storage")
 parser.add_argument("--t70-ufs", action="store_true", help="Build isolated T70 UFS provider with VirtIO for VM checks")
+parser.add_argument("--t70-external", action="store_true", help="Build T70 USB and SD storage for real hardware")
 parser.add_argument("--driver-only", action="store_true", help="Build only the isolated VirtIO driver archive")
 parser.add_argument("--locked", action="store_true", help=argparse.SUPPRESS)
 args = parser.parse_args()
-if args.t70_ufs:
+if args.t70_ufs and args.t70_external:
+    parser.error("Choose either T70 UFS or external storage")
+if args.t70_ufs or args.t70_external:
     args.virtio = True
     if args.driver_only:
-        parser.error("--t70-ufs requires the complete kernel build")
+        parser.error("A physical storage driver requires the complete kernel build")
 if args.virtio and args.os != "ios":
     parser.error("--virtio is an iOS-only QEMU candidate")
 if args.driver_only and not args.virtio:
     parser.error("--driver-only requires --virtio")
 os_suffix = "-macos" if args.os == "macos" else ""
-variant_suffix = "-t70-ufs" if args.t70_ufs else "-virtio" if args.virtio else os_suffix
+variant_suffix = ("-t70-external" if args.t70_external else "-t70-ufs" if args.t70_ufs
+                  else "-virtio" if args.virtio else os_suffix)
 if not args.locked:
     os.execv(str(mu / "Resources/Scripts/with-build-lock"),
              ["with-build-lock", "T70Pro", "Build T70PRO XNU kernel", "--",
@@ -52,7 +56,7 @@ report = {"started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(
           "native_user_va_limit_bytes": 0xfc0000000, "hardware_page_bytes": 4096,
           "device_boot": "not_run", "status": "running"}
 if args.virtio:
-    report["candidate_kind"] = "ios-security-t70-ufs-native-build" if args.t70_ufs else "ios-security-virtio-native-build"
+    report["candidate_kind"] = "ios-security-" + variant_suffix[1:] + "-native-build"
     report["runtime_qualified"] = False
 
 if args.os == "macos":
@@ -154,6 +158,14 @@ try:
                 # invalidate objects after the storage archive is generated.
                 new_guard = new_guard.replace("-DXNU_NATIVE_VIRTIO_BLOCK=1",
                                               "-DXNU_NATIVE_VIRTIO_BLOCK=1 -DXNU_T70_UFS=1")
+            if args.t70_external:
+                new_guard = new_guard.replace("-DXNU_NATIVE_VIRTIO_BLOCK=1",
+                    "-DXNU_NATIVE_VIRTIO_BLOCK=1 -DXNU_T70_EXTERNAL_STORAGE=1")
+                archive_line = '  KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES ${XNU_EXTRA_LD_ARCHIVES:-}"'
+                if updated.count(archive_line) != 1:
+                    raise RuntimeError("Generated storage archive anchor changed")
+                updated = updated.replace(archive_line, archive_line +
+                    '\n  KERNEL_ARCHIVE_DEPENDENCIES="$KERNEL_ARCHIVE_DEPENDENCIES $XNU_T70_EXTERNAL_ARCHIVE"', 1)
             updated = updated.replace(old_guard, new_guard, 1)
         if args.os == "macos":
             updated = updated.replace("mach.development.t70pro", "kernel.development.t70pro")
@@ -273,6 +285,9 @@ try:
         })
     if args.t70_ufs:
         env["XNU_EXTRA_LD_ARCHIVES"] = "-Wl,-force_load," + str(tree / "build/t70-ufs/libNativeT70UfsBlock.a")
+    if args.t70_external:
+        env["XNU_T70_EXTERNAL_ARCHIVE"] = str(tree / "build/t70-external/libT70External.a")
+        env["XNU_EXTRA_LD_ARCHIVES"] = "-Wl,-force_load," + env["XNU_T70_EXTERNAL_ARCHIVE"]
     if args.os == "macos":
         env["DARWIN_TRIPLE"] = "arm64-apple-macos14.0"
         env["XNU_SDKROOT"] = "macosx"
@@ -374,6 +389,10 @@ try:
         run("t70-ufs-driver", [sys.executable, here / "Drivers/build_t70_ufs.py",
             "--project", project, "--tree", tree, "--locked"], cwd=tree, env=env)
         report["t70_ufs"] = json.loads((tree / "build/t70-ufs/build-report.json").read_text())
+    if args.t70_external:
+        run("t70-external-driver", [sys.executable, here / "Drivers/build_t70_external.py",
+            "--tree", tree], cwd=tree, env=env)
+        report["t70_external"] = json.loads((tree / "build/t70-external/build-report.json").read_text())
     run("kernel-final", ["bash", tree / "scripts/build-xnu-4k-baseline.sh"], cwd=tree, env=env)
     image_name = "kernel" if args.os == "macos" else "mach"
     image = tree / f"build/xnu/ios-obj/DEVELOPMENT_ARM64_T70PRO/{image_name}.development.t70pro.unstripped"
@@ -421,13 +440,31 @@ try:
             status="archive_and_iokit_registration_built_runtime_unqualified",
             linked_into_kernel=True,
             linked_kernel_sha256=report["image"]["sha256"], linked_symbols_checked=sorted(required))
+    if args.t70_external:
+        required = set(report["t70_external"]["required_symbols"])
+        catalogue = image.parent / "iokit/DEVELOPMENT/KernelConfigTables.cpo"
+        if not required or required - symbols:
+            raise RuntimeError("Missing T70 driver symbols after link: " + str(sorted(required - symbols)))
+        compiled = catalogue.read_bytes()
+        for name in ("NativeT70ExternalBlock", "T70ScpSys", "T70Gpio", "T70BootDisplay", "T70Keypad", "T70I2c", "T70Rtc"):
+            registration = f"'IOClass'         = {name};".encode()
+            if registration not in compiled or registration not in data:
+                raise RuntimeError("Missing IOKit registration after final link: " + name)
+        report["t70_external"].update(catalogue_object=str(catalogue),
+            catalogue_object_sha256=hashlib.sha256(catalogue.read_bytes()).hexdigest(),
+            status="archive_and_iokit_registration_built_runtime_unqualified",
+            linked_into_kernel=True, linked_kernel_sha256=report["image"]["sha256"],
+            linked_symbols_checked=sorted(required))
     source_files = ("makedefs/MakeInc.def", "config/MASTER.arm64.t70pro",
                     "config/MASTER.arm64.t70pro.MacOSX",
                     "pexpert/arm/pe_identify_machine.c", "pexpert/pexpert/arm64/T70PRO.h", "pexpert/pexpert/arm64/board_config.h",
                     "pexpert/pexpert/arm64/Makefile", "osfmk/arm64/start.s", "osfmk/arm64/proc_reg.h",
                     "osfmk/kern/debug.c", "osfmk/kern/kalloc.c", "osfmk/kern/zalloc.c", "osfmk/arm/arm_init.c",
                     "osfmk/mach/arm/vm_param.h", "bsd/kern/bsd_init.c", "bsd/kern/kern_exec.c",
+                    "iokit/Kernel/IOCPU.cpp", "osfmk/kern/printf.c",
+                    "iokit/Kernel/IODeviceTreeSupport.cpp",
                     "osfmk/prng/prng_random.c", "bsd/kern/hvg_sysctl.c", "iokit/KernelConfigTables.cpp", "libkern/c++/OSValueObject.cpp",
+                    "iokit/Kernel/IOPlatformExpert.cpp", "iokit/bsddev/IOKitBSDInit.cpp",
                     "SETUP/kextsymboltool/kextsymboltool.c")
     report["kernel_source_sha256"] = {name: hashlib.sha256((kernel / name).read_bytes()).hexdigest()
                                        for name in source_files}
@@ -463,7 +500,7 @@ try:
     if args.virtio:
         report["device_boot"] = "not_run"
         report["runtime_qualified"] = False
-        print("PASS: isolated T70PRO VirtIO-linked iOS kernel built; runtime verification pending", flush=True)
+        print("PASS: isolated T70PRO " + variant_suffix[1:] + " iOS kernel built; runtime verification pending", flush=True)
     else:
         print("PASS: T70PRO full kernel and runtime allocation ADT staged", flush=True)
 except Exception as error:

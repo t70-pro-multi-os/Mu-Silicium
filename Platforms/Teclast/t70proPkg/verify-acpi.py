@@ -1551,12 +1551,14 @@ def main():
     assert sd_resource == sd_prefix + sd_top + b"\x79\x00", sd_resource.hex()
     dep_out = subprocess.check_output([acpiexec,"-b","evaluate \\_SB.SDC1._DEP",str(paths["DSDT"])],text=True,stderr=subprocess.STDOUT)
     assert "AE_NOT_FOUND" in dep_out, dep_out
-    out = subprocess.check_output([acpiexec,"-b","evaluate \\_SB.SDC1._DSD;evaluate \\_SB.SDC1._HID;evaluate \\_SB.SDC1._UID;evaluate \\_SB.SDC1._CCA;evaluate \\_SB.SDC1._RMV",str(paths["DSDT"])],text=True,stderr=subprocess.STDOUT)
+    out = subprocess.check_output([acpiexec,"-b","evaluate \\_SB.SDC1._DSD;evaluate \\_SB.SDC1._HID;evaluate \\_SB.SDC1._UID;evaluate \\_SB.SDC1._CCA",str(paths["DSDT"])],text=True,stderr=subprocess.STDOUT)
     assert not re.search(r"\bAE_[A-Z_]+\b",out),out
     assert all('"'+name+'"' in out for name in ("bus-width","max-frequency","HANA6792")),out
     assert '"cd-gpios"' not in out, out
     sd_values = [int(x,16) for x in re.findall(r"\[Integer\] = ([0-9A-F]+)",out)]
-    assert sd_values == [*cells(sd_node,"bus-width"),*cells(sd_node,"max-frequency"),1,0,0],out
+    assert sd_values == [*cells(sd_node,"bus-width"),*cells(sd_node,"max-frequency"),1,0],out
+    removal = subprocess.check_output([acpiexec,"-b","evaluate \\_SB.SDC1._RMV",str(paths["DSDT"])],text=True,stderr=subprocess.STDOUT)
+    assert "AE_NOT_FOUND" in removal, removal
     sd_acpi = {"node":sd_node,"device":"\\_SB.SDC1","hid":"HANA6792",
         "registers":sd_regs,"gsiv":irq(sd_node),"card_detect_gpio":sd_cd[1:],
         "card_detect_gpio_interrupt":None,"gpio_dep_omitted_for_sd_boot":True,
@@ -2730,14 +2732,15 @@ def main():
         seninf = [reg_of("/soc/seninf%d@%x" % (n, 0x1a004000 + (n - 1) * 0x1000)) for n in range(1, 7)]
         assert all(base == seninf[0][0] + i * 0x1000 and length == 0x1000 for i, (base, length) in enumerate(seninf))
         sub_common = reg_of("/soc/cam-smi-4x1-sub-comm0@1a00d000")
-        camsv_nodes = ["/soc/camsv%d_legacy@%x" % (n, 0x1a090000 + n * 0x1000) for n in (2, 3, 4)]
-        camsv = [reg_of(node) for node in camsv_nodes]
-        assert all(base == camsv[0][0] + i * 0x1000 and length == 0x1000 for i, (base, length) in enumerate(camsv))
-        camsv_gsiv = irq(camsv_nodes[0])
+        camsv_node = "/soc/camsv4_legacy@1a094000"
+        camsv = reg_of(camsv_node)
+        assert camsv == (0x1a094000, 0x1000)
+        assert cells(camsv_node, "iommus")[1] & 0x1ff == (13 << 5) | 8
+        camsv_gsiv = irq(camsv_node)
         # The CSI receiver analog PHYs have no stock tree node; the stock
         # seninf driver maps them from SENINF_MAP_BASE_ANA.
         csi_phy = (0x11c80000, 0xc000)
-        windows = [camsys, larb, (seninf[0][0], 0x6000), sub_common, csi_phy, (camsv[0][0], 0x3000)]
+        windows = [camsys, larb, (seninf[0][0], 0x6000), sub_common, csi_phy, camsv]
         sensors = [(0x36, "I2C8"), (0x10, "I2C8"), (0x21, "I2C4"), (0x36, "I2C4"), (0x10, "I2C4")]
         hub = b"".join(camera_memory(*window) for window in windows) + camera_irq(camsv_gsiv)
         hub += b"".join(camera_i2c(address, bus) for address, bus in sensors)
@@ -2793,15 +2796,12 @@ def main():
             kind = "function" if pin in camera_functions else "gpio"
             assert census.get(pin) == [("T70CAM", kind)], (pin, census.get(pin))
 
-        # Capture endpoints. Windows _PLD Rotation is the clockwise angle of
-        # the delivered frame against the scene with the display in its native
-        # orientation; the stock HAL orientation (MAIN 90, SUB 270) is the
-        # clockwise correction, so Rotation = (360 - orientation) / 45.
-        # The auxiliary endpoint reports the stream as delivered (Rotation 0).
+        # Windows Frame Server rotates CAM0 and CAM1 using camera interface
+        # properties. All three endpoints advertise zero _PLD rotation.
         endpoints = {}
         for name, hid, slot, panel, sta, rotation in (
-                ("CAM0", "HANA67A9", "camera_main_mtk", 5, 15, (360 - 90) // 45),
-                ("CAM1", "HANA67AA", "camera_sub_mtk", 4, 15, (360 - 270) // 45),
+                ("CAM0", "HANA67A9", "camera_main_mtk", 5, 15, 0),
+                ("CAM1", "HANA67AA", "camera_sub_mtk", 4, 15, 0),
                 ("CAM2", "HANA67B1", "camera_main_two_mtk", 5, 0, 0)):
             out = camera_run(r"evaluate \_SB.%s._HID;evaluate \_SB.%s._UID;evaluate \_SB.%s._STA;evaluate \_SB.%s._PLD"
                              % (name, name, name, name))

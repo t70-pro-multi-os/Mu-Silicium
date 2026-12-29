@@ -8,15 +8,20 @@
 #include <Library/ArmLib.h>
 #include <Library/ArmGenericTimerCounterLib.h>
 #include "XnuPlatform.h"
+#include "UsbProbe.h"
+#include "../../Library/T70ExternalBootMedia.h"
 #include <Library/DevicePathLib.h>
 #include <Library/FdtLib.h>
 #include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
+#include <Library/PrintLib.h>
 #include <Library/MtkCcciMemoryHandoff.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/LoadedImage.h>
+#include <Protocol/MtkMusbHostPlatformReady.h>
+#include <Protocol/UsbIo.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/UniXNULoader.h>
 
@@ -72,7 +77,8 @@ STATIC EFI_STATUS ValidatePublishedMap(
   return EFI_OUT_OF_RESOURCES;
 }
 
-STATIC EFI_STATUS ValidateRuntimeTree(CONST CHAR16 **Step) {
+STATIC EFI_STATUS ValidateRuntimeTree(CONST CHAR16 **Step, CONST VOID **ValidatedTree,
+                                      CONST EFI_GRAPHICS_OUTPUT_PROTOCOL **ValidatedGop) {
   VOID *Tree = NULL;
   UINT64 Bytes;
   EFI_STATUS Status;
@@ -109,7 +115,12 @@ STATIC EFI_STATUS ValidateRuntimeTree(CONST CHAR16 **Step) {
   if (EFI_ERROR(Status)) return Status;
 
   *Step = L"platform and framebuffer map";
-  return ValidatePublishedMap(Tree, (UINTN)Bytes, Gop);
+  Status = ValidatePublishedMap(Tree, (UINTN)Bytes, Gop);
+  if (!EFI_ERROR(Status)) {
+    *ValidatedTree = Tree;
+    *ValidatedGop = Gop;
+  }
+  return Status;
 }
 
 
@@ -214,7 +225,155 @@ Done:
   return Status;
 }
 
-STATIC EFI_STATUS BootXnu(EFI_HANDLE ImageHandle, CONST CHAR16 **Step) {
+STATIC BOOLEAN IsPathNode(CONST EFI_DEVICE_PATH_PROTOCOL *Node, UINT8 Type,
+                          UINT8 SubType, UINTN Length) {
+  return Node->Type == Type && Node->SubType == SubType &&
+         ReadUnaligned16((CONST UINT16 *)Node->Length) == Length;
+}
+
+STATIC UINT32 GetBootPath(EFI_HANDLE Volume, EFI_DEVICE_PATH_PROTOCOL **Path) {
+  STATIC CONST EFI_GUID Msdc1 = {
+    0xb615f1f5, 0x5088, 0x43cd, {0x80, 0x9c, 0xa1, 0x6e, 0x52, 0x48, 0x7d, 1}
+  };
+  STATIC CONST EFI_GUID Musb = MTK_MUSB_HOST_PLATFORM_READY_PROTOCOL_GUID;
+
+  if (EFI_ERROR(gBS->HandleProtocol(Volume, &gEfiDevicePathProtocolGuid, (VOID **)Path)) ||
+      *Path == NULL || !IsPathNode(*Path, HARDWARE_DEVICE_PATH, HW_VENDOR_DP, sizeof(VENDOR_DEVICE_PATH))) {
+    return 0;
+  }
+  CONST EFI_GUID *Id = &((CONST VENDOR_DEVICE_PATH *)*Path)->Guid;
+  if (CompareMem(Id, &Musb, sizeof(Musb)) == 0) return T70_DISK_USB;
+  if (CompareMem(Id, &Msdc1, sizeof(Msdc1)) == 0) return T70_DISK_SD;
+  return 0;
+}
+
+STATIC EFI_STATUS ParseUsbBootPath(EFI_DEVICE_PATH_PROTOCOL *Path,
+                                  EFI_DEVICE_PATH_PROTOCOL **Suffix,
+                                  UINT32 *HubPort, UINT32 *Interface) {
+  CONST USB_DEVICE_PATH *Usb = (CONST USB_DEVICE_PATH *)((UINT8 *)Path + sizeof(VENDOR_DEVICE_PATH));
+  EFI_HANDLE Handle = NULL;
+  EFI_USB_IO_PROTOCOL *Io = NULL;
+  EFI_USB_INTERFACE_DESCRIPTOR Desc;
+  EFI_DEVICE_PATH_PROTOCOL *IoPath = Path;
+
+  if (!IsPathNode(&Usb->Header, MESSAGING_DEVICE_PATH, MSG_USB_DP, sizeof(*Usb)) ||
+      Usb->ParentPortNumber != 0) return EFI_UNSUPPORTED;
+  *Suffix = (EFI_DEVICE_PATH_PROTOCOL *)((CONST UINT8 *)Usb + sizeof(*Usb));
+  if (IsPathNode(*Suffix, MESSAGING_DEVICE_PATH, MSG_USB_DP, sizeof(*Usb))) {
+    Usb = (CONST USB_DEVICE_PATH *)*Suffix;
+    *HubPort = (UINT32)Usb->ParentPortNumber + 1;
+    if (*HubPort > T70_USB_HUB_MAX_PORTS) return EFI_UNSUPPORTED;
+    *Suffix = (EFI_DEVICE_PATH_PROTOCOL *)((CONST UINT8 *)Usb + sizeof(*Usb));
+  }
+  *Interface = Usb->InterfaceNumber;
+  if (EFI_ERROR(gBS->LocateDevicePath(&gEfiUsbIoProtocolGuid, &IoPath, &Handle)) ||
+      Handle == NULL || IoPath != *Suffix ||
+      EFI_ERROR(gBS->HandleProtocol(Handle, &gEfiUsbIoProtocolGuid, (VOID **)&Io)) ||
+      Io == NULL || Io->UsbGetInterfaceDescriptor == NULL ||
+      EFI_ERROR(Io->UsbGetInterfaceDescriptor(Io, &Desc))) return EFI_NOT_READY;
+  if (Desc.InterfaceNumber != *Interface || Desc.AlternateSetting != 0 ||
+      Desc.InterfaceClass != 0x08 || Desc.InterfaceSubClass != 0x06 ||
+      Desc.InterfaceProtocol != 0x50) return EFI_UNSUPPORTED;
+  if (IsPathNode(*Suffix, MESSAGING_DEVICE_PATH, MSG_DEVICE_LOGICAL_UNIT_DP,
+                 sizeof(DEVICE_LOGICAL_UNIT_DEVICE_PATH))) {
+    if (((CONST DEVICE_LOGICAL_UNIT_DEVICE_PATH *)*Suffix)->Lun != 0) return EFI_UNSUPPORTED;
+    *Suffix = (EFI_DEVICE_PATH_PROTOCOL *)((UINT8 *)*Suffix + sizeof(DEVICE_LOGICAL_UNIT_DEVICE_PATH));
+  }
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS GetExternalMedia(
+  EFI_HANDLE Volume, CONST EFI_BLOCK_IO_MEDIA *BootMedia, CONST VOID *Tree,
+  EFI_DEVICE_PATH_PROTOCOL *BootPath, UINT32 Kind, T70_EXTERNAL_MEDIA *Result
+  ) {
+  EFI_DEVICE_PATH_PROTOCOL *Path, *Suffix;
+  UINT8 RawPath[sizeof(VENDOR_DEVICE_PATH) + 2 * sizeof(USB_DEVICE_PATH) +
+                sizeof(DEVICE_LOGICAL_UNIT_DEVICE_PATH) + sizeof(EFI_DEVICE_PATH_PROTOCOL)];
+  CONST EFI_DEVICE_PATH_PROTOCOL EndPath = {END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, {4, 0}};
+  EFI_HANDLE Disk = NULL;
+  EFI_BLOCK_IO_PROTOCOL *Io = NULL;
+  CONST EFI_BLOCK_IO_MEDIA *Media;
+  UINT64 ProbeLba = 0, LastBlock, PartitionBlocks;
+  UINT64 Sector[T70_DISK_MAX_BLOCK_BYTES / sizeof(UINT64)];
+  UINT32 Crc, MediaId, BlockSize, HubPort = 0, Interface = 0;
+  UINTN PrefixBytes;
+  EFI_STATUS Status;
+
+  if (Kind == T70_DISK_SD) {
+    CONST SD_DEVICE_PATH *Sd = (CONST SD_DEVICE_PATH *)((UINT8 *)BootPath + sizeof(VENDOR_DEVICE_PATH));
+    if (!IsPathNode(&Sd->Header, MESSAGING_DEVICE_PATH, MSG_SD_DP, sizeof(*Sd)) ||
+        Sd->SlotNumber != 0) return EFI_COMPROMISED_DATA;
+    if (!T70XnuHasSdController(Tree)) return EFI_UNSUPPORTED;
+    Path = (EFI_DEVICE_PATH_PROTOCOL *)((CONST UINT8 *)Sd + sizeof(*Sd));
+  } else {
+    if (!T70XnuHasUsbController(Tree)) return EFI_UNSUPPORTED;
+    Status = ParseUsbBootPath(BootPath, &Path, &HubPort, &Interface);
+    if (EFI_ERROR(Status)) return Status;
+  }
+
+  // The loaded image's BlockIo can refer just to the FAT partition.
+  PrefixBytes = (UINTN)((UINT8 *)Path - (UINT8 *)BootPath);
+  if (PrefixBytes > sizeof(RawPath) - sizeof(EndPath)) return EFI_COMPROMISED_DATA;
+  CopyMem(RawPath, BootPath, PrefixBytes);
+  CopyMem(RawPath + PrefixBytes, &EndPath, sizeof(EndPath));
+  Suffix = (EFI_DEVICE_PATH_PROTOCOL *)RawPath;
+  Status = gBS->LocateDevicePath(&gEfiBlockIoProtocolGuid, &Suffix, &Disk);
+  if (EFI_ERROR(Status) || Disk == NULL || Suffix != (VOID *)(RawPath + PrefixBytes)) return EFI_NOT_READY;
+  Status = gBS->HandleProtocol(Disk, &gEfiBlockIoProtocolGuid, (VOID **)&Io);
+  if (EFI_ERROR(Status) || Io == NULL || Io->Media == NULL || Io->ReadBlocks == NULL) return EFI_NOT_READY;
+  Media = Io->Media;
+  if (!Media->MediaPresent) return EFI_NO_MEDIA;
+  BlockSize = Media->BlockSize;
+  if (Media->LogicalPartition || Media->IoAlign > sizeof(UINT64) ||
+      (BlockSize != T70_SD_BLOCK_BYTES && BlockSize != T70_DISK_MAX_BLOCK_BYTES)) return EFI_UNSUPPORTED;
+  if (Kind == T70_DISK_SD && (!Media->RemovableMedia || BlockSize != T70_SD_BLOCK_BYTES)) return EFI_UNSUPPORTED;
+  LastBlock = Media->LastBlock;
+  if (Kind == T70_DISK_SD && LastBlock <= T70_SD_MAX_BYTE_ADDRESSED_LBA) return EFI_NOT_FOUND;
+  if (LastBlock == 0 || LastBlock > MAX_UINT32) return EFI_UNSUPPORTED;
+
+  if (BootMedia->LogicalPartition) {
+    CONST HARDDRIVE_DEVICE_PATH *Partition = (CONST HARDDRIVE_DEVICE_PATH *)Path;
+    if (Disk == Volume || !IsPathNode(Path, MEDIA_DEVICE_PATH, MEDIA_HARDDRIVE_DP, sizeof(*Partition))) {
+      return EFI_COMPROMISED_DATA;
+    }
+    ProbeLba = ReadUnaligned64((CONST UINT64 *)((CONST UINT8 *)Partition +
+                                                  OFFSET_OF(HARDDRIVE_DEVICE_PATH, PartitionStart)));
+    PartitionBlocks = ReadUnaligned64((CONST UINT64 *)((CONST UINT8 *)Partition +
+                                                         OFFSET_OF(HARDDRIVE_DEVICE_PATH, PartitionSize)));
+    if (ProbeLba == 0 || ProbeLba > LastBlock || PartitionBlocks == 0 ||
+        PartitionBlocks - 1 > LastBlock - ProbeLba || BootMedia->LastBlock != PartitionBlocks - 1 ||
+        BootMedia->BlockSize != BlockSize) return EFI_COMPROMISED_DATA;
+    Path = (EFI_DEVICE_PATH_PROTOCOL *)((UINT8 *)Path + sizeof(*Partition));
+  } else if (Disk != Volume) {
+    return EFI_COMPROMISED_DATA;
+  }
+  if (!IsPathNode(Path, END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE,
+                  sizeof(EFI_DEVICE_PATH_PROTOCOL))) return EFI_COMPROMISED_DATA;
+
+  MediaId = Media->MediaId;
+  Status = Io->ReadBlocks(Io, MediaId, ProbeLba, BlockSize, Sector);
+  if (EFI_ERROR(Status)) return Status;
+  if (Io->Media != Media || !Media->MediaPresent || Media->MediaId != MediaId ||
+      Media->LastBlock != LastBlock || Media->BlockSize != BlockSize) return EFI_MEDIA_CHANGED;
+  Status = gBS->CalculateCrc32(Sector, BlockSize, &Crc);
+  if (EFI_ERROR(Status)) return Status;
+
+  *Result = (T70_EXTERNAL_MEDIA){
+    Io, MediaId, Kind, (UINT32)LastBlock, (UINT32)ProbeLba, Crc, BlockSize, HubPort, Interface
+  };
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS BuildExternalBootArgs(CONST T70_EXTERNAL_MEDIA *Media, CHAR16 *BootArgs, UINTN BootArgsBytes) {
+  UINTN Written = UnicodeSPrint(BootArgs, BootArgsBytes,
+      L"%s t70-media=%u t70-last=0x%08x t70-lba=0x%08x t70-crc=0x%08x t70-bs=%u t70-port=%u t70-if=%u",
+      mBootArgs, Media->Kind, Media->LastBlock, Media->ProbeLba, Media->ProbeCrc,
+      Media->BlockSize, Media->HubPort, Media->Interface);
+  if (Written == 0 || Written + 1 >= BootArgsBytes / sizeof(CHAR16)) return EFI_BUFFER_TOO_SMALL;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS BootXnu(EFI_HANDLE ImageHandle, CONST CHAR16 **Step, BOOLEAN UsbProbe) {
   EFI_LOADED_IMAGE_PROTOCOL *Own=NULL;
   EFI_BLOCK_IO_PROTOCOL *Block=NULL;
   EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs=NULL;
@@ -225,19 +384,46 @@ STATIC EFI_STATUS BootXnu(EFI_HANDLE ImageHandle, CONST CHAR16 **Step) {
   VOID *Existing=NULL;
   EFI_STATUS Status,Cleanup;
   UNIXNU_LOADER_BOOT_REQUEST Request={0};
+  CONST VOID *Tree = NULL;
+  CONST EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = NULL;
+  T70_EXTERNAL_MEDIA External;
+  EFI_DEVICE_PATH_PROTOCOL *BootPath = NULL;
+  UINT32 Kind;
+  CHAR16 BootArgs[224];
 
   mExited=FALSE;
-  Status=ValidateRuntimeTree(Step);if (EFI_ERROR(Status)) return Status;
+  Status=ValidateRuntimeTree(Step, &Tree, &Gop);if (EFI_ERROR(Status)) return Status;
   *Step=L"boot volume";
   Status=gBS->HandleProtocol(ImageHandle,&gEfiLoadedImageProtocolGuid,(VOID **)&Own);
   if (EFI_ERROR(Status) || !Own || !Own->DeviceHandle) return EFI_NOT_FOUND;
   Status=gBS->HandleProtocol(Own->DeviceHandle,&gEfiBlockIoProtocolGuid,(VOID **)&Block);
-  if (EFI_ERROR(Status) || !Block || !Block->Media || !Block->Media->MediaPresent ||
-      !Block->Media->RemovableMedia) return EFI_ACCESS_DENIED;
+  if (EFI_ERROR(Status) || !Block || !Block->Media || !Block->Media->MediaPresent) return EFI_ACCESS_DENIED;
+  Kind = GetBootPath(Own->DeviceHandle, &BootPath);
+  if (!Block->Media->RemovableMedia && Kind != T70_DISK_USB) return EFI_ACCESS_DENIED;
+  if (UsbProbe) {
+    *Step = L"USB storage handoff";
+    if (Kind != T70_DISK_USB) return EFI_UNSUPPORTED;
+    Status = GetExternalMedia(Own->DeviceHandle, Block->Media, Tree, BootPath, Kind, &External);
+    if (EFI_ERROR(Status)) return Status;
+    *Step = L"USB read test";
+    return T70RunUsbProbe(ImageHandle, Gop, &External);
+  }
   Status=gBS->HandleProtocol(Own->DeviceHandle,&gEfiSimpleFileSystemProtocolGuid,(VOID **)&Fs);
   if (EFI_ERROR(Status) || !Fs) return EFI_NOT_FOUND;
   *Step=L"BSD dependencies (Image4 and AMFI)";
   Status=CheckKernelComponents(Fs);if (EFI_ERROR(Status)) return Status;
+  Request.BootArgs = mBootArgs;
+  if (Kind != 0) {
+    *Step = Kind == T70_DISK_USB ? L"USB storage handoff" : L"SD card handoff";
+    Status = GetExternalMedia(Own->DeviceHandle, Block->Media, Tree, BootPath, Kind, &External);
+    if (!EFI_ERROR(Status)) {
+      Status = BuildExternalBootArgs(&External, BootArgs, sizeof(BootArgs));
+      if (EFI_ERROR(Status)) return Status;
+      Request.BootArgs = BootArgs;
+    } else if (Status != EFI_NOT_FOUND) {
+      return Status;
+    }
+  }
   *Step=L"DarwinBoot.efi";
   // Use only the driver we load here, never an unrelated installed loader.
   Status=gBS->LocateProtocol(&gUniXNULoaderProtocolGuid,NULL,&Existing);
@@ -262,7 +448,6 @@ STATIC EFI_STATUS BootXnu(EFI_HANDLE ImageHandle, CONST CHAR16 **Step) {
   *Step=L"kernel handoff";
   Request.Volume=Own->DeviceHandle;
   Request.KernelPath=mKernelPath;
-  Request.BootArgs=mBootArgs;
   // DarwinBoot reads the staged ADT and allocates its entire RAM window from free UEFI memory.
   // The first milestone has no Data ramdisk, kext injection or root-volume setup.
   Status=gBS->SetWatchdogTimer(0,0,0,NULL);if (EFI_ERROR(Status)) goto Done;
@@ -286,7 +471,7 @@ Done:
   return Status;
 }
 
-STATIC EFI_STATUS WaitForCommand(BOOLEAN AllowStart) {
+STATIC EFI_STATUS WaitForCommand(BOOLEAN *UsbProbe) {
   EFI_SIMPLE_TEXT_INPUT_PROTOCOL *Console = gST->ConIn;
   EFI_EVENT Poll;
   EFI_INPUT_KEY Key;
@@ -314,7 +499,13 @@ STATIC EFI_STATUS WaitForCommand(BOOLEAN AllowStart) {
       Status = EFI_ABORTED;
       break;
     }
-    if (AllowStart && Key.ScanCode == SCAN_NULL &&
+    if (UsbProbe != NULL && (Key.ScanCode == SCAN_UP ||
+        (Key.ScanCode == SCAN_NULL && (Key.UnicodeChar == L'u' || Key.UnicodeChar == L'U')))) {
+      *UsbProbe = TRUE;
+      Status = EFI_SUCCESS;
+      break;
+    }
+    if (UsbProbe != NULL && Key.ScanCode == SCAN_NULL &&
         (Key.UnicodeChar == L'x' || Key.UnicodeChar == L'X' ||
          Key.UnicodeChar == CHAR_CARRIAGE_RETURN)) {
       Status = EFI_SUCCESS;
@@ -329,22 +520,24 @@ STATIC EFI_STATUS WaitForCommand(BOOLEAN AllowStart) {
 EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
   CONST CHAR16 *Step;
   EFI_STATUS Status;
+  BOOLEAN UsbProbe = FALSE;
 
   (VOID)SystemTable;
-  Print(L"T70Pro XNU bring-up\r\n"
+  Print(L"MT6789 XNU bring-up\r\n"
         L"X, Enter or tap Power: Start prepared kernel\r\n"
+        L"Volume Up or U: Test USB after firmware exit\r\n"
         L"Esc or hold Power: Return\r\n");
-  Status = WaitForCommand(TRUE);
+  Status = WaitForCommand(&UsbProbe);
   if (EFI_ERROR(Status)) {
     if (Status != EFI_ABORTED) Print(L"Console input error: %r\r\n", Status);
     return Status;
   }
 
-  Print(L"Checking XNU boot files...\r\n");
-  Status = BootXnu(ImageHandle, &Step);
-  Print(L"XNU stopped at %s: %r\r\n", Step, Status);
+  Print(UsbProbe ? L"Checking USB storage...\r\n" : L"Checking XNU boot files...\r\n");
+  Status = BootXnu(ImageHandle, &Step, UsbProbe);
+  Print(UsbProbe ? L"USB test stopped at %s: %r\r\n" : L"XNU stopped at %s: %r\r\n", Step, Status);
   Print(L"Esc or hold Power to return.\r\n");
   // Keep the error visible. Relaunch the app to try again after cleanup.
-  (VOID)WaitForCommand(FALSE);
+  (VOID)WaitForCommand(NULL);
   return Status;
 }

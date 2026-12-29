@@ -6,4 +6,6 @@
 EFI_STATUS T70XnuValidatePlatform(CONST VOID *Tree,UINTN Bytes,
   CONST VOID *Map,UINTN MapBytes,UINTN MapStride,
   CONST EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,UINT64 Mpidr,UINT32 TimerFrequency);
+BOOLEAN T70XnuHasSdController(CONST VOID *Tree);
+BOOLEAN T70XnuHasUsbController(CONST VOID *Tree);
 #endif

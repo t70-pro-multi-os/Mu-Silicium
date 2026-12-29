@@ -78,7 +78,7 @@ class QemuView:
     def write_page(self, state, detail, running=False, kernel_log=""):
         frame = (f'<img src="screen.png?{time.time_ns()}" alt="Actual QEMU framebuffer">'
                  if self.captured else '<div class="waiting">QEMU 화면 대기 중</div>')
-        refresh = f'<meta http-equiv="refresh" content="{1 if running else 4}">'
+        refresh = '<meta http-equiv="refresh" content="2">' if running else ""
         serial = self._serial_text()
         page = f"""<!doctype html>
 <html lang="ko">
@@ -105,7 +105,7 @@ pre {{ overflow:auto; max-height:42vh; margin:0 0 10px; padding:10px; background
 <p><strong>{escape(state)}</strong> · {escape(self.cpu)} · {escape(self.checkpoint)}</p>
 <p>{escape(detail)}</p>
 <main>
-<section><h2>QEMU 화면</h2>{frame}</section>
+<section><h2>QEMU 화면</h2><a href="screen.png" target="_blank">{frame}</a></section>
 <section><h2>직렬 로그</h2><pre>{escape(serial or "직렬 로그 대기 중")}</pre>
 <h2>XNU 로그</h2><pre>{escape(kernel_log[-20000:] or "XNU 관측 기록 대기 중")}</pre></section>
 </main>

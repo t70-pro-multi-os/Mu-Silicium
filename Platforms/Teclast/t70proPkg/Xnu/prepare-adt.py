@@ -22,6 +22,8 @@ parser.add_argument("--root-volume-uuid", type=uuid.UUID,
                     help="Select an existing root volume by the UUID that IOKit publishes")
 parser.add_argument("--external-stage", action="store_true",
                     help="Keep removable-root ADT output separate from diagnostic EFI output")
+parser.add_argument("--whole-disks", action="store_true")
+parser.add_argument("--with-data", action="store_true", help="Supply the verified 21H461 RAM Data disk")
 parser.add_argument("--locked", action="store_true", help=argparse.SUPPRESS)
 args = parser.parse_args()
 os_suffix = "-macos" if args.os == "macos" else ""
@@ -64,7 +66,21 @@ for index, entry in enumerate(cpus.children):
 window = 0x10000000
 chosen = [("random-seed", os.urandom(256)), *empty_nvram_proxy(),
           ("darwinboot-memory-size", struct.pack("<Q", window))]
-chosen_children = [node("memory-map")]
+if args.whole_disks:
+    if not args.with_data:
+        parser.error("SHNGROOT requires the matching Data seed")
+    chosen.append(("unixnu-userdata", struct.pack("<I", 1)))
+memory_map = []
+data_seed = None
+if args.with_data:
+    if not args.external_stage or args.os != "ios" or not args.root_volume_uuid:
+        parser.error("--with-data requires the 21H461 external root")
+    from data_seed import verified_seed
+    data_seed = verified_seed(OUT / "data/21H461", args.root_volume_uuid)
+    memory_map.extend([("PackedRAMDisk", bytes(16)), ("TrustCache", bytes(16))])
+    chosen.extend([("data-volume-uuid", data_seed["volume_uuid"].encode("ascii") + b"\0"),
+                   ("data-seed-sha256", bytes.fromhex(data_seed["sha256"]))])
+chosen_children = [node("memory-map", memory_map)]
 if args.os == "ios":
     # Use the same input schema and restrictive platform-code policy as the iPadOS VM.
     chosen_children.append(node("manifest-properties"))
@@ -103,7 +119,7 @@ report = {"status": "staged", "os_abi": args.os, "path": str(stage), "bytes": le
           "device_exporter_sha256": hashlib.sha256((here / "t70_devices.py").read_bytes()).hexdigest(),
           "root_volume_uuid": str(args.root_volume_uuid) if args.root_volume_uuid else None,
           "hardware_dtb_sha256": facts["dtb_sha256"], "generator_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-          "device_boot": "not_run", "userspace_supplied": False}
+          "device_boot": "not_run", "userspace_supplied": False, "whole_disks": args.whole_disks, "data_seed": data_seed}
 scope = "-external" if args.external_stage else ""
 (OUT / f"analysis/xnu-adt{scope}{os_suffix}-build.json").write_text(json.dumps(report, indent=2) + "\n")
 print(f"PASS: staged 256 MiB allocation ADT with {len(resources)} stock controllers and {len(routes)} resolved IOKit interrupt routes")

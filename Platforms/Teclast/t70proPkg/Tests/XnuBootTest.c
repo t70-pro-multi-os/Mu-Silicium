@@ -49,12 +49,18 @@ enum {
   NO_PRELINK, NO_IMAGE4, NO_AMFI, MALFORMED_COMMAND, TRUNCATED_PRELINK,
   FOREIGN_REMOVABLE, SD_NOT_READY, BAD_SD_GEOMETRY, WRONG_SD_PARENT,
   SD_READ_ERROR, SD_MEDIA_CHANGED, USB_FIXED, USB_BAD_CLASS, USB_4K,
+  DATA_OK, DATA_SHORT, DATA_BIG, DATA_BAD, DATA_IO_ERROR, DATA_WRONG_SIZE,
   EXISTING_LOADER, LOCATE_ERROR,
   NO_PATH_MEMORY, LOAD_ERROR, LOAD_SECURITY, EVENT_ERROR, START_ERROR,
   NO_PROTOCOL, OLD_REVISION, NO_BOOT, WATCHDOG_ERROR, BOOT_RETURNS_SUCCESS,
   BOOT_RETURNS_AFTER_EXIT, START_RETURNS_AFTER_EXIT, CLOSE_EVENT_ERROR, UNLOAD_ERROR, NO_GOP, BAD_PLATFORM
 };
 static int Fault;
+EFI_STATUS Mt6789OpenInitrd(CONST VOID *Fdt, EFI_HANDLE *Volume, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL **FileSystem) {
+  assert(Fdt && Volume && FileSystem);
+  return EFI_NOT_FOUND;
+}
+EFI_STATUS Mt6789CloseInitrd(VOID) { return EFI_SUCCESS; }
 UINTN EFIAPI ArmReadMpidr(VOID) { return 0; }
 UINTN EFIAPI ArmGenericTimerGetTimerFreq(VOID) { return 13000000; }
 EFI_STATUS T70XnuValidatePlatform(CONST VOID *P,UINTN N,CONST VOID *Map,UINTN Bytes,
@@ -62,6 +68,10 @@ EFI_STATUS T70XnuValidatePlatform(CONST VOID *P,UINTN N,CONST VOID *Map,UINTN By
   assert(P==Tree && N==sizeof(Tree) && Map && Bytes==sizeof(EFI_MEMORY_DESCRIPTOR));
   assert(Stride==sizeof(EFI_MEMORY_DESCRIPTOR) && G && M==0 && F==13000000);
   return Fault==BAD_PLATFORM?EFI_UNSUPPORTED:EFI_SUCCESS;
+}
+UINT32 Mt6789AdcTrim(CONST VOID *P) {
+  assert(P == Tree);
+  return 0x180200;
 }
 BOOLEAN T70XnuHasSdController(CONST VOID *P) {
   assert(P == Tree);
@@ -107,7 +117,28 @@ INTN EFIAPI CompareMem(CONST VOID *A, CONST VOID *B, UINTN Bytes) {
   return memcmp(A, B, Bytes);
 }
 
-static EFI_FILE_PROTOCOL KernelFile, RootDirectory;
+static EFI_FILE_PROTOCOL KernelFile, RootDirectory, DataFile;
+static unsigned DataCloses;
+static EFI_STATUS EFIAPI DataClose(EFI_FILE_PROTOCOL *This) {
+  Active(); assert(This == &DataFile); DataCloses++; return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI DataSeek(EFI_FILE_PROTOCOL *This, UINT64 Position) {
+  Active(); assert(This == &DataFile && (Position == MAX_UINT64 || !Position)); return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI DataPosition(EFI_FILE_PROTOCOL *This, UINT64 *Position) {
+  Active(); assert(This == &DataFile);
+  *Position = Fault == DATA_BIG ? SIZE_32MB + 1 : 32;
+  return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI DataRead(EFI_FILE_PROTOCOL *This, UINTN *Bytes, VOID *Buffer) {
+  Active(); assert(This == &DataFile && *Bytes == 32);
+  if (Fault == DATA_IO_ERROR) return EFI_DEVICE_ERROR;
+  UINT64 Header[4] = {0, 1 | ((UINT64)4096 << 32), Fault == DATA_WRONG_SIZE ? SIZE_1MB : SIZE_1GB, 0};
+  if (Fault != DATA_BAD) memcpy(Header, "DBRDISK1", 8);
+  if (Fault == DATA_SHORT) --*Bytes;
+  memcpy(Buffer, Header, *Bytes);
+  return EFI_SUCCESS;
+}
 static UINT8 KernelImage[512];
 static FILE *DiskKernel;
 static UINTN KernelSize, KernelPosition;
@@ -124,7 +155,14 @@ static EFI_STATUS EFIAPI CloseFixture(EFI_FILE_PROTOCOL *This) {
 static EFI_STATUS EFIAPI OpenFixture(EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCOL **File,
                                     CHAR16 *Name, UINT64 Mode, UINT64 Attributes) {
   Active();
-  assert(This == &RootDirectory && Same16(Name, L"\\xnu\\kernel.macho"));
+  assert(This == &RootDirectory);
+  if (Same16(Name, L"\\xnu\\data.dbr")) {
+    assert(Mode == EFI_FILE_MODE_READ && Attributes == 0);
+    if (Fault < DATA_OK || Fault > DATA_WRONG_SIZE) return EFI_NOT_FOUND;
+    *File = &DataFile;
+    return EFI_SUCCESS;
+  }
+  assert(Same16(Name, L"\\xnu\\kernel.macho"));
   assert(Mode == EFI_FILE_MODE_READ && Attributes == 0);
   if (Fault == NO_KERNEL_FILE) return EFI_NOT_FOUND;
   *File = &KernelFile;
@@ -207,6 +245,11 @@ static void SetKernelFixture(void) {
   KernelFile.Close = CloseFixture;
   KernelFile.Read = ReadFixture;
   KernelFile.SetPosition = SeekFixture;
+  DataCloses = 0;
+  DataFile.Close = DataClose;
+  DataFile.Read = DataRead;
+  DataFile.SetPosition = DataSeek;
+  DataFile.GetPosition = DataPosition;
 }
 
 VOID *EFIAPI AllocatePool(UINTN N) {
@@ -430,14 +473,18 @@ static EFI_STATUS EFIAPI Boot(UNIXNU_LOADER_PROTOCOL *This,CONST UNIXNU_LOADER_B
   } else {
     assert(RawReads == 1);
     CONST CHAR16 *Expected = Fault == USB_4K
-      ? L"-v keepsyms=1 debug=0x14e maxcpus=6 t70-media=2 t70-last=0x12345678 t70-lba=0x00000800 t70-crc=0xa1020304 t70-bs=4096 t70-port=0 t70-if=2"
+      ? L"-v keepsyms=1 debug=0x14e maxcpus=6 t70-media=2 t70-last=0x12345678 t70-lba=0x00000800 t70-crc=0xa1020304 t70-bs=4096 t70-port=0 t70-if=2 mt6789-adc=0x00180200"
       : UsesUsb()
-        ? L"-v keepsyms=1 debug=0x14e maxcpus=6 t70-media=2 t70-last=0x12345678 t70-lba=0x00000800 t70-crc=0xa1020304 t70-bs=512 t70-port=0 t70-if=2"
-        : L"-v keepsyms=1 debug=0x14e maxcpus=6 t70-media=1 t70-last=0x12345678 t70-lba=0x00000800 t70-crc=0xa1020304 t70-bs=512 t70-port=0 t70-if=0";
+        ? L"-v keepsyms=1 debug=0x14e maxcpus=6 t70-media=2 t70-last=0x12345678 t70-lba=0x00000800 t70-crc=0xa1020304 t70-bs=512 t70-port=0 t70-if=2 mt6789-adc=0x00180200"
+        : L"-v keepsyms=1 debug=0x14e maxcpus=6 t70-media=1 t70-last=0x12345678 t70-lba=0x00000800 t70-crc=0xa1020304 t70-bs=512 t70-port=0 t70-if=0 mt6789-adc=0x00180200";
     assert(Same16(Request->BootArgs, Expected));
   }
-  assert(!Request->DeviceTree && !Request->DeviceTreeSize && !Request->Ramdisk &&
-         !Request->RamdiskSize && !Request->Kexts && !Request->KextCount);
+  assert(!Request->DeviceTree && !Request->DeviceTreeSize && !Request->Kexts && !Request->KextCount);
+  if (Fault == DATA_OK) {
+    assert(Request->Ramdisk && Request->RamdiskSize == 32 && !memcmp(Request->Ramdisk, "DBRDISK1", 8));
+  } else {
+    assert(!Request->Ramdisk && !Request->RamdiskSize);
+  }
   if (Fault==BOOT_RETURNS_AFTER_EXIT) SimulateExit();
   return Fault==BOOT_RETURNS_SUCCESS?EFI_SUCCESS:EFI_LOAD_ERROR;
 }
@@ -546,7 +593,7 @@ int main(int Argc, char **Argv) {
     Reset(OK);
     DiskKernel = fopen(Argv[2], "rb");
     assert(DiskKernel != NULL);
-    Actual = CheckKernelComponents(&Fs);
+    Actual = CheckKernelComponents(&Fs, mKernelPath);
     assert(fclose(DiskKernel) == 0);
     DiskKernel = NULL;
     assert(Actual == Expected && !LiveAllocations && KernelCloses == 1 && RootCloses == 1);
@@ -583,6 +630,12 @@ int main(int Argc, char **Argv) {
     {WRONG_SD_PARENT,EFI_NOT_READY,0,0,0,0,0,0},
     {SD_READ_ERROR,EFI_DEVICE_ERROR,0,0,0,0,0,0},
     {SD_MEDIA_CHANGED,EFI_MEDIA_CHANGED,0,0,0,0,0,0},
+    {DATA_OK,EFI_LOAD_ERROR,1,1,1,1,1,1},
+    {DATA_BIG,EFI_BAD_BUFFER_SIZE,1,1,0,1,1,1},
+    {DATA_SHORT,EFI_COMPROMISED_DATA,1,1,0,1,1,1},
+    {DATA_BAD,EFI_COMPROMISED_DATA,1,1,0,1,1,1},
+    {DATA_IO_ERROR,EFI_DEVICE_ERROR,1,1,0,1,1,1},
+    {DATA_WRONG_SIZE,EFI_COMPROMISED_DATA,1,1,0,1,1,1},
     {USB_FIXED,EFI_LOAD_ERROR,1,1,1,1,1,1},
     {USB_BAD_CLASS,EFI_UNSUPPORTED,0,0,0,0,0,0},
     {USB_4K,EFI_LOAD_ERROR,1,1,1,1,1,1},
@@ -606,6 +659,9 @@ int main(int Argc, char **Argv) {
     CONST CHAR16 *Step;
     Reset(Cases[I].Scenario);EFI_STATUS S=BootXnu((EFI_HANDLE)1, &Step, FALSE);
     assert(Step != NULL);
+    if (Fault >= DATA_OK && Fault <= DATA_WRONG_SIZE) {
+      assert(DataCloses == 1 && RootCloses == 2 && KernelCloses == 1);
+    }
     if (Cases[I].Scenario == GROW_MAP) assert(MapReads == 2);
     if (Cases[I].Scenario >= NO_KERNEL_FILE && Cases[I].Scenario <= TRUNCATED_PRELINK) {
       assert(Same16(Step, L"BSD dependencies (Image4 and AMFI)"));
@@ -667,6 +723,6 @@ int main(int Argc, char **Argv) {
   PollSetupStatus = EFI_DEVICE_ERROR;
   assert(UefiMain((EFI_HANDLE)1, &System) == EFI_DEVICE_ERROR && Loads == 0);
   assert(PollOpens == 1 && PollCloses == 1 && PollWaits == 0);
-  puts("PASS: 58 launcher cases (runtime DT, external volume, USB and SD handoff, loader lifecycle, exit guard, console polling, visible failure)");
+  puts("PASS: 64 launcher cases (Data seed, runtime DT, external volume, USB and SD handoff, loader lifecycle, exit guard, console polling, visible failure)");
   return 0;
 }

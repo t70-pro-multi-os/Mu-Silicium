@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -18,12 +19,16 @@ MU = HERE.parents[4]
 MEDIA = MU / "Silicon/MediaTek/MediaTekPkg"
 DRIVER = HERE / "T70ExternalStorage"
 PLATFORM = HERE / "T70Platform"
+SENSORS = MU / "Windows/MtkSensors"
 CLASS = "NativeT70ExternalBlock"
-SYMBOLS = ["_T70SdPioRead", "_T70UsbDiskAttach", "_T70UsbDiskRead",
+SYMBOLS = ["_mt6789_systemos_volume", "_mt6789_data_volume", "_native_ram_block_ready", "_native_ram_block_volume_seed", "_native_ram_block_bytes",
+           "_native_ram_block_seed_sha256", "_native_ram_block_sparse", "_T70SdPioRead", "_T70UsbDiskAttach", "_T70UsbDiskRead",
            "_MusbHostDataTransferRouted", "__ZTV22NativeT70ExternalBlock",
            "__ZTV9T70ScpSys", "__ZTV7T70Gpio", "__ZTV14T70BootDisplay", "__ZTV9T70Keypad",
            "__ZTV6T70I2c", "__ZTV6T70Rtc", "_MiTransferTimed", "_SpReadSc8989xIdentity", "_SpReadHusb311Identity",
            "__ZTV14T70HimaxDevice", "_T70Read", "_T70Encode", "_T70Decode", "_HmDecodeEvent",
+           "__ZTV5MH248", "__ZTV12MT6789AuxADC", "__ZTV15MT6789SensorHub",
+           "_MtkThermalApNtcConvert", "_MtkHubListParse", "_MtkHubDecodeItem",
            "_t70_ufs_mount_vtable_offset", "_t70_ufs_vfs_name_offset",
            "_t70_ufs_mount_flags_offset", "_t70_ufs_mnt_rdonly_flag", "_t70_ufs_fs_name_bytes"]
 
@@ -74,11 +79,16 @@ def main():
     cpp_recipe = objects / "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
     c_recipe = objects / "bsd/DEVELOPMENT/vfs_init.o.json"
     includes = (tree / "build/storage-abi/include", tree / ".cache/xnu-work/osfmk", MEDIA / "Include",
-                TOUCH / "include", TOUCH / "xnu")
+                TOUCH / "include", TOUCH / "xnu", SENSORS)
     sources = [(cpp_recipe, DRIVER / f"{CLASS}.cpp"),
+               (cpp_recipe, DRIVER / "MT6789Data.cpp"),
                (cpp_recipe, PLATFORM / "T70Platform.cpp"),
                (cpp_recipe, PLATFORM / "T70I2c.cpp"),
                (cpp_recipe, PLATFORM / "T70Rtc.cpp"),
+               (cpp_recipe, PLATFORM / "MH248.cpp"),
+               (cpp_recipe, PLATFORM / "MT6789AuxADC.cpp"),
+               (cpp_recipe, PLATFORM / "MT6789SensorHub.cpp"),
+               (c_recipe, MEDIA / "Library/StockPowerCoreLib/MtkThermalCore.c"),
                (c_recipe, TOUCH / "src/T70Panel.c"),
                (c_recipe, TOUCH / "src/T70Himax.c"),
                (c_recipe, TOUCH / "src/T70Report.c"),
@@ -97,6 +107,18 @@ def main():
         extra = ("-DBSD_KERNEL_PRIVATE=1",) if source == mount_layout else ()
         compile_kernel_source(recipe, source, path, includes, extra)
         outputs.append(path)
+
+    # The shared mailbox protocol is portable C. Its final float scaling
+    # helper is user-mode only. XNU consumes the integer samples and gain.
+    wire = SENSORS / "ScpHub.c"
+    integer_code, marker, tail = wire.read_text().partition("\nint MtkHubScale(")
+    if not marker or tail.count("\n}") != 1:
+        raise SystemExit("Review changed sensor hub scaling boundary")
+    with tempfile.TemporaryDirectory(dir=out, prefix="scp-") as temp:
+        integer_source = Path(temp) / "ScpHub.c"
+        integer_source.write_text(integer_code)
+        compile_kernel_source(c_recipe, integer_source, out / "ScpHub.o", includes)
+    outputs.append(out / "ScpHub.o")
 
     upstream = (tree / "scripts/build-virtio-mmio-bindings.py").read_text()
     replacements = [
@@ -122,6 +144,20 @@ def main():
             any(shared_bindings["bindings"].get(name) != addr for name, addr in bindings["bindings"].items())):
         raise SystemExit("T70 storage class imports do not match the IOStorageFamily ABI")
 
+    # Keep the sparse disk private to this boot. No persistent UFS backend is linked.
+    ram_source = tree / "drivers/RamBlock/NativeRamBlock.cpp"
+    ram_dir = tree / "build/ram-block"
+    ram_dir.mkdir(exist_ok=True)
+    ram_object = ram_dir / "NativeRamBlock.o"
+    compile_kernel_source(cpp_recipe, ram_source, ram_object, includes)
+    subprocess.run([sys.executable, tree / "scripts/build-virtio-mmio-bindings.py",
+                    "--component", "RamBlock", "--directory", ram_dir], cwd=tree, check=True)
+    ram_abi = json.loads((ram_dir / "bindings.json").read_text())
+    if (ram_abi["compiled_object_sha256"] != digest(ram_object) or ram_abi["virtual_methods_checked"] != 190
+            or ram_abi["unresolved_original_imports"] or not ram_abi["bindings"]
+            or any(shared_bindings["bindings"].get(key) != value for key, value in ram_abi["bindings"].items())):
+        raise SystemExit("RamBlock IOStorageFamily bindings do not match the storage archive")
+    outputs.append(ram_object)
     hid_objects, hid_abi = build_digitizer(tree, MU.parent, cpp_recipe, includes, compile_kernel_source)
     outputs.extend(hid_objects)
     # The linked VirtIO archive already provides the identical storage bindings.
@@ -140,16 +176,19 @@ def main():
         MEDIA / "Include/Library/MusbHostCore.h", MEDIA / "Include/Library/MtkMusbPlatformCore.h",
         MEDIA / "Include/Library/MtkI2cCore.h", MEDIA / "Include/Library/StockPowerCore.h",
         MEDIA / "Include/Library/HimaxCore.h", HERE / "build_t70_hid.py",
+        MEDIA / "Include/Library/MtkScpHandoff.h", MEDIA / "Include/Library/MtkThermalCore.h",
+        wire, SENSORS / "ScpHub.h",
         TOUCH / "include/T70Touch.h", TOUCH / "include/T70Panel.h",
         TOUCH / "xnu/T70HimaxDevice.cpp", TOUCH / "xnu/T70HimaxDevice.hpp",
         MU.parent / "xnu-sources/UniXNU/scripts/build-sheng-hid-input.py",
         DRIVER.parent / "T70Ufs/T70UfsMemory.h", HERE.parents[1] / "Library/T70ExternalBootMedia.h",
         Path(__file__).resolve()]
+    files += [ram_source.resolve(), *sorted(ram_source.resolve().parent.glob("*.h"))]
     files += [KERNEL / "bsd/sys" / name for name in
               ("mount_internal.h", "proc_internal.h", "filedesc.h", "vnode_internal.h", "vnode.h")]
     catalogue = KERNEL / "iokit/KernelConfigTables.cpp"
     report = dict(status="archive_built_runtime_unqualified", linked_into_kernel=False,
-                  hid_abi=hid_abi,
+                  hid_abi=hid_abi, ram_abi=ram_abi,
                   touch_commit=subprocess.check_output(["git", "-C", TOUCH, "rev-parse", "HEAD"], text=True).strip(),
                   physical_io_verified=False, archive=str(archive), archive_sha256=digest(archive),
                   bindings=str(bindings_path), bindings_sha256=digest(bindings_path),

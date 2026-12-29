@@ -30,6 +30,9 @@
 #define MAX_DTB_SIZE 0x200000U
 #define MAX_MEMORY_MAP_BYTES (2U * 1024U * 1024U)
 
+EFI_STATUS Mt6789OpenInitrd(CONST VOID *, EFI_HANDLE *, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL **);
+EFI_STATUS Mt6789CloseInitrd(VOID);
+STATIC CONST CHAR16 mPayloadKernel[]=L"\\EFI\\UniXNU\\Payloads\\kernel.macho";
 STATIC BOOLEAN mExited;
 STATIC CHAR16 mDriverPath[]=L"\\EFI\\Teclast\\DarwinBoot.efi";
 STATIC CONST CHAR16 mKernelPath[]=L"\\xnu\\kernel.macho";
@@ -139,6 +142,62 @@ STATIC EFI_STATUS ReadKernelExactly(EFI_FILE_PROTOCOL *File, VOID *Buffer, UINTN
   return Read == Bytes ? EFI_SUCCESS : EFI_COMPROMISED_DATA;
 }
 
+// The ADT and DarwinBoot require a consistent pair. Diagnostics without a
+// PackedRAMDisk property may omit the file. Never load from another volume.
+STATIC EFI_STATUS LoadDataSeed(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs,
+                               UNIXNU_LOADER_BOOT_REQUEST *Request, BOOLEAN FromInitrd) {
+  EFI_FILE_PROTOCOL *Root = NULL, *File = NULL;
+  EFI_STATUS Status, Cleanup;
+  UINT64 Size = 0;
+  VOID *Buffer = NULL;
+
+  Status = Fs->OpenVolume(Fs, &Root);
+  if (EFI_ERROR(Status)) return Status;
+  Status = Root->Open(Root, &File, FromInitrd ? L"\\EFI\\UniXNU\\Payloads\\scratch-data.img" :
+                       L"\\xnu\\data.dbr", EFI_FILE_MODE_READ, 0);
+  if (Status == EFI_NOT_FOUND && !FromInitrd) {
+    Status = EFI_SUCCESS;
+    goto Done;
+  }
+  if (EFI_ERROR(Status)) goto Done;
+  Status = File->SetPosition(File, MAX_UINT64);
+  if (EFI_ERROR(Status)) goto Done;
+  Status = File->GetPosition(File, &Size);
+  if (EFI_ERROR(Status)) goto Done;
+  if (Size < 32 || Size > SIZE_32MB) {
+    Status = EFI_BAD_BUFFER_SIZE;
+    goto Done;
+  }
+  Status = File->SetPosition(File, 0);
+  if (EFI_ERROR(Status)) goto Done;
+  Buffer = AllocatePool((UINTN)Size);
+  if (Buffer == NULL) {
+    Status = EFI_OUT_OF_RESOURCES;
+    goto Done;
+  }
+  Status = ReadKernelExactly(File, Buffer, (UINTN)Size);
+  if (EFI_ERROR(Status)) goto Done;
+  // DarwinBoot also checks the complete sparse extent table and memory bounds.
+  if (CompareMem(Buffer, "DBRDISK1", 8) != 0 ||
+      ReadUnaligned64((CONST UINT64 *)((CONST UINT8 *)Buffer + 16)) != SIZE_1GB) {
+    Status = EFI_COMPROMISED_DATA;
+  }
+Done:
+  if (File != NULL) {
+    Cleanup = File->Close(File);
+    if (!EFI_ERROR(Status) && EFI_ERROR(Cleanup)) Status = Cleanup;
+  }
+  Cleanup = Root->Close(Root);
+  if (!EFI_ERROR(Status) && EFI_ERROR(Cleanup)) Status = Cleanup;
+  if (EFI_ERROR(Status)) {
+    if (Buffer != NULL) FreePool(Buffer);
+  } else {
+    Request->Ramdisk = Buffer;
+    Request->RamdiskSize = (UINTN)Size;
+  }
+  return Status;
+}
+
 STATIC BOOLEAN ContainsComponent(CONST UINT8 *Info, UINTN Bytes, CONST CHAR8 *Component, UINTN Length) {
   if (Length > Bytes) return FALSE;
   for (UINTN Offset = 0; Offset <= Bytes - Length; Offset++) {
@@ -147,7 +206,7 @@ STATIC BOOLEAN ContainsComponent(CONST UINT8 *Info, UINTN Bytes, CONST CHAR8 *Co
   return FALSE;
 }
 
-STATIC EFI_STATUS CheckKernelComponents(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs) {
+STATIC EFI_STATUS CheckKernelComponents(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs, CONST CHAR16 *KernelPath) {
   STATIC CONST CHAR8 PrelinkInfo[16] = "__PRELINK_INFO";
   STATIC CONST CHAR8 Image4[] = "<string>com.apple.security.AppleImage4</string>";
   STATIC CONST CHAR8 Amfi[] = "<string>com.apple.driver.AppleMobileFileIntegrity</string>";
@@ -162,7 +221,7 @@ STATIC EFI_STATUS CheckKernelComponents(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs) {
 
   Status = Fs->OpenVolume(Fs, &Root);
   if (EFI_ERROR(Status)) return Status;
-  Status = Root->Open(Root, &File, (CHAR16 *)mKernelPath, EFI_FILE_MODE_READ, 0);
+  Status = Root->Open(Root, &File, (CHAR16 *)KernelPath, EFI_FILE_MODE_READ, 0);
   if (EFI_ERROR(Status)) goto Done;
   Status = ReadKernelExactly(File, Header, sizeof(Header));
   if (EFI_ERROR(Status)) goto Done;
@@ -364,11 +423,12 @@ STATIC EFI_STATUS GetExternalMedia(
   return EFI_SUCCESS;
 }
 
-STATIC EFI_STATUS BuildExternalBootArgs(CONST T70_EXTERNAL_MEDIA *Media, CHAR16 *BootArgs, UINTN BootArgsBytes) {
+STATIC EFI_STATUS BuildExternalBootArgs(CONST T70_EXTERNAL_MEDIA *Media, CONST VOID *Tree,
+                                        CHAR16 *BootArgs, UINTN BootArgsBytes) {
   UINTN Written = UnicodeSPrint(BootArgs, BootArgsBytes,
-      L"%s t70-media=%u t70-last=0x%08x t70-lba=0x%08x t70-crc=0x%08x t70-bs=%u t70-port=%u t70-if=%u",
+      L"%s t70-media=%u t70-last=0x%08x t70-lba=0x%08x t70-crc=0x%08x t70-bs=%u t70-port=%u t70-if=%u mt6789-adc=0x%08x",
       mBootArgs, Media->Kind, Media->LastBlock, Media->ProbeLba, Media->ProbeCrc,
-      Media->BlockSize, Media->HubPort, Media->Interface);
+      Media->BlockSize, Media->HubPort, Media->Interface, Mt6789AdcTrim(Tree));
   if (Written == 0 || Written + 1 >= BootArgsBytes / sizeof(CHAR16)) return EFI_BUFFER_TOO_SMALL;
   return EFI_SUCCESS;
 }
@@ -390,6 +450,7 @@ STATIC EFI_STATUS BootXnu(EFI_HANDLE ImageHandle, CONST CHAR16 **Step, BOOLEAN U
   EFI_DEVICE_PATH_PROTOCOL *BootPath = NULL;
   UINT32 Kind;
   CHAR16 BootArgs[224];
+  BOOLEAN FromInitrd=FALSE;
 
   mExited=FALSE;
   Status=ValidateRuntimeTree(Step, &Tree, &Gop);if (EFI_ERROR(Status)) return Status;
@@ -410,27 +471,39 @@ STATIC EFI_STATUS BootXnu(EFI_HANDLE ImageHandle, CONST CHAR16 **Step, BOOLEAN U
   }
   Status=gBS->HandleProtocol(Own->DeviceHandle,&gEfiSimpleFileSystemProtocolGuid,(VOID **)&Fs);
   if (EFI_ERROR(Status) || !Fs) return EFI_NOT_FOUND;
+  Request.Volume=Own->DeviceHandle;
+  Request.KernelPath=mKernelPath;
+  *Step=L"UniXNU FAT initrd";
+  Status=Mt6789OpenInitrd(Tree, &Request.Volume, &Fs);
+  if (!EFI_ERROR(Status)) {
+    FromInitrd=TRUE;
+    Request.KernelPath=mPayloadKernel;
+    Print(L"MT6789: UniXNU FAT initrd, external userdata\r\n");
+  } else if (Status == EFI_NOT_FOUND) {
+    Status=Mt6789CloseInitrd();
+    if (EFI_ERROR(Status)) goto Done;
+  } else goto Done;
   *Step=L"BSD dependencies (Image4 and AMFI)";
-  Status=CheckKernelComponents(Fs);if (EFI_ERROR(Status)) return Status;
+  Status=CheckKernelComponents(Fs, Request.KernelPath);if (EFI_ERROR(Status)) goto Done;
   Request.BootArgs = mBootArgs;
   if (Kind != 0) {
     *Step = Kind == T70_DISK_USB ? L"USB storage handoff" : L"SD card handoff";
     Status = GetExternalMedia(Own->DeviceHandle, Block->Media, Tree, BootPath, Kind, &External);
     if (!EFI_ERROR(Status)) {
-      Status = BuildExternalBootArgs(&External, BootArgs, sizeof(BootArgs));
-      if (EFI_ERROR(Status)) return Status;
+      Status = BuildExternalBootArgs(&External, Tree, BootArgs, sizeof(BootArgs));
+      if (EFI_ERROR(Status)) goto Done;
       Request.BootArgs = BootArgs;
     } else if (Status != EFI_NOT_FOUND) {
-      return Status;
+      goto Done;
     }
   }
   *Step=L"DarwinBoot.efi";
   // Use only the driver we load here, never an unrelated installed loader.
   Status=gBS->LocateProtocol(&gUniXNULoaderProtocolGuid,NULL,&Existing);
-  if (!EFI_ERROR(Status)) return EFI_ALREADY_STARTED;
-  if (Status!=EFI_NOT_FOUND) return Status;
-  Path=FileDevicePath(Own->DeviceHandle,mDriverPath);
-  if (!Path) return EFI_OUT_OF_RESOURCES;
+  if (!EFI_ERROR(Status)) { Status=EFI_ALREADY_STARTED; goto Done; }
+  if (Status!=EFI_NOT_FOUND) goto Done;
+  Path=FileDevicePath(Request.Volume, FromInitrd ? L"\\EFI\\UniXNU\\Payloads\\DarwinBoot.efi" : mDriverPath);
+  if (!Path) { Status=EFI_OUT_OF_RESOURCES; goto Done; }
   Status=gBS->LoadImage(FALSE,ImageHandle,Path,NULL,0,&Driver);
   if (EFI_ERROR(Status)) goto Done;
   Status=gBS->CreateEventEx(EVT_NOTIFY_SIGNAL,TPL_NOTIFY,ExitBoot,NULL,
@@ -445,11 +518,10 @@ STATIC EFI_STATUS BootXnu(EFI_HANDLE ImageHandle, CONST CHAR16 **Step, BOOLEAN U
   if (!Loader || Loader->Revision!=UNIXNU_LOADER_REVISION || !Loader->Boot) {
     Status=EFI_UNSUPPORTED;goto Done;
   }
+  *Step=L"APFS Data seed";
+  Status=LoadDataSeed(Fs, &Request, FromInitrd);if (EFI_ERROR(Status)) goto Done;
   *Step=L"kernel handoff";
-  Request.Volume=Own->DeviceHandle;
-  Request.KernelPath=mKernelPath;
   // DarwinBoot reads the staged ADT and allocates its entire RAM window from free UEFI memory.
-  // The first milestone has no Data ramdisk, kext injection or root-volume setup.
   Status=gBS->SetWatchdogTimer(0,0,0,NULL);if (EFI_ERROR(Status)) goto Done;
   Status=Loader->Boot(Loader,&Request);
   if (mExited) CpuDeadLoop(); // Firmware calls are invalid after ExitBootServices.
@@ -467,6 +539,8 @@ Done:
       Status=Cleanup;
     }
   }
+  if (EFI_ERROR(Mt6789CloseInitrd())) CpuDeadLoop(); // Do not unload active BlockIo callbacks.
+  if (Request.Ramdisk != NULL) FreePool(Request.Ramdisk);
   if (Path) FreePool(Path);
   return Status;
 }

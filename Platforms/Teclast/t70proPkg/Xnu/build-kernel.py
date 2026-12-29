@@ -160,7 +160,11 @@ try:
                                               "-DXNU_NATIVE_VIRTIO_BLOCK=1 -DXNU_T70_UFS=1")
             if args.t70_external:
                 new_guard = new_guard.replace("-DXNU_NATIVE_VIRTIO_BLOCK=1",
-                    "-DXNU_NATIVE_VIRTIO_BLOCK=1 -DXNU_T70_EXTERNAL_STORAGE=1")
+                    "-DXNU_NATIVE_VIRTIO_BLOCK=1 -DXNU_T70_EXTERNAL_STORAGE=1 -DXNU_NATIVE_RAM_BLOCK=1")
+                exec_flags = "kern_exec.o_CFLAGS_ADD="
+                if updated.count(exec_flags) != 1:
+                    raise RuntimeError("Missing the per-object init build flags")
+                updated = updated.replace(exec_flags, exec_flags + "-DXNU_MT6789_DATA=1 ", 1)
                 archive_line = '  KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES ${XNU_EXTRA_LD_ARCHIVES:-}"'
                 if updated.count(archive_line) != 1:
                     raise RuntimeError("Generated storage archive anchor changed")
@@ -212,7 +216,7 @@ try:
     modules = {}
     catalog = tomllib.loads((common / "components.toml").read_text())["component"]
     for spec in catalog:
-        if spec["id"] in ("ArmCpu", "ArmDTPlatform"):
+        if spec["id"] in ("ArmCpu", "ArmDTPlatform") or (args.t70_external and spec["id"] == "RamBlock"):
             source = fetch(spec["id"], spec["repository"], spec["revision"])
             link(source, tree / spec["path"])
             modules[spec["id"]] = spec["revision"]
@@ -446,7 +450,8 @@ try:
         if not required or required - symbols:
             raise RuntimeError("Missing T70 driver symbols after link: " + str(sorted(required - symbols)))
         compiled = catalogue.read_bytes()
-        for name in ("NativeT70ExternalBlock", "T70ScpSys", "T70Gpio", "T70BootDisplay", "T70Keypad", "T70I2c", "T70Rtc"):
+        for name in ("NativeT70ExternalBlock", "NativeRamBlock", "T70ScpSys", "T70Gpio", "T70BootDisplay", "T70Keypad",
+                     "T70I2c", "T70Rtc", "MH248", "MT6789AuxADC", "MT6789SensorHub"):
             registration = f"'IOClass'         = {name};".encode()
             if registration not in compiled or registration not in data:
                 raise RuntimeError("Missing IOKit registration after final link: " + name)

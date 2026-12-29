@@ -14,6 +14,9 @@ CONTROLLERS = {
     "eint": ("soc/apirq@1000b000", "mediatek,mt6983-eint"),
     "keypad": ("soc/kp@10010000", "mediatek,kp"),
     "pwrap": ("soc/pwrap@10026000", "mediatek,mt6789-pwrap"),
+    "scp": ("soc/scp@10500000", "mediatek,scp"),
+    "auxadc": ("soc/auxadc@11001000", "mediatek,mt6765-auxadc"),
+    "lvts": ("soc/lvts@1100B000", "mediatek,mt6789-lvts"),
     "usb0": ("soc/usb0@11200000", "mediatek,mt6789-usb20"),
     "msdc1": ("soc/mmc@11240000", "mediatek,mt6789-mmc"),
     "ufs": ("soc/ufshci@11270000", "mediatek,mt8183-ufshci"),
@@ -52,6 +55,33 @@ def controllers(stock):
         raise ValueError("GPIO interrupt parent differs from the EINT controller")
     if devices["gpio"].cells("gpio-ranges") != [devices["gpio"].scalar("phandle"), 0, 0, 188]:
         raise ValueError("Unexpected MT6789 GPIO range")
+    scp = devices["scp"]
+    banks = dict(zip(scp.strings("reg-names"), registers(scp), strict=True))
+    if any(banks.get(key) != pair for key, pair in (
+            ("scp_cfgreg", (0x10724000, 4096)), ("mbox2_base", (0x107fd000, 256)),
+            ("mbox2_set", (0x107fd100, 4)), ("mbox2_clr", (0x107fd10c, 4)))):
+        raise ValueError("Unexpected sensor mailbox resources")
+    interrupt = scp.strings("interrupt-names").index("mbox2") * 4
+    if scp.cells("interrupts")[interrupt:interrupt + 4] != [0, 470, 4, 0]:
+        raise ValueError("Invalid sensor mailbox interrupt")
+    for key, width, required in (("send-table", 3, [[29, 2, 16], [31, 2, 7]]),
+                                 ("recv-table", 4, [[30, 2, 2, 0], [32, 2, 7, 0]])):
+        cells = scp.cells(key)
+        rows = [cells[i:i+width] for i in range(0, len(cells), width)]
+        if len(cells) % width or any(rows.count(row) != 1 for row in required):
+            raise ValueError(f"Invalid MT6789 SCP {key}")
+    infra = child(stock, "syscon@10001000", "mediatek,mt6789-infracfg_ao")
+    if registers(infra) != [(0x10001000, 4096)]:
+        raise ValueError("Unexpected INFRACFG_AO window")
+    adc = devices["auxadc"]
+    curves = []
+    for index in range(2):
+        ntc = child(stock, f"thermal-ntc{index+1}", "generic-adc-thermal")
+        if ntc.cells("io-channels") != [adc.scalar("phandle"), index]:
+            raise ValueError("Wrong thermistor channel")
+        curves.append(ntc.cells("temperature-lookup-table"))
+    if len(curves[0]) != 332 or curves[0] != curves[1]:
+        raise ValueError("Unexpected AP and LTE thermistor curves")
     return devices
 
 
@@ -72,6 +102,15 @@ def gpio_client(entry, gpio):
 
 
 def bus_children(name, entry, gpio):
+    if name == "gpio":
+        odm, = [n for n in gpio.parent.children if n.name == "odm" and n.enabled()]
+        hall, = [n for n in odm.children if n.name == "hall_para" and n.enabled()]
+        if (hall.strings("hall_name") != ["MH248"] or hall.scalar("hall_far_gpvalue") != 0 or
+                hall.cells("hall_int_port") != [gpio.scalar("phandle"), 0, 1] or
+                hall.properties.get("wakeup-source") != b""):
+            raise ValueError("Invalid MH248 cover sensor route")
+        return [node("hall", [("model", hall.properties["hall_name"]),
+                              *cell_properties(hall, ["hall_int_port", "hall_far_gpvalue"])])]
     if name == "i2c0":
         panel = child(entry, "himax_ts@48", "himax,hxcommon")
         if (panel.scalar("reg") != 0x48 or entry.scalar("clock-frequency") != 400000 or
@@ -124,6 +163,11 @@ def export_devices(stock, devices, gic, base):
             props["interrupt-parent"] = gic.properties["phandle"]
         exported = FdtNode(entry.name, entry.parent, props)
         values = hardware_properties(exported, handles, base)
+        if name in ("scp", "auxadc"):
+            infra = child(stock, "syscon@10001000", "mediatek,mt6789-infracfg_ao")
+            values.append(("infracfg-ao", struct.pack("<QQ", *registers(infra)[0])))
+        if name == "scp":
+            values.extend(cell_properties(entry, ["send-table", "recv-table", "scp-mem-tbl"]))
         values.extend(cell_properties(entry, ["#power-domain-cells", "host-index", "#gpio-cells",
                                                "gpio-ranges", "mediatek,eint"]))
         if name.startswith("i2c"):

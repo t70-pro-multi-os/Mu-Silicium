@@ -115,6 +115,80 @@ APFS 시험은 기존 17.7.11 복원 이미지의 해시를 대조하고 읽기 
 마지막 명령이 `analysis/xnu-offline.json`을 쓴다. 초기화 결과는 `analysis/xnu-qemu*-execution.json`에 있다.
 `verify-storage.py`는 예전 종합 검사용으로 별도 VirtIO 빌드와 당시의 추가 보고서를 요구한다.
 
+## 21H461 외장 부팅 이미지 준비와 검증
+
+커널은 `4e554c1` 이상, RAM 드라이버는 고정 UniXNU 구성의 `RamBlock`
+`4be2d7eb05ef5a98126c91e0302c149140c0e3e1`을 사용한다. 빌더의 `~/src/RamBlock`을
+`~/teclast-t70pro/xnu-sources/RamBlock`에 연결한다. 기존 트리의 소스를 복제하지 않는다.
+[UniXNU 빌드 순서](https://unixnu.com/building)와
+[원본 시스템 볼륨 구성](https://unixnu.com/guide/userdata)을 사용한다.
+[TB128FU](https://github.com/xVanTuring/UniXNU-tb128fu#stage-4-and-5-kernel-entry-and-the-root-image)의
+내장 UFS, 키와 정책, 저장소 크기 설정은 사용하지 않는다.
+[가상 장치](https://github.com/xVanTuring/UniXNU-qemu#ipados-userland)와 같은 1 GiB 휘발성
+Data를 사용한다. 이 버전의 RamBlock은 2 GiB를 넘는 디스크의 쓰기에 별도 저장소가 필요하다.
+초기 설정 상태는 유지한다. 전원이 꺼지면 RAM에 쓴 내용은 사라진다.
+
+앞 절의 외장 커널, 프리링크와 EFI를 준비한다. G3D1 기본 UEFI 빌드의
+`T70Pro-UEFI-boot.img`, `T70Pro-UEFI.Image`, `FV/SILICIUM_UEFI.fd`가
+`~/out/t70pro-firmware/RELEASE_CLANGPDB` 아래 있어야 한다.
+Mac에서는 처음 한 번 기존 21H461 OS DMG를 읽기 전용으로 열고 초기 Data를 만든다.
+기존 Data가 있으면 UUID가 바뀌지 않게 재사용한다.
+
+```sh
+b="$HOME/OrbStack/builder/home/builder"
+x="$b/teclast-t70pro/Mu-Silicium/Platforms/Teclast/t70proPkg/Xnu"
+python3 -B "$x/prepare-data-seed.py" --output-root "$b/out/t70pro-xnu"
+```
+
+다음은 빌더에서만 실행한다. `--fetch`는 고정 복원 원본에서 누락된 작은 파일을 준비한다.
+이미 있으면 옵션 없이 재검증한다. Erase 및 Update의 BuildManifest와 원본 신뢰 캐시 두 개의
+해시를 확인한다. 복원용 IM4P를 기기 개인화가 끝난 인증 자료로 취급하지 않는다.
+이 명령은 Android 기기에 접근하지 않는다.
+
+```sh
+cd ~/teclast-t70pro/Mu-Silicium
+export T70_BUILD_OUTPUT="$HOME/out/t70pro-xnu"
+pkg=Platforms/Teclast/t70proPkg
+x=$pkg/Xnu
+os=04769D26-2CA0-4825-B443-E2E5F88300F2
+python3 -B "$x/restore_inputs.py" --fetch
+python3 -B "$x/stage-external-boot.py" --whole-disks --root-volume-uuid "$os"
+python3 -B "$x/verify-restore-inputs.py"
+python3 -B "$x/prepare-boot-bundle.py"
+```
+
+`--whole-disks`는 전용 `external-restore`를 사용한다. 외부 GPT에는 EFI와 userdata만 있다.
+기존 `userdata/userdata-root.img`를 사용하거나 원본 DMG에서 SHNGROOT를 재구성한다.
+외장 이미지의 두 번째 파티션과 별도 루트 이미지의 SHA-256은 같아야 한다.
+기존 이미지의 EFI만 바뀌면 새 이미지 생성 명령 대신
+`python3 -B "$x/stage-external-boot.py" --whole-disks --boot-update`를 실행한 뒤 다시 조립한다.
+`preflight`에는 다음 파일을 함께 보관한다.
+
+| 경로 | 용도 |
+| --- | --- |
+| `boot/boot.img`, `boot/boot.json` | G3D1의 Android v4 헤더, legacy LZ4 BootShim과 4 MiB FD, 56 MiB FAT initrd |
+| `payload/payload.img`, `payload/payload.json` | UniXNU FAT32, 설정, DarwinBoot, 커널, ADT, 원본 신뢰 캐시와 초기 Data |
+| `esp/EFI/BOOT/BOOTAA64.EFI` | USB 또는 SD의 실제 컨트롤러 정보를 구성하는 런처 |
+| `userdata/userdata-root.img`, `userdata/userdata-root.json` | 원본 OS·SystemOS 두 디스크가 담긴 외장 전용 SHNGROOT |
+
+일반 G3D1 부트 헤더는 DTB를 뒤에 붙이지 않는다. LK가 x0에 원래의 보드 FDT를 넘긴다.
+기존 EFI 런처는 이 FDT의 initrd 구간을 확인하고 소유할 수 있는 페이지에서만
+UniXNU의 읽기 전용 BlockIo를 연결한다. 커널 인자는 MT6789 런처가 실행 시 실제 매체
+정보를 추가한다. `unixnu.toml`의 기본 항목과 같은 커널 경로를 사용한다.
+`boot.img`만으로는 외장 런처와 루트 디스크가 준비되지 않는다.
+
+```sh
+python3 -B "$x/qemu-board-check.py" --medium usb --boot-bundle --view --touch --sensors g3d1
+python3 -B "$x/qemu-board-check.py" --medium sd  --boot-bundle --view --touch --sensors g3d1
+```
+
+이 시험은 커널이 없는 임시 ESP를 사용한다. QEMU의 LK 모형이 해당 boot.img에서
+꺼낸 FAT를 0x60000000에 적재한다. 실제 LK의 배치 주소를 단정하지 않는다.
+`analysis/t70-native-{usb,sd}-touch-g3d1-restore-boot/index.html`과 `state.json`에
+실행 화면, 드라이버, 두 디스크와 RAM Data 상태, APFS 반환값이 남는다.
+이미지의 바이트 검사가 끝나도 커널 패닉이 발생한 실행은 실패다.
+기기 전송, 내부 파티션 변경, 실기기 부팅은 이 절의 범위에 포함하지 않는다.
+
 ## 실기기 USB OTG와 SD
 
 첫 실기기 회차의 외장 루트는 USB OTG 저장장치다. UEFI가 부팅 볼륨의 MUSB 경로를 확인하고
@@ -170,11 +244,11 @@ Mac에서 `write-external-usb.py --boot-update --disk <장치 번호> --bytes <�
 그 다음에 지정한 APFS 볼륨 발견, 루트 인증, Data 볼륨 연결, `launchd` 실행을 순서대로 확인한다.
 현재 이미지에는 Data 볼륨이 없다.
 
-### T70 컨트롤러와 외장 부팅 재현
+### MT6789 컨트롤러와 외장 부팅 재현
 
-XNU `13cead7`과 함께 사용한다. `prepare-adt.py`는 순정 오버레이를 적용한
-`stock-fdt/effective.dtb`에서 장치 주소와 I²C 별칭을 읽고 21개 컨트롤러의 물리 주소를
-변환 후 대조한다. 인터럽트 경로는 23개다. USB는 `usb0`, SD는 `msdc1`의
+XNU `f8ebdcf`와 함께 사용한다. `prepare-adt.py`는 순정 오버레이를 적용한
+`stock-fdt/effective.dtb`에서 장치 주소와 I²C 별칭을 읽고 24개 컨트롤러의 물리 주소를
+변환 후 대조한다. 인터럽트 경로는 26개다. USB는 `usb0`, SD는 `msdc1`의
 IOPlatformDevice에 연결한다. IORegistry에서 USB 저장장치는 `MT6789 MUSB`,
 SD는 `MT6789 MSDC1`, 시계는 `MT6366 RTC`, 디지타이저는 `Himax HX83132`로 표시한다.
 컨트롤러가 없는 구형 ADT만 기존 IOResources 경로를 쓴다.
@@ -213,6 +287,51 @@ XNU 드라이버는 GPIO9를 주기적으로 읽고 APDMA로 받은 68바이트 
 `analysis/t70-native-{usb,sd}-touch/state.json`에서 `touch_verified`와
 `touch_reports`를 확인한다. 원본 IOHIDFamily가 받은 활성 접점 수는 1, 2, 1, 0이다.
 실물 패널과 사용자 공간 제스처 검증이 남았다.
+
+### MT6789 센서 허브와 MH248
+
+`Windows/MtkSensors/ScpHub.c`와 `ScpHub.h`는 이 저장소에 고정된 Windows 서브모듈에서
+가져온다. 정수 기반 통신 코드를 공유하고 XNU에서 측정값을 백만분의 일 단위로 변환한다.
+SCP 펌웨어와 메일박스 2는 ScpBootDxe의 시작 완료 기록, 메모리 범위, READY를 확인한
+뒤 사용한다. 새 하드웨어의 칩 이름은 실행 중인 허브가 보내는 목록에서 결정한다.
+`MT6789 SCP Sensor Hub`의 센서별 항목에서 `Model`, `Vendor`, `SensorType`, `Gain`을
+확인한다. `LatestSample`에는 `SCPTimestampNs`, `Accuracy`, 부호 있는 64비트 정수
+6개로 구성된 `ValuesMicroUnits`가 있다. 커널 클라이언트는 `MT6789SetSensorPeriodNs`에
+유형 번호와 주기 포인터를 넘기며 주기 0으로 끈다. 허브가 다시 시작되면 이전 측정값을
+폐기하고 다음 부팅 때 목록과 구독을 다시 설정한다.
+
+기존 Windows 실기 기록에는 18개 유형이 있고 조도와 근접은 빠져 있다. 아래 가상
+보드 시험은 그 유형 목록과 합성 측정값을 쓴다. QMI8658, QMC6308, STK3x1x는
+시험 모델의 부품명이다. 가속도, 자이로, 지자기, 중력, 회전 벡터, 기기 방향과 걸음 수를
+기본으로 읽고 조도·근접은 허브가 제공할 때만 읽는다. MH248은 GPIO0 입력을 직접
+읽어 덮개 상태를 게시한다. 보드와 LTE 전력 증폭기 온도는 AUXADC 채널 0과 1을 쓴다.
+LVTS는 기기 트리에 레지스터와 인터럽트를 전달하는 단계다.
+
+```sh
+python3 -B "$x/qemu-board-check.py" --medium usb --sensors g3d1
+python3 -B "$x/qemu-board-check.py" --medium sd --touch --sensors g3d1
+python3 -B "$x/qemu-board-check.py" --medium usb --sensors optical
+python3 -B "$x/qemu-board-check.py" --medium usb --sensors bad-list
+```
+
+`state.json`의 `sensors_verified`는 센서 목록, 첫 측정값, MH248 상태와 보드·LTE 온도의
+대조 결과다. `optical`은 조도와 근접을 추가하고 덮개를 닫은 경우다. `bad-list`는
+손상된 CRC가 있는 목록을 보낼 때 센서가 등록되지 않는지 확인한다.
+
+센서 인계와 패킷 변환의 호스트 검사는 빌더에서 아래처럼 실행한다.
+
+```sh
+wire=Windows/MtkSensors
+inc=Silicon/MediaTek/MediaTekPkg/Include
+flags=(-O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
+gcc -std=c11 "${flags[@]}" -c "$wire/ScpHub.c" -o "$T70_BUILD_OUTPUT/ScpHub.o"
+g++ -std=c++17 "${flags[@]}" -I"$inc" -I"$wire" "$pkg/Tests/MT6789SensorTest.cpp" \
+  "$T70_BUILD_OUTPUT/ScpHub.o" -o "$T70_BUILD_OUTPUT/test-scp"
+"$T70_BUILD_OUTPUT/test-scp"
+rm "$T70_BUILD_OUTPUT/ScpHub.o" "$T70_BUILD_OUTPUT/test-scp"
+```
+
+### APFS 루트 인증
 
 루트 볼륨 UUID는 `04769D26-2CA0-4825-B443-E2E5F88300F2`다. APFS에서
 `system-volume-auth-blob`과 `root-snapshot-name` 조회 실패 후 마운트를 완료했다.

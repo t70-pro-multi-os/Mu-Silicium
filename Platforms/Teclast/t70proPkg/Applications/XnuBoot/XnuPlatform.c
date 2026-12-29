@@ -23,6 +23,20 @@ STATIC BOOLEAN CellsAre(CONST VOID *Tree,INT32 Node,CONST CHAR8 *Key,CONST UINT3
   }
   return TRUE;
 }
+UINT32 Mt6789AdcTrim(CONST VOID *Tree) {
+  // LK's atag is little-endian. Only forward the AUXADC calibration word.
+  INT32 Chosen = FdtPathOffset(Tree, "/chosen");
+  if (Chosen < 0) Chosen = FdtPathOffset(Tree, "/chosen@0");
+  if (Chosen < 0) return MAX_UINT32;
+  INT32 Length;
+  CONST UINT8 *Tag = FdtGetProp(Tree, Chosen, "atag,devinfo", &Length);
+  UINT32 Count, Trim;
+  if (!Tag || Length != 221 * sizeof(UINT32)) return MAX_UINT32;
+  CopyMem(&Count, Tag, sizeof(Count));
+  CopyMem(&Trim, Tag + 4 + 0x198, sizeof(Trim));
+  return Count == 220 && Trim != MAX_UINT32 ? Trim & 0x1fffffU : MAX_UINT32;
+}
+
 BOOLEAN T70XnuHasSdController(CONST VOID *Tree) {
   STATIC CONST UINT32 Registers[] = {0, T70_SD_MSDC_BASE, 0, T70_SD_MSDC_SIZE,
                                     0, 0x11ef0000U, 0, 0x1000U};

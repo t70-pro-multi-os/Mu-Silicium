@@ -610,7 +610,7 @@ def run_board_thermal(qemu, out):
             args = ["-dtb", str(dt)]
         with Board(qemu, out, *args, machine="t70-test,tablet=off,platform-board=on") as b:
             p = Platform(b)
-            b.w(INFRA + 0x84, 1 << 10)
+            b.w(INFRA + 0x8C, 1 << 10)
             b.w(ADC + 0x94, 1 << 14)
             for dc, expected in samples:
                 p.set("board-dc", dc)
@@ -1047,11 +1047,17 @@ def run_platform(qemu, out):
         assert abs((raw & 0xFFF) * 1500 // 4096 - 796) <= 3, hex(raw)
         b.w(ADC + 0x0C, 1)
         assert not b.r(ADC + 0x14) >> 12
-        b.w(INFRA + 0x80, 1 << 10)
+        b.w(INFRA + 0x80, 1 << 10)  # LVTS gate must not block AUXADC.
+        b.w(ADC + 0x08, 1)
+        b.step(120 * US)
+        assert b.r(ADC + 0x14) & 0x1000
+        b.w(ADC + 0x0C, 1)
+        b.w(INFRA + 0x84, 1 << 10)
+        b.w(INFRA + 0x88, 1 << 10)
         b.w(ADC + 0x08, 1)
         b.step(120 * US)
         assert b.r(ADC + 0x14) == 0, "no answer behind a closed clock gate"
-        b.w(INFRA + 0x84, 1 << 10)
+        b.w(INFRA + 0x8C, 1 << 10)
         # All four banks must make progress by their own deadlines, even
         # if no timer callback runs between two reads of LVTS_CONFIG.
         for n in range(4):

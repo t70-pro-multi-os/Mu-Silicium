@@ -214,11 +214,12 @@ def stage_device_layout(package, device_bytes):
 def align_sector(size):
     return (size + LBA - 1) // LBA * LBA
 
-def prepare_external_adt(root_uuid):
+def prepare_external_adt(root_uuid, seed=None, whole=False):
     subprocess.run([sys.executable, "-B", HERE / "prepare-adt.py", "--external-stage",
-                    "--root-volume-uuid", str(root_uuid), "--locked"], check=True)
+                    "--root-volume-uuid", str(root_uuid), "--locked", *(["--with-data"] if seed else []),
+                    *(["--whole-disks"] if whole else [])], check=True)
 
-def stage_boot_files(boot, kernel, kernel_hash, root_uuid):
+def stage_boot_files(boot, kernel, kernel_hash, root_uuid, seed=None, whole=False):
     paths = {
         "EFI/BOOT/BOOTAA64.EFI": RELEASE / "XnuStage/EFI/Teclast/T70XnuBoot.efi",
         "EFI/Teclast/DarwinBoot.efi": RELEASE / "XnuStage/EFI/Teclast/DarwinBoot.efi",
@@ -228,11 +229,12 @@ def stage_boot_files(boot, kernel, kernel_hash, root_uuid):
     loaders = json.loads((OUT / "analysis/xnu-loader-verification.json").read_text())["images"]
     adt_report = OUT / "analysis/xnu-adt-external-build.json"
     adt = json.loads(adt_report.read_text()) if adt_report.is_file() else {}
-    if (adt.get("generator_sha256") != sha(HERE / "prepare-adt.py") or
+    if (adt.get("data_seed") != seed or adt.get("whole_disks") != whole or
+            adt.get("generator_sha256") != sha(HERE / "prepare-adt.py") or
             adt.get("device_exporter_sha256") != sha(HERE / "t70_devices.py") or
             adt.get("stock_dtb_sha256") != sha(OUT / "stock-fdt/effective.dtb") or
             not paths["xnu/kernel.macho.adt"].is_file()):
-        prepare_external_adt(root_uuid)
+        prepare_external_adt(root_uuid, seed, whole)
         adt = json.loads(adt_report.read_text())
     blob = paths["xnu/kernel.macho.adt"].read_bytes()
     nodes = read_nodes(blob)
@@ -250,6 +252,26 @@ def stage_boot_files(boot, kernel, kernel_hash, root_uuid):
         "xnu/kernel.macho": kernel_hash,
         "xnu/kernel.macho.adt": adt["sha256"],
     }
+    chosen = nodes["/device-tree/chosen"]
+    require(("unixnu-userdata" in chosen) == whole, "Inconsistent SHNGROOT transport")
+    memory_map = nodes["/device-tree/chosen/memory-map"]
+    if seed:
+        from restore_inputs import original_inputs
+        trust, evidence = original_inputs(OUT)
+        require(memory_map.get("PackedRAMDisk") == memory_map.get("TrustCache") == bytes(16) and
+                chosen.get("data-volume-uuid") == seed["volume_uuid"].encode() + b"\0" and
+                chosen.get("data-seed-sha256") == bytes.fromhex(seed["sha256"]),
+                "Data seed differs from the external ADT")
+        paths["xnu/data.dbr"] = OUT / "data/21H461/data.dbr"
+        expected["xnu/data.dbr"] = seed["encoded_sha256"]
+        trust_path = "xnu/kernel.macho.trustcache"
+        (boot / "xnu").mkdir(parents=True, exist_ok=True)
+        (boot / trust_path).write_bytes(trust)
+        expected[trust_path] = evidence["trust_cache_sha256"]
+        require(sha(boot / trust_path) == expected[trust_path], "Original trust cache readback failed")
+        (OUT / "analysis/xnu-21H461-inputs.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    else:
+        require("PackedRAMDisk" not in memory_map, "Unexpected Data in diagnostic ADT")
     for name, source in paths.items():
         dest = boot / name
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -260,16 +282,16 @@ def stage_boot_files(boot, kernel, kernel_hash, root_uuid):
         require(sha(dest) == expected[name], "Boot file differs from its verification report: " + name)
     return expected
 
-def stage_boot_update(package, media, kernel, kernel_hash, root_uuid):
+def stage_boot_update(package, media, kernel, kernel_hash, root_uuid, seed=None):
     destination = package / "boot-update"
     require(not destination.is_symlink() and (not destination.exists() or destination.is_dir()),
             "The boot update path is not a staging directory")
     with tempfile.TemporaryDirectory(prefix="usb-boot-update-", dir=OUT) as temporary:
         work = Path(temporary)
         ready = work / "ready"
-        hashes = stage_boot_files(ready, kernel, kernel_hash, root_uuid)
+        hashes = stage_boot_files(ready, kernel, kernel_hash, root_uuid, seed, bool(media.get("restore")))
         report = dict(image_sha256=media["image_sha256"], root_volume_uuid=str(root_uuid).upper(),
-                      boot_files=hashes)
+                      boot_files=hashes, data_seed=seed, data_volume_supplied=bool(seed))
         (ready / "boot-update.json").write_text(json.dumps(report, indent=2) + "\n")
         previous = work / "previous"
         if destination.exists():
@@ -290,6 +312,9 @@ def main():
     modes.add_argument("--layout-bytes", type=int,
                        help="Prepare GPT metadata for a larger 512-byte sector USB device")
     modes.add_argument("--boot-update", action="store_true", help="Stage boot files for the existing USB layout")
+    parser.add_argument("--whole-disks", action="store_true",
+                        help="Retain the complete UniXNU OS and SystemOS windows behind the external GPT")
+    parser.add_argument("--with-data", action="store_true", help="Include the local volatile 21H461 Data seed")
     parser.add_argument("--locked", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.locked:
@@ -297,7 +322,7 @@ def main():
                  ["with-build-lock", "T70Pro", "Stage external XNU boot media", "--",
                   sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:], "--locked"])
 
-    package = OUT / "external-usb"
+    package = OUT / ("external-restore" if args.whole_disks else "external-usb")
     root_uuid = args.root_volume_uuid
     if args.layout_bytes is not None:
         if root_uuid:
@@ -319,22 +344,48 @@ def main():
             kernel.is_relative_to(OUT / "tools/xnu-prelink-ios") and sha(kernel) == prelink["sha256"],
             "The verified USB/SD kernel must be built first")
     require("com.apple.filesystems.apfs" in prelink["roots"], "The kernel does not include APFS")
+    seed = None
+    if args.with_data or args.whole_disks:
+        from data_seed import verified_seed
+        seed = verified_seed(OUT / "data/21H461", root_uuid)
+        metadata = prelink["external_driver_metadata"]
+        require("_mt6789_data_volume" in metadata["linked_symbols_checked"] and
+                metadata["ram_abi"]["virtual_methods_checked"] == 190,
+                "The kernel lacks the audited RAM disk driver")
+    if args.whole_disks:
+        require("_mt6789_systemos_volume" in prelink["external_driver_metadata"]["linked_symbols_checked"],
+                "The external kernel does not include native SystemOS selection")
     if args.boot_update:
-        stage_boot_update(package, media, kernel, prelink["sha256"], root_uuid)
+        require([p["name"] for p in media["partitions"]] ==
+                (["EFI", "userdata"] if args.whole_disks else ["EFI", "OS", "SystemOS"]),
+                "Boot update and transport layout do not match")
+        stage_boot_update(package, media, kernel, prelink["sha256"], root_uuid, seed)
         return
     if not args.check_inputs:
         require(not package.exists() and not package.is_symlink(), "Existing USB image is preserved")
     images, input_hashes, os_start, os_bytes, system_bytes = image_inputs(root_uuid)
     if args.check_inputs:
-        check_source_partitions(package, images, os_start, os_bytes, system_bytes)
+        if args.whole_disks:
+            media = json.loads((package / "boot-media.json").read_text())
+            with (package / "t70pro-usb.img").open("rb") as staged:
+                for name, win in media["restore"]["windows"].items():
+                    digest = hashlib.sha256()
+                    for chunk in disk_blocks(images[name], 0, images[name].size):
+                        digest.update(chunk)
+                    require(win["bytes"] == images[name].size and digest.hexdigest() == win["sha256"]
+                            and hash_range(staged, win["offset"], win["bytes"]) == win["sha256"],
+                            "Restore window differs from source: " + name)
+            print("PASS: OS and SystemOS match both original disk images")
+        else:
+            check_source_partitions(package, images, os_start, os_bytes, system_bytes)
         return
 
-    prepare_external_adt(root_uuid)
+    prepare_external_adt(root_uuid, seed, args.whole_disks)
     with tempfile.TemporaryDirectory(prefix="external-usb-", dir=OUT) as temporary:
         work = Path(temporary)
         result = work / "ready"
         boot = result / "boot-files"
-        boot_hashes = stage_boot_files(boot, kernel, prelink["sha256"], root_uuid)
+        boot_hashes = stage_boot_files(boot, kernel, prelink["sha256"], root_uuid, seed, args.whole_disks)
 
         fat = work / "efi.fat"
         with fat.open("xb") as f:
@@ -350,10 +401,28 @@ def main():
             require(hashlib.sha256(readback).hexdigest() == expected, "EFI partition file checksum: " + name)
 
         image = result / "t70pro-usb.img"
-        slices = [("EFI", ESP_TYPE, MIB, ESP_BYTES, 0),
-                  ("OS", APFS_TYPE, MIB + ESP_BYTES, os_bytes, os_start)]
-        slices.append(("SystemOS", APFS_TYPE, align(slices[1][2] + os_bytes), system_bytes, 0))
-        total = align(slices[-1][2] + system_bytes + MIB)
+        # Publish the original disk pair through SHNGROOT. There are no
+        # APFS entries on the outer GPT in this mode.
+        restore = None
+        os_at = MIB + ESP_BYTES
+        slices = [("EFI", ESP_TYPE, MIB, ESP_BYTES, 0)]
+        if args.whole_disks:
+            from restore_inputs import restore_layout
+            source = OUT / "userdata/userdata-root.img"
+            sizes = {key: obj.size for key, obj in images.items()}
+            if source.exists():
+                with source.open("rb") as stream:
+                    restore = restore_layout(stream, os_at, sizes)
+            else:
+                restore = restore_layout(None, os_at, sizes)
+            slices.append(("userdata", "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+                           os_at, restore["bytes"], 0))
+            total = os_at + restore["bytes"] + MIB
+        else:
+            system_at = align(os_at + os_bytes)
+            slices.extend([("OS", APFS_TYPE, os_at, os_bytes, os_start),
+                           ("SystemOS", APFS_TYPE, system_at, system_bytes, 0)])
+            total = align(system_at + system_bytes + MIB)
         with image.open("xb") as f:
             f.truncate(total)
         recipe = "label: gpt\nunit: sectors\n\n" + "".join(
@@ -367,14 +436,38 @@ def main():
                 len(table["partitions"]) == len(slices), "USB image GPT differs from plan")
         records = []
         with image.open("r+b") as dst, fat.open("rb") as esp:
+            if restore:
+                if source.exists():
+                    with source.open("rb") as stream:
+                        calculated = copy_blocks(file_blocks(stream, restore["bytes"]), dst,
+                                                 restore["offset"], restore["bytes"])
+                else:
+                    from restore_inputs import build_layout
+                    dst.seek(restore["offset"])
+                    dst.write(build_layout())
+                    for name, win in restore["windows"].items():
+                        with closing(disk_blocks(images[name], 0, win["bytes"])) as chunks:
+                            digest = copy_blocks(chunks, dst, win["offset"], win["bytes"])
+                        require(digest == win["sha256"], "Original disk checksum mismatch: " + name)
+                    calculated = hash_range(dst, restore["offset"], restore["bytes"])
+                require(calculated == "fd43ee7035ce185ce4215ac93fdc006fd784a54b3b7442e21457c226cbe03093",
+                        "Unexpected 21H461 userdata input")
+                restore["sha256"] = calculated
+                for name, win in restore["windows"].items():
+                    require(hash_range(dst, win["offset"], win["bytes"]) == win["sha256"],
+                            "Restore disk readback differs: " + name)
             for (name, typ, at, size, start), part in zip(slices, table["partitions"], strict=True):
                 require(part["name"] == name and part["type"].upper() == typ and
                         part["start"] == at // LBA and part["size"] == size // LBA,
                         "USB image partition differs from plan: " + name)
-                chunks = file_blocks(esp, size) if name == "EFI" else disk_blocks(images[name], start, size)
-                with closing(chunks):
-                    digest = copy_blocks(chunks, dst, at, size)
-                require(hash_range(dst, at, size) == digest, "USB image readback differs: " + name)
+                if restore and name != "EFI":
+                    digest = hash_range(dst, at, size)
+                    require(digest == restore["sha256"], "Corrupt SHNGROOT readback")
+                else:
+                    chunks = file_blocks(esp, size) if name == "EFI" else disk_blocks(images[name], start, size)
+                    with closing(chunks):
+                        digest = copy_blocks(chunks, dst, at, size)
+                    require(hash_range(dst, at, size) == digest, "USB image readback differs: " + name)
                 records.append(dict(name=name, offset=at, bytes=size, sha256=digest, type=typ,
                                     partition_uuid=part["uuid"]))
             dst.flush()
@@ -382,7 +475,8 @@ def main():
         report = dict(status="staged_runtime_unqualified", image=str(package / image.name),
                       image_bytes=total, image_sha256=sha(image), boot_files=boot_hashes,
                       root_volume_uuid=str(root_uuid).upper(), partitions=records,
-                      ipsw_member_sha256=input_hashes, usb_block_bytes=LBA, data_volume_supplied=False, physical_boot_verified=False)
+                      ipsw_member_sha256=input_hashes, usb_block_bytes=LBA, data_volume_supplied=bool(seed),
+                      data_seed=seed, restore=restore, physical_boot_verified=False)
         (result / "boot-media.json").write_text(json.dumps(report, indent=2) + "\n")
         result.rename(package)
     print(f"Staged: {package / 't70pro-usb.img'} ({total} bytes), SHA-256 {report['image_sha256']}", flush=True)

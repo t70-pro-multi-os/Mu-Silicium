@@ -8,6 +8,7 @@
   ENTRY_POINT = UefiMain
 [Sources]
   XnuBoot.c
+  MT6789Initrd.c
   XnuPlatform.c
   UsbProbe.c
   ../../Xnu/Drivers/T70ExternalStorage/T70UsbDisk.c
@@ -24,6 +25,8 @@
   UefiLib
   BaseLib
   BaseMemoryLib
+  DebugLib
+  HobLib
   ArmLib
   ArmGenericTimerCounterLib
   DevicePathLib
@@ -45,4 +48,4 @@
   gEfiEventExitBootServicesGuid
   gFdtTableGuid
 [BuildOptions]
-  *_CLANGPDB_*_CC_FLAGS = -I$(WORKSPACE)/../xnu-sources/DarwinBoot
+  *_CLANGPDB_*_CC_FLAGS = -I$(WORKSPACE)/../xnu-sources/DarwinBoot -I$(WORKSPACE)/../xnu-sources/UniXNU/package

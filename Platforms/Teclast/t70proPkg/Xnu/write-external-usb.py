@@ -79,13 +79,19 @@ def load_plan(package, image, total_bytes):
           "GPT headers do not point to the actual USB disk ends")
 
     parts = report["partitions"]
-    check([p["name"] for p in parts] == ["EFI", "OS", "SystemOS"], "Unexpected staged USB partition set")
+    names = ["EFI", "userdata"] if report.get("restore") else ["EFI", "OS", "SystemOS"]
+    check([p["name"] for p in parts] == names, "Unexpected staged USB partition set")
     previous = len(gpt_start)
     for part in parts:
         at, size = part["offset"], part["bytes"]
         check(previous <= at and 0 < size and at % SECTOR == size % SECTOR == 0 and
               at + size <= min(image_bytes, end_at), "Invalid partition range in the USB layout")
         previous = at + size
+    if report.get("restore"):
+        span = report["restore"]
+        check(all(span[key] == parts[1][key] for key in ("offset", "bytes", "sha256")) and
+              span["sha256"] == "fd43ee7035ce185ce4215ac93fdc006fd784a54b3b7442e21457c226cbe03093",
+              "Invalid complete SHNGROOT disk pair")
     check(parts[0]["offset"] == plan["payload_offset"] and
           previous - parts[0]["offset"] == plan["payload_bytes"], "GPT payload and partitions disagree")
     return parts, gpt_start, gpt_end, end_at
@@ -123,19 +129,29 @@ def raw_digest(fd, at, remaining):
         remaining -= size
     return digest.hexdigest()
 
+def boot_paths(hashes):
+    # Stage the launcher last, after all the files it may request.
+    names = (("xnu/data.dbr", "xnu/kernel.macho.trustcache") if "xnu/data.dbr" in hashes else ()) + BOOT_FILES
+    check(set(names) == set(hashes), "Unexpected files in the boot update")
+    return names
+
 def verify_boot_files(directory, hashes):
-    for name in BOOT_FILES:
+    for name in boot_paths(hashes):
         with (directory / name).open("rb") as source:
             check(digest_file(source) == hashes[name], "Boot file checksum differs: " + name)
 
 def replace_boot_files(source, mount, hashes):
+    names = boot_paths(hashes)
+    check("xnu/data.dbr" in names or not any((mount / path).exists() for path in
+          ("xnu/data.dbr", "xnu/kernel.macho.trustcache")),
+          "Refusing to pair a diagnostic ADT with an installed Data seed")
     work = mount / ".t70-efi-update"
     work.mkdir()
     keep_backup = False
     replaced = []
     try:
         changes = []
-        for index, name in enumerate(BOOT_FILES):
+        for index, name in enumerate(names):
             target = mount / name
             backup = None
             if target.exists():
@@ -178,7 +194,11 @@ def update_boot_files(package, disk, expected_bytes, write):
     update = json.loads((source / "boot-update.json").read_text())
     media = json.loads((package / "boot-media.json").read_text())
     hashes = update["boot_files"]
-    check(set(hashes) == set(BOOT_FILES) and update["image_sha256"] == media["image_sha256"] and
+    seed = update.get("data_seed")
+    check((seed is None and "xnu/data.dbr" not in hashes) or
+          (seed and seed["os_uuid"] == media["root_volume_uuid"] and seed["persistent"] is False and
+           seed["encoded_sha256"] == hashes.get("xnu/data.dbr")), "Data belongs to a different installation")
+    check(update["image_sha256"] == media["image_sha256"] and
           update["root_volume_uuid"] == media["root_volume_uuid"], "Boot update belongs to a different USB image")
     verify_boot_files(source, hashes)
 
@@ -186,7 +206,8 @@ def update_boot_files(package, disk, expected_bytes, write):
     table = external_disk(disk)
     parts = table["Partitions"]
     check(table["Content"] == "GUID_partition_scheme" and
-          [part["Content"] for part in parts] == ["EFI", "Apple_APFS", "Apple_APFS"] and
+          [part["Content"] for part in parts] == (["EFI", "Linux Filesystem"] if media.get("restore")
+                                                  else ["EFI", "Apple_APFS", "Apple_APFS"]) and
           [(part["DiskUUID"].upper(), part["Size"]) for part in parts] ==
           [(part["partition_uuid"].upper(), part["bytes"]) for part in media["partitions"]],
           "The USB partition UUIDs or sizes differ from the staged layout")
@@ -211,7 +232,7 @@ def update_boot_files(package, disk, expected_bytes, write):
     finally:
         if mounted_here:
             subprocess.run([DISKUTIL, "unmount", efi], check=True)
-    print("PASS: all four EFI boot file paths and SHA-256 hashes verified.", flush=True)
+    print(f"PASS: {len(hashes)} EFI boot files and SHA-256 hashes verified.", flush=True)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

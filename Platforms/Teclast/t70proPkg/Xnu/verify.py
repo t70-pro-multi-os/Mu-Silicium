@@ -56,7 +56,7 @@ try:
         command += ["-I" + str(sources / "UniXNU/package/UniXNUPkg/Include"),
                     str(package / "Tests/XnuBootTest.c"), "-o", str(exe)]
         run("compile production launcher tests with sanitizers", command)
-        run("58 launcher scenarios", [str(exe)])
+        run("64 launcher scenarios", [str(exe)])
         staged_kernel = output / f"XnuStage{os_suffix}/xnu/kernel.macho"
         run("reject the actual kernel-only stage before handoff", [str(exe), "--kernel-only", str(staged_kernel)])
         prelink_record = OUT / "analysis/xnu-ios-security-prelink-build.json"

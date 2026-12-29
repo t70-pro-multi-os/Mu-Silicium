@@ -1829,7 +1829,7 @@ static void t70p_soc_reset(void)
  * AUXADC 0x11001000 (stock mt6577_auxadc.c): a channel bit rising in CON1
  * 0x04 (+4 set, +8 clear) samples the channel, CON2 0x10 bit 0 is busy, the
  * result is DAT 0x14 + 4n with bit 12 = ready until the channel bit drops.
- * Nothing answers while its clock gate (INFRACFG_AO 0x90 bit 10) is closed.
+ * Nothing answers while its clock gate (INFRACFG_AO 0x94 bit 10) is closed.
  * Both board inputs use the same voltage curve on G3D1. Invert the
  * table from LK's device tree so board-dc denotes the temperature seen
  * by the guest, independent of its ACPI policy.
@@ -2113,7 +2113,7 @@ static void t70p_misc_reset(void)
 static bool t70p_soc_read(hwaddr off, unsigned size, uint64_t *value)
 {
     bool word = size == 4 && !(off & 3);
-    bool gated = t70_reg(t70p.s, 0x1090) >> 10 & 1;
+    bool gated = t70_reg(t70p.s, 0x1094) >> 10 & 1;
 
     switch (off >> 12) {
     case 0x1001:
@@ -2127,7 +2127,7 @@ static bool t70p_soc_read(hwaddr off, unsigned size, uint64_t *value)
 static bool t70p_soc_write(hwaddr off, uint64_t value, unsigned size)
 {
     bool word = size == 4 && !(off & 3);
-    bool gated = t70_reg(t70p.s, 0x1090) >> 10 & 1;
+    bool gated = t70_reg(t70p.s, 0x1094) >> 10 & 1;
 
     switch (off >> 12) {
     case 0x1001:
@@ -2297,11 +2297,16 @@ static bool t70p_dvfsrc_write(hwaddr off, uint32_t value)
     return true;
 }
 
+#include "t70-scp-board.inc"
+
 /* The secure monitor's services that change this model's blocks; the board
  * keeps its answer for every other one. VCOREFS: 0 INIT, 1 START. */
 #define T70_PLATFORM_SMC
 static bool t70_platform_smc(T70Test *s, uint64_t *x)
 {
+    if (hub_smc(x)) {
+        return true;
+    }
     if ((x[0] & ~0x40000000ULL) != 0x82000506 || x[1] > 1) {
         return false;
     }
@@ -2458,6 +2463,10 @@ static bool t70p_write(hwaddr off, uint64_t value, unsigned size)
 {
     bool word = size == 4 && !(off & 3);
 
+    if (word && hub_write(off, value)) {
+        return true;
+    }
+
     switch (off >> 12) {
     case 0x00:
         return word && t70p_topck_write(off, value);
@@ -2577,6 +2586,7 @@ static void t70_platform_init(T70Test *s, MachineState *machine,
         /* any pad: pin number, +0x100 = high */
         { "pad", &t70p.pad_set, t70p_pad_changed },
         { "himax-present", &t70_hx.present, t70_hx_present },
+        { "sensor-profile", &hub_profile, NULL },
         { "himax-contact0", &t70_hx.contact[0], t70_hx_changed },
         { "himax-contact1", &t70_hx.contact[1], t70_hx_changed },
         /* USB-C: input voltage; partner 1 source, 2 sink, +0x10 on CC2; reads
@@ -2635,6 +2645,7 @@ static void t70_platform_reset(T70Test *s)
     t70p.epoch++;
     t70p_gpio_reset();
     t70p_soc_reset();
+    hub_reset();
     t70p_misc_reset();
     t70p_pmic_reset();
     t70p_i2c_reset();

@@ -76,8 +76,20 @@ try:
                 source.get("revision") != driver.get("source_revision") or
                 digest(source_root / "NativeVirtioBlock.cpp") != driver.get("source_sha256")):
             raise RuntimeError("The pinned VirtIO driver source changed after the kernel build")
-        def project_file(value):
+        ram_files = set()
+        if external_candidate:
+            ram = KERNEL.parent / "RamBlock"
+            if ((project / "xnu-sources/RamBlock").resolve() != ram or
+                    git(ram, "rev-parse", "HEAD") != build["module_revisions"]["RamBlock"] or
+                    git(ram, "status", "--porcelain")):
+                raise RuntimeError("The pinned RamBlock checkout differs from the external kernel build")
+            ram_files = {ram / name for name in ("NativeRamBlock.cpp", "DirectDisk.h", "PersistOverlay.h",
+                                                  "SeedDisk.h", "SparseDisk.h")}
+
+        def project_file(value, *, external_source=False):
             path = Path(value).resolve()
+            if external_source and path in ram_files:
+                return path
             if not any(path.is_relative_to(root) for root in (project, OUT, KERNEL, KERNEL.parent / "t70pro-himax-touch")):
                 raise RuntimeError("VirtIO build metadata points outside the project")
             return path
@@ -123,7 +135,7 @@ try:
             if digest(project_file(physical[field])) != physical.get(field + "_sha256"):
                 raise RuntimeError(kind + " build input changed: " + field)
         for item in physical["files"] + physical.get("generated_fdt_files", []):
-            if digest(project_file(item["path"])) != item["sha256"]:
+            if digest(project_file(item["path"], external_source=external_candidate)) != item["sha256"]:
                 raise RuntimeError(kind + " source changed after the complete kernel build: " + item["path"])
         report["external_driver_metadata" if external_candidate else "ufs_driver_metadata"] = physical
     kernel = KERNEL
@@ -193,10 +205,16 @@ try:
         sys.path.insert(0, str(here / "Drivers"))
         from build_t70_hid import HID, HID_ROOTS
         roots.extend(HID_ROOTS)
+        compression = "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib"
+        if compression not in profile["kernel"]["prelink"]["roots"]:
+            raise RuntimeError("The pinned OS lacks the expected decmpfs provider")
+        roots.append(compression)
     image, plan = emit(native.read_bytes(), original.read_bytes(), roots,
                        int(profile["kernel"]["prelink"]["slide"], 0), initializers)
     if external_candidate and plan["original_executable_sha256"][HID] != physical["hid_abi"]["original_text_sha256"]:
         raise RuntimeError("The final IOHIDFamily differs from the qualified input")
+    if external_candidate:
+        report["compression_module_sha256"] = plan["original_executable_sha256"][compression]
     output = OUT / ("tools/xnu-prelink-ios/" + args.kind + "-" + native_digest[:12] + "/kernel.macho")
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists() and output.read_bytes() != image:

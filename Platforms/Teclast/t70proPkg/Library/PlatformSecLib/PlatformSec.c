@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <Library/IoLib.h>
 #include <Library/PlatformSecLib.h>
+#include <Library/PrePiHobListPointerLib.h>
 #include "RamBootWatchdog.h"
 
 VOID
@@ -8,6 +9,10 @@ PlatformInitialize (VOID)
 {
   UINT32 Mode;
   UINT32 Length;
+
+  // A warm entry can inherit an earlier TPIDR_EL0. Start with an empty
+  // HOB pointer until SEC constructs the list for this boot.
+  (VOID)PrePeiSetHobList (NULL);
 
   // Only the interactive trial BootShim can request diagnostic recording. The normal shim clears
   // the whole record; require the normal handoff and completed copy as well.

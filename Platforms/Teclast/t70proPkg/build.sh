@@ -23,11 +23,12 @@ case "$target" in
        ${2:-} == PrmPkg/PrmConfigDxe/PrmConfigDxe.inf ||
        ${2:-} == PrmPkg/PrmLoaderDxe/PrmLoaderDxe.inf ]] || { echo "Provide a MediaTek, T70Pro or configured PRM driver module" >&2; exit 2; }
     module_args=(-m "$2") ;;
+  firmware-update) platform=t70pro.dsc; mode=RELEASE; module_args=(-D T70_FIRMWARE_UPDATE=TRUE -m t70proPkg/Applications/FirmwareUpdate/T70FirmwareUpdate.inf) ;;
   devicecheck) platform=t70pro.dsc; mode=RELEASE; module_args=(-m t70proPkg/Applications/DeviceCheck/T70DeviceCheck.inf) ;;
   linuxboot) platform=t70pro.dsc; mode=RELEASE; module_args=(-m t70proPkg/Applications/LinuxBoot/LinuxBoot.inf) ;;
   xnuboot|xnuboot-macos) platform=t70pro.dsc; mode=RELEASE; xnu_args=(-D T70_XNU_BOOT=TRUE); module_args=(-m t70proPkg/Applications/XnuBoot/XnuBoot.inf) ;;
   xnuqemu) platform=t70pro.dsc; mode=RELEASE; xnu_args=(-D T70_XNU_BOOT=TRUE -D T70_XNU_QEMU_TEST=TRUE); module_args=(-m t70proPkg/Tests/QemuXnu/QemuXnu.inf) ;;
-  *) echo "Usage: $0 [acpi [DEBUG|RELEASE]|firmware|firmware-trial|firmware-no-modem|devicecheck|linuxboot|xnuboot|xnuboot-macos|xnuqemu|module MediaTekPkg/Drivers/name/name.inf]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [acpi [DEBUG|RELEASE]|firmware|firmware-trial|firmware-no-modem|devicecheck|firmware-update|linuxboot|xnuboot|xnuboot-macos|xnuqemu|module MediaTekPkg/Drivers/name/name.inf]" >&2; exit 2 ;;
 esac
 # Use one output root for both EDK2 and post-processing.
 if ((${#xnu_args[@]})); then
@@ -114,6 +115,12 @@ if [[ ${T70_WINDOWS_URS:-} == 1 && ${T70_WINDOWS_URS_AUTO:-} == 1 ]]; then
 fi
 [[ ${T70_WINDOWS_URS:-} != 1 ]] || host_args+=(-D T70_WINDOWS_URS=TRUE)
 [[ ${T70_WINDOWS_URS_AUTO:-} != 1 ]] || host_args+=(-D T70_WINDOWS_URS_AUTO=TRUE)
+camera_main_isp=$(printenv T70_CAMERA_MAIN_ISP || true)
+case "$camera_main_isp" in
+  ""|0) ;;
+  1) host_args+=(-D T70_CAMERA_MAIN_ISP=1) ;;
+  *) echo "Use T70_CAMERA_MAIN_ISP=0 or 1" >&2; exit 2 ;;
+esac
 # Only the Windows SD boot profile enables CMD24/CMD25 on MSDC1.
 if [[ $target == firmware || $target == firmware-trial ]]; then
   [[ ${T70_WINDOWS_SD:-0} != 1 ]] || host_args+=(-D T70_WINDOWS_SD=TRUE)
@@ -128,6 +135,12 @@ case "${T70_GPU_POWER_ON:-1}" in
   1) ;;
   *) echo "Use T70_GPU_POWER_ON=0 or 1" >&2; exit 2 ;;
 esac
+# Optional stock artwork is generated from the owner's firmware archive.
+if [[ -n ${T70_CHARGER_STOCK_RAR:-} && $platform == t70pro.dsc && ${BUILD_ACTION:-all} == all ]]; then
+  "$PYTHON_COMMAND" "$repo/Platforms/Teclast/t70proPkg/Tools/prepare-stock-charger-graphics.py" \
+    "$T70_CHARGER_STOCK_RAR" "$build_output/StockChargerGraphics.bin" --compressor "$native_bin/TianoCompress"
+  output_args+=(-D "T70_STOCK_CHARGER_GRAPHICS=$build_output/StockChargerGraphics.bin")
+fi
 build -p "Platforms/Teclast/t70proPkg/$platform" -a AARCH64 -t CLANGPDB -b "$mode" -n 6 ${host_args[@]+"${host_args[@]}"} ${xnu_args[@]+"${xnu_args[@]}"} ${module_args[@]+"${module_args[@]}"} ${output_args[@]+"${output_args[@]}"} "${BUILD_ACTION:-all}"
 if [[ $target == xnuboot || $target == xnuboot-macos || $target == xnuqemu ]]; then
   "$PYTHON_COMMAND" "$repo/Platforms/Teclast/t70proPkg/Xnu/build-darwinboot.py" build \
@@ -147,17 +160,21 @@ if [[ $target == xnuboot || $target == xnuboot-macos || $target == xnuqemu ]]; t
 fi
 
 [[ ${BUILD_ACTION:-all} == all ]] || exit 0
-[[ $target != linuxboot && $target != module && $target != devicecheck ]] || exit 0
+[[ $target != linuxboot && $target != module && $target != devicecheck && $target != firmware-update ]] || exit 0
 
 # GenFw emits the C data section, including a trailing reference pointer.
 # Publish precisely Header.Length bytes and finalize the ACPI checksum.
 "$PYTHON_COMMAND" - "$build_output/${mode}_CLANGPDB" \
-  "$repo/Silicium-ACPI/Platforms/Teclast/t70pro/AcpiTables.inf" <<'FINALIZE'
+  "$repo/Silicium-ACPI/Platforms/Teclast/t70pro/AcpiTables.inf" "$camera_main_isp" <<'FINALIZE'
 from pathlib import Path
 import struct
 import sys
 root = Path(sys.argv[1])
 assert root.is_dir(), root
+camera_table = root / "AARCH64/t70pro/AcpiTables/OUTPUT/Camera.aml"
+expected_hid = "HANA67D1" if sys.argv[3] == "1" else "HANA67AF"
+if expected_hid.encode("ascii") + b"\0" not in camera_table.read_bytes():
+    raise SystemExit(f"{camera_table}: missing {expected_hid} for the selected camera profile")
 sources = Path(sys.argv[2]).read_text().split("[Sources]", 1)[1].split("\n[", 1)[0]
 tables = [line.partition("#")[0].strip() for line in sources.splitlines()]
 files = list(root.rglob("*.acpi"))

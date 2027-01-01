@@ -19,6 +19,7 @@
   ArmLib
   BaseMemoryLib
   FdtLib
+  HobLib
   MtkDisplayCoreLib
   IoLib
   ArmSmcLib

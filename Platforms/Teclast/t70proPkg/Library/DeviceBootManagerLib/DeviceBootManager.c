@@ -12,6 +12,7 @@
 #include <Library/MtkPanelCore.h>
 #include "../PlatformSecLib/RamBootWatchdog.h"
 #include "DvfsrcStartup.h"
+#include "ChargerMode.h"
 #include "T70Setup.h"
 #ifdef T70_GPU_MEMORY_MENU
 #include "GpuMemoryPolicy.h"
@@ -377,7 +378,8 @@ DeviceBootManagerBeforeConsole (
 {
   if (DevicePath != NULL) *DevicePath = NULL;
   if (PlatformConsoles != NULL) *PlatformConsoles = NULL;
-  // Inherit LK display state and do not gate boot on charger telemetry.
+  // The power-bus timer serves charging before this publishes USB host readiness.
+  T70ChargerMode ();
   T70PrepareDvfsrc ();
   mBootDevicesReady = TRUE;
   RecordBdsProgress (2);

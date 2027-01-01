@@ -189,7 +189,7 @@ def replace_boot_files(source, mount, hashes):
         if not keep_backup:
             shutil.rmtree(work)
 
-def update_boot_files(package, disk, expected_bytes, write):
+def update_boot_files(package, disk, expected_bytes, write, recover_basic_data_efi=False):
     source = package / "boot-update"
     update = json.loads((source / "boot-update.json").read_text())
     media = json.loads((package / "boot-media.json").read_text())
@@ -205,12 +205,19 @@ def update_boot_files(package, disk, expected_bytes, write):
     identity = disk_identity(disk, expected_bytes)
     table = external_disk(disk)
     parts = table["Partitions"]
+    expected_contents = (["EFI", "Linux Filesystem"] if media.get("restore")
+                         else ["EFI", "Apple_APFS", "Apple_APFS"])
+    actual_contents = [part["Content"] for part in parts]
+    recovered_contents = (["Microsoft Basic Data", *expected_contents[1:]]
+                          if recover_basic_data_efi and expected_contents[0] == "EFI" else None)
     check(table["Content"] == "GUID_partition_scheme" and
-          [part["Content"] for part in parts] == (["EFI", "Linux Filesystem"] if media.get("restore")
-                                                  else ["EFI", "Apple_APFS", "Apple_APFS"]) and
+          (actual_contents == expected_contents or actual_contents == recovered_contents) and
           [(part["DiskUUID"].upper(), part["Size"]) for part in parts] ==
           [(part["partition_uuid"].upper(), part["bytes"]) for part in media["partitions"]],
           "The USB partition UUIDs or sizes differ from the staged layout")
+    if actual_contents == recovered_contents:
+        print("EFI GPT type is Microsoft Basic Data; only the verified FAT32 boot volume will be updated.",
+              flush=True)
     efi = "/dev/" + parts[0]["DeviceIdentifier"]
     info = diskinfo(efi)
     check(info["ParentWholeDisk"] == disk and info["DiskUUID"] == parts[0]["DiskUUID"] and
@@ -241,6 +248,8 @@ def main():
     parser.add_argument("--bytes", type=int, required=True, help="Exact capacity confirmed in diskutil")
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--boot-update", action="store_true", help="Use the EFI file update for the existing partition layout")
+    parser.add_argument("--recover-basic-data-efi", action="store_true",
+                        help="Allow a FAT32 EFI partition whose GPT type was changed to Microsoft Basic Data")
     parser.add_argument("--write", action="store_true", help="Apply the selected write operation to the USB device")
     args = parser.parse_args()
     check(sys.platform == "darwin", "Use this writer on the Mac connected to the USB device")
@@ -249,8 +258,10 @@ def main():
     if args.boot_update:
         if args.volume is not None:
             parser.error("--volume applies to full disk writes")
-        update_boot_files(package, args.disk, args.bytes, args.write)
+        update_boot_files(package, args.disk, args.bytes, args.write, args.recover_basic_data_efi)
         return
+    if args.recover_basic_data_efi:
+        parser.error("--recover-basic-data-efi requires --boot-update")
     check(args.volume is not None and args.volume.parent == Path("/Volumes"),
           "Use the USB device's mounted volume for a full disk write")
     check(not args.write or os.geteuid() == 0, "macOS administrator authorization is needed to write")

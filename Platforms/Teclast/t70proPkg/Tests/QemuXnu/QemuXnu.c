@@ -23,7 +23,7 @@ T70PauthRetabProbe(VOID)
 }
 
 EFI_STATUS EFIAPI UefiMain(EFI_HANDLE Image,EFI_SYSTEM_TABLE *System) {
-  VOID *Tree=NULL;INT32 Length;CONST VOID *Compatible;
+  VOID *Tree=NULL;INT32 Length,Chosen;CONST VOID *Compatible, *PauthBoard;
   EFI_LOADED_IMAGE_PROTOCOL *Own;EFI_DEVICE_PATH_PROTOCOL *Path;EFI_HANDLE Driver=NULL;
   UNIXNU_LOADER_PROTOCOL *Loader=NULL;UNIXNU_LOADER_BOOT_REQUEST Request={0};EFI_STATUS Status;
   UINT64 Midr, CounterHz, Isar1, RetabValue;
@@ -31,7 +31,15 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE Image,EFI_SYSTEM_TABLE *System) {
   Status=EfiGetSystemConfigurationTable(&gFdtTableGuid,&Tree);
   if (EFI_ERROR(Status) || !Tree || FdtCheckHeader(Tree)) return EFI_UNSUPPORTED;
   Compatible=FdtGetProp(Tree,0,"compatible",&Length);
-  if (!Compatible || FdtStringListContains(Compatible,Length,"linux,dummy-virt")!=1) return EFI_UNSUPPORTED;
+  if (!Compatible) return EFI_UNSUPPORTED;
+  if (FdtStringListContains(Compatible,Length,"linux,dummy-virt")!=1) {
+    Chosen=FdtPathOffset(Tree,"/chosen");
+    if (Chosen<0) return EFI_UNSUPPORTED;
+    PauthBoard=FdtGetProp(Tree,Chosen,"t70,qemu-pauth",&Length);
+    if (!PauthBoard || Length!=sizeof(UINT32) || Fdt32ToCpu(ReadUnaligned32(PauthBoard))!=1) {
+      return EFI_UNSUPPORTED;
+    }
+  }
   Status=gBS->HandleProtocol(Image,&gEfiLoadedImageProtocolGuid,(VOID **)&Own);
   if (EFI_ERROR(Status)) return Status;
   Path=FileDevicePath(Own->DeviceHandle,L"\\EFI\\Teclast\\DarwinBoot.efi");if(!Path)return EFI_OUT_OF_RESOURCES;

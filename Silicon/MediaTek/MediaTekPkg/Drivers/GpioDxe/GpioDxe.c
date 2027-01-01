@@ -290,7 +290,7 @@ GpioSetModeInternal (
   }
 
   Status = CheckWriteOwnershipLocked (Token, Pin, LeaseWrite);
-  if (!EFI_ERROR (Status) && (Mode > 7)) {
+  if (!EFI_ERROR (Status) && (Mode > gPlatformInfo.ModeMask)) {
     Status = EFI_INVALID_PARAMETER;
   }
 
@@ -306,7 +306,7 @@ GpioSetModeInternal (
     GpioWrite (Offset + gPlatformInfo.ModeMaskWriteOffset, (8U | Mode) << Shift);
   } else {
     // Legacy controllers use write-one clear/set aliases, without alias reads.
-    GpioWrite (Offset + gPlatformInfo.ResetOffset, ((~Mode) & 7U) << Shift);
+    GpioWrite (Offset + gPlatformInfo.ResetOffset, ((~Mode) & gPlatformInfo.ModeMask) << Shift);
     GpioWrite (Offset + gPlatformInfo.SetOffset, Mode << Shift);
   }
 

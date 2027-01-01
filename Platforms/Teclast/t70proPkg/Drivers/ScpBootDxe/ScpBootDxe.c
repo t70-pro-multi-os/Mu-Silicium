@@ -36,6 +36,7 @@
 //
 #include <PiDxe.h>
 #include <IndustryStandard/Acpi10.h>
+#include <Guid/EventGroup.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/AcpiTable.h>
 #include <Protocol/MtkPmic.h>
@@ -70,6 +71,7 @@
 #define MBOX2               0x107FD000UL
 #define MBOX2_SET           (MBOX2 + 0x100)
 #define MBOX3               0x107FE000UL
+#define MBOX3_SET           (MBOX3 + 0x100)
 #define MBOX_CLR(Base)      ((Base) + 0x10C)
 // Stock send/recv tables allocate 8-byte slots. Both READY routes
 // land at slot 15. C_SLEEP stays on mailbox 1 regardless of READY.
@@ -79,6 +81,32 @@
 #define SLOT_SENSOR_READY_OUT 8U  // mailbox 2, IPI 31 out, 7 words
 #define SLOT_SENSOR_READY_IN  14U // mailbox 2, IPI 32 in, 7 words
 #define SCP_TCM_BYTES       0xC0000U
+
+// Optical boot diagnosis, G3D1 V1.08. BL2 gpio_init_default leaves these
+// two four-bit mux fields in the stock GPIO register at SCP reset release.
+// The RV55_A logger advertises its local ring in mailbox 3 (IPI 21, slot 12).
+#define SCP_OPT_GPIO        0x10005000UL
+#define SCP_OPT_GPIO_MODE   (SCP_OPT_GPIO + 0x420U)
+#define SCP_LOG_TCM         0x105BE000UL
+#define SCP_LOG_SLOT        12U
+#define SCP_LOG_INIT        0x4C4F4701U
+#define SCP_LOG_BYTES       0xC00U
+#define SCP_LOG_END         (SCP_LOG_TCM + 0U)
+#define SCP_LOG_START       (SCP_LOG_TCM + 4U)
+#define SCP_LOG_BUFFER      (SCP_LOG_TCM + 8U)
+#define SCP_LOG_DRAM_PTR    (SCP_LOG_TCM + 0xC08U)
+#define SCP_LOG_CMD_SLOT    3U
+#define SCP_LOG_ENABLE_CMD  0x4C4F4702U
+#define SCP_LOG_DRAM_OFF    2U
+#define SCP_LOG_MEM_ID      3U
+#define SCP_LOG_MEM_BYTES   0x180000U
+#define SCP_LOG_CTL_MAGIC   0x504C5402U
+#define SCP_LOG_CTL_BYTES   24U
+#define SCP_LOG_DATA_OFFSET 32U
+#define SCP_LOG_DATA_BYTES  0x100000U
+#define SCP_LOG_SCAN_BYTES  0x10000U
+#define SCP_OPT_STATE       0x1057B000UL
+#define SCP_OPT_AWAKE_TRIES 500U
 
 // Clocks (clk-mt6789 scp_sel, clk-fmeter-mt6789).
 #define TOPCKGEN            0x10000000UL
@@ -177,6 +205,45 @@ STATIC CONST ULPOSC_TARGET mTargets[3] = {
 STATIC UINT32 mFlags;
 STATIC UINT32 mCodes[3];
 
+// T7SO optical probe fields. Keep only values attributable to this chip.
+#define OPT_PIN_MODE        BIT0
+#define OPT_LOG_DESCRIPTOR  BIT1
+#define OPT_LOG_SNAPSHOT    BIT2
+#define OPT_DEVICE_ID       BIT3
+#define OPT_PROBE_STATUS    BIT4
+#define OPT_I2C_STATUS      BIT5
+#define OPT_REGISTER_STATUS BIT6
+#define OPT_STATE_LAYOUT    BIT7
+#define OPT_INIT_ENTERED    BIT8
+#define OPT_BUS_READY       BIT9
+#define OPT_ACCEPTED_ID     BIT10
+#define OPT_MODULE_FAILED   BIT11
+#define OPT_LOOKUP_FAILED   BIT12
+#define OPT_LATE_SAMPLE     BIT13
+#define OPT_SENSOR_INIT     BIT14
+#define OPT_BOARD_ROUTE     BIT15
+#define OPT_CONTROLLER_ACK  BIT16
+#define OPT_CONTROLLER_BUS  BIT17
+#define OPT_BOOT_LOGGER     BIT18
+#define OPT_DRAM_SNAPSHOT   BIT19
+
+typedef struct {
+  UINT32 Flags;
+  UINT32 PinModes;
+  UINT32 DeviceId;
+  INT32  ProbeStatus;
+  INT32  I2cStatus;
+  INT32  RegisterStatus;
+  UINT32 ControllerAck;
+  UINT32 ControllerBus;
+  UINT32 IoPolicy;
+  UINT32 IoPowered;
+  UINT32 IoStarted;
+} SCP_OPTICAL_STATUS;
+
+STATIC SCP_OPTICAL_STATUS mOptical;
+STATIC UINTN mBootLogBase;
+
 STATIC VOID Rec (UINTN Offset, UINT32 Value) { MmioWrite32 (REC + Offset, Value); }
 
 STATIC VOID
@@ -215,6 +282,184 @@ MapMmio (EFI_PHYSICAL_ADDRESS Base, UINT64 Bytes)
     return EFI_UNSUPPORTED;
   }
   return gDS->SetMemorySpaceAttributes (Base, Bytes, EFI_MEMORY_UC);
+}
+
+STATIC VOID
+CaptureOpticalPins (VOID)
+{
+  UINT32 Value;
+
+  if (EFI_ERROR (MapMmio (SCP_OPT_GPIO, SIZE_4KB))) return;
+  Value = MmioRead32 (SCP_OPT_GPIO_MODE);
+  if (Value == MAX_UINT32) return;
+  mOptical.PinModes = (Value >> 16) & 0xFFU;
+  mOptical.Flags |= OPT_PIN_MODE;
+}
+
+STATIC BOOLEAN
+ReadProbeNumber (CONST CHAR8 *Line, CONST CHAR8 *Marker, BOOLEAN Hex, INT64 *Number)
+{
+  CONST CHAR8 *P = AsciiStrStr (Line, Marker);
+  BOOLEAN Negative;
+  UINT32 Value = 0, Digit, Limit, Base = Hex ? 16U : 10U;
+
+  if (P == NULL) return FALSE;
+  P += AsciiStrLen (Marker);
+  Negative = !Hex && *P == '-';
+  if (Negative) ++P;
+  if (*P == '\0') return FALSE;
+  Limit = Hex ? MAX_UINT32 : (Negative ? 0x80000000U : 0x7FFFFFFFU);
+  for (; *P != '\0'; ++P) {
+    if (*P >= '0' && *P <= '9') {
+      Digit = (UINT32)(*P - '0');
+    } else if (Hex && *P >= 'a' && *P <= 'f') {
+      Digit = (UINT32)(*P - 'a') + 10U;
+    } else if (Hex && *P >= 'A' && *P <= 'F') {
+      Digit = (UINT32)(*P - 'A') + 10U;
+    } else {
+      return FALSE;
+    }
+    if (Value > (Limit - Digit) / Base) return FALSE;
+    Value = Value * Base + Digit;
+  }
+  *Number = Negative ? -(INT64)Value : (INT64)Value;
+  return TRUE;
+}
+
+STATIC VOID
+DecodeOpticalLog (CHAR8 *Log)
+{
+  CHAR8 *End;
+  INT64 Number;
+
+  for (CHAR8 *Line = Log; *Line != '\0'; Line = End + 1) {
+    End = Line;
+    while (*End != '\0' && *End != '\n') ++End;
+    if (*End == '\0') break;
+    *End = '\0';
+    if (AsciiStrStr (Line, "module init stk3x1x fail on task ") != NULL)
+      mOptical.Flags |= OPT_MODULE_FAILED;
+    if (AsciiStrStr (Line, "dts name stk3x1x key ") != NULL &&
+        AsciiStrStr (Line, "can't find") != NULL)
+      mOptical.Flags |= OPT_LOOKUP_FAILED;
+    if (AsciiStrStr (Line, "[I2C-SCP]") != NULL) {
+      // The controller logs the unshifted slave address. Untargeted timeout
+      // lines and failures on other devices cannot identify the optical probe.
+      if (ReadProbeNumber (Line, "i2c2: addr=0x48,ACK error=0x", TRUE, &Number) && Number != 0) {
+        mOptical.ControllerAck = (UINT32)Number;
+        mOptical.Flags |= OPT_CONTROLLER_ACK;
+      }
+      if (ReadProbeNumber (Line, "i2c2: addr=0x48,BUS error=0x", TRUE, &Number) && Number != 0) {
+        mOptical.ControllerBus = (UINT32)Number;
+        mOptical.Flags |= OPT_CONTROLLER_BUS;
+      }
+    }
+    if (AsciiStrStr (Line, "[ALS/PS]") == NULL) continue;
+    if (ReadProbeNumber (Line, "deviceId: = 0x", TRUE, &Number) && Number <= 0xFFU) {
+      mOptical.DeviceId = (UINT32)Number;
+      mOptical.Flags |= OPT_DEVICE_ID;
+    }
+    if (ReadProbeNumber (Line, "probe fail ", FALSE, &Number)) {
+      mOptical.ProbeStatus = (INT32)Number;
+      mOptical.Flags |= OPT_PROBE_STATUS;
+    }
+    if (ReadProbeNumber (Line, "i2c transfer error, ret = ", FALSE, &Number)) {
+      mOptical.I2cStatus = (INT32)Number;
+      mOptical.Flags |= OPT_I2C_STATUS;
+    }
+    if (ReadProbeNumber (Line, "device register fail ", FALSE, &Number)) {
+      mOptical.RegisterStatus = (INT32)Number;
+      mOptical.Flags |= OPT_REGISTER_STATUS;
+    }
+  }
+}
+
+STATIC BOOLEAN
+StockLogDescriptor (UINT32 Pending)
+{
+  STATIC CONST UINT32 Descriptor[] = { SCP_LOG_INIT, 0xBEC08U, 0xBE008U, 0xBE004U, 0xBE000U, SCP_LOG_BYTES };
+  CONST UINTN Message = MBOX3 + SCP_LOG_SLOT * 8U;
+
+  if (Pending == MAX_UINT32 || !(Pending & (1U << SCP_LOG_SLOT))) return FALSE;
+  if (MmioRead32 (Message) != Descriptor[0]) return FALSE;
+  mOptical.Flags |= OPT_LOG_DESCRIPTOR;
+  for (UINTN Word = 1; Word < ARRAY_SIZE (Descriptor); ++Word) {
+    if (MmioRead32 (Message + Word * sizeof (UINT32)) != Descriptor[Word]) return FALSE;
+  }
+  return TRUE;
+}
+
+// Called only with the existing awake vote held. Retain the local SRAM
+// snapshot as a fallback for a missing or unsupported DRAM logger region.
+STATIC VOID
+CaptureOpticalLog (VOID)
+{
+  UINT32 Start, End;
+  UINTN Cursor, Index = 0;
+  CHAR8 Log[SCP_LOG_BYTES + 1U];
+
+  if (!(mOptical.Flags & OPT_BOOT_LOGGER) && !StockLogDescriptor (MmioRead32 (MBOX_CLR (MBOX3)))) return;
+  if (EFI_ERROR (MapMmio (SCP_LOG_TCM, SIZE_4KB))) return;
+
+  Start = MmioRead32 (SCP_LOG_START);
+  End = MmioRead32 (SCP_LOG_END);
+  if (Start >= SCP_LOG_BYTES || End >= SCP_LOG_BYTES) return;
+  // As in scp_A_get_last_log, start after the producer index and stop
+  // before it after one wrap. Convert unused bytes to separators.
+  Cursor = End + 1U;
+  if (Cursor == SCP_LOG_BYTES) Cursor = 0;
+  while (Index < SCP_LOG_BYTES - 1U) {
+    UINT32 Word = MmioRead32 (SCP_LOG_BUFFER + (Cursor & ~(UINTN)3U));
+    do {
+      UINT8 Byte = (UINT8)(Word >> ((Cursor & 3U) * 8U));
+      Log[Index++] = Byte >= 0x20U && Byte <= 0x7EU ? (CHAR8)Byte : '\n';
+      ++Cursor;
+    } while ((Cursor & 3U) != 0 && Index < SCP_LOG_BYTES - 1U);
+    if (Cursor == SCP_LOG_BYTES) Cursor = 0;
+  }
+  if (MmioRead32 (SCP_LOG_START) != Start || MmioRead32 (SCP_LOG_END) != End) return;
+  Log[Index] = '\0';
+  mOptical.Flags |= OPT_LOG_SNAPSHOT;
+  DecodeOpticalLog (Log);
+}
+
+// The stock module table entry fingerprints the G3D1 V1.08 layout before
+// reading the state that init_stk3x1x leaves behind, even after the log wraps.
+STATIC VOID
+CaptureOpticalState (VOID)
+{
+  UINT32 Id;
+
+  if (EFI_ERROR (MapMmio (SCP_OPT_STATE, SIZE_4KB))) return;
+  if (MmioRead32 (SCP_OPT_STATE + 0xCE4) != 0x4D7B3U ||
+      MmioRead32 (SCP_OPT_STATE + 0xCE8) != 1U ||
+      MmioRead32 (SCP_OPT_STATE + 0xCEC) != 0x2019ACU) return;
+  mOptical.Flags |= OPT_STATE_LAYOUT;
+
+  // init_stk3x1x writes these three callbacks before reading board keys.
+  if (MmioRead32 (SCP_OPT_STATE + 0x4C8) != 0x47DBCU ||
+      MmioRead32 (SCP_OPT_STATE + 0x4CC) != 0x47DF6U ||
+      MmioRead32 (SCP_OPT_STATE + 0x4D4) != 0x47E30U) return;
+  mOptical.Flags |= OPT_INIT_ENTERED;
+
+  // The 400 kHz setting is stored after the required keys and before the
+  // I2C open and register 0x3e read. The board supplies bus, address and EINT.
+  if (MmioRead32 (SCP_OPT_STATE + 0x580) == 400000U) {
+    mOptical.Flags |= OPT_BUS_READY;
+    if ((MmioRead32 (SCP_OPT_STATE + 0x570) & 0xFFFFU) == 0x4802U &&
+        ((MmioRead32 (SCP_OPT_STATE + 0x584) >> 16) & 0xFFU) == 11U) {
+      mOptical.Flags |= OPT_BOARD_ROUTE;
+    }
+  }
+
+  // The ID byte is zero at load and is written only on an ID-table match.
+  Id = MmioRead32 (SCP_OPT_STATE + 0x4E8);
+  if (Id != MAX_UINT32 && (Id & 0xFFU) != 0) {
+    mOptical.DeviceId = Id & 0xFFU;
+    mOptical.Flags |= OPT_ACCEPTED_ID;
+    if ((MmioRead32 (SCP_OPT_STATE + 0x504) & 0xFFU) == 1U)
+      mOptical.Flags |= OPT_SENSOR_INIT;
+  }
 }
 
 STATIC UINTN
@@ -281,12 +526,12 @@ ReadDumpPrefix (CONST VOID *Fdt, INT32 Node, UINT64 *Bytes)
 }
 
 STATIC INT32
-ReadTable (VOID)
+ReadTable (OUT CONST VOID **BoardFdt)
 {
   CONST VOID *Fdt;
   CONST UINT8 *Value;
   INT32 Length, Node, Parent;
-  UINT64 Address, Size, Base, Bytes, Offset;
+  UINT64 Address, Size, Base, Bytes, Offset, LogOffset = MAX_UINT64;
 
   if (MmioRead64 (BOOT_SIGNATURE_ADDR) != BOOT_SIGNATURE) return E_DTB;
   Address = MmioRead64 (BOOT_DTB_ADDR);
@@ -342,6 +587,7 @@ ReadTable (VOID)
     // The stock table has no alignment; refuse a layout this code cannot place.
     if (Id != (UINT32)Index || Align != 0) return E_TABLE;
     if (Id < ARRAY_SIZE (Found)) Found[Id] = Offset;
+    if (Id == SCP_LOG_MEM_ID && EntryBytes == SCP_LOG_MEM_BYTES) LogOffset = Offset;
     Offset += EntryBytes;
     for (UINTN Want = 0; Want < ARRAY_SIZE (mExpected); ++Want) {
       if (mExpected[Want].Id == Id && mExpected[Want].Bytes != EntryBytes) return E_TABLE;
@@ -362,6 +608,8 @@ ReadTable (VOID)
   Rec (0x20, MTK_SCP_DATA_BYTES);
   Rec (0x24, (UINT32)(Base + Found[8]));
   Rec (0x28, MTK_SCP_AUX_BYTES);
+  if (LogOffset != MAX_UINT64) mBootLogBase = (UINTN)(Base + LogOffset);
+  *BoardFdt = Fdt;
   return 0;
 }
 
@@ -495,18 +743,24 @@ Calibrate (VOID)
 // Stock scp_awake_lock/unlock: the status is cleared whether or not the SCP
 // took the request.
 STATIC BOOLEAN
-AwakeRequest (UINT32 Value, UINT32 Busy)
+AwakeRequestBounded (UINT32 Value, UINT32 Busy, UINT32 Limit)
 {
   UINT32 State, Tries = 0;
 
   MmioWrite32 (AWAKE_REQ, Value);
   for (;;) {
     State = MmioRead32 (AWAKE_REQ) & (0xA0U | Busy);
-    if (State != (0xA0U | Busy) || ++Tries == AWAKE_TRIES) break;
+    if (State != (0xA0U | Busy) || ++Tries == Limit) break;
     MicroSecondDelay (10);
   }
   MmioWrite32 (AWAKE_CLEAR, Value);
   return State == 0xA0U;
+}
+
+STATIC BOOLEAN
+AwakeRequest (UINT32 Value, UINT32 Busy)
+{
+  return AwakeRequestBounded (Value, Busy, AWAKE_TRIES);
 }
 
 // mtk_mbox_isr: take the payload before clearing the SPM wake source,
@@ -516,6 +770,143 @@ Acknowledge (UINTN Box, UINT32 Slot)
 {
   MmioWrite32 (SCP_CFG_SPM_CLEAR, 1);
   MmioWrite32 (MBOX_CLR (Box), 1U << Slot);
+}
+
+STATIC BOOLEAN
+MapBootLogger (VOID)
+{
+  EFI_GCD_MEMORY_SPACE_DESCRIPTOR D;
+  CONST UINTN Base = mBootLogBase & ~(UINTN)(SIZE_4KB - 1U);
+  CONST UINTN Bytes = ALIGN_VALUE (mBootLogBase - Base + SCP_LOG_DATA_OFFSET + SCP_LOG_DATA_BYTES,
+                                    SIZE_4KB);
+
+  // LK reserves id 3 in normal SCP shared DRAM. PEI leaves reserved RAM
+  // unmapped. Use its existing GCD range and establish an uncached AP view.
+  if ((mBootLogBase & 3U) != 0 ||
+      EFI_ERROR (gDS->GetMemorySpaceDescriptor (Base, &D)) ||
+      D.GcdMemoryType != EfiGcdMemoryTypeSystemMemory ||
+      !(D.Capabilities & EFI_MEMORY_UC) || Base < D.BaseAddress ||
+      Base - D.BaseAddress >= D.Length || Bytes > D.Length - (Base - D.BaseAddress)) return FALSE;
+  return !EFI_ERROR (gDS->SetMemorySpaceAttributes (Base, Bytes, EFI_MEMORY_UC));
+}
+
+STATIC BOOLEAN
+LoggerMailboxFree (VOID)
+{
+  UINT32 Pending = MmioRead32 (MBOX3_SET);
+  return Pending != MAX_UINT32 && !(Pending & (1U << SCP_LOG_CMD_SLOT));
+}
+
+STATIC VOID
+PostLoggerCommand (UINT32 Command, UINT32 Arg, UINT32 Bytes)
+{
+  CONST UINTN Slot = MBOX3 + SCP_LOG_CMD_SLOT * 8U;
+
+  MmioWrite32 (Slot, Command);
+  MmioWrite32 (Slot + 4U, Arg);
+  MmioWrite32 (Slot + 8U, Bytes);
+  for (UINTN Offset = 12U; Offset < 24U; Offset += 4U) MmioWrite32 (Slot + Offset, 0);
+  MemoryFence ();
+  MmioWrite32 (MBOX3_SET, 1U << SCP_LOG_CMD_SLOT);
+}
+
+// Stock scp_logger_init_handler completes this exchange while the SCP
+// waits for the AP's DRAM address. Use only the stock descriptor and id 3,
+// and service it inside the existing clock/awake windows.
+STATIC VOID
+StartBootLogger (UINT32 Pending)
+{
+  if (mBootLogBase == 0 || (mOptical.Flags & OPT_BOOT_LOGGER)) return;
+  if (!StockLogDescriptor (Pending)) {
+    if (mOptical.Flags & OPT_LOG_DESCRIPTOR) mBootLogBase = 0;
+    return;
+  }
+  if (!LoggerMailboxFree ()) return;
+  if (!MapBootLogger () || EFI_ERROR (MapMmio (SCP_LOG_TCM, SIZE_4KB))) {
+    mBootLogBase = 0;
+    return;
+  }
+
+  MmioWrite32 (mBootLogBase, SCP_LOG_CTL_MAGIC);
+  MmioWrite32 (mBootLogBase + 4U, SCP_LOG_CTL_BYTES);
+  MmioWrite32 (mBootLogBase + 8U, 0);
+  MmioWrite32 (mBootLogBase + 12U, SCP_LOG_CTL_BYTES);
+  MmioWrite32 (mBootLogBase + 16U, SCP_LOG_DATA_OFFSET);
+  MmioWrite32 (mBootLogBase + 20U, SCP_LOG_DATA_BYTES);
+  MmioWrite32 (mBootLogBase + 24U, 0);
+  MmioWrite32 (mBootLogBase + 28U, 0);
+  MemoryFence ();
+  MmioWrite32 (SCP_LOG_DRAM_PTR, (UINT32)mBootLogBase);
+  MemoryFence ();
+  Acknowledge (MBOX3, SCP_LOG_SLOT);
+  PostLoggerCommand (SCP_LOG_INIT, (UINT32)mBootLogBase, SCP_LOG_MEM_BYTES);
+  MmioWrite32 (mBootLogBase + 8U, 1);
+  mOptical.Flags |= OPT_BOOT_LOGGER;
+}
+
+STATIC VOID
+PollBootLogger (VOID)
+{
+  if (mBootLogBase != 0 && !(mOptical.Flags & OPT_BOOT_LOGGER))
+    StartBootLogger (MmioRead32 (MBOX_CLR (MBOX3)));
+}
+
+STATIC VOID
+FinishBootLogger (BOOLEAN Awake)
+{
+  UINT32 Start, End, Cursor, Remaining;
+  UINTN Used = 0;
+  BOOLEAN Complete = TRUE;
+  CHAR8 Line[256];
+  SCP_OPTICAL_STATUS Before;
+
+  if (!(mOptical.Flags & OPT_BOOT_LOGGER)) return;
+  MmioWrite32 (mBootLogBase + 8U, 0);
+  if (Awake) {
+    for (UINTN Try = 0; Try < 100; ++Try) {
+      if (LoggerMailboxFree ()) {
+        PostLoggerCommand (SCP_LOG_ENABLE_CMD, SCP_LOG_DRAM_OFF, 0);
+        break;
+      }
+      MicroSecondDelay (10);
+    }
+  }
+
+  Start = MmioRead32 (mBootLogBase + 24U);
+  End = MmioRead32 (mBootLogBase + 28U);
+  if (Start >= SCP_LOG_DATA_BYTES || End >= SCP_LOG_DATA_BYTES || Start == End) return;
+  Remaining = (End >= Start) ? End - Start : SCP_LOG_DATA_BYTES - Start + End;
+  Remaining = MIN (Remaining, SCP_LOG_SCAN_BYTES);
+  Cursor = Start;
+  Before = mOptical;
+  while (Remaining != 0) {
+    UINT32 Word = MmioRead32 (mBootLogBase + SCP_LOG_DATA_OFFSET + (Cursor & ~3U));
+    do {
+      UINT8 Byte = (UINT8)(Word >> ((Cursor & 3U) * 8U));
+      if (Byte == '\n') {
+        if (Complete && Used != 0) {
+          Line[Used] = '\n';
+          Line[Used + 1U] = '\0';
+          DecodeOpticalLog (Line);
+        }
+        Used = 0;
+        Complete = TRUE;
+      } else if (Complete && Byte >= 0x20U && Byte <= 0x7EU && Used < sizeof (Line) - 2U) {
+        Line[Used++] = (CHAR8)Byte;
+      } else {
+        Complete = FALSE;
+      }
+      ++Cursor;
+      --Remaining;
+    } while ((Cursor & 3U) != 0 && Remaining != 0);
+    if (Cursor == SCP_LOG_DATA_BYTES) Cursor = 0;
+  }
+  // The producer must not have lapped the range while it was being read.
+  if (MmioRead32 (mBootLogBase + 24U) != Start) {
+    mOptical = Before;
+    return;
+  }
+  mOptical.Flags |= OPT_DRAM_SNAPSHOT;
 }
 
 // G3D1 V1.08 scp.img sends IPI_IN_SCP_READY_1 (22). Stock scp.ko
@@ -528,7 +919,9 @@ ReceiveReady (UINT32 *Value)
   for (UINT32 Waited = 0; ; ++Waited) {
     for (UINTN Index = 0; Index < ARRAY_SIZE (Boxes); ++Index) {
       UINTN Box = Boxes[Index];
-      if (!(MmioRead32 (MBOX_CLR (Box)) & (1U << SLOT_READY))) continue;
+      UINT32 Pending = MmioRead32 (MBOX_CLR (Box));
+      if (Box == MBOX3) StartBootLogger (Pending);
+      if (!(Pending & (1U << SLOT_READY))) continue;
       *Value = MmioRead32 (Box + SLOT_READY * 8U);
       if (*Value != SCP_TCM_BYTES) return E_IMAGE;
       Acknowledge (Box, SLOT_READY);
@@ -545,6 +938,7 @@ ReceiveSleepAck (UINT32 TimeoutMs)
   for (UINT32 Waited = 0; ; ++Waited) {
     UINT32 Pending = MmioRead32 (MBOX_CLR (MBOX1));
     if (Pending == MAX_UINT32) return E_MAP;
+    PollBootLogger ();
     if (Pending & (1U << SLOT_C_SLEEP_ACK)) break;
     if (Waited >= TimeoutMs) {
       // Snapshot delivery while we still own the awake lock. The request
@@ -587,6 +981,12 @@ SendCSleep (UINT32 Word0, UINT32 Word1, UINT32 AckMs)
     MemoryFence ();
     MmioWrite32 (MBOX1_SET, 1U << SLOT_C_SLEEP);
     Reason = ReceiveSleepAck (AckMs);
+  }
+  // Sample near the start of the SCP scheduler and again after startup.
+  // These are existing awake windows and require no additional IPI or wait.
+  if (Reason == 0 &&
+      (Word0 == SCP_SLEEP_OFF || (Word0 == SCP_SYNC_ULPOSC && (Word1 & 0xFFFFU) == mTargets[0].Mhz))) {
+    CaptureOpticalLog ();
   }
   if (!AwakeRequest (AWAKE_UNLOCK, BIT1) && Reason == 0) Reason = E_AWAKE;
   return Reason;
@@ -666,6 +1066,7 @@ CollectSensorReady (VOID)
   for (UINT32 Waited = 0; ; ++Waited) {
     Pending = MmioRead32 (MBOX_CLR (MBOX2));
     if (Pending == MAX_UINT32) break;
+    PollBootLogger ();
     if (Pending & (1U << SLOT_SENSOR_READY_IN)) {
       for (UINTN Index = 0; Index < ARRAY_SIZE (Words); ++Index) {
         Words[Index] = MmioRead32 (MBOX2 + SLOT_SENSOR_READY_IN * 8U + Index * sizeof (UINT32));
@@ -690,6 +1091,92 @@ EndSensorReady (VOID)
 }
 
 
+// Android's MT6366 regulator probe runs before SCP startup. Mirror its
+// fixed I/O regulator constraints in registration order on the same board.
+typedef struct {
+  CONST CHAR8 *Node;
+  CONST CHAR8 *Name;
+  UINT32 Microvolts;
+  UINT32 RampUs;
+} STOCK_IO_RAIL;
+
+STATIC CONST STOCK_IO_RAIL mStockIoRails[] = {
+  { "ldo-vio18",   "ldo_vio18",   1800000U, 2700U },
+  { "ldo-vaux18",  "ldo_vaux18",  1800000U,  270U },
+  { "ldo-vio28",   "ldo_vio28",   2800000U,  270U }
+};
+
+STATIC BOOLEAN
+NodeActive (CONST VOID *Fdt, INT32 Node)
+{
+  INT32 Length;
+  CONST VOID *Value;
+
+  if (Node < 0) return FALSE;
+  Value = FdtGetProp (Fdt, Node, "status", &Length);
+  return Value == NULL ||
+    (Length == (INT32)sizeof ("okay") && CompareMem (Value, "okay", sizeof ("okay")) == 0) ||
+    (Length == (INT32)sizeof ("ok") && CompareMem (Value, "ok", sizeof ("ok")) == 0);
+}
+
+STATIC BOOLEAN
+FdtExactString (CONST VOID *Fdt, INT32 Node, CONST CHAR8 *Property, CONST CHAR8 *Expected, UINTN Bytes)
+{
+  INT32 Length;
+  CONST VOID *Value = FdtGetProp (Fdt, Node, Property, &Length);
+
+  return Value != NULL && Length == (INT32)Bytes && CompareMem (Value, Expected, Bytes) == 0;
+}
+
+STATIC BOOLEAN
+FdtExactCell (CONST VOID *Fdt, INT32 Node, CONST CHAR8 *Property, UINT32 Expected)
+{
+  INT32 Length;
+  CONST UINT8 *Value = FdtGetProp (Fdt, Node, Property, &Length);
+
+  return Value != NULL && Length == (INT32)sizeof (UINT32) && Be32 (Value) == Expected;
+}
+
+STATIC VOID
+ApplyStockIoPower (CONST VOID *Fdt, MTK_PMIC_PROTOCOL *Pmic)
+{
+  INT32 Regulators = FdtPathOffset (Fdt, "/soc/pwrap@10026000/mt6366/mt6358regulator");
+  INT32 Parent;
+
+  if (!NodeActive (Fdt, Regulators) ||
+      !FdtExactString (Fdt, Regulators, "compatible", "mediatek,mt6358-regulator",
+                       sizeof ("mediatek,mt6358-regulator"))) return;
+  Parent = FdtParentOffset (Fdt, Regulators);
+  if (!NodeActive (Fdt, Parent) ||
+      !FdtExactString (Fdt, Parent, "compatible", "mediatek,mt6366", sizeof ("mediatek,mt6366"))) return;
+
+  for (UINTN Index = 0; Index < ARRAY_SIZE (mStockIoRails); ++Index) {
+    CONST STOCK_IO_RAIL *Rail = &mStockIoRails[Index];
+    CONST UINT32 Bit = 1U << Index;
+    INT32 Node = FdtSubnodeOffset (Fdt, Regulators, Rail->Node);
+    INT32 Length;
+    UINT32 Voltage;
+    BOOLEAN Enabled;
+
+    if (!NodeActive (Fdt, Node) ||
+        FdtGetProp (Fdt, Node, "regulator-always-on", &Length) == NULL || Length != 0 ||
+        !FdtExactString (Fdt, Node, "compatible", "regulator-fixed", sizeof ("regulator-fixed")) ||
+        !FdtExactCell (Fdt, Node, "regulator-min-microvolt", Rail->Microvolts) ||
+        !FdtExactCell (Fdt, Node, "regulator-max-microvolt", Rail->Microvolts) ||
+        !FdtExactCell (Fdt, Node, "regulator-enable-ramp-delay", Rail->RampUs)) continue;
+    mOptical.IoPolicy |= Bit;
+    if (EFI_ERROR (Pmic->RegulatorGetVoltage (Rail->Name, &Voltage)) || Voltage != Rail->Microvolts ||
+        EFI_ERROR (Pmic->RegulatorIsEnabled (Rail->Name, &Enabled))) continue;
+    if (!Enabled) {
+      if (EFI_ERROR (Pmic->RegulatorSetEnable (Rail->Name, TRUE))) continue;
+      MicroSecondDelay (Rail->RampUs);
+      if (EFI_ERROR (Pmic->RegulatorIsEnabled (Rail->Name, &Enabled)) || !Enabled) continue;
+      mOptical.IoStarted |= Bit;
+    }
+    mOptical.IoPowered |= Bit;
+  }
+}
+
 // /soc/scp-dvfs: pmic-sshub-support, no-pmic-rg-access, dvfs-opp[0].
 // scp_dvfs.c scp_get_vcore_table returns the tuned voltage in a1 on
 // success, or uses the DT default. The two selectors are linear 6.25 mV
@@ -701,7 +1188,7 @@ EndSensorReady (VOID)
 #define SSHUB_MAX_OPP_UV 725000U
 
 STATIC INT32
-PowerHub (VOID)
+PowerHub (CONST VOID *Fdt)
 {
   MTK_PMIC_PROTOCOL *Pmic;
   ARM_SMC_ARGS Args;
@@ -712,6 +1199,7 @@ PowerHub (VOID)
 
   Status = gBS->LocateProtocol (&gMediaTekPmicProtocolGuid, NULL, (VOID **)&Pmic);
   if (EFI_ERROR (Status) || Pmic == NULL) return E_PMIC;
+  ApplyStockIoPower (Fdt, Pmic);
   ZeroMem (&Args, sizeof (Args));
   Args.Arg0 = SIP_SCP_DVFS;
   Args.Arg1 = DVFS_VCORE_ACQUIRE;
@@ -762,6 +1250,7 @@ Start (VOID)
   UINT32 Value;
   UINT64 Released;
   BOOLEAN SensorVote;
+  CONST VOID *Fdt;
 
   for (UINTN Index = 0; Index < ARRAY_SIZE (Windows); ++Index) {
     if (EFI_ERROR (MapMmio (Windows[Index].Base, Windows[Index].Bytes))) {
@@ -770,12 +1259,12 @@ Start (VOID)
     }
   }
   Step (MTK_SCP_STEP_TABLE);
-  Reason = ReadTable ();
+  Reason = ReadTable (&Fdt);
   if (Reason != 0) { Fail (MTK_SCP_STEP_TABLE, Reason); return; }
   mFlags |= MTK_SCP_FLAG_TABLE | MTK_SCP_FLAG_MPU;   // LK's share comes with its MPU region
 
   Step (MTK_SCP_STEP_POWER);
-  Reason = PowerHub ();
+  Reason = PowerHub (Fdt);
   if (Reason != 0) { Fail (MTK_SCP_STEP_POWER, Reason); return; }
 
   Step (MTK_SCP_STEP_CALIBRATE);
@@ -795,6 +1284,7 @@ Start (VOID)
   Step (MTK_SCP_STEP_RELEASE);
   Hold26M (FALSE);
   Hold26M (TRUE);
+  CaptureOpticalPins ();
   SmcLogged (SIP_TINYSYS_SCP, SCP_RESET_RELEASE, 0);
   Released = GetPerformanceCounter ();
   mFlags |= MTK_SCP_FLAG_RELEASED;
@@ -859,6 +1349,11 @@ typedef struct {
   UINT32 SmcResult;
 } T70_SCP_STATUS;
 
+typedef struct {
+  EFI_ACPI_DESCRIPTION_HEADER Header;
+  SCP_OPTICAL_STATUS Data;
+} T70_SCP_OPTICAL_STATUS;
+
 STATIC VOID
 PublishStatus (VOID)
 {
@@ -883,17 +1378,66 @@ PublishStatus (VOID)
   }
 }
 
+STATIC VOID
+PublishOpticalStatus (VOID)
+{
+  EFI_ACPI_TABLE_PROTOCOL *Acpi;
+  UINTN Key;
+  T70_SCP_OPTICAL_STATUS Optical = {
+    { SIGNATURE_32 ('T','7','S','O'), sizeof (T70_SCP_OPTICAL_STATUS), 4, 0,
+      { 'T','7','0','P','R','O' }, SIGNATURE_64 ('T','7','0','O','P','T','0','1'), 1,
+      SIGNATURE_32 ('T','7','0','P'), 1 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+  };
+
+  if (EFI_ERROR (gBS->LocateProtocol (&gEfiAcpiTableProtocolGuid, NULL, (VOID **)&Acpi)) ||
+      Acpi == NULL) return;
+  Optical.Data = mOptical;
+  if (EFI_ERROR (Acpi->InstallAcpiTable (Acpi, &Optical, sizeof (Optical), &Key))) {
+    DEBUG ((DEBUG_WARN, "T70 SCP: optical status table unavailable\n"));
+  }
+}
+
+STATIC VOID EFIAPI
+OpticalReadyToBoot (IN EFI_EVENT Event, IN VOID *Context)
+{
+  (VOID)Context;
+  (VOID)gBS->CloseEvent (Event);
+  // The two earlier snapshots share the startup lock. A final bounded
+  // read here can see the sensor task's state after that window.
+  if (AwakeRequestBounded (AWAKE_LOCK, BIT0, SCP_OPT_AWAKE_TRIES)) {
+    mOptical.Flags |= OPT_LATE_SAMPLE;
+    CaptureOpticalLog ();
+    CaptureOpticalState ();
+    FinishBootLogger (TRUE);
+    (VOID)AwakeRequestBounded (AWAKE_UNLOCK, BIT1, SCP_OPT_AWAKE_TRIES);
+  } else {
+    FinishBootLogger (FALSE);
+  }
+  PublishOpticalStatus ();
+}
+
 EFI_STATUS EFIAPI
 ScpBootDxeEntryPoint (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
 {
+  EFI_EVENT Event;
+
   (VOID)ImageHandle;
   (VOID)SystemTable;
   // No previous boot's record may survive into this one.
+  ZeroMem (&mOptical, sizeof (mOptical));
+  mBootLogBase = 0;
   for (UINTN Offset = 0; Offset < MTK_SCP_HANDOFF_BYTES; Offset += 4U) Rec (Offset, 0);
   Rec (0x04, MTK_SCP_HANDOFF_VERSION | (MTK_SCP_HANDOFF_BYTES << 16));
   mFlags = 0;
   Step (MTK_SCP_STEP_MAP);
   Start ();
   PublishStatus ();
+  if (!(mFlags & MTK_SCP_FLAG_SLEEP_OFF) ||
+      EFI_ERROR (gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, OpticalReadyToBoot,
+                                     NULL, &gEfiEventReadyToBootGuid, &Event))) {
+    FinishBootLogger (FALSE);
+    PublishOpticalStatus ();
+  }
   return EFI_SUCCESS;
 }

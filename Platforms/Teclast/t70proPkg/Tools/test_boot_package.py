@@ -32,10 +32,12 @@ def check_uefi_payload():
     kernel = b"x" * 24
     original = bytes(header) + kernel + bytes(8192 - len(kernel))
     assert mod.uefi_payload(original, header) == kernel
-    for position in (0, 11, 20, 40, 1580, 4096 + len(kernel), len(original) - 1):
+    assert mod.uefi_payload(original) == kernel
+    for position in (0, 12, 20, 40, 1580, 4096 + len(kernel), len(original) - 1):
         changed = bytearray(original)
         changed[position] ^= 1
         expect_error(lambda: mod.uefi_payload(bytes(changed), header))
+        expect_error(lambda: mod.uefi_payload(bytes(changed)))
     expect_error(lambda: mod.uefi_payload(original[:-4096], header))
     expect_error(lambda: mod.uefi_payload(original + bytes(4096), header))
 

@@ -105,6 +105,24 @@ def synthetic_devinfo(malformed=False):
     return struct.pack("<221I", 219 if malformed else 220, *words)
 
 
+def expected_camera_dma(build, actual):
+    path, = build.glob("AARCH64/**/CameraDmaAcpiDxe/OUTPUT/CameraDmaSsdt.aml")
+    template = bytearray(path.read_bytes())
+    marker = bytes.fromhex("86 09 00 01 a5 a5 a5 a5 00 00 00 01 79 00")
+    assert table_key(template) == "SSDT-T70CDMR" and sum(template) % 256 == 0
+    assert len(template) == len(actual) and template.count(marker) == 1
+    pos = template.index(marker)
+    assert actual[pos:pos+4] == marker[:4] and actual[pos+12] == 0x79
+    base, size = struct.unpack_from("<II", actual, pos + 4)
+    assert 0x40000000 <= base < 0x100000000 and base % 4096 == 0
+    assert size == 0x01000000 and base + size <= 0x100000000
+    struct.pack_into("<I", template, pos + 4, base)
+    template[pos+13] = -sum(template[pos:pos+13]) & 255
+    template[9] = (template[9] - sum(template)) & 255
+    assert template == actual, "installed camera DMA SSDT differs from patched template"
+    return (path.name, bytes(template)), {"base": base, "bytes": size}
+
+
 def expected_devinfo(build):
     path, = build.glob("AARCH64/**/DevinfoAcpiDxe/OUTPUT/DevinfoSsdt.aml")
     data = bytearray(path.read_bytes())
@@ -294,6 +312,10 @@ class Probe:
         assert "SSDT-T70DVINF" not in expected
         if devinfo:
             expected["SSDT-T70DVINF"] = expected_devinfo(self.b)
+        camera_dma = None
+        if "SSDT-T70CDMR" in installed:
+            expected["SSDT-T70CDMR"], camera_dma = expected_camera_dma(
+                self.b, installed["SSDT-T70CDMR"][1])
         required=set(expected)|{"PRMT","T7SC"}
         if "BGRT" in installed:
             # The normal boot path can advertise its boot logo dynamically.
@@ -333,7 +355,7 @@ class Probe:
                 compiled_sha256=hashlib.sha256(original).hexdigest(),
                 compiled_match_after_runtime_address_fixups=True,
                 normalized_runtime_fields=fields)
-        return dict(rsdp=hex(roots[0]),tables=result,
+        return dict(rsdp=hex(roots[0]),tables=result,camera_dma=camera_dma,
             source_inf_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
             built_inf_sha256=hashlib.sha256((output/"T70ProAcpiTables.inf").read_bytes()).hexdigest(),
             method="source and as-built INF -> compiled bytes vs live EFI configuration table -> RSDP -> XSDT -> FADT -> DSDT",

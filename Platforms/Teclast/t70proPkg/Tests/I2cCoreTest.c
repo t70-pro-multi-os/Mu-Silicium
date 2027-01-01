@@ -205,8 +205,14 @@ int main(void) {
   CHECK(MiTransfer(&C,0x48,Tx,32,0x1000,0,0,0)==MiOk && C.DmaSafe);
   Init(&M,&C); W=M.Writes; I=123;
   CHECK(MiSetFrequency(&C,1000000,&I)==MiUnsupported); CHECK(W==M.Writes&&I==123);
-  CHECK(MiSetFrequency(&C,100000,&I)==MiOk); CHECK(I<=100000&&I>0);
+  CHECK(MiSetFrequency(&C,100000,&I)==MiOk); CHECK(I<=100000&&I>0&&M.Writes>W);
+  W=M.Writes;
+  for (unsigned Request=0; Request<1000; ++Request) {
+    MI_U32 Actual=0;
+    CHECK(MiSetFrequency(&C,100000,&Actual)==MiOk && Actual==I && M.Writes==W);
+  }
   CHECK(MiStop(&C)==MiOk&&!C.Ready&&C.DmaSafe);
+  CHECK(MiSetFrequency(&C,100000,&I)==MiInvalid);
   CHECK(MiInitialize(0,&C.Io,26000000,100000)==MiInvalid);
   /* Polling clients never enable interrupt masks. Event clients always decode
    * raw status, including completions observed without a delivered interrupt. */

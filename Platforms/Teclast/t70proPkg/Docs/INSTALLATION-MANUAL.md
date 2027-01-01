@@ -5,9 +5,10 @@
 ## 2026-12-26 microSD의 Windows를 사용하는 경우
 
 현재 Windows 설치 대상과 EFI 시스템 파티션은 같은 microSD에 둔다. 아래 내장 설치 구상은
-Android 복귀를 유지하는 구성에 적용하지 않는다. MtkUfs 0.3.4.9부터 `super`나 `userdata`가
-남아 있으면 내장 UFS의 쓰기와 TRIM을 거부한다. 이 보호는 Windows의 해당 드라이버를 거치는
-요청에 적용되며 순정 Android 이미지와 사용자 데이터의 복구 가능 여부는 따로 확인해야 한다.
+Android 복귀를 유지하는 구성에 적용하지 않는다. MtkUfs 0.3.4.13부터 유효한 GPT에서는
+`super`와 `userdata`만 Windows용으로 재구성할 수 있다. 나머지 검증된 부팅·보정·기기별
+파티션은 원래 GUID와 범위를 유지해야 하며, 겹치는 쓰기와 GPT 변경은 거부한다. 이는
+내장 UFS 전환을 위한 소스 정책이며 실기기 파티션 변경 검증은 아직 없다.
 EmuTpmNv 0.1.0.2는 이 SD의 EFI 시스템 파티션만 사용한다.
 [Windows 복구 안내](../RECOVERY-WOA.md)와 [TPM 검증 기록](emulated-tpm.md)을 참고한다.
 

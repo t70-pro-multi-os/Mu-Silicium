@@ -29,6 +29,9 @@
 !include SiliciumPkg/SiliciumPkg.dsc.inc
 
 [BuildOptions]
+!ifdef T70_CAMERA_MAIN_ISP
+  *_*_*_ASLPP_FLAGS = -DT70_CAMERA_MAIN_ISP=1
+!endif
   *_CLANGPDB_AARCH64_CC_FLAGS = -DT70_PLATFORM_SETUP
 !ifdef T70_DEVICE_CHECK
   *_CLANGPDB_AARCH64_CC_FLAGS = -DT70_DEVICE_CHECK
@@ -127,8 +130,10 @@
   gEfiSecurityPkgTokenSpaceGuid.PcdTpm2HashMask|0x00000003
 
 [LibraryClasses]
-  # No qualified MT6358 RTC provider: never report uptime as wall-clock time.
   RealTimeClockLib|t70proPkg/Library/UnavailableRealTimeClockLib/UnavailableRealTimeClockLib.inf
+  DeviceStateLib|MdeModulePkg/Library/DeviceStateLib/DeviceStateLib.inf
+  FileHandleLib|MdePkg/Library/UefiFileHandleLib/UefiFileHandleLib.inf
+  GptLib|MdeModulePkg/Library/GptLib/GptLib.inf
   ShellLib|ShellPkg/Library/UefiShellLib/UefiShellLib.inf
   ShellCommandLib|ShellPkg/Library/UefiShellCommandLib/UefiShellCommandLib.inf
   HandleParsingLib|ShellPkg/Library/UefiHandleParsingLib/UefiHandleParsingLib.inf
@@ -137,8 +142,6 @@
   PrmPeCoffLib|PrmPkg/Library/DxePrmPeCoffLib/DxePrmPeCoffLib.inf
   UefiScsiLib|MdePkg/Library/UefiScsiLib/UefiScsiLib.inf
   BootLogoLib|MdeModulePkg/Library/BootLogoLib/BootLogoLib.inf
-  DeviceBootManagerLib|t70proPkg/Library/DeviceBootManagerLib/DeviceBootManagerLib.inf
-  PlatformBootOptionsLib|t70proPkg/Library/DeviceBootManagerLib/PlatformBootOptionsLib.inf
   KeypadDeviceLib|t70proPkg/Library/KeypadDeviceLib/KeypadDeviceLib.inf
   MtkDisplayCoreLib|MediaTekPkg/Library/FramebufferCoreLib/FramebufferCoreLib.inf
   MusbHostCoreLib|MediaTekPkg/Library/MusbHostCoreLib/MusbHostCoreLib.inf
@@ -153,10 +156,21 @@
   PmicWrapperImplLib|MT6789Pkg/Library/PmicWrapperImplLib/PmicWrapperImplLib.inf
   MsdcImplLib|MT6789Pkg/Library/MsdcImplLib/MsdcImplLib.inf
   MemoryMapLib|t70proPkg/Library/MemoryMapLib/MemoryMapLib.inf
+
+[LibraryClasses.AARCH64.SEC]
   PlatformSecLib|t70proPkg/Library/PlatformSecLib/PlatformSecLib.inf
   PlatformPeiLib|t70proPkg/Library/PlatformPeiLib/PlatformPeiLib.inf
 
+[LibraryClasses.AARCH64.DXE_DRIVER]
+  DeviceBootManagerLib|t70proPkg/Library/DeviceBootManagerLib/DeviceBootManagerLib.inf
+  PlatformBootOptionsLib|t70proPkg/Library/DeviceBootManagerLib/PlatformBootOptionsLib.inf
+
+[LibraryClasses.AARCH64.DXE_RUNTIME_DRIVER]
+  # No qualified MT6358 RTC provider: never report uptime as wall-clock time.
+  RealTimeClockLib|t70proPkg/Library/UnavailableRealTimeClockLib/UnavailableRealTimeClockLib.inf
+
 [Components]
+  MdeModulePkg/Universal/PrintDxe/PrintDxe.inf
   ArmPkg/Drivers/ArmPsciMpServicesDxe/ArmPsciMpServicesDxe.inf
   t70proPkg/Drivers/T70PlatformLogoDxe/T70PlatformLogoDxe.inf
 !ifdef T70_DEVICE_CHECK
@@ -264,6 +278,15 @@
   t70proPkg/Drivers/DsiPlatformDxe/DsiPlatformDxe.inf
   MediaTekPkg/Drivers/MtkUfsHandoffDxe/MtkUfsHandoffDxe.inf
   MediaTekPkg/Drivers/MtkUfsReadOnlyBlockIoDxe/MtkUfsReadOnlyBlockIoDxe.inf
+!ifdef T70_FIRMWARE_UPDATE
+  t70proPkg/Applications/FirmwareUpdate/T70FirmwareUpdate.inf {
+    <LibraryClasses>
+      BaseCryptLib|OpensslPkg/Library/BaseCryptLib/BaseCryptLib.inf
+      OpensslLib|OpensslPkg/Library/OpensslLib/OpensslLibCrypto.inf
+      IntrinsicLib|CryptoPkg/Library/IntrinsicLib/IntrinsicLib.inf
+      RngLib|MdePkg/Library/BaseRngLibNull/BaseRngLibNull.inf
+  }
+!endif
   t70proPkg/Applications/LinuxBoot/LinuxBoot.inf {
     <LibraryClasses>
       BaseCryptLib|OpensslPkg/Library/BaseCryptLib/BaseCryptLib.inf
@@ -292,6 +315,8 @@
   t70proPkg/Drivers/DriverDiskDxe/DriverDiskDxe.inf
   # LK's /chosen atag,devinfo as \_SB.DVIF (VCU0 and GPU0 DVIN) at EndOfDxe.
   t70proPkg/Drivers/DevinfoAcpiDxe/DevinfoAcpiDxe.inf
+  # Reserve and publish the camera DMA pool before ExitBootServices.
+  t70proPkg/Drivers/CameraDmaAcpiDxe/CameraDmaAcpiDxe.inf
   # LK's boot reason and TOPRGU NONRST_REG as SMBIOS OEM strings.
   t70proPkg/Drivers/ResetReasonDxe/ResetReasonDxe.inf
   MediaTekPkg/Drivers/HimaxTouchDxe/HimaxTouchDxe.inf

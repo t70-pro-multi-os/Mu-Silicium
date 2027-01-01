@@ -9,6 +9,9 @@
 
 [Sources]
   MusbHandoffDxe.c
+  ../../Library/T70LkBoot.h
+  ../../../../../Windows/MtkUsb/UsbPd.h
+  ../../../../../Windows/MtkUsb/UsbPd.c
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -40,9 +43,11 @@
   gMediaTekI2cExclusiveProtocolGuid ## CONSUMES
   gMediaTekClockProtocolGuid ## CONSUMES
   gMediaTekGpioProtocolGuid ## CONSUMES
+  gMediaTekPmicBatteryAdcProtocolGuid ## SOMETIMES_CONSUMES
   gMediaTekI2cControllerProtocolGuid ## CONSUMES
   gStockPowerReadOnlyProtocolGuid ## CONSUMES
   gT70UsbBootReadyProtocolGuid ## CONSUMES
+  gEfiResetNotificationProtocolGuid ## SOMETIMES_CONSUMES
   gStockPowerBoardReadyProtocolGuid ## PRODUCES
   gMtkMusbHostPlatformReadyProtocolGuid ## PRODUCES
 

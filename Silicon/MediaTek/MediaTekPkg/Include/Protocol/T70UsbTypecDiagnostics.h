@@ -13,8 +13,14 @@ typedef EFI_STATUS (EFIAPI *T70_USB_TYPEC_READ)(
   UINT8                       *GuardStep
   );
 
+typedef EFI_STATUS (EFIAPI *T70_USB_CHARGE_CONTRACT)(
+  OUT UINT16 *Millivolts,
+  OUT UINT16 *InputMilliamps
+  );
+
 typedef struct {
-  T70_USB_TYPEC_READ Read;
+  T70_USB_TYPEC_READ        Read;
+  T70_USB_CHARGE_CONTRACT  ReadChargeContract;
 } T70_USB_TYPEC_DIAGNOSTICS;
 
 #endif

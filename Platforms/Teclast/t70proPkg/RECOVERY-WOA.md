@@ -7,28 +7,31 @@
 
 | 저장소 | 원격 | 내용 |
 |---|---|---|
-| Mu-Silicium | `https://github.com/t70-pro-multi-os/Mu-Silicium` 갈래 `t70pro` | UEFI 펌웨어, ACPI(하위 모듈 Silicium-ACPI), Windows 드라이버(하위 모듈 `Windows/`), 이 안내 |
-| windows-t70pro | `https://github.com/t70-pro-multi-os/windows-t70pro` 갈래 `main` | Windows 드라이버, 설치 키트, 서명·시험 스크립트 (Mu-Silicium 하위 모듈 `Windows/`, 2026-12-20에 이력째로 분리) |
-| wddm-mali-g52 | `https://github.com/t70-pro-multi-os/wddm-mali-g52` 갈래 `t70pro` | Mali-G57 화면·GPU 드라이버와 mtkvcu, 진단 기록 해석기 |
+| Mu-Silicium | `https://github.com/t70-pro-multi-os/Mu-Silicium` 갈래 `t70pro` | UEFI 펌웨어, ACPI(하위 모듈 Silicium-ACPI), 이 안내 |
+| windows-t70pro-driver | `https://github.com/t70-pro-multi-os/windows-t70pro-driver` 갈래 `main` | Windows 드라이버, 설치 키트, 서명·시험 스크립트 (Mu-Silicium 안의 `Windows/`에 따로 받는다, 2026-12-20에 이력째로 분리) |
+| wddm-mali-g52 | `https://github.com/t70-pro-multi-os/wddm-mali-g52` 갈래 `t70pro` | Mali-G57 화면·GPU 드라이버와 mtkvcu, 진단 기록 해석기 (windows-t70pro-driver 하위 모듈 `Windows/wddm-mali-g52/`) |
 | mu_basecore | `https://github.com/t70-pro-multi-os/mu_basecore` 갈래 `t70pro` | UiApp 펌웨어 설정 화면 (하위 모듈 `Mu_Basecore/`) |
 | Silicium-ACPI | `https://github.com/t70-pro-multi-os/Silicium-ACPI` | T70 DSDT 등 (Mu-Silicium 하위 모듈) |
+| Device-Binaries | `https://github.com/Project-Silicium/Device-Binaries` | 기기별 UEFI EFI 바이너리 및 패치 (하위 모듈 `Binaries/`) |
 | t70pro-boot-switch | `git@git.hanast.dev:lexia/t70pro-boot-switch.git` (비공개) | 부팅 선택·ESP·GPT·DSDT 오프라인 검사 도구 |
 
 Mu-Silicium은 `git push` 하지 않는다. 로컬에서 커밋한 뒤
 `Platforms/Teclast/t70proPkg/Tools/publish-mu-silicium.sh --push`가 맥 홈 폴더 이름을
 지운 커밋 하나로 공개 갈래에 올린다(로컬 이력은 맥 밖으로 나가지 않음).
-Windows 드라이버는 `Windows/`(windows-t70pro)에 커밋해 맥에서 그 저장소의 `main`에 바로
-`git push`한 뒤, Mu-Silicium에서 `Windows`가 가리키는 커밋을 커밋하고 위 스크립트로 올린다.
-스크립트는 그 커밋이 원격에 있는지, 그 트리에 맥 홈 폴더 이름이 없는지 확인한다.
+Windows 드라이버는 별도 `windows-t70pro-driver` 저장소의 `main`에 둔다.
 
 ## 장비에서 Windows 소스 대조
 
-기존 Mu-Silicium 작업 폴더에서 `t70pro`를 갱신한 뒤 다음 명령으로 공개 커밋에 고정된 소스를 받는다.
+WinPE와 드라이버 빌드 도구는 Mu-Silicium 작업 폴더의 `Windows/` 경로를 사용한다.
+해당 위치에 기존 작업 폴더가 없을 때 한 번만 받아 둔다.
 
 ```sh
-git submodule sync -- Windows Silicium-ACPI Mu_Basecore
-git submodule update --init -- Windows Silicium-ACPI Mu_Basecore
+git clone --recurse-submodules https://github.com/t70-pro-multi-os/windows-t70pro-driver.git Windows
+git submodule sync -- Silicium-ACPI Mu_Basecore
+git submodule update --init -- Silicium-ACPI Mu_Basecore
 ```
+
+설치 세트의 `Set.txt`에 적힌 Windows 커밋으로 드라이버 소스를 확인한다.
 
 GPU는 위 표의 별도 저장소에 있다. 설치 세트의 `Set.txt`에 적힌 GPU 커밋과 실제로 로드된
 `maliwddm` 버전을 먼저 대조한다. 빌드 96의 GPU 소스는 `121cbf6`, 빌드 97은
@@ -82,9 +85,36 @@ T70_WINDOWS_SD=1 bash "$pkg/build.sh" firmware
   --output "$T70_BUILD_OUTPUT/s4-tests"
 ```
 
+### 순정 Android 충전 그림
+
+기존 G3D1 Android 16 V1.08 펌웨어 RAR을 `T70_CHARGER_STOCK_RAR`로 지정해 펌웨어를 빌드한다. 빌더에서 `unrar`로 아카이브의 `Firmware/logo.bin`을 읽고 고정 SHA-256을 확인한다. 필요한 그림과 숫자 리소스는 선택한 빌드 출력 폴더에서 포장한다.
+
+~~~sh
+T70_CHARGER_STOCK_RAR="/path/to/T70Pro-G3D1-V1.08.rar" \
+T70_WINDOWS_SD=1 T70_BUILD_OUTPUT="$HOME/out/t70pro-firmware" \
+  bash Platforms/Teclast/t70proPkg/build.sh firmware
+~~~
+
+LK 충전 모드에서 순정 그림을 표시하며 9 V PD 계약과 적용된 입력 한도를 확인하면 고속 충전 그림을 선택한다. 순정 리소스가 없는 빌드는 기본 배터리 막대를 표시한다.
+
+### microSD 쓰기와 절전 검증
+
 가상 카드에서 쓰기, 재읽기, 원상 복구와 전체 해시를 검사한다. 실기에서는 같은
 펌웨어로 Windows를 시작하고 최대 절전에 들어갔다가 이전 세션이 이어지는지 확인한다.
 `AttemptResume`을 지우면 저장된 세션을 건너뛰므로 복귀 성공을 검증할 수 없다.
+
+### Windows 카메라 DMA 예약
+
+카메라 시험 펌웨어는 초기 플랫폼 메모리 지도에서 4 GiB 아래의
+16 MiB를 예약하고, CAMS의 CDMA 메서드로 같은 영역을 알린다.
+허브 0.1.3.14의 이벤트 15에서 매핑 결과를, 이벤트 10에서
+스트림 버퍼 수를 확인한다. 기존 UEFI를 사용하면 Windows의
+연속 메모리 할당 경로가 사용된다.
+
+카메라 시험본의 메모리 지도를 만들 때는 위 가상 부팅 시험에
+`--camera-dma`를 추가한다. 여덟 부팅 모두에서 ACPI가 반환한
+구간이 EFI 예약 영역과 동일하고 재부팅 조건 간 주소가 일치해야
+한다. 부팅 시험과 실제 센서 출력 검증은 각각 기록한다.
 
 ### UEFI 설정과 Device Manager
 
@@ -158,6 +188,19 @@ b="$HOME/out/t70pro-firmware/RELEASE_CLANGPDB"
 이 모드는 부팅 원본의 4096바이트 빈 서명 공간을 포함해 전체 바이트를 유지한다. 패키징 전에
 ARM64 Image와 FV를 비교하고, 완성 후 해시와 롤백 메타데이터를 검증한다. 제조사 서명은 없다.
 기기에는 기록하지 않는다. 기기 쓰기는 매번 소유자의 별도 승인이 필요하다.
+
+이전 64 MiB 템플릿이 없으면 기존 잠금 해제 개발 프로필에서
+`--new-development-boot-b "$STOCK_BOOT"`으로 새 64 MiB 설치본을 만든다.
+`STOCK_BOOT`은 G3D1 V1.08 순정 아카이브의 검증된 `Firmware/boot.img`다.
+포장기는 이 입력의 SHA-256과 AVB 해시를 확인한 뒤 공개 빌드 속성과 롤백 값을 새 UEFI 이미지에 적용한다.
+Windows 설치 ZIP은 [FirmwareUpdate 안내](Applications/FirmwareUpdate/README.md)의 전체 이미지 절차로 만든다.
+
+### 2026-12-30 충전 펌웨어와 내장 설치 상태
+
+- `06e44f86`의 64 MiB 개발용 배포 절차를 `a43d2f35`에서 보완해 Android v4 부팅 원본과 서명 공간을 보존하도록 했다. 64 MiB 설치본은 위 포장 절차의 산출물이다.
+- 충전 그림은 `3d1a4687`에서 내장했고 `eb71515a`에서 LK 화면 인계를 고쳤다. Windows SD 프로필로 다시 빌드한 3,371,008바이트 원본의 SHA-256은 `eeb9a98f1c46fd41ff8c48d163afdd9422e522ce64bf919054dc4a474bacda4d`이다. QEMU에서 충전 입력 분류 전후 화면과 일반 EFI 부팅을 검사했다.
+- 실기 Windows에서 UFS LU2의 `boot_b`를 읽었다. 시작 주소는 `0x4CA00000`이고 64 MiB 전체의 SHA-256은 `5ac6a1703e2a05539b553166b9da750bcf9280e62c1be202ac0c7e83e4753c09`이다. 이 슬롯의 AVB 푸터가 가리키는 위치에는 유효한 VBMeta 헤더가 없었다.
+- `T70-Firmware-Update-20261230-eb71515a.zip`은 `3d1a4687` 원시 이미지가 이미 설치된 장치를 대상으로 만든 시험 배포본이다. 실기 슬롯의 해시는 이 배포본의 갱신 전·후 이미지와 다르다. 후속 `T70-Firmware-Update-20261230-eb71515a-full.zip`은 64 MiB 설치본을 포함한다. 이미지 SHA-256은 `bc662c272aae2804f34fb5b600ad927c11c930056447362466649425aee9cea5`이다. 복구 시 기존 슬롯의 전체 해시를 위 실기 해시와 대조하고, `boot_b` 전체를 SD에 백업한 뒤 블록 단위로 쓰고 검증한다.
 
 Windows가 코어를 모두 켜려면 슬롯 B의 하이퍼바이저도 PSCI 규약을 지켜야 한다
 (`Docs/gz-psci-context.md`). 순정 V1.08 묶음의 `Firmware/gz.img`로
@@ -252,6 +295,31 @@ python3 Windows/prepare-toolchain.py            # WDK/SDK NuGet 10.0.26100.6584 
 python3 Windows/build.py --ufs --test           # --sd, --usb, ... 각 드라이버 빌드+모의 시험
 ```
 
+MtkUfs 0.3.4.13은 Android의 UFSHCI legacy 큐 방식을 따른다.
+컨트롤러의 CAP.NUTRS와 LU2의 bLUQueueDepth를 읽어 일반 블록 I/O를 최대 4개까지
+동시에 낸다. 각각 독립된 DMA 버퍼와 태그를 사용한다. 같은 영역의 읽기·쓰기나
+쓰기·쓰기는 순서대로 처리하고, GPT·TRIM·캐시 플러시·전원 전환은 진행 중인
+I/O가 끝난 뒤 실행한다. 덤프·최대 절전 파일 기록에는 한 슬롯을 사용한다.
+
+2027-01-01 설치 USB의 WinPE는 MtkUfs 0.3.4.14를 적재했다. 내장 UFS는
+쓰기 가능으로 열렸고, LU2 큐 깊이는 4였다. 사용자 데이터 포맷에 앞서 드라이브 문자를
+설정할 때 주 GPT의 LBA 1부터 3블록을 쓰려는 요청이 거부됐다. Setup에는
+`0x8007045d`가 남았고 재조회한 파일시스템은 RAW였다. 당시 MtkInit은 주소와 길이만
+기록했다. 같은 WinPE의 4 KiB 가상 디스크에서 캡처한 GPT 쓰기는 0.3.4.14의 검사를 통과했다.
+
+0.3.4.15부터 `super`와 `userdata`는 원래 속성 그대로 Windows에 보인다.
+짧은 순정 GPT는 기존 표가 차지하는 블록 안에서 쓰지 않는 항목을 0으로 반환한다.
+MtkInit의 첫 GPT 쓰기 거부에는 `MtkUfs/GptView.h`의 이유와 해당 위치가 기록된다.
+0.3.4.15 실기에서는 userdata의 NTFS 포맷이 완료됐다. super 삭제 시 Setup이
+마지막 사용 가능 LBA를 `0x01DCAFFC`로 바꾼 주 GPT 쓰기(LBA 1부터 3블록)는
+`MtkGptWriteLastUsable`로 거부됐고 Setup에는 `0x8007045d`가 남았다.
+0.3.4.16은 Windows가 보조 GPT 배열 바로 앞까지 다시 계산한 경계로 쓰면, 주 GPT와
+보조 GPT 모두에 기기에서 읽은 원래 경계를 써서 CRC를 갱신한다. 새 파티션의 시작과
+끝은 원래 경계 안에 있어야 한다. 기기별 파티션과 예약 영역의 보호는 유지된다.
+같은 WinPE의 4 KiB 가상 디스크에 끝쪽 예약 공간을 두고 재현한 요청은 .15에서
+거부됐다. .16은 두 GPT의 원래 경계와 체크섬을 복원하고 보호 항목 59개를
+바이트 단위로 유지한 채 Windows 파티션 4개를 반영했다. .16의 실기 삭제 확인은 남았다.
+
 ## 4. 시험 서명
 
 `Windows/Tools/signing/README.md`. 저장소에 없는 Microsoft 파일(`inputs/`: WinPE
@@ -299,11 +367,13 @@ WinPE 시험은 합성 디스크에서 순정 배치의 61개 이름을 사용�
 드라이버의 GPT 복원 함수를 거친 뒤, 원래 항목과 두 GPT의 CRC를 확인한다. `--plain`은
 속성 변경과 삭제 요청을 생략하고 Windows가 기록한 원본을 관찰한다. 결과 확인 후 시험 폴더를 지운다.
 
-이 시험은 Windows 설치 환경의 GPT 처리만 확인한다. MtkUfs 0.3.4.9 이상은 `super` 또는
-`userdata`가 남아 있거나 기본 GPT 검증에 실패하면 디스크 전체의 쓰기를 거부한다.
+이 시험은 Windows 설치 환경의 GPT 처리만 확인한다. MtkUfs 0.3.4.13은 유효한 GPT에서
+`super`와 `userdata`를 전환 가능 영역으로 취급한다. 다른 검증된 Android/펌웨어 파티션은
+GUID와 범위를 유지해야 하며, 새 GPT 항목이 해당 범위와 겹치면 거부한다. 손상되거나 검증할
+수 없는 GPT는 계속 읽기 전용이다. 실제 기기에서의 전환 쓰기·부팅은 아직 확인하지 않았다.
 `Windows/build.py --ufs --test`로 초기화·기본 입출력·TRIM·덤프 경로의 보호를,
-`--tpm-nv --test`로 저장 도우미를 검사한다. 실제 부팅 후에는 `Get-Disk`에서 SD가
-부팅·시스템 디스크인지, Android가 있는 UFS가 읽기 전용인지 확인한다. 디스크 번호는 고정하지 않는다.
+`--tpm-nv --test`로 저장 도우미를 검사한다. 실제 부팅에서의 UFS 전환 쓰기와 재부팅·Android 복구는
+아직 확인하지 않았으며 디스크 번호는 고정하지 않는다.
 
 ### 20261228e 센서 코드 10 수정
 
@@ -375,7 +445,7 @@ python3 -B Windows/Tools/build-checks.py --only T70CameraPreference.c --output-d
 
 ### 20261227e SD 쓰기 복구와 카메라 통합본
 
-`T70-Update-20261227e.zip`은 [Windows 소스 b5de7f5](https://github.com/t70-pro-multi-os/windows-t70pro/commit/b5de7f595ccd178b8b8507b027da7de30b961b3e)에 대응한다. 20261227b·c·d의 SD 드라이버에는 쓰기가 끝나기 전에 카드 초기화를 시도할 수 있는 경로가 있다. 아래 이전 세트의 설명은 이력 확인용이다.
+`T70-Update-20261227e.zip`은 [Windows 소스 b5de7f5](https://github.com/t70-pro-multi-os/windows-t70pro-driver/commit/b5de7f595ccd178b8b8507b027da7de30b961b3e)에 대응한다. 20261227b·c·d의 SD 드라이버에는 쓰기가 끝나기 전에 카드 초기화를 시도할 수 있는 경로가 있다. 아래 이전 세트의 설명은 이력 확인용이다.
 
 | 항목 | 버전 |
 |---|---|

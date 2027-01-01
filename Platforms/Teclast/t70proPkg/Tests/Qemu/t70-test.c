@@ -22,6 +22,8 @@
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "hw/boards.h"
+#include "crypto/hmac.h"
+#include "crypto/random.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/machines-qom.h"
 #include "hw/core/cpu.h"
@@ -34,6 +36,7 @@
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_host.h"
 #include "hw/ufs/ufs.h"
+#include "migration/blocker.h"
 #include "qobject/qlist.h"
 #include "system/address-spaces.h"
 #include "system/hvf.h"
@@ -43,6 +46,7 @@
 #include "qemu/module.h"
 #include "target/arm/cpu.h"
 #include "target/arm/gtimer.h"
+#include "target/arm/internals.h"
 #include "ui/console.h"
 
 #define T70_RAM 0x40000000
@@ -129,12 +133,16 @@ static const struct {
 #endif
 };
 
+#include "t70-pauth.inc"
+
 enum { T70_UNSET, T70_OFF, T70_ON };
 
 typedef struct {
     MachineState parent_obj;
     uint8_t ufs, usb_board, usb_board_active, usb_board_cold_attach;
-    uint8_t virtualization, tablet, models[ARRAY_SIZE(t70_models)];
+    uint8_t virtualization, tablet, pauth, models[ARRAY_SIZE(t70_models)];
+    T70PauthState *pac;
+    Error *pac_migration_blocker;
     ARMCPU *cpus[T70_CPUS];
     T70Test *board;
     QemuConsole *console;
@@ -296,6 +304,9 @@ static bool t70_sip_call(CPUARMState *env)
 {
     uint64_t *x = env->xregs;
 
+    if (t70_pauth_call(t70_machine->pac, env)) {
+        return true;
+    }
 #ifdef T70_PLATFORM_SMC
     if (t70_model_on(0) && /* the platform is first */
         t70_platform_smc(t70_machine->board, x)) {
@@ -433,6 +444,9 @@ static void t70_reset(MachineState *machine, ResetType type)
     if (type == RESET_TYPE_SNAPSHOT_LOAD) {
         return;
     }
+    if (m->pac) {
+        t70_pauth_reset(m->pac);
+    }
     if (machine->kernel_filename && t70_tablet()) {
         for (unsigned i = 0; i < ARRAY_SIZE(t70_lk_registers); i++) {
             stl_le_p(s->registers + t70_lk_registers[i][0],
@@ -489,13 +503,18 @@ static DeviceState *t70_cpus_init(MachineState *machine)
         const char *type = machine->cpu_type;
         Object *cpu;
 
-        if (hvf_enabled()) {
+        if (m->pac) {
+            type = ARM_CPU_TYPE_NAME("cortex-a710");
+        } else if (hvf_enabled()) {
             type = ARM_CPU_TYPE_NAME("host");
         } else if (t70_tablet() && i < 6) {
             type = ARM_CPU_TYPE_NAME("cortex-a55");
         }
         cpu = object_new(type);
         m->cpus[i] = ARM_CPU(cpu);
+        if (m->pac) {
+            object_property_set_bool(cpu, "pauth", true, &error_fatal);
+        }
         object_property_set_int(cpu, "mp-affinity", i << ARM_AFF1_SHIFT,
                                 &error_fatal);
         if (object_property_find(cpu, "has_el3")) {
@@ -517,6 +536,9 @@ static DeviceState *t70_cpus_init(MachineState *machine)
         if (!qdev_realize_and_unref(DEVICE(cpu), NULL, &err)) {
             error_report_err(err);
             exit(1);
+        }
+        if (m->pac) {
+            arm_register_el_change_hook(m->cpus[i], t70_pauth_select_keys, m->pac);
         }
     }
 
@@ -685,8 +707,17 @@ static void t70_init(MachineState *machine)
         error_report("The firmware needs 256 MiB of memory");
         exit(1);
     }
+    if (m->pauth == T70_ON) {
+        if (!tcg_enabled() || (t70_tablet() && m->virtualization != T70_ON)) {
+            error_report("T70 PAuth requires TCG and EL2 for the tablet boot path");
+            exit(1);
+        }
+        m->pac = g_new0(T70PauthState, 1);
+        error_setg(&m->pac_migration_blocker, "T70 PAuth keys are private to this VM");
+        migrate_add_blocker(&m->pac_migration_blocker, &error_fatal);
+    }
     gic = t70_cpus_init(machine);
-    if (t70_tablet()) {
+    if (t70_tablet() || m->pac) {
         arm_sip_call = t70_sip_call;
     }
 
@@ -781,6 +812,7 @@ static void t70_machine_init(MachineClass *mc)
         { "usb-board-cold-attach",
           offsetof(T70MachineState, usb_board_cold_attach) },
         { "virtualization", offsetof(T70MachineState, virtualization) },
+        { "pauth", offsetof(T70MachineState, pauth) },
         { "tablet", offsetof(T70MachineState, tablet) },
     };
 

@@ -7,11 +7,13 @@
 #include <Library/IoLib.h>
 #include <Library/ArmSmcLib.h>
 #include <Library/CacheMaintenanceLib.h>
+#include <Library/HobLib.h>
 #include <Library/MtkDisplayCore.h>
 #include <Library/MtkCcciMemoryHandoff.h>
 #include <Library/MtkCcciRuntimeHandoff.h>
 #include <Library/MtkConnEmiHandoff.h>
 #include "T70BootFdt.h"
+#include "CameraDmaHob.h"
 
 // The bootstrap map uses only the stock preloader's mb_kernel reservation.
 // No EMI-based RAM discovery or other board's reserved ranges are used.
@@ -88,6 +90,7 @@ STATIC MTK_CONN_EMI_HANDOFF mConnEmi;
 STATIC UINT32 mRuntimePhase;
 STATIC EFI_STATUS mDisplayAdoptionStatus;
 STATIC UINT32 mRuntimeLastAddress, mRuntimeLastValue, mRuntimeLastOperation;
+STATIC CONST EFI_GUID mT70CameraDmaHobGuid = T70_CAMERA_DMA_HOB_GUID;
 
 // GetMemoryMap runs before the MMU/cache is enabled. Reuse the fixed own
 // snapshot so SEC progress survives even when DXE never starts.
@@ -147,6 +150,7 @@ typedef struct { UINT64 Start, End; EFI_MEMORY_TYPE Type; INT32 Owner; } RAM_RAN
 STATIC EFI_MEMORY_REGION_DESCRIPTOR mRegions[MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT];
 STATIC BOOLEAN mMapCached;
 STATIC UINT8 mCachedCount;
+STATIC BOOLEAN mCameraDmaReservationPending;
 STATIC BOOLEAN mOverlapValid;
 STATIC UINT64 mOverlapDetail[5];
 
@@ -1138,6 +1142,196 @@ EFI_STATUS BuildRuntimeMemoryMap (CONST VOID *Fdt, UINTN Size,
   return EFI_SUCCESS;
 }
 
+// Build a candidate map with the highest valid 16 MiB below 4 GiB reserved.
+// The caller's input remains untouched on every failure, including capacity.
+STATIC EFI_STATUS
+BuildCameraDmaReservationMap (
+  IN  CONST EFI_MEMORY_REGION_DESCRIPTOR *Input,
+  IN  UINT8                              InputCount,
+  OUT EFI_MEMORY_REGION_DESCRIPTOR       *Output,
+  OUT UINT8                              *OutputCount,
+  OUT EFI_PHYSICAL_ADDRESS               *Base
+  )
+{
+  UINTN                    Selected;
+  UINT64                   SelectedBase;
+  UINT64                   SelectedEnd;
+  UINTN                    Index;
+  UINTN                    Extra;
+  UINTN                    NewCount;
+  UINTN                    Out;
+  UINT64                   End;
+  UINT64                   Upper;
+  UINT64                   CandidateBase;
+  BOOLEAN                  Overlap;
+  EFI_MEMORY_REGION_DESCRIPTOR Region;
+
+  if ((Input == NULL) || (Output == NULL) || (OutputCount == NULL) || (Base == NULL) ||
+      (InputCount < ARRAY_SIZE (mBootstrap)) ||
+      (InputCount > MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT))
+  {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  *OutputCount = InputCount;
+  *Base        = 0;
+  Selected     = MAX_UINTN;
+  SelectedBase = 0;
+  SelectedEnd  = 0;
+
+  // Skip bootstrap entries: only validated RAM descriptors appended from the
+  // current boot FDT may supply this pool.
+  for (Index = ARRAY_SIZE (mBootstrap); Index < InputCount; Index++) {
+    CONST EFI_MEMORY_REGION_DESCRIPTOR *Current = &Input[Index];
+    UINT64 Start;
+
+    if ((Current->ResourceType != EFI_RESOURCE_SYSTEM_MEMORY) ||
+        (Current->MemoryType != EfiConventionalMemory) ||
+        (Current->HobOption != AddMem) || (Current->Length == 0))
+    {
+      continue;
+    }
+
+    Start = Current->Address;
+    if (Current->Length > (~(UINT64)0 - Start)) {
+      continue;
+    }
+    End   = Start + Current->Length;
+    Upper = MIN (End, T70_CAMERA_DMA_LIMIT);
+    if ((Upper <= Start) || ((Upper - Start) < T70_CAMERA_DMA_BYTES)) {
+      continue;
+    }
+
+    CandidateBase = Upper - T70_CAMERA_DMA_BYTES;
+    if ((CandidateBase < T70_CAMERA_DMA_MIN_BASE) ||
+        ((CandidateBase & (EFI_PAGE_SIZE - 1ULL)) != 0ULL))
+    {
+      continue;
+    }
+
+    // BuildRuntimeMemoryMap splits existing reservations out of conventional
+    // RAM. Repeat an overlap guard here so malformed or future descriptors
+    // cannot make the selected pool cover another owner.
+    Overlap = FALSE;
+    for (UINTN Other = 0; Other < InputCount; Other++) {
+      UINT64 OtherEnd;
+      if (Other == Index) {
+        continue;
+      }
+      if ((Input[Other].Length == 0) ||
+          (Input[Other].Length > (~(UINT64)0 - Input[Other].Address)))
+      {
+        Overlap = TRUE;
+        break;
+      }
+      OtherEnd = Input[Other].Address + Input[Other].Length;
+      if ((CandidateBase < OtherEnd) &&
+          (Input[Other].Address < CandidateBase + T70_CAMERA_DMA_BYTES))
+      {
+        Overlap = TRUE;
+        break;
+      }
+    }
+    if (!Overlap && ((Selected == MAX_UINTN) || (CandidateBase > SelectedBase))) {
+      Selected     = Index;
+      SelectedBase = CandidateBase;
+      SelectedEnd  = End;
+    }
+  }
+
+  if (Selected == MAX_UINTN) {
+    return EFI_NOT_FOUND;
+  }
+
+  Extra = (SelectedBase > Input[Selected].Address ? 1U : 0U) +
+          (SelectedEnd > SelectedBase + T70_CAMERA_DMA_BYTES ? 1U : 0U);
+  NewCount = (UINTN)InputCount + Extra;
+  if (NewCount > MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Out = 0;
+  for (Index = 0; Index < InputCount; Index++) {
+    if (Index != Selected) {
+      Output[Out++] = Input[Index];
+      continue;
+    }
+
+    if (SelectedBase > Input[Index].Address) {
+      Region = Input[Index];
+      Region.Length = SelectedBase - Region.Address;
+      Output[Out++] = Region;
+    }
+
+    Region = Input[Index];
+    ZeroMem (Region.Name, sizeof (Region.Name));
+    CopyMem (Region.Name, "Camera DMA", sizeof ("Camera DMA"));
+    Region.Address           = SelectedBase;
+    Region.Length            = T70_CAMERA_DMA_BYTES;
+    Region.HobOption          = HobOnlyNoCacheSetting;
+    Region.ResourceType       = EFI_RESOURCE_SYSTEM_MEMORY;
+    Region.ResourceAttribute  = SYS_MEM_CAP;
+    Region.MemoryType         = EfiReservedMemoryType;
+    Region.ArmAttributes      = WRITE_BACK;
+    Output[Out++] = Region;
+
+    if (SelectedEnd > SelectedBase + T70_CAMERA_DMA_BYTES) {
+      Region = Input[Index];
+      Region.Address = SelectedBase + T70_CAMERA_DMA_BYTES;
+      Region.Length  = SelectedEnd - Region.Address;
+      Output[Out++] = Region;
+    }
+  }
+
+  if (Out != NewCount) {
+    return EFI_COMPROMISED_DATA;
+  }
+  *OutputCount = (UINT8)Out;
+  *Base        = SelectedBase;
+  return EFI_SUCCESS;
+}
+
+// HOB creation precedes map commit. If HOB capacity is exhausted, the caller
+// retains the original map and no camera range is advertised to DXE.
+STATIC EFI_STATUS
+ReserveCameraDmaMemory (
+  IN OUT EFI_MEMORY_REGION_DESCRIPTOR *Regions,
+  IN OUT UINT8                        *Count
+  )
+{
+  EFI_MEMORY_REGION_DESCRIPTOR Candidate[MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT];
+  UINT8                         CandidateCount;
+  EFI_PHYSICAL_ADDRESS          Base;
+  T70_CAMERA_DMA_MEMORY_HOB     Handoff;
+  EFI_STATUS                    Status;
+
+  CandidateCount = *Count;
+  Base           = 0;
+  Status = BuildCameraDmaReservationMap (
+             Regions,
+             *Count,
+             Candidate,
+             &CandidateCount,
+             &Base
+             );
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  Handoff.Signature   = T70_CAMERA_DMA_HOB_SIGNATURE;
+  Handoff.Version     = T70_CAMERA_DMA_HOB_VERSION;
+  Handoff.RecordBytes = sizeof (Handoff);
+  Handoff.Base        = Base;
+  Handoff.Bytes       = T70_CAMERA_DMA_BYTES;
+  if (BuildGuidDataHob (&mT70CameraDmaHobGuid, &Handoff, sizeof (Handoff)) == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  CopyMem (Regions, Candidate, (UINTN)CandidateCount * sizeof (Candidate[0]));
+  *Count = CandidateCount;
+  return EFI_SUCCESS;
+}
+
 // Publish nothing unless every check passed. The signature is written last and
 // cleared first, so a reader never sees a partly written or stale record.
 STATIC VOID PublishConnEmiHandoff (BOOLEAN Valid) {
@@ -1241,6 +1435,13 @@ GetMemoryMap (
   EFI_STATUS Status = EFI_NOT_FOUND;
   // This is the fixed platform layout, not Boot Services' dynamic memory map.
   if (mMapCached) {
+    // SEC's DXE-heap lookup caches the validated map before HobConstructor.
+    // MemoryPeim calls again after PrePeiSetHobList; only that cached call may
+    // publish the reservation HOB and commit the descriptor split.
+    if (mCameraDmaReservationPending && (GetHobList () != NULL)) {
+      (VOID)ReserveCameraDmaMemory (mRegions, &mCachedCount);
+      mCameraDmaReservationPending = FALSE;
+    }
     *MemoryDescriptor = mRegions;
     *MemoryDescriptorCount = mCachedCount;
     return;
@@ -1282,6 +1483,15 @@ GetMemoryMap (
     // Count is committed only on success. Partial output cannot expose RAM.
     if (EFI_ERROR (Status)) { Count = ARRAY_SIZE (mBootstrap); }
     if (!EFI_ERROR (Status)) {
+      if (mRuntimeTraceActive && (GetHobList () == NULL)) {
+        // This validated SEC map is the pre-HobConstructor DXE-heap lookup.
+        // Leave it intact; MemoryPeim's cached lookup will publish the HOB.
+        mCameraDmaReservationPending = TRUE;
+      }
+      if (mCameraDmaReservationPending && (GetHobList () != NULL)) {
+        (VOID)ReserveCameraDmaMemory (mRegions, &Count);
+        mCameraDmaReservationPending = FALSE;
+      }
       mBootFdt = (CONST VOID *)(UINTN)Address;
       PublishConnEmiHandoff (TRUE);
       PublishCcciMemoryHandoff (TRUE);

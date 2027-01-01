@@ -20,7 +20,10 @@ not a measurement on a tablet. Do not treat boot mode as power admission.
   EFI should keep measuring or inhibit admission on absent, invalid,
   stale, low, or unsupported evidence; a mode alone cannot unlock the gate.
 
-The v9 trial restarted during QEMU's unqualified charger recovery sequence;
-it was not published. Keep the existing low-voltage hold and the fix that
-prevents admission when a requested shutdown unexpectedly returns. Do not
-retry unqualified input by repeatedly restarting LK.
+The charger-only BDS loop accepts modes 8 and 9 and leaves USB host startup
+pending. A power-key press requests `EfiResetCold` at the next key sample.
+T70 Pro links `ArmPsciResetSystemLib`, which issues PSCI SYSTEM_RESET
+(`0x84000009`). Stock LK's reason-7 path (`f_01cc24`, `f_043c00`) uses the
+same call, and LK's `d_0b97b0` table lists reason 7 among the values that bypass
+the off-mode charging branch. This comparison is static. The next physical
+LK boot mode with a charger still plugged in remains to be verified.

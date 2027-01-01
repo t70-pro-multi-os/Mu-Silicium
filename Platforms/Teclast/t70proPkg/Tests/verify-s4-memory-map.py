@@ -89,6 +89,21 @@ def check_memory_map_signature(reference, candidate, name):
             f"{reference['runtime']} != {candidate['runtime']}")
 
 
+def verify_camera_dma(pool, entries):
+    """The CAMS descriptor must describe pages that remain reserved at EBS."""
+    start, size = pool["base"], pool["bytes"]
+    end = start + size
+    assert 0x40000000 <= start and end <= 0x100000000 and size == 0x01000000
+    reserved = []
+    for kind, base, _virtual, pages, attributes in entries:
+        stop = base + (pages << 12)
+        if pages and base < end and start < stop:
+            assert kind == 0 and not attributes & EFI_MEMORY_RUNTIME, (
+                "camera DMA intersects OS or runtime memory", kind, hex(base), pages)
+            reserved.append((max(base, start), min(stop, end)))
+    assert normalize_ranges(reserved) == [[start, end]], ("camera DMA reservation has a hole", pool)
+
+
 def memory_map_comparison_smoke():
     runtime = EFI_MEMORY_RUNTIME
     baseline = [
@@ -123,6 +138,17 @@ def memory_map_comparison_smoke():
     assert marked["os_physical"] == reference["os_physical"], "runtime attribute changed OS physical pages"
     assert marked["runtime"] != reference["runtime"], "runtime-marked OS memory was not captured"
 
+    pool = {"base": 0xA0000000, "bytes": 0x01000000}
+    verify_camera_dma(pool, [(0, 0x9FFF0000, 0, 2064, 0), (0, 0xA0800000, 0, 2048, 0)])
+    for bad in (((7, 0xA0000000, 0, 4096, 0),),
+                ((0, 0xA0000000, 0, 4095, 0),),
+                ((0, 0xA0000000, 0, 4096, runtime),)):
+        try:
+            verify_camera_dma(pool, bad)
+        except AssertionError:
+            continue
+        raise AssertionError("invalid camera DMA reservation accepted")
+
 
 def boot(arguments):
     """Run verify-qemu.py and take the map at the end of its own probe."""
@@ -147,6 +173,10 @@ def boot(arguments):
         result = {"bins": bins(), "owned": sorted((start, pages, kind, attributes)
                   for kind, start, _, pages, attributes in entries if kind not in OWNED_OS_TYPES),
                   "memory": memory_map_signature(entries)}
+        camera_dma = report["installed_acpi"].get("camera_dma")
+        if camera_dma:
+            verify_camera_dma(camera_dma, entries)
+            result["camera_dma"] = camera_dma
         image = probe.read64(probe.address("DxeCore", "gDxeCoreImageHandle"))
         result["exit"] = probe.call("DxeCore", "CoreExitBootServices", image, key)
         result["bins_after_exit"] = bins()
@@ -166,6 +196,8 @@ def main():
     parser.add_argument("--qemu", type=Path, help="T70 board binary built by Tests/Qemu/prepare-qemu.py")
     parser.add_argument("--sd-write-test", action="store_true",
                         help="expect the Windows SD profile on the two virtual SD boots")
+    parser.add_argument("--camera-dma", action="store_true",
+                        help="require the same camera DMA reservation in all virtual boots")
     options = parser.parse_args()
     options.output.mkdir(parents=True)
 
@@ -197,6 +229,13 @@ def main():
     # in the heap, and each needs room: the tablet adds LK's DTB, which
     # BootStatusDxe copies to ACPI reclaim memory, and the buffers of its three
     # I2C buses, which these boots do not start; one eighth stays free.
+    if options.camera_dma:
+        camera_dma = reference.get("camera_dma")
+        assert camera_dma, f"{first}: missing camera DMA reservation"
+        for name, result in results.items():
+            assert result.get("camera_dma") == camera_dma, f"{name}: camera DMA reservation differs"
+        print(f"Camera DMA at {camera_dma['base']:#x}, {camera_dma['bytes'] >> 20} MiB, "
+              f"reserved in {len(results)} boots")
     table = {int(kind): values for kind, values in reference["bins"].items()}
     heap = [entry[:3] for entry in reference["owned"] if entry[0] in DXE_HEAP]
     assert heap == sorted([base, pages, kind] for kind, (base, _, _, pages) in table.items()), heap

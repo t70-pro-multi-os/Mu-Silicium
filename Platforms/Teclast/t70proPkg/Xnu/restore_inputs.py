@@ -14,6 +14,7 @@ sys.path.insert(0, str(COMMON / "scripts"))
 from unixnu.ipsw import Ipsw, im4p_payload
 
 MANIFEST = "199fb5de41c26d86c080b4e8e402c40309c5f42e7bda18c210451b09bcb49bf7"
+IOS_ROOT = "04769D26-2CA0-4825-B443-E2E5F88300F2"
 MEMBERS = {
     "StaticTrustCache": "044-76040-038.dmg.trustcache",
     "Cryptex1,SystemTrustCache": "044-76034-038.dmg.trustcache",
@@ -84,6 +85,18 @@ def original_inputs(out, fetch=False):
                   trust_cache_entries=[(len(m) - 24) // 24 for m in modules],
                   runtime_volume_auth_blob_supplied=False, snapshot_name_supplied=False)
     return bundle, report
+
+
+def system_volume_auth_blob(out):
+    # Return only the verified 21H461 runtime SystemVolume payload.
+    _, evidence = original_inputs(out)
+    member = Path("tools/xnu-os-ios/ipsw/21H461/044-76040-038.dmg.root_hash")
+    raw = (out / member).read_bytes()
+    payload = im4p_payload(raw)
+    check(evidence["members"]["SystemVolume"]["bytes"] == len(raw) and
+          len(payload) == 208 and struct.unpack_from("<4I", payload) == (2, 0, 1, 32),
+          "Unexpected 21H461 SystemVolume authentication payload")
+    return payload
 
 
 def build_layout():

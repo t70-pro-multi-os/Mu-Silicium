@@ -29,7 +29,6 @@ static void Start(UINT8 Level, BOOLEAN Online)
   T70ChargerInit(&State, 0);
   memset(&In, 0, sizeof(In));
   In.Level = Level;
-  In.BatteryMillivolts = 3848;
   In.Charging = Online;
   In.Supply = Online ? T70ChargerSupplyOnline : T70ChargerSupplyOffline;
   Draws = Blanks = 0;
@@ -74,13 +73,6 @@ static void Charging(void)
   Run(9010, 60000);                         // stays dark
   CHECK(Draws == 9 && Blanks == 1);
 
-  // A short press brings the animation back, starting at once.
-  In.PowerKeyDown = TRUE; Run(60000, 60100);
-  In.PowerKeyDown = FALSE; Run(60100, 60110);
-  CHECK(Draws == 10 && Frames[9] == 2);
-  Run(60110, 69100);
-  CHECK(Draws == 18 && Blanks == 2);
-
   // Full battery shows only the last frame.
   Start(100, TRUE);
   Run(0, 3000);
@@ -105,90 +97,6 @@ static void ConnectedIdle(void)
   Run(12600, 14700);
   CHECK(Draws == 8 && Frames[5] == 2 && Frames[6] == 2 && Frames[7] == 2);
   CHECK(State.NextPowerCheck == T70_CHARGER_NEVER);
-}
-
-static void PowerKey(void)
-{
-  Start(50, TRUE);
-  Run(0, 20000);
-  In.PowerKeyDown = TRUE;
-  Run(20000, 21990);                         // held 1.99 s: still here
-  In.Now = 22000;
-  T70ChargerStep(&State, &In, &Out);
-  CHECK(Out.Action == T70ChargerRestart);
-  Run(22010, 22500); // A returned reset must not repeat.
-  Start(0, TRUE);
-  In.PowerKeyDown = TRUE;
-  Run(0, 2200);
-  In.Level = 50;
-  Run(2200, 2600);
-  In.PowerKeyDown = FALSE;
-  Run(2600, 2700);
-  In.PowerKeyDown = TRUE;
-  Run(2700, 4700);
-  In.Now = 4700;
-  T70ChargerStep(&State, &In, &Out);
-  CHECK(Out.Action == T70ChargerRestart);
-  Start(T70_CHARGER_LEVEL_UNKNOWN, TRUE);
-  In.PowerKeyDown = TRUE;
-  Run(0, 2500);
-  Start(50, TRUE);
-  In.Supply = T70ChargerSupplyUnknown;
-  In.PowerKeyDown = TRUE;
-  Run(0, 2500);
-  In.Now = 2500;
-  T70ChargerStep(&State, &In, &Out);
-  CHECK(Out.Action == T70ChargerStay);
-}
-
-static void RestartVoltage(void)
-{
-  static const UINT16 Values[] = {0, 3327, 3400, 3450, 3499, 3500, 3501, 4342, 4600, 4601};
-  for (unsigned i = 0; i < ARRAY_SIZE(Values); ++i) {
-    Start(50, TRUE);
-    In.PowerKeyDown = TRUE;
-    Run(0, 2000);
-    In.Now = 2000;
-    In.BatteryMillivolts = Values[i]; // stale positive percentage cannot override low voltage
-    T70ChargerStep(&State, &In, &Out);
-    CHECK(Out.Action == ((Values[i] >= 3500 && Values[i] <= 4600) ? T70ChargerRestart : T70ChargerStay));
-    In.BatteryMillivolts = 3800;
-    Run(2010, 2200); // require a fresh key press even after voltage recovers
-    In.PowerKeyDown = FALSE;
-    Run(2200, 2250);
-    In.PowerKeyDown = TRUE;
-    Run(2250, 4250);
-    In.Now = 4250;
-    T70ChargerStep(&State, &In, &Out);
-    CHECK(Out.Action == T70ChargerRestart);
-  }
-}
-
-static void RestartSampling(void)
-{
-  // Key pressed 370 ms after the regular voltage sample. The last supply
-  // poll also predates the decision. A failed or changed reading wins.
-  for (unsigned i = 0; i < 5; ++i) {
-    Start(50, TRUE);
-    In.PowerKeyDown = TRUE;
-    Run(370, 2370);
-    CHECK(!T70ChargerRestartDue(&State, &In));
-    In.Now = 2370;
-    In.PowerKeyDown = FALSE;
-    CHECK(!T70ChargerRestartDue(&State, &In));
-    In.PowerKeyDown = TRUE;
-    CHECK(T70ChargerRestartDue(&State, &In));
-    if (i == 0) In.Supply = T70ChargerSupplyOffline;
-    if (i == 1) In.Supply = T70ChargerSupplyUnknown;
-    if (i == 2) In.Level = 0;
-    if (i == 3) In.Level = T70_CHARGER_LEVEL_UNKNOWN;
-    T70ChargerStep(&State, &In, &Out);
-    CHECK(Out.Action == (i == 4 ? T70ChargerRestart : T70ChargerStay));
-    CHECK(!T70ChargerRestartDue(&State, &In));
-    In.Level = 50;
-    In.Supply = T70ChargerSupplyOnline;
-    Run(2380, 2500);
-  }
 }
 
 static void Unplug(void)
@@ -251,8 +159,8 @@ static void Unknown(void)
   CHECK(Blanks == 1);
   // The level becomes readable: the next animation uses it.
   In.Level = 85;
-  In.PowerKeyDown = TRUE; Run(7000, 7010);
-  In.PowerKeyDown = FALSE; Run(7010, 7020);
+  T70ChargerRequestAnimation(&State, 7000);
+  Run(7000, 7010);
   CHECK(Frames[Draws - 1] == 4);
 }
 
@@ -284,9 +192,6 @@ int main(void)
   Levels();
   Charging();
   ConnectedIdle();
-  PowerKey();
-  RestartSampling();
-  RestartVoltage();
   Unplug();
   UnreadableSupply();
   Unknown();

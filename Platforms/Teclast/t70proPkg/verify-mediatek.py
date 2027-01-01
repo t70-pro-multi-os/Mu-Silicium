@@ -39,7 +39,7 @@ usb_keyboard_support = [usb_keyboard_dir / name for name in ("KeyBoard.c", "EfiK
     repo / "Mu_Basecore/MdePkg/Library/BaseLib/LinkedList.c"]
 usb_storage_dir = repo / "Mu_Basecore/MdeModulePkg/Bus/Usb/UsbMassStorageDxe"
 usb_storage_support = [usb_storage_dir / name for name in ("UsbMassBot.c", "UsbMassBoot.c")]
-tests = ("WatchdogModePreservationTest", "UnavailableRtcTest", "DeviceBootManagerTest", "ChargerCoreTest", "ChargerModeTest", "DvfsrcStartupTest", "KeypadDeviceTest", "KeypadDxeTest", "GpioTest", "Gpio6768Test", "PmicWrapperTest", "PmicTest", "ClockTest", "MsdcPlatformTest", "MsdcPlatform6768Test", "MsdcTest", "SdDxeMediaTest", "RuntimeMemoryTest", "I2cCoreTest", "I2cDxeTest", "I2cTransportTest", "HimaxCoreTest", "HimaxDxeTest", "MtkStpCoreTest", "MtkBtifCoreTest", "MtkVcn28CoreTest", "MtkGnssCoreTest", "StockPowerCoreTest", "MtkGaugeCoreTest", "MtkThermalCoreTest", "MtkSc8989xOtgCoreTest", "MtkHusb311TypecCoreTest", "StockPowerReadOnlyDxeTest", "BootStatusDxeTest", "LinuxBootTest", "LinuxLidTest", "I2cPlatformTest", "GpioPlatformTest", "MusbHostCoreTest", "MusbHostDxeTest", "MusbKeyboardPathTest", "MusbStoragePathTest", "MtkMusbPlatformCoreTest", "MusbHandoffDxeTest", "AudioPowerDxeTest", "GpuPowerDxeTest", "GpuMemoryTest", "DevinfoAcpiDxeTest", "ResetReasonDxeTest", "ScpBootDxeTest", "MtkUsbHubCoreTest", "MtkUsbPhyCoreTest", "MtkUsbPhyPlatformTest", "MtkUfsCoreTest", "MtkUfsTransportTest", "MtkUfsPlatformTest", "MtkUfsPowerCoreTest", "MtkPmicBrokerTest", "DisplayCoreTest", "MtkPanelCoreTest", "MtkDsiCoreTest", "MtkDsiDxeTest", "FramebufferGopDxeTest", "MtkUfsDxeTest", "MtkUfsHandoffDxeTest", "UfsPassThruTest")
+tests = ("WatchdogModePreservationTest", "UnavailableRtcTest", "DeviceBootManagerTest", "ChargerCoreTest", "ChargerModeTest", "DvfsrcStartupTest", "KeypadDeviceTest", "KeypadDxeTest", "GpioTest", "Gpio6768Test", "PmicWrapperTest", "PmicTest", "ClockTest", "MsdcPlatformTest", "MsdcPlatform6768Test", "MsdcTest", "SdDxeMediaTest", "RuntimeMemoryTest", "I2cCoreTest", "I2cDxeTest", "I2cTransportTest", "HimaxCoreTest", "HimaxDxeTest", "MtkStpCoreTest", "MtkBtifCoreTest", "MtkVcn28CoreTest", "MtkGnssCoreTest", "StockPowerCoreTest", "MtkGaugeCoreTest", "MtkThermalCoreTest", "MtkSc8989xOtgCoreTest", "MtkHusb311TypecCoreTest", "StockPowerReadOnlyDxeTest", "BootStatusDxeTest", "LinuxBootTest", "LinuxLidTest", "I2cPlatformTest", "GpioPlatformTest", "MusbHostCoreTest", "MusbHostDxeTest", "MusbKeyboardPathTest", "MusbStoragePathTest", "MtkMusbPlatformCoreTest", "MusbHandoffDxeTest", "AudioPowerDxeTest", "GpuPowerDxeTest", "GpuMemoryTest", "DevinfoAcpiDxeTest", "CameraDmaAcpiDxeTest", "ResetReasonDxeTest", "ScpBootDxeTest", "MtkUsbHubCoreTest", "MtkUsbPhyCoreTest", "MtkUsbPhyPlatformTest", "MtkUfsCoreTest", "MtkUfsTransportTest", "MtkUfsPlatformTest", "MtkUfsPowerCoreTest", "MtkPmicBrokerTest", "DisplayCoreTest", "MtkPanelCoreTest", "MtkDsiCoreTest", "MtkDsiDxeTest", "FramebufferGopDxeTest", "MtkUfsDxeTest", "MtkUfsHandoffDxeTest", "UfsPassThruTest")
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--tests", nargs="+", choices=tests, help="run only selected programs; do not replace the full-suite report")
 parser.add_argument("--output", type=Path, help="write this selected run to its purpose-specific analysis report")
@@ -70,6 +70,7 @@ def source_hashes():
       + [repo / "Mu_Basecore/EmbeddedPkg/Library/TimeBaseLib/TimeBaseLib.c",
          repo / "Mu_Basecore/EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClock.c"]
       + list((package / "Library/DeviceBootManagerLib").glob("*.[ch]"))
+      + [package / "Library/T70LkBoot.h", repo / "Windows/MtkUsb/UsbPd.h", repo / "Windows/MtkUsb/UsbPd.c"]
       + [package / "Library/T70SdEsp.h", package / "Library/T70DeviceSettingsLib/T70DeviceSettings.c",
          repo / "Mu_Basecore/MdeModulePkg/Include/Library/T70DeviceSettingsLib.h"]
       + [repo / "Silicon/MediaTek/MediaTekPkg/Include/Library/MtkDvfsrc.h"]
@@ -222,7 +223,8 @@ try:
             if name in ("MtkUsbPhyCoreTest", "MtkUsbPhyPlatformTest", "MusbHandoffDxeTest"):
                 cmd += ["-Wall", "-Wextra", "-Werror", str(repo/"Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MtkUsbPhyCore.c")]
             if name == "MusbHandoffDxeTest":
-                cmd += [str(package/"Library/MtkUsbPhyPlatformLib/MtkUsbPhyPlatform.c")]
+                cmd += [str(package/"Library/MtkUsbPhyPlatformLib/MtkUsbPhyPlatform.c"),
+                        str(repo/"Windows/MtkUsb/UsbPd.c")]
             if name == "MtkUsbHubCoreTest":
                 cmd += ["-Wall", "-Wextra", "-Werror", str(repo/"Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MtkUsbHubCore.c")]
             if name in ("MtkMusbPlatformCoreTest", "MusbHandoffDxeTest"):
@@ -251,13 +253,17 @@ try:
                 cmd += ["-Wall", "-Wextra", "-Werror", str(repo/"Silicon/MediaTek/MediaTekPkg/Library/FramebufferCoreLib/MtkPanelCore.c")]
             if name in ("DisplayCoreTest", "FramebufferGopDxeTest", "RuntimeMemoryTest"):
                 cmd += [str(repo/"Silicon/MediaTek/MediaTekPkg/Library/FramebufferCoreLib/MtkDisplayCore.c")]
-            if name == "DevinfoAcpiDxeTest":
+            if name in ("DevinfoAcpiDxeTest", "CameraDmaAcpiDxeTest"):
                 # The SSDT template as the firmware build makes it: iasl
                 # (build.sh's), then the AmlToC of the DXE_DRIVER build rule.
-                template = Path(temp) / "DevinfoSsdt"
+                if name == "DevinfoAcpiDxeTest":
+                    asl = package / "Drivers/DevinfoAcpiDxe/DevinfoSsdt.asl"
+                    template = Path(temp) / "DevinfoSsdt"
+                else:
+                    asl = package / "Drivers/CameraDmaAcpiDxe/CameraDmaSsdt.asl"
+                    template = Path(temp) / "CameraDmaSsdt"
                 iasl = str(repo.parent / "tools/acpica/generate/unix/bin/iasl") if Darwin else "iasl"
-                subprocess.run([iasl, "-p", str(template),
-                                str(package / "Drivers/DevinfoAcpiDxe/DevinfoSsdt.asl")],
+                subprocess.run([iasl, "-p", str(template), str(asl)],
                                check=True, capture_output=True, text=True)
                 basetools = repo / "Mu_Basecore/BaseTools/Source/Python"
                 subprocess.run([sys.executable, str(basetools / "AmlToC/AmlToC.py"),

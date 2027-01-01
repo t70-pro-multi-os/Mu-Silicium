@@ -88,12 +88,15 @@ def verify_hash(data, meta):
     return h
 
 
-def uefi_payload(image, template):
+def uefi_payload(image, template=None):
     """Keep the v4 header, alignment and empty signature block from build.sh."""
     if len(image) < 8192 or len(image) >= PARTITION_SIZE or len(image) % 4096:
         raise ValueError("Invalid UEFI boot image extent")
     size = struct.unpack_from("<I", image, 8)[0]
-    if image[:8] != b"ANDROID!" or image[:8] != template[:8] or image[12:4096] != template[12:4096]:
+    if (image[:8] != b"ANDROID!" or struct.unpack_from("<I", image, 40)[0] != 4
+            or struct.unpack_from("<I", image, 12)[0] != 0):
+        raise ValueError("Expected an Android v4 kernel-only UEFI header")
+    if template is not None and image[12:4096] != template[12:4096]:
         raise ValueError("UEFI header differs from the previous development image")
     if struct.unpack_from("<I", image, 20)[0] != 1584 or struct.unpack_from("<I", image, 1580)[0] != 4096:
         raise ValueError("Expected a v4 UEFI header and a 4096-byte signature area")
@@ -104,9 +107,11 @@ def uefi_payload(image, template):
 
 
 def package(stock_path, kernel_path, raw_path, avbtool, output, *, boot_b=False, uefi_fd=None,
-            uefi_boot_image=None):
+            uefi_boot_image=None, development_base=False):
+    if development_base and (not boot_b or uefi_boot_image is None or uefi_fd is None):
+        raise ValueError("A new development boot_b requires a complete UEFI build")
     stock = stock_path.read_bytes()
-    if stock[:8] != b"ANDROID!" or (not boot_b and digest(stock) != STOCK_SHA):
+    if stock[:8] != b"ANDROID!" or ((not boot_b or development_base) and digest(stock) != STOCK_SHA):
         raise ValueError("Invalid Android header or stock boot_a differs from the verified original")
     if boot_b and len(stock) != PARTITION_SIZE:
         raise ValueError("The previous boot_b image must cover the 64 MiB partition")
@@ -114,7 +119,7 @@ def package(stock_path, kernel_path, raw_path, avbtool, output, *, boot_b=False,
         raise ValueError("Expected a v4 kernel-only stock image")
     old = metadata(stock)
     old_hash = verify_hash(stock, old)
-    if boot_b and old["algorithm"] != 0:
+    if boot_b and not development_base and old["algorithm"] != 0:
         raise ValueError("Use the previous developer boot_b image as the template")
     if old["flags"]:
         raise ValueError("Unexpected original AVB flags")
@@ -127,7 +132,7 @@ def package(stock_path, kernel_path, raw_path, avbtool, output, *, boot_b=False,
         if not boot_b or uefi_fd is None:
             raise ValueError("A packaged UEFI image requires a boot_b template and the matching FV")
         body = uefi_boot_image.read_bytes()
-        kernel = uefi_payload(body, stock)
+        kernel = uefi_payload(body, None if development_base else stock)
     else:
         kernel = kernel_path.read_bytes()
     raw = raw_path.read_bytes()
@@ -175,9 +180,13 @@ def package(stock_path, kernel_path, raw_path, avbtool, output, *, boot_b=False,
         # Atomic publication never overwrites a previously prepared image.
         with output.open("xb") as stream:
             stream.write(data)
+    if development_base:
+        profile_field = "factory_profile_sha256"
+    else:
+        profile_field = "template_boot_sha256" if boot_b else "stock_boot_sha256"
     report = {"schema": 1, "device_access": False, "partition": "boot_b" if boot_b else "boot_a",
               "bytes": len(data), "sha256": digest(data),
-              ("template_boot_sha256" if boot_b else "stock_boot_sha256"): digest(stock),
+              profile_field: digest(stock),
               "kernel_image_sha256": digest(raw), "compressed_kernel_sha256": digest(kernel),
               "avb_footer_verified": True, "oem_signed": False, "requires_unlocked_bootloader": True,
               "root_vbmeta_modified": False, "init_boot_modified": False,
@@ -192,6 +201,8 @@ def main():
     template = p.add_mutually_exclusive_group(required=True)
     template.add_argument("--stock-boot", type=Path, help="verified stock boot_a for the selector image")
     template.add_argument("--boot-b-template", type=Path, help="previous developer boot_b for the UEFI image")
+    template.add_argument("--new-development-boot-b", type=Path,
+                          help="verified G3D1 factory boot metadata for the already-unlocked development profile")
     p.add_argument("--uefi-fd", type=Path, help="require a complete boot_b UEFI payload matching this built FV")
     payload = p.add_mutually_exclusive_group(required=True)
     payload.add_argument("--kernel", type=Path)
@@ -200,9 +211,11 @@ def main():
     p.add_argument("--avbtool", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
-    report = package(a.boot_b_template or a.stock_boot, a.kernel, a.raw_image, a.avbtool,
-                     a.out, boot_b=a.boot_b_template is not None, uefi_fd=a.uefi_fd,
-                     uefi_boot_image=a.uefi_boot_image)
+    report = package(a.boot_b_template or a.new_development_boot_b or a.stock_boot,
+                     a.kernel, a.raw_image, a.avbtool, a.out,
+                     boot_b=a.boot_b_template is not None or a.new_development_boot_b is not None,
+                     uefi_fd=a.uefi_fd, uefi_boot_image=a.uefi_boot_image,
+                     development_base=a.new_development_boot_b is not None)
     a.out.with_suffix(".json").write_text(json.dumps(report, indent=2)+"\n")
     print(json.dumps({k: report[k] for k in ("bytes", "sha256", "avb_footer_verified", "oem_signed")}))
 

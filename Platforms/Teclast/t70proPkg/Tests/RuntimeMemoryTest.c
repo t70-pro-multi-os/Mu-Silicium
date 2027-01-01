@@ -17,12 +17,30 @@ static UINT64 CcciHandoffWriteValues[16];
 static UINTN CcciHandoffWriteCount;
 static UINT64 CcciMapState;
 static UINTN CcciCacheWritebacks;
+static BOOLEAN CameraDmaHobBuildFail;
+static UINTN CameraDmaHobBuildCalls;
+static EFI_GUID CameraDmaHobBuiltGuid;
+static T70_CAMERA_DMA_MEMORY_HOB CameraDmaHobBuiltRecord;
+static UINT8 CameraDmaHobToken;
+static BOOLEAN CameraDmaHobListReady;
+static UINT8 CameraDmaHobListToken;
 static UINTN CcciSmcCalls;
 static UINTN CcciSmcReturn;
 static UINTN CcciSmcBootStatus0 = 0x5443000CU;
 static UINTN CcciSmcBootStatus1;
 static UINT8 ConnHandoffImage[MTK_CONN_EMI_HANDOFF_BYTES];
 static UINTN ConnHandoffWrites;
+VOID *EFIAPI BuildGuidDataHob (IN CONST EFI_GUID *Guid, IN VOID *Data, IN UINTN DataLength) {
+  CameraDmaHobBuildCalls++;
+  CHECK (Guid != NULL && Data != NULL && DataLength == sizeof (CameraDmaHobBuiltRecord));
+  if ((Guid == NULL) || (Data == NULL) || (DataLength != sizeof (CameraDmaHobBuiltRecord))) return NULL;
+  CopyMem (&CameraDmaHobBuiltGuid, Guid, sizeof (CameraDmaHobBuiltGuid));
+  CopyMem (&CameraDmaHobBuiltRecord, Data, sizeof (CameraDmaHobBuiltRecord));
+  return CameraDmaHobBuildFail ? NULL : &CameraDmaHobToken;
+}
+VOID *EFIAPI GetHobList (VOID) {
+  return CameraDmaHobListReady ? &CameraDmaHobListToken : NULL;
+}
 static VOID TrackCcciHandoffWrite(UINTN Address, UINT64 Value, UINTN Bytes) {
   UINT64 Base=MTK_CCCI_MEMORY_HANDOFF_ADDRESS;
   if ((UINT64)Address<Base || (UINT64)Address-Base>=sizeof(CcciHandoffImage) ||
@@ -882,6 +900,167 @@ static void CheckSmallRamTuples(void) {
   CHECK(ReadReg(Tree,N,2,2,R,&Count,EfiReservedMemoryType)==EFI_SUCCESS && Count==1);
   CHECK(R[0].Start==0x90000000 && R[0].End==0x90001000 && R[0].Owner==N);
 }
+
+static VOID SetConventionalRegion(EFI_MEMORY_REGION_DESCRIPTOR *Region, UINT64 Base, UINT64 Bytes) {
+  ZeroMem(Region,sizeof(*Region));
+  CopyMem(Region->Name,"Test RAM",sizeof("Test RAM"));
+  Region->Address=Base;Region->Length=Bytes;Region->HobOption=AddMem;
+  Region->ResourceType=SYS_MEM;Region->ResourceAttribute=SYS_MEM_CAP;
+  Region->MemoryType=EfiConventionalMemory;Region->ArmAttributes=WRITE_BACK;
+}
+
+static VOID FillNoOverlapPrefix(EFI_MEMORY_REGION_DESCRIPTOR *Regions) {
+  for (UINTN Index=0;Index<ARRAY_SIZE(mBootstrap);Index++) {
+    ZeroMem(&Regions[Index],sizeof(Regions[Index]));
+    Regions[Index].Address=0x10000000ULL+Index*0x2000ULL;
+    Regions[Index].Length=0x1000ULL;Regions[Index].HobOption=AddDev;
+    Regions[Index].ResourceType=MMAP_IO;Regions[Index].ResourceAttribute=UNCACHEABLE;
+    Regions[Index].MemoryType=MmIO;Regions[Index].ArmAttributes=NS_DEVICE;
+  }
+}
+
+static VOID CheckCameraDmaReservation(VOID) {
+  EFI_MEMORY_REGION_DESCRIPTOR Input[MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT];
+  EFI_MEMORY_REGION_DESCRIPTOR Saved[MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT];
+  UINT8 Count;
+  EFI_STATUS Status;
+  UINTN Initial=ARRAY_SIZE(mBootstrap);
+  EFI_PHYSICAL_ADDRESS ExpectedBase=0xFF000000ULL;
+
+  // Select the highest fitting region independently of descriptor order,
+  // split both sides of a range crossing 4 GiB, and emit one versioned HOB.
+  CopyMem(Input,mBootstrap,sizeof(mBootstrap));
+  SetConventionalRegion(&Input[Initial],0x80000000ULL,0x04000000ULL);
+  SetConventionalRegion(&Input[Initial+1],0xFE000000ULL,0x04000000ULL);
+  SetConventionalRegion(&Input[Initial+2],0x110000000ULL,0x02000000ULL);
+  Count=(UINT8)(Initial+3U);CopyMem(Saved,Input,(UINTN)Count*sizeof(Input[0]));
+  CameraDmaHobBuildFail=FALSE;CameraDmaHobBuildCalls=0;
+  Status=ReserveCameraDmaMemory(Input,&Count);
+  CHECK(Status==EFI_SUCCESS && Count==Initial+5U);
+  CHECK(CameraDmaHobBuildCalls==1 &&
+        CompareMem(&CameraDmaHobBuiltGuid,&mT70CameraDmaHobGuid,sizeof(mT70CameraDmaHobGuid))==0);
+  CHECK(CameraDmaHobBuiltRecord.Signature==T70_CAMERA_DMA_HOB_SIGNATURE &&
+        CameraDmaHobBuiltRecord.Version==T70_CAMERA_DMA_HOB_VERSION &&
+        CameraDmaHobBuiltRecord.RecordBytes==sizeof(CameraDmaHobBuiltRecord) &&
+        CameraDmaHobBuiltRecord.Base==ExpectedBase &&
+        CameraDmaHobBuiltRecord.Bytes==T70_CAMERA_DMA_BYTES);
+  CHECK(memcmp(Saved,&mBootstrap[0],sizeof(mBootstrap))==0);
+  CHECK(Input[Initial].Address==0x80000000ULL && Input[Initial].Length==0x04000000ULL);
+  CHECK(Input[Initial+1].Address==0xFE000000ULL &&
+        Input[Initial+1].Length==0x01000000ULL &&
+        Input[Initial+1].MemoryType==EfiConventionalMemory);
+  CHECK(Input[Initial+2].Address==ExpectedBase &&
+        Input[Initial+2].Length==T70_CAMERA_DMA_BYTES &&
+        Input[Initial+2].HobOption==HobOnlyNoCacheSetting &&
+        Input[Initial+2].ResourceType==SYS_MEM &&
+        Input[Initial+2].MemoryType==EfiReservedMemoryType &&
+        Input[Initial+2].ArmAttributes==WRITE_BACK);
+  CHECK(Input[Initial+3].Address==0x100000000ULL &&
+        Input[Initial+3].Length==0x02000000ULL &&
+        Input[Initial+3].MemoryType==EfiConventionalMemory);
+  CHECK(Input[Initial+4].Address==0x110000000ULL);
+
+  // The minimum accepted base is exactly 1 GiB; the descriptor ends above it.
+  FillNoOverlapPrefix(Input);
+  SetConventionalRegion(&Input[Initial],0x3F000000ULL,0x02000000ULL);
+  Count=(UINT8)(Initial+1U);CameraDmaHobBuildCalls=0;
+  Status=ReserveCameraDmaMemory(Input,&Count);
+  CHECK(Status==EFI_SUCCESS && CameraDmaHobBuiltRecord.Base==T70_CAMERA_DMA_MIN_BASE &&
+        CameraDmaHobBuildCalls==1);
+  CHECK(Count==Initial+2U && Input[Initial].Length==0x01000000ULL &&
+        Input[Initial+1].Address==T70_CAMERA_DMA_MIN_BASE &&
+        Input[Initial+1].MemoryType==EfiReservedMemoryType);
+
+  // Insufficient low memory and memory wholly above 4 GiB leave map/HOB alone.
+  CopyMem(Input,mBootstrap,sizeof(mBootstrap));
+  SetConventionalRegion(&Input[Initial],0x3E000000ULL,0x02000000ULL);
+  SetConventionalRegion(&Input[Initial+1],0x100000000ULL,0x02000000ULL);
+  Count=(UINT8)(Initial+2U);CopyMem(Saved,Input,(UINTN)Count*sizeof(Input[0]));
+  CameraDmaHobBuildCalls=0;
+  Status=ReserveCameraDmaMemory(Input,&Count);
+  CHECK(Status==EFI_NOT_FOUND && Count==Initial+2U && CameraDmaHobBuildCalls==0);
+  CHECK(memcmp(Saved,Input,(UINTN)Count*sizeof(Input[0]))==0);
+
+  // A conflicting existing reservation vetoes a superficially fitting range.
+  SetConventionalRegion(&Input[Initial],0xD0000000ULL,0x04000000ULL);
+  Input[Initial+1]=Input[Initial];
+  Input[Initial+1].Address=0xD3800000ULL;
+  Input[Initial+1].Length=0x00800000ULL;
+  Input[Initial+1].MemoryType=EfiReservedMemoryType;
+  Input[Initial+1].HobOption=HobOnlyNoCacheSetting;
+  Count=(UINT8)(Initial+2U);CopyMem(Saved,Input,(UINTN)Count*sizeof(Input[0]));
+  Status=ReserveCameraDmaMemory(Input,&Count);
+  CHECK(Status==EFI_NOT_FOUND && Count==Initial+2U && CameraDmaHobBuildCalls==0);
+  CHECK(memcmp(Saved,Input,(UINTN)Count*sizeof(Input[0]))==0);
+
+  // Descriptor capacity failure is a clean no-op with no GUID HOB published.
+  CopyMem(Input,mBootstrap,sizeof(mBootstrap));
+  for (UINTN Index=Initial;Index<127U;Index++) {
+    ZeroMem(&Input[Index],sizeof(Input[Index]));
+    Input[Index].Address=0x50000000ULL+(Index-Initial)*0x2000ULL;
+    Input[Index].Length=0x1000ULL;Input[Index].ResourceType=MMAP_IO;
+    Input[Index].MemoryType=MmIO;Input[Index].HobOption=AddDev;
+  }
+  SetConventionalRegion(&Input[Initial],0xE0000000ULL,0x21000000ULL);
+  Count=127U;CopyMem(Saved,Input,(UINTN)Count*sizeof(Input[0]));
+  CameraDmaHobBuildCalls=0;
+  Status=ReserveCameraDmaMemory(Input,&Count);
+  CHECK(Status==EFI_OUT_OF_RESOURCES && Count==127U && CameraDmaHobBuildCalls==0);
+  CHECK(memcmp(Saved,Input,(UINTN)Count*sizeof(Input[0]))==0);
+
+  // A full HOB list also leaves the validated memory map unchanged.
+  CopyMem(Input,mBootstrap,sizeof(mBootstrap));
+  SetConventionalRegion(&Input[Initial],0xE0000000ULL,0x04000000ULL);
+  Count=(UINT8)(Initial+1U);CopyMem(Saved,Input,(UINTN)Count*sizeof(Input[0]));
+  CameraDmaHobBuildCalls=0;CameraDmaHobBuildFail=TRUE;
+  Status=ReserveCameraDmaMemory(Input,&Count);
+  CHECK(Status==EFI_OUT_OF_RESOURCES && Count==Initial+1U && CameraDmaHobBuildCalls==1);
+  CHECK(memcmp(Saved,Input,(UINTN)Count*sizeof(Input[0]))==0);
+  CameraDmaHobBuildFail=FALSE;
+}
+
+static VOID CheckDeferredCameraDmaReservation(VOID) {
+  EFI_MEMORY_REGION_DESCRIPTOR *Map;
+  UINT8 Count;
+  UINTN Initial=ARRAY_SIZE(mBootstrap);
+
+  CopyMem(mRegions,mBootstrap,sizeof(mBootstrap));
+  SetConventionalRegion(&mRegions[Initial],0xFE000000ULL,0x04000000ULL);
+  mCachedCount=(UINT8)(Initial+1U);
+  mMapCached=TRUE;
+  mCameraDmaReservationPending=TRUE;
+  CameraDmaHobListReady=FALSE;
+  CameraDmaHobBuildFail=FALSE;
+  CameraDmaHobBuildCalls=0;
+
+  // The early SEC/DXE-heap lookup happens before HobConstructor. It must see
+  // the validated original map and leave the pending reservation untouched.
+  GetMemoryMap(&Map,&Count);
+  CHECK(Map==mRegions && Count==Initial+1U &&
+        mRegions[Initial].Address==0xFE000000ULL &&
+        mRegions[Initial].Length==0x04000000ULL &&
+        mCameraDmaReservationPending && CameraDmaHobBuildCalls==0);
+
+  // MemoryPeim's cached lookup occurs after PrePeiSetHobList. It publishes one
+  // GUID HOB, then commits the split, and later cached reads do not repeat it.
+  CameraDmaHobListReady=TRUE;
+  GetMemoryMap(&Map,&Count);
+  CHECK(Map==mRegions && Count==Initial+3U && !mCameraDmaReservationPending &&
+        CameraDmaHobBuildCalls==1 &&
+        CameraDmaHobBuiltRecord.Base==0xFF000000ULL &&
+        mRegions[Initial].Address==0xFE000000ULL &&
+        mRegions[Initial].Length==0x01000000ULL &&
+        mRegions[Initial+1].Address==0xFF000000ULL &&
+        mRegions[Initial+1].MemoryType==EfiReservedMemoryType &&
+        mRegions[Initial+2].Address==T70_CAMERA_DMA_LIMIT);
+  GetMemoryMap(&Map,&Count);
+  CHECK(Count==Initial+3U && CameraDmaHobBuildCalls==1);
+
+  mMapCached=FALSE;
+  mCameraDmaReservationPending=FALSE;
+  CameraDmaHobListReady=FALSE;
+}
+
 int main(void) {
   WriteCcciTags(CcciTags,16U);
   mCcciTagReader=ReadCcciTestTags;
@@ -961,6 +1140,8 @@ int main(void) {
   CheckFrameBufferCollisions();
   CheckSmallRamTuples();
   CheckConnEmiHandoff(original,(UINTN)size);
+  CheckCameraDmaReservation();
+  CheckDeferredCameraDmaReservation();
   free(original); free(dtb);
   printf("RUNTIME RAM: %u checks passed (OS dynamic pools, fixed UEFI reservations, no-map/CMA overlaps, preloader/modem data and GOP)\n",Checks);
 }

@@ -4,7 +4,7 @@
 #include <libkern/crypto/sha2.h>
 #include "T70UsbDisk.h"
 #include "../T70Platform/T70Platform.h"
-#include "../T70Ufs/T70UfsMemory.h"
+#include <arm/machine_routines.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -20,8 +20,6 @@
 #include <sys/param.h>
 #include <libkern/crc.h>
 #include <pexpert/pexpert.h>
-
-extern "C" { extern uint64_t gDramBase, gDramSize; }
 
 namespace {
 constexpr uint64_t handoffSize = 0x1000;
@@ -147,7 +145,7 @@ void leaveMusb(void *) {}
 
 bool readFirmwareUsbRecord(MUSB_HOST_CONFIG &config, uint16_t &port, uint16_t &change)
 {
-  if (!T70UfsRangeOutsideOwnedRam(T70_USB_HANDOFF_PAGE, handoffSize, gDramBase, gDramSize)) {
+  if (!ml_phys_range_outside_dram(T70_USB_HANDOFF_PAGE, handoffSize)) {
     return false;
   }
   auto *record = mapRegisters(T70_USB_HANDOFF_PAGE, handoffSize, kIOMapReadOnly);
@@ -199,6 +197,8 @@ class NativeT70ExternalBlock : public IOBlockStorageDevice {
   uint32_t blockSize_ = 0;
   uint32_t kind_ = 0;
   bool online_ = false;
+  uint64_t firstWritableLba_ = 0;
+  uint64_t writableBlocks_ = 0;
   NativeT70ExternalBlock *host_ = nullptr;
   MT6789::RestoreWindow window_ = {};
   bool publishRestore();
@@ -209,11 +209,16 @@ class NativeT70ExternalBlock : public IOBlockStorageDevice {
   bool attachDisk(const DiskHandoff &handoff);
   bool attachUsb(const DiskHandoff &handoff);
   IOReturn readChunk(uint32_t block, uint16_t count);
+  IOReturn writeChunk(uint32_t block, uint16_t count);
 
 public:
   bool systemOS() {
     return host_ && window_.count == 6451200 && !strcmp(getName(), "SystemOS") &&
            __atomic_load_n(&host_->online_, __ATOMIC_ACQUIRE);
+  }
+
+  bool flatBootDisk() const {
+    return !host_ && __atomic_load_n(&online_, __ATOMIC_ACQUIRE);
   }
 
   IOService *probe(IOService *, SInt32 *) override;
@@ -278,7 +283,11 @@ bool NativeT70ExternalBlock::attachUsb(const DiskHandoff &handoff)
                               static_cast<uint8_t>(handoff.interfaceNumber), buffer_);
   }
   if (status != MusbOk) {
-    IOLog("MT6789 MUSB: boot disk enumeration failed (%d)\n", status);
+    IOLog("MT6789 MUSB: boot disk enumeration failed (%d, stage %u detail 0x%08x, root-port 0x%x change 0x%x, hub-port %u iface %u)\n",
+          status, static_cast<unsigned>(usbDisk_.AttachStage),
+          static_cast<unsigned>(usbDisk_.AttachDetail), static_cast<unsigned>(port),
+          static_cast<unsigned>(change), static_cast<unsigned>(handoff.hubPort),
+          static_cast<unsigned>(handoff.interfaceNumber));
     return false;
   }
   if (usbDisk_.LastLba != handoff.last || usbDisk_.BlockBytes != handoff.blockSize) {
@@ -291,7 +300,7 @@ bool NativeT70ExternalBlock::attachUsb(const DiskHandoff &handoff)
 bool NativeT70ExternalBlock::attachDisk(const DiskHandoff &handoff)
 {
   gate_ = IOLockAlloc();
-  buffer_ = static_cast<uint8_t *>(IOMalloc(readBufferBytes));
+  buffer_ = static_cast<uint8_t *>(IOMallocData(readBufferBytes));
   if (!gate_ || !buffer_) return false;
 
   blockSize_ = handoff.blockSize;
@@ -322,6 +331,15 @@ IOReturn NativeT70ExternalBlock::readChunk(uint32_t block, uint16_t count)
   }
   const T70_SD_IO io = {registers_, readMmio<uint32_t>, readMmio<uint8_t>, writeMmio<uint32_t>, delay};
   return readSdResult(T70SdPioRead(&io, lastBlock_, block, count, buffer_));
+}
+
+IOReturn NativeT70ExternalBlock::writeChunk(uint32_t block, uint16_t count)
+{
+#if defined(T70_QEMU_USB_WRITES)
+  return readUsbResult(T70UsbDiskWrite(&usbDisk_, block, count, buffer_, readBufferBytes));
+#else
+  return kIOReturnNotWritable;
+#endif
 }
 
 bool NativeT70ExternalBlock::publishRestore()
@@ -417,6 +435,34 @@ bool NativeT70ExternalBlock::start(IOService *provider)
   }
   auto *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
   const bool restore = chosen && chosen->getProperty("unixnu-userdata");
+#if defined(T70_QEMU_USB_WRITES)
+  if (auto *range = chosen ? chosen->getProperty("t70-qemu-usb-write-range") : nullptr) {
+    uint64_t extents[2] = {};
+    auto *data = OSDynamicCast(OSData, range);
+    if (data && data->getLength() == sizeof(extents)) {
+      memcpy(extents, data->getBytesNoCopy(), sizeof(extents));
+    }
+    const uint64_t first = extents[0], count = extents[1];
+    // The QEMU launcher supplies the installed APFS partition extent in sectors.
+    // Keep the boot files and any separate Cryptex images outside this range.
+    if (!usb || restore || handoff.hubPort || blockSize_ != 512 || lastBlock_ < 33 ||
+        first < 34 || first <= handoff.probeLba || first > lastBlock_ - 32 ||
+        count == 0 || count > lastBlock_ - 32 - first ||
+        readChunk(static_cast<uint32_t>(first), 1) != kIOReturnSuccess ||
+        memcmp(buffer_ + 32, "NXSB", 4) != 0) {
+      IOLog("%s: refused unexpected QEMU APFS write range\n", getProductString());
+      chosen->release();
+      releaseResources();
+      IOBlockStorageDevice::stop(provider);
+      return false;
+    }
+    firstWritableLba_ = first;
+    writableBlocks_ = count;
+    setProperty(kIOMaximumBlockCountWriteKey, readBufferBytes / blockSize_, 32);
+    IOLog("%s: QEMU APFS write range LBA %llu, %llu sectors\n", getProductString(),
+          static_cast<unsigned long long>(first), static_cast<unsigned long long>(count));
+  }
+#endif
   OSSafeReleaseNULL(chosen);
   if (restore) {
     if (publishRestore()) return true;
@@ -445,7 +491,7 @@ void NativeT70ExternalBlock::stop(IOService *provider)
 void NativeT70ExternalBlock::releaseResources()
 {
   if (buffer_) {
-    IOFree(buffer_, readBufferBytes);
+    IOFreeData(buffer_, readBufferBytes);
     buffer_ = nullptr;
   }
   if (gate_) {
@@ -519,7 +565,7 @@ IOReturn NativeT70ExternalBlock::reportWriteProtection(bool *value)
   if (!value) {
     return kIOReturnBadArgument;
   }
-  *value = true;
+  *value = writableBlocks_ == 0;
   return kIOReturnSuccess;
 }
 
@@ -534,6 +580,17 @@ IOReturn NativeT70ExternalBlock::getWriteCacheState(bool *value)
 
 IOReturn NativeT70ExternalBlock::doSynchronizeCache()
 {
+#if defined(T70_QEMU_USB_WRITES)
+  if (writableBlocks_ && gate_) {
+    IOLockLock(gate_);
+    IOReturn status = kIOReturnNotReady;
+    if (__atomic_load_n(&online_, __ATOMIC_RELAXED)) {
+      status = readUsbResult(T70UsbDiskSync(&usbDisk_));
+    }
+    IOLockUnlock(gate_);
+    return status;
+  }
+#endif
   return __atomic_load_n(&online_, __ATOMIC_ACQUIRE) ? kIOReturnSuccess : kIOReturnNotReady;
 }
 
@@ -543,7 +600,11 @@ IOReturn NativeT70ExternalBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UI
   if (!buffer || !completion || !completion->action || count == 0) {
     return kIOReturnBadArgument;
   }
-  if (buffer->getDirection() != kIODirectionIn) {
+  const auto direction = buffer->getDirection();
+  const bool write = direction == kIODirectionOut;
+  if (direction != kIODirectionIn && (!write || block < firstWritableLba_ ||
+      block - firstWritableLba_ >= writableBlocks_ ||
+      count > writableBlocks_ - (block - firstWritableLba_))) {
     return kIOReturnNotWritable;
   }
   if (!__atomic_load_n(&online_, __ATOMIC_ACQUIRE)) {
@@ -563,16 +624,21 @@ IOReturn NativeT70ExternalBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UI
     const uint32_t limit = static_cast<uint32_t>(readBufferBytes / blockSize_);
     while (count != 0) {
       const uint16_t chunk = static_cast<uint16_t>(count > limit ? limit : count);
-      status = source->readChunk(static_cast<uint32_t>(block), chunk);
+      const size_t bytes = chunk * blockSize_;
+      if (write && buffer->readBytes(transferred, source->buffer_, bytes) != bytes) {
+        status = kIOReturnIOError;
+        break;
+      }
+      status = write ? source->writeChunk(static_cast<uint32_t>(block), chunk)
+                     : source->readChunk(static_cast<uint32_t>(block), chunk);
       if (status != kIOReturnSuccess) {
         // Do not issue further commands against a card in an uncertain transfer state.
         __atomic_store_n(&source->online_, false, __ATOMIC_RELEASE);
-        IOLog("%s: read failed at LBA %llu (0x%x)\n", getProductString(),
+        IOLog("%s: %s failed at LBA %llu (0x%x)\n", getProductString(), write ? "write" : "read",
               static_cast<unsigned long long>(block), static_cast<unsigned>(status));
         break;
       }
-      const size_t bytes = chunk * blockSize_;
-      const size_t copied = buffer->writeBytes(transferred, source->buffer_, bytes);
+      const size_t copied = write ? bytes : buffer->writeBytes(transferred, source->buffer_, bytes);
       transferred += copied;
       if (copied != bytes) {
         status = kIOReturnIOError;
@@ -587,11 +653,50 @@ IOReturn NativeT70ExternalBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UI
   return kIOReturnSuccess;
 }
 
-// Accept only the 21H461 SystemOS volume on the second read-only child of
-// the boot transport. A similarly named volume on another disk cannot match.
-extern "C" int mt6789_systemos_volume(dev_t *selected, char *path, size_t capacity)
+// The inspected System store contains the original Preboot volume. The two
+// cryptex partitions come from the same 23G93 restore profile on this disk.
+static int macBootProfile(char preboot[37])
 {
-  const char *uuid = "8846FE78-2910-4297-AF97-D59BB6F8FC16";
+  IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+  if (!chosen) return -1;
+  OSObject *value = chosen->getProperty("t70-23g93-preboot-uuid");
+  if (!value) {
+    chosen->release();
+    return 0;
+  }
+  auto *id = OSDynamicCast(OSData, value);
+  const bool valid = !chosen->getProperty("unixnu-userdata") && id && id->getLength() == 37;
+  if (valid) memcpy(preboot, id->getBytesNoCopy(), 37);
+  chosen->release();
+  if (!valid || preboot[36] || strnlen(preboot, 36) != 36) return -1;
+  for (unsigned i = 0; i < 36; ++i) {
+    const char c = preboot[i];
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (c != '-') return -1;
+    } else if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return -1;
+  }
+  return 1;
+}
+
+extern "C" int mt6789_macos_profile(void)
+{
+  char uuid[37];
+  return macBootProfile(uuid);
+}
+
+static bool macPartition(IOService *entry, unsigned part)
+{
+  const char *names[] = {"OS", "SystemOS", "App"};
+  const char *locations[] = {"2", "3", "4"};
+  const uint64_t sizes[] = {62826479616ULL, 5194645504ULL, 23068672ULL};
+  if (part >= 3 || !entry->getLocation() ||
+      strcmp(entry->getLocation(), locations[part]) || strcmp(entry->getName(), names[part])) return false;
+  auto *bytes = OSDynamicCast(OSNumber, entry->getProperty("Size"));
+  return bytes && bytes->unsigned64BitValue() == sizes[part];
+}
+
+static int selectVolume(const char *uuid, int macPart, dev_t *selected, char *path, size_t capacity)
+{
   if (!selected || !path || capacity < 7) return EINVAL;
   *selected = NODEV;
   for (unsigned trial = 0; trial < 200; ++trial) {
@@ -615,10 +720,14 @@ extern "C" int mt6789_systemos_volume(dev_t *selected, char *path, size_t capaci
           name->getLength() < 5 || name->getLength() >= capacity - 5 ||
           strncmp(name->getCStringNoCopy(), "disk", 4) || strchr(name->getCStringNoCopy(), '/')) continue;
       IOService *parent = media;
+      bool partition = false;
       for (unsigned depth = 0; parent && depth < 64; ++depth, parent = parent->getProvider()) {
         auto *block = OSDynamicCast(NativeT70ExternalBlock, parent);
-        if (!block) continue;
-        if (block->systemOS()) {
+        if (!block) {
+          if (macPart >= 0 && macPartition(parent, static_cast<unsigned>(macPart))) partition = true;
+          continue;
+        }
+        if (macPart < 0 ? block->systemOS() : (partition && block->flatBootDisk())) {
           *selected = makedev(maj->unsigned32BitValue(), min->unsigned32BitValue());
           snprintf(path, capacity, "/dev/%s", name->getCStringNoCopy());
         }
@@ -627,8 +736,27 @@ extern "C" int mt6789_systemos_volume(dev_t *selected, char *path, size_t capaci
     }
     OSSafeReleaseNULL(iter);
     if (count > 1) return EEXIST;
-    if (*selected != NODEV) return 0;
+    if (*selected != NODEV) {
+      IOLog("MT6789 APFS: selected %s on %s (mac partition %d)\n", uuid, path, macPart);
+      return 0;
+    }
+    if (count && trial == 0) IOLog("MT6789 APFS: %s does not match the boot partition\n", uuid);
     IOSleep(50);
   }
   return ETIMEDOUT;
+}
+
+extern "C" int mt6789_systemos_volume(dev_t *selected, char *path, size_t capacity)
+{
+  if (mt6789_macos_profile() != 0) return EINVAL;
+  return selectVolume("8846FE78-2910-4297-AF97-D59BB6F8FC16", -1, selected, path, capacity);
+}
+
+extern "C" int mt6789_macos_volume(unsigned part, dev_t *selected, char *path, size_t capacity)
+{
+  char preboot[37];
+  if (part > 2 || macBootProfile(preboot) != 1) return EINVAL;
+  const char *uuids[] = {preboot, "069A2122-A99D-4309-AD13-042E501D4FE5",
+                         "487E9280-3DCA-4095-99B0-B18BCCD685AB"};
+  return selectVolume(uuids[part], static_cast<int>(part), selected, path, capacity);
 }

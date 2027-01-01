@@ -13,3 +13,6 @@ Mu-*.*
 # Local build logs and the Teclast boot logo (not redistributed)
 FMMT_Build.log
 Platforms/Teclast/t70proPkg/Drivers/T70PlatformLogoDxe/Logo.bmp
+
+# Local Windows driver checkout
+/Windows/

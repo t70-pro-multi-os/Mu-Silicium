@@ -2532,6 +2532,17 @@ def main():
         def camera_dep(name):
             out = camera_run(r"evaluate \_SB.%s._DEP" % name)
             return re.findall(r"Name (\w+) Device", out)
+        def camera_dep_optional(name):
+            result = subprocess.run(
+                [acpiexec, "-b", r"evaluate \_SB.%s._DEP" % name,
+                 str(paths["DSDT"]), *ssdts.values()],
+                capture_output=True, text=True)
+            out = result.stdout + result.stderr
+            missing = r"Evaluation of \_SB." + name + "._DEP failed with status AE_NOT_FOUND"
+            if missing in out:
+                return []
+            assert not re.search(r"\bAE_[A-Z_]+\b", out), out
+            return re.findall(r"Name (\w+) Device", out)
         def dt_string(node, prop):
             return raw_property(node, prop).rstrip(b"\0").decode()
         def dt_strings(node, prop):
@@ -2741,30 +2752,106 @@ def main():
         # seninf driver maps them from SENINF_MAP_BASE_ANA.
         csi_phy = (0x11c80000, 0xc000)
         windows = [camsys, larb, (seninf[0][0], 0x6000), sub_common, csi_phy, camsv]
+        assert sub_common == (0x1a00d000, 0x1000)
         sensors = [(0x36, "I2C8"), (0x10, "I2C8"), (0x21, "I2C4"), (0x36, "I2C4"), (0x10, "I2C4")]
-        hub = b"".join(camera_memory(*window) for window in windows) + camera_irq(camsv_gsiv)
-        hub += b"".join(camera_i2c(address, bus) for address, bus in sensors)
-        hub += b"".join(camera_gpio_output(pin) for pin in rails + slot_pins + [hwen])
-        hub += b"".join(function_config(3, function, [pin], bytes([vendor])) for pin, function, vendor in clocks)
+        hub_primary = b"".join(camera_memory(*window) for window in windows) + camera_irq(camsv_gsiv)
+        hub_suffix = b"".join(camera_i2c(address, bus) for address, bus in sensors)
+        hub_suffix += b"".join(camera_gpio_output(pin) for pin in rails + slot_pins + [hwen])
+        hub_suffix += b"".join(function_config(3, function, [pin], bytes([vendor])) for pin, function, vendor in clocks)
         # The DT node is the lens dispatcher. The OEM mainaf driver selects
         # the 7-bit actuator address at runtime after identifying the imager.
         lens_node = dt_string("/__symbols__", "camera_main_af_mtk")
         assert lens_node.rsplit("/", 1)[0] == dt_string("/aliases", "i2c8")
         assert cells(lens_node, "reg") == [0x72]
         lens_targets = [(0x0C, "I2C8"), (0x0E, "I2C8")]
-        hub += b"".join(camera_i2c(address, bus) for address, bus in lens_targets)
-        hub += b"".join(camera_i2c(address, bus, speed) for address, bus, speed in aux_targets)
-        hub += b"".join(camera_gpio_output(pin) for pin in aux_gpio)
-        hub += function_config(3, aux_function, [aux_mclk], bytes([aux_clock[2]]))
-        hub += b"\x79\x00"
+        hub_suffix += b"".join(camera_i2c(address, bus) for address, bus in lens_targets)
+        hub_suffix += b"".join(camera_i2c(address, bus, speed) for address, bus, speed in aux_targets)
+        hub_suffix += b"".join(camera_gpio_output(pin) for pin in aux_gpio)
+        hub_suffix += function_config(3, aux_function, [aux_mclk], bytes([aux_clock[2]]))
+        hub = hub_primary + hub_suffix + b"\x79\x00"
         out = camera_run(r"evaluate \_SB.CAMS._HID;evaluate \_SB.CAMS._UID;evaluate \_SB.CAMS._STA;"
                          r"evaluate \_SB.CAMS._CCA;evaluate \_SB.CAMS._CRS")
-        assert re.findall(r'\[String\].* = "([^"]+)"', out) == ["HANA67AF"], out
+        hub_hid = re.findall(r'\[String\].* = "([^"]+)"', out)
+        assert hub_hid in (["HANA67AF"], ["HANA67D1"]), out
+        main_isp_profile = hub_hid == ["HANA67D1"]
         assert camera_integers(out) == [0, 15, 0], out
-        assert camera_bytes(out) == hub, (camera_bytes(out).hex(), hub.hex())
         assert all(hid not in ssdt for hid in (b"HANA67A8\0", b"HANA67AB\0"))
         hub_dep = ["GPO0", "I2C4", "I2C8", "SPM0", "I2C2"]
+        if main_isp_profile:
+            hub_dep.append("VCU0")
         assert camera_dep("CAMS") == hub_dep
+        dependency_graph = None
+        if main_isp_profile:
+            dependency_graph = {"CAMS": hub_dep}
+            pending = list(hub_dep)
+            while pending:
+                name = pending.pop()
+                if name in dependency_graph:
+                    continue
+                dependencies = camera_dep_optional(name)
+                dependency_graph[name] = dependencies
+                pending.extend(dependencies)
+            assert dependency_graph["VCU0"] == ["SPM0"], dependency_graph
+            assert dependency_graph["SPM0"] == [], dependency_graph
+            visiting, visited = set(), set()
+            def visit_dependency(name):
+                assert name not in visiting, ("ACPI _DEP cycle", name, dependency_graph)
+                if name in visited:
+                    return
+                visiting.add(name)
+                for dependency in dependency_graph[name]:
+                    visit_dependency(dependency)
+                visiting.remove(name)
+                visited.add(name)
+            visit_dependency("CAMS")
+
+        # The primary ISP template uses the stock CAM A/B windows and IRQs.
+        # In native mode it moves under CAMS after its original primary list.
+        native_windows = []
+        native_irqs = []
+        for index, raw, base, larb_base, larb_id in (
+                (1, "a", 0x1a030000, 0x1a00f000, 16),
+                (2, "b", 0x1a050000, 0x1a010000, 17)):
+            core = f"/soc/cam{index}_legacy@{base:x}"
+            inner = f"/soc/cam{index}_inner_legacy@{base + 0x8000:x}"
+            clock = f"/soc/camsys_raw{raw}_legacy@{base + 0x1f000:x}"
+            larb_node = f"/soc/smi-larb{larb_id}@{larb_base:x}"
+            assert raw_property(core, "compatible") == f"mediatek,cam{index}_legacy\0".encode()
+            assert cells(core, "mediatek,larb") == cells(larb_node, "phandle")
+            assert cells(larb_node, "mediatek,larb-id") == [larb_id]
+            assert cells(core, "power-domains") == cells(larb_node, "power-domains")
+            native_windows.extend(reg_of(node) for node in (core, inner, clock, larb_node))
+            native_irqs.append(irq(core))
+        assert native_irqs == [384, 385]
+        native_isp = (b"".join(camera_memory(*window) for window in native_windows) +
+                      b"".join(camera_irq(vector) for vector in native_irqs) + b"\x79\x00")
+
+        common1_node = "/soc/cam-smi-3x1-sub-comm1@1a00c000"
+        common1 = reg_of(common1_node)
+        assert common1 == (0x1a00c000, 0x1000), (common1_node, common1)
+        cam_a = "/soc/cam1_legacy@1a030000"
+        larb_a = "/soc/smi-larb16@1a00f000"
+        common1_phandle, = cells(common1_node, "phandle")
+        assert cells(cam_a, "mediatek,larb") == cells(larb_a, "phandle")
+        assert cells(larb_a, "mediatek,smi-supply")[0] == common1_phandle
+        assert common1 != sub_common and sub_common not in native_windows
+
+        if main_isp_profile:
+            owned_hub = (hub_primary + native_isp[:-2] + camera_memory(*common1) +
+                         hub_suffix + b"\x79\x00")
+            assert camera_bytes(out) == owned_hub, (camera_bytes(out).hex(), owned_hub.hex())
+            absent = subprocess.run([acpiexec, "-b", r"evaluate \_SB.CISP._HID",
+                                     str(paths["DSDT"]), *ssdts.values()],
+                                    capture_output=True, text=True)
+            assert "AE_NOT_FOUND" in absent.stdout + absent.stderr, absent.stdout
+        else:
+            owned_hub = hub
+            assert camera_bytes(out) == hub, (camera_bytes(out).hex(), hub.hex())
+            cisp = camera_run(r"evaluate \_SB.CISP._HID;evaluate \_SB.CISP._UID")
+            assert camera_integers(cisp) == [0x020cd041], cisp  # EisaId("PNP0C02")
+            assert re.findall(r'\[String\].* = "([^"]+)"', cisp) == ["T70CameraIsp"], cisp
+            assert camera_bytes(camera_run(r"evaluate \_SB.CISP._CRS")) == native_isp
+        assert camera_bytes(camera_run(r"evaluate \_SB.CAMS.CIRS")) == native_isp
 
         # No other descriptor anywhere in the namespace names a camera pin.
         def pin_census():
@@ -2844,7 +2931,8 @@ def main():
         assert events == [("CAM2", "0x01"), ("CAM2", "0x01")], out
 
         camera_acpi = {"buses": bus_acpi, "bus_runtime_cases": camera_cases,
-                       "hub": {"hid": "HANA67AF", "resource_bytes": hub.hex(),
+                       "hub": {"hid": hub_hid[0], "main_isp_profile": main_isp_profile,
+                               "resource_bytes": owned_hub.hex(),
                                "memory": [[hex(base), hex(length)] for base, length in windows],
                                "gsiv": camsv_gsiv,
                                "i2c": [[hex(a), bus] for a, bus in sensors + lens_targets] +
@@ -2852,6 +2940,14 @@ def main():
                                "gpio_outputs": camera_outputs,
                                "mclk_function_config": [[pin, function, hex(vendor)] for pin, function, vendor in all_clocks],
                                "DEP": hub_dep},
+                       "main_isp": {"owner": "CAMS" if main_isp_profile else "CISP",
+                                    "memory": [[hex(base), hex(length)] for base, length in native_windows],
+                                    "gsiv": native_irqs, "resource_bytes": native_isp.hex(),
+                                    "provisioning_dependency_chain":
+                                        ["CAMS -> VCU0 -> SPM0"] if main_isp_profile else None,
+                                    "provisioning_dependency_graph": dependency_graph,
+                                    "common1_extension": [hex(common1[0]), hex(common1[1])]
+                                        if main_isp_profile else None},
                        "endpoints": endpoints, "camera_pins_unique": sorted(camera_pins),
                        "rear_aux": {"stock_node": aux_node, "shared_dovdd": shared_dovdd,
                                     "probe_targets": [[hex(address), bus, speed] for address, bus, speed in aux_targets],

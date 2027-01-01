@@ -24,6 +24,7 @@ struct _MTK_GPIO_PLATFORM_INFO {
   UINT32 DataOutOffset;
   UINT32 DataInOffset;
   UINT32 ModeOffset;
+  UINT32 ModeMask;
   UINT32 MaxPin;
   // Zero for legacy SET/CLR mux; MT6789 uses atomic mask-write at +0xC.
   UINT32 ModeMaskWriteOffset;

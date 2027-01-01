@@ -89,6 +89,11 @@ APRIORI DXE {
   INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
   INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
   INF t70proPkg/Drivers/T70PlatformLogoDxe/T70PlatformLogoDxe.inf
+!ifdef T70_STOCK_CHARGER_GRAPHICS
+  FILE FREEFORM = 49E77173-4721-4385-AD86-D37E4FA70E49 {
+    SECTION RAW = $(T70_STOCK_CHARGER_GRAPHICS)
+  }
+!endif
   INF MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResourceTableDxe.inf
   INF MdeModulePkg/Universal/PrintDxe/PrintDxe.inf
   INF MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
@@ -110,6 +115,7 @@ APRIORI DXE {
   INF t70proPkg/Drivers/IdleRecordDxe/IdleRecordDxe.inf
   INF t70proPkg/Drivers/DriverDiskDxe/DriverDiskDxe.inf
   INF t70proPkg/Drivers/DevinfoAcpiDxe/DevinfoAcpiDxe.inf
+  INF t70proPkg/Drivers/CameraDmaAcpiDxe/CameraDmaAcpiDxe.inf
   INF t70proPkg/Drivers/ResetReasonDxe/ResetReasonDxe.inf
   # SMBIOS: system and processor identity for the OS.
   INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
@@ -127,4 +133,4 @@ MEMORY_MAPPED = TRUE
       SECTION FV_IMAGE = FVMAIN
     }
   }
-!include SiliciumPkg/Common.fdf.inc
+!include SiliciumPkg/Rules.fdf.inc

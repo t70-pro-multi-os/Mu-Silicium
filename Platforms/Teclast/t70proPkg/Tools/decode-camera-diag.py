@@ -18,10 +18,15 @@ the value's bytes as hex, or read an offline SYSTEM hive:
 On the device (use HANA67AB for the original hub):
     reg query "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\HANA67AF\\0\\Device Parameters" /v MtkCameraHubDiag > camera.txt
 
+For the separate MtkCameraHubDmaFault value, add --dma-fault. Its
+attempts are ordered from the original start to its retry.
+For front-camera MtkCameraRawLumaDiagData, add --raw-luma.
+
 --json prints the decoded fields as JSON instead of the report.
 """
 import argparse
 import json
+import math
 import re
 import struct
 import sys
@@ -49,7 +54,7 @@ HUB_STATUS = ["Ok", "Invalid", "Busy", "NoSensor", "SensorFailed", "SocFailed", 
 SOC_STAGES = ["None", "SpmKey", "DisplayDomain", "CamClock", "CamOn", "CamOn2nd",
               "CamIsolation", "LarbClock", "Sram", "BusProtect", "CamsysClocks",
               "SeninfClock", "Smi", "Mclk", "CsiReset", "Phy", "Csi", "SeninfMux", "CamMux",
-              "Signal", "CamsvReset", "Camsv", "Frame", "Stop", "PowerOff"]
+              "Signal", "CamsvReset", "Camsv", "Frame", "Stop", "PowerOff", "CamsvPrime"]
 SOC_STATUS = ["Ok", "Invalid", "IoError", "Timeout", "NoDisplay", "NoSignal", "NoFrame"]
 SENSOR_STATUS = ["Ok", "Invalid", "IoError", "NotFound", "State", "Unsupported"]
 SENSOR_STEPS = ["None", "PowerOn", "Identify", "Init", "Mode", "ModeRmw", "StreamOn",
@@ -61,7 +66,11 @@ LINES = ["AVDD", "DVDD", "DOVDD", "AFVDD", "rear PDN", "rear RST", "front PDN", 
          "flash", "aux PDN", "aux RST", "aux AVDD", "aux DVDD"]
 SLOTS = {0: "rear", 1: "front", 2: "auxiliary", 0xFF: "-"}
 EVENT_KINDS = {1: "probe", 2: "start", 3: "stop", 4: "open", 5: "close", 6: "flash",
-               7: "lease", 8: "target", 9: "exposure", 10: "buffers", 11: "focus", 12: "presence", 13: "camsv", 14: "csi-trim"}
+               7: "lease", 8: "target", 9: "exposure", 10: "buffers", 11: "focus", 12: "presence", 13: "camsv", 14: "csi-trim",
+               15: "firmware-dma", 16: "geometry", 17: "dma-tail", 18: "dma-timeline", 19: "fbc-start", 20: "main-isp-resources"}
+FBC_START_STEPS = ("after reset", "before queue command", "after first address", "before viewfinder")
+DMA_TIMELINE_ERRORS = {1: "interrupt FIFO overflow", 2: "unstable hardware sample",
+                       3: "interrupt status or gate failure", 4: "unreconciled DMA progress"}
 STATUS = {0: "SUCCESS", 0x102: "TIMEOUT", 0xC000000D: "INVALID_PARAMETER",
           0xC00000A3: "DEVICE_NOT_READY", 0xC0000184: "INVALID_DEVICE_STATE",
           0xC00000B5: "IO_TIMEOUT", 0xC00000BB: "NOT_SUPPORTED",
@@ -175,7 +184,8 @@ def event_line(e):
     if kind == 6:
         return f"{head} {'on' if d else 'off'}, timeout {v} ms, {st(e['Status'])}"
     if kind == 7:
-        return f"{head} {'query' if d == 1 else 'acquire' if d == 2 else d}: {st(e['Status'])}"
+        action = {1: "query", 2: "acquire", 3: "query V2", 4: "release"}.get(d, d)
+        return f"{head} {action}: {st(e['Status'])}"
     if kind == 8:
         return f"{head} {name(TARGETS, d)}: {st(e['Status'])}"
     if kind == 9:
@@ -186,6 +196,24 @@ def event_line(e):
         return f"{head} {d} buffers of {v} bytes: {st(e['Status'])}"
     if kind == 12:
         return f"{head} ACPI presence {d} requested, {st(e['Status'])}"
+    if kind == 15:
+        return f"{head} {v:,} bytes mapped, {st(e['Status'])}"
+    if kind == 16:
+        high, low = v >> 16, v & 0xFFFF
+        return f"{head} CAMSV {high}x{low}" if d else f"{head} SENINF {low}x{high}"
+    if kind == 17:
+        return f"{head} attempt {d + 1}, {v & 0xFFFF} bytes changed beyond DMA image/header ({v >> 16} checked per buffer)"
+    if kind == 18:
+        when = "stream recovery" if d == 2 else f"attempt {d + 1}"
+        return f"{head} {when}, {name(DMA_TIMELINE_ERRORS, v)}, {st(e['Status'])}"
+    if kind == 19:
+        step = name(FBC_START_STEPS, d & 0xF)
+        return (f"{head} attempt {(d >> 4) + 1}, {step}, submitted {v & 0xFF}, "
+                f"retired {(v >> 8) & 0xFF}, queued {(v >> 16) & 0x1FF}, dropped {v >> 25}; {st(e['Status'])}")
+    if kind == 20:
+        if e["Status"]:
+            return f"{head} {st(e['Status'])}"
+        return f"{head} CAM A GSIV {v & 0xFFFF}, CAM B GSIV {v >> 16}"
     if kind == 14:
         ports = ", ".join(f"CSI{port}" for port in range(3) if v & (1 << port))
         return f"{head} calibration {ports or 'none'}, {st(e['Status'])}"
@@ -328,6 +356,96 @@ def parse_text(text):
     return bytes.fromhex(digits)
 
 
+DMA_FAULT_FIELDS = ("TgFrameSize", "TgState", "FbcCounts", "ImageAddress", "HeaderAddress")
+
+
+def decode_dma_fault(data):
+    header = struct.Struct("<5I")
+    sample = struct.Struct("<7I")
+    size = header.size + 2 * sample.size
+    if len(data) != size:
+        raise ValueError(f"DMA fault record has {len(data)} bytes, expected {size}")
+    version, declared, slot, ms, starts = header.unpack_from(data)
+    if version != 1 or declared != size or slot not in (0, 1, 2):
+        raise ValueError("invalid DMA fault record header")
+    result = {"Slot": name(SLOTS, slot), "MsSinceBoot": ms, "Starts": starts, "Attempts": []}
+    for i in range(2):
+        irq, mask, *values = sample.unpack_from(data, header.size + i * sample.size)
+        if not irq:
+            continue
+        if not irq & (1 << 16) or mask >> len(DMA_FAULT_FIELDS):
+            raise ValueError("invalid first IMGO interrupt sample")
+        attempt = {"Attempt": i + 1, "InterruptStatus": irq}
+        attempt.update((k, v) for bit, (k, v) in enumerate(zip(DMA_FAULT_FIELDS, values))
+                       if mask & (1 << bit))
+        result["Attempts"].append(attempt)
+    return result
+
+
+def report_dma_fault(record, output):
+    print(f"{record['Slot']} first IMGO error, boot+{record['MsSinceBoot']} ms, "
+          f"{record['Starts']} starts", file=output)
+    for attempt in record["Attempts"]:
+        print(f"  attempt {attempt['Attempt']}", file=output)
+        for key, value in attempt.items():
+            if key != "Attempt":
+                print(f"    {key} = {value:#010x}", file=output)
+
+
+RAW_LUMA_NAMES = (
+    "Sequence", "Time", "SensorId", "RawWidth", "RawHeight", "RawStride", "RawLayout", "BayerOrder",
+    "BlackLevel", "WhiteLevel", "ExposureLines", "AnalogGain", "FrameInterval",
+    "CropX", "CropY", "CropWidth", "CropHeight", "OutputWidth", "OutputHeight",
+    "OutputStride", "OutputFormat", "OutputPlane1Offset", "RawCosQ8", "RawSinQ8",
+    "LumaCosQ8", "LumaSinQ8", "RawSamples", "LumaSamples", "RowBiasApplied",
+)
+
+
+def decode_raw_luma(data):
+    header = struct.Struct("<4I")
+    if len(data) < header.size:
+        raise ValueError("short RAW/luma report header")
+    magic, version, size, count = header.unpack_from(data)
+    if magic != 0x31444C4D or version not in (1, 2) or size != len(data) or not 3 <= count <= 6:
+        raise ValueError("invalid RAW/luma report header")
+    frame = struct.Struct("<Qq20I4i3I4x" + ("4i" if version == 2 else ""))
+    if len(data) != header.size + frame.size * 6:
+        raise ValueError(f"RAW/luma report has {len(data)} bytes, expected {header.size + frame.size * 6}")
+    names = RAW_LUMA_NAMES + (("Raw10CosQ8", "Raw10SinQ8", "Luma10CosQ8", "Luma10SinQ8") if version == 2 else ())
+    frames = []
+    for i in range(count):
+        record = dict(zip(names, frame.unpack_from(data, header.size + i * frame.size)))
+        if record["SensorId"] != 0x5608 or record["OutputFormat"] not in (0, 1):
+            raise ValueError("unexpected sensor or format in RAW/luma report")
+        for plane in (("Raw", "Luma", "Raw10", "Luma10") if version == 2 else ("Raw", "Luma")):
+            real, imaginary = record[plane + "CosQ8"], record[plane + "SinQ8"]
+            record[plane + "Amplitude"] = math.hypot(real, imaginary) / 256
+            record[plane + "PhaseDegrees"] = math.degrees(math.atan2(imaginary, real)) if real or imaginary else None
+        frames.append(record)
+    result = {"Version": version, "Period": 20, "Frames": frames}
+    if version == 2:
+        result["SecondPeriod"] = 10
+    return result
+
+
+def report_raw_luma(record, output):
+    periods = "20- and 10-position components" if record["Version"] == 2 else "20-position component"
+    print(f"OV08D10 RAW and converted luma, {periods}", file=output)
+    for r in record["Frames"]:
+        raw_phase = r["RawPhaseDegrees"]
+        luma_phase = r["LumaPhaseDegrees"]
+        print(
+            f"  frame {r['Sequence']} {r['OutputWidth']}x{r['OutputHeight']} "
+            f"{('NV12', 'YUY2')[r['OutputFormat']]}, exposure {r['ExposureLines']} lines, "
+            f"gain {r['AnalogGain'] / 1024:.2f}x, row bias {'on' if r['RowBiasApplied'] else 'off'}, "
+            f"RAW {r['RawAmplitude']:.2f} codes"
+            + (f" at {raw_phase:.1f}°" if raw_phase is not None else "")
+            + f", luma {r['LumaAmplitude']:.2f} codes"
+            + (f" at {luma_phase:.1f}°" if luma_phase is not None else "")
+            + (f"; period 10 RAW {r['Raw10Amplitude']:.2f}, luma {r['Luma10Amplitude']:.2f} codes"
+               if record["Version"] == 2 else ""), file=output)
+
+
 def from_hive(path):
     """(label, bytes, other values) for each MtkCameraHubDiag in an offline SYSTEM hive."""
     try:
@@ -365,7 +483,12 @@ def main(argv=None):
     ap.add_argument("input", nargs="?", help="hex string, or a file holding it ('-' for stdin)")
     ap.add_argument("--hive", help="offline SYSTEM hive")
     ap.add_argument("--json", action="store_true", help="print decoded fields as JSON")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--dma-fault", action="store_true", help="decode the MtkCameraHubDmaFault value")
+    mode.add_argument("--raw-luma", action="store_true", help="decode the MtkCameraRawLumaDiagData value")
     a = ap.parse_args(argv)
+    if (a.dma_fault or a.raw_luma) and a.hive:
+        ap.error("this mode expects the extracted binary value as hex or text")
     if bool(a.input) == bool(a.hive):
         ap.error("give either a hex input or --hive")
     if a.hive:
@@ -394,7 +517,8 @@ def main(argv=None):
             entry["error"] = f"no {VALUE} value"
         else:
             try:
-                entry["record"] = decode(data)
+                decoder = decode_dma_fault if a.dma_fault else decode_raw_luma if a.raw_luma else decode
+                entry["record"] = decoder(data)
             except ValueError as e:
                 entry["error"] = str(e)
         decoded.append(entry)
@@ -408,7 +532,12 @@ def main(argv=None):
             for k, v in sorted(e["other_values"].items()):
                 print(f"   {k} = {v:#x}")
         if "record" in e:
-            report(e["record"], sys.stdout)
+            if a.dma_fault:
+                report_dma_fault(e["record"], sys.stdout)
+            elif a.raw_luma:
+                report_raw_luma(e["record"], sys.stdout)
+            else:
+                report(e["record"], sys.stdout)
         else:
             print("  ", e["error"])
     return 0 if all("record" in e for e in decoded) else 1

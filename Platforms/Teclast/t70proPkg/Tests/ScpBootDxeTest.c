@@ -32,21 +32,56 @@ static unsigned Checks;
 
 static EFI_BOOT_SERVICES Boot;
 EFI_BOOT_SERVICES *gBS = &Boot;
-EFI_GUID gMediaTekPmicProtocolGuid, gEfiAcpiTableProtocolGuid;
+EFI_GUID gMediaTekPmicProtocolGuid, gEfiAcpiTableProtocolGuid, gEfiEventReadyToBootGuid;
 static UINT32 CoreUv, SramUv, Tune, TuneError, RailOps, FailOp;
 static BOOLEAN CoreEnabled, SramEnabled, NoPmic, NoAcpi, AcpiFault;
+static UINT32 IoPolicyMask, IoDisabledMask, IoWrongVoltage, IoActive, IoFailMask;
+static UINT32 IoSetCount, IoSetOrder[3];
+static CONST CHAR8 *CONST IoPmicNames[] = { "ldo_vio18", "ldo_vaux18", "ldo_vio28" };
+static CONST CHAR8 *CONST IoDtNames[] = { "ldo-vio18", "ldo-vaux18", "ldo-vio28" };
+static CONST UINT32 IoVoltages[] = { 1800000U, 1800000U, 2800000U };
+static CONST UINT32 IoRamps[] = { 2700U, 270U, 270U };
 static T70_SCP_STATUS Diagnostic;
+static T70_SCP_OPTICAL_STATUS OpticalDiagnostic;
+static BOOLEAN EnableLateOptical, OpticalEventClosed;
+static EFI_EVENT_NOTIFY OpticalNotify;
+static UINT8 OpticalEventToken;
+
+static EFI_STATUS EFIAPI CreateOpticalEvent (
+    UINT32 Type, EFI_TPL Tpl, EFI_EVENT_NOTIFY Notify, CONST VOID *Context,
+    CONST EFI_GUID *Group, EFI_EVENT *Event) {
+  MUST (Type == EVT_NOTIFY_SIGNAL && Tpl == TPL_CALLBACK && !Context &&
+        Group == &gEfiEventReadyToBootGuid);
+  if (!EnableLateOptical) return EFI_UNSUPPORTED;
+  OpticalNotify = Notify;
+  *Event = &OpticalEventToken;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI CloseOpticalEvent (EFI_EVENT Event) {
+  MUST (Event == &OpticalEventToken && !OpticalEventClosed);
+  OpticalEventClosed = TRUE;
+  return EFI_SUCCESS;
+}
+
+static int IoRailIndex (CONST CHAR8 *Name, CONST CHAR8 *CONST *Names) {
+  for (unsigned I = 0; I < ARRAY_SIZE (IoPmicNames); ++I)
+    if (!strcmp (Name, Names[I])) return (int)I;
+  return -1;
+}
 
 static BOOLEAN IsCore (CONST CHAR8 *Name) {
   MUST (!strcmp (Name,"buck_vcore_sshub") || !strcmp (Name,"ldo_vsram_others_sshub"));
   return !strcmp (Name,"buck_vcore_sshub");
 }
 static EFI_STATUS EFIAPI GetUv (CONST CHAR8 *N, UINT32 *V) {
-  *V = IsCore (N) ? CoreUv : SramUv;
+  int Id = IoRailIndex (N, IoPmicNames);
+  *V = Id >= 0 ? IoVoltages[Id] : (IsCore (N) ? CoreUv : SramUv);
   return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI GetOn (CONST CHAR8 *N, BOOLEAN *On) {
-  *On = IsCore (N) ? CoreEnabled : SramEnabled;
+  int Id = IoRailIndex (N, IoPmicNames);
+  *On = Id >= 0 ? (IoActive & (1U << Id)) != 0 : (IsCore (N) ? CoreEnabled : SramEnabled);
   return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI SetUv (CONST CHAR8 *N, UINT32 V) {
@@ -54,6 +89,15 @@ static EFI_STATUS EFIAPI SetUv (CONST CHAR8 *N, UINT32 V) {
   return ++RailOps == FailOp ? EFI_TIMEOUT : EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI SetOn (CONST CHAR8 *N, BOOLEAN On) {
+  int Id = IoRailIndex (N, IoPmicNames);
+  if (Id >= 0) {
+    UINT32 Bit = 1U << Id;
+    MUST (On && !(IoActive & Bit) && IoSetCount < ARRAY_SIZE (IoSetOrder) && RailOps == 0);
+    IoSetOrder[IoSetCount++] = (UINT32)Id;
+    if (IoFailMask & Bit) return EFI_DEVICE_ERROR;
+    IoActive |= Bit;
+    return EFI_SUCCESS;
+  }
   if (On) MUST (CoreUv >= 500000 && SramUv == 750000);
   if (IsCore (N)) CoreEnabled = On;
   else { if (On) MUST (CoreEnabled); SramEnabled = On; }
@@ -61,11 +105,19 @@ static EFI_STATUS EFIAPI SetOn (CONST CHAR8 *N, BOOLEAN On) {
 }
 static EFI_STATUS EFIAPI Install (EFI_ACPI_TABLE_PROTOCOL *This, VOID *Data, UINTN Bytes, UINTN *Key) {
   (void)This;
-  MUST (Bytes == 56 && sizeof (Diagnostic) == Bytes);
-  Diagnostic = *(T70_SCP_STATUS *)Data;
-  MUST (!memcmp (&Diagnostic.Header.Signature, "T7SC", 4) &&
-        !memcmp (&Diagnostic.Header.OemTableId, "T70SCP01", 8) &&
-        Diagnostic.Header.Length == 56 && Diagnostic.Header.Revision == 1);
+  EFI_ACPI_DESCRIPTION_HEADER *Header = Data;
+  if (!memcmp (&Header->Signature, "T7SC", 4)) {
+    MUST (Bytes == 56 && sizeof (Diagnostic) == Bytes);
+    Diagnostic = *(T70_SCP_STATUS *)Data;
+    MUST (!memcmp (&Header->OemTableId, "T70SCP01", 8) &&
+          Header->Length == 56 && Header->Revision == 1);
+  } else {
+    MUST (!memcmp (&Header->Signature, "T7SO", 4) &&
+          !memcmp (&Header->OemTableId, "T70OPT01", 8) &&
+          Header->Length == 80 && Header->Revision == 4 &&
+          Bytes == 80 && sizeof (OpticalDiagnostic) == Bytes);
+    OpticalDiagnostic = *(T70_SCP_OPTICAL_STATUS *)Data;
+  }
   *Key = 1;
   return AcpiFault ? EFI_DEVICE_ERROR : EFI_SUCCESS;
 }
@@ -139,6 +191,17 @@ static int NoShareNode, BadKey;
 static UINT32 ShareLength, DramDumpSize;
 static BOOLEAN UseNamedDump, IncompleteNamedDump, BadNamedDump, NoLegacyDump;
 static unsigned MapCalls, MapFail;
+static BOOLEAN MappedOptGpio, MappedOptLog, MappedOptState, FailOptGpio, FailOptLog;
+static UINT32 OpticalStatePage[SIZE_4KB / sizeof (UINT32)];
+static BOOLEAN LoggerPosted, LoggerLate, LoggerRacing;
+static UINT32 GpioModeWord, LoggerStart, LoggerEnd, LoggerDescriptor[6];
+static UINT8 LoggerRing[SCP_LOG_BYTES];
+static unsigned LoggerReads, LoggerEndReads;
+#define TEST_LOG_DRAM    (SHARE_BASE + 0x3CA700U)
+#define TEST_LOG_PAGE    (TEST_LOG_DRAM & ~(UINTN)(SIZE_4KB - 1U))
+static BOOLEAN EnableBootLogger, MappedBootLogger, LoggerAcknowledged;
+static UINT32 BootLoggerPointer, BootLoggerCommands, BootLoggerFrame[6];
+static UINT32 BootLoggerData[512];
 #define READY_WORD 0xC0000U   // the SCP reports its TCM size
 #define SENSOR_REPLY_VALID 0U
 #define SENSOR_REPLY_NONE  1U
@@ -170,7 +233,10 @@ static UINT32 *Rec32 (UINTN A) {
 
 static UINT32 PendingBits (UINTN Box) {
   UINT32 Bits = Box == OTHER_READY_BOX ? Mbox1Pending : OtherPending;
-  if (Box == STOCK_READY_BOX) MUST (Mapped3);
+  if (Box == STOCK_READY_BOX) {
+    MUST (Mapped3);
+    if (LoggerPosted && !LoggerAcknowledged && (!LoggerLate || SleepSends != 0)) Bits |= 1U << SCP_LOG_SLOT;
+  }
   if (Box == OTHER_READY_BOX && AckDueUs && TimeUs >= AckDueUs) {
     MUST (Locked);
     Mbox1Pending |= 1U << 21;
@@ -207,7 +273,13 @@ UINT32 EFIAPI MmioRead32 (UINTN A) {
     case ULPOSC2_CON1: return Con[1];
     case ULPOSC2_CON2: return Con[2];
     case AWAKE_REQ: return AwakeStuck ? AwakeReq : AwakeReq & ~(BIT0 | BIT1);
+    case SCP_OPT_GPIO_MODE: MUST (MappedOptGpio && !Released); return GpioModeWord;
+    case SCP_LOG_START: MUST (MappedOptLog && Locked); return LoggerStart;
+    case SCP_LOG_END:
+      MUST (MappedOptLog && Locked);
+      return LoggerEnd + ((LoggerRacing && (LoggerEndReads++ & 1U)) ? 1U : 0U);
     case MBOX1_SET: ScpBus (); return BlockRequest && BlockRequest == SyncSends ? BIT2 : 0;
+    case MBOX3_SET: ScpBus (); return 0;
     case SENSOR_BOX + 0x100: ScpBus (); return Mbox2OutPending | (SensorStuckBusy ? SENSOR_OUT_BIT : 0U);
     case SENSOR_BOX + 0x10C: ScpBus (); return Mbox2Pending;
     case OTHER_READY_BOX + 0x10C:
@@ -218,6 +290,26 @@ UINT32 EFIAPI MmioRead32 (UINTN A) {
       ReadBox = A - 0x78;
       MUST (ReadBox == ReadyBox && (PendingBits (ReadBox) & READY_BIT));
       return ReadyWord;
+  }
+  if (A >= MBOX3 + SCP_LOG_SLOT * 8U && A < MBOX3 + SCP_LOG_SLOT * 8U + sizeof (LoggerDescriptor)) {
+    ScpBus ();
+    MUST (PendingBits (MBOX3) & (1U << SCP_LOG_SLOT));
+    return LoggerDescriptor[(A - (MBOX3 + SCP_LOG_SLOT * 8U)) / 4U];
+  }
+  if (A >= TEST_LOG_DRAM && A < TEST_LOG_DRAM + sizeof (BootLoggerData)) {
+    MUST (MappedBootLogger && (A & 3U) == 0);
+    return BootLoggerData[(A - TEST_LOG_DRAM) / 4U];
+  }
+  if (A >= SCP_OPT_STATE && A < SCP_OPT_STATE + SIZE_4KB) {
+    MUST (MappedOptState && Locked && (A & 3U) == 0);
+    return OpticalStatePage[(A - SCP_OPT_STATE) / 4U];
+  }
+  if (A >= SCP_LOG_BUFFER && A < SCP_LOG_BUFFER + SCP_LOG_BYTES) {
+    UINT32 Word;
+    MUST (MappedOptLog && Locked && (A & 3U) == 0);
+    ++LoggerReads;
+    memcpy (&Word, LoggerRing + (A - SCP_LOG_BUFFER), sizeof (Word));
+    return Word;
   }
   if (A >= SENSOR_BOX + SLOT_SENSOR_READY_IN * 8U &&
       A < SENSOR_BOX + SLOT_SENSOR_READY_IN * 8U + 7U * sizeof (UINT32)) {
@@ -233,6 +325,17 @@ UINT32 EFIAPI MmioRead32 (UINTN A) {
 UINT32 EFIAPI MmioWrite32 (UINTN A, UINT32 V) {
   UINT32 *R = Rec32 (A);
   if (R) { *R = V; return V; }
+  if (A >= TEST_LOG_DRAM && A < TEST_LOG_DRAM + 32U) {
+    MUST (MappedBootLogger && (A & 3U) == 0);
+    BootLoggerData[(A - TEST_LOG_DRAM) / 4U] = V;
+    return V;
+  }
+  if (A >= MBOX3 + 24U && A < MBOX3 + 48U) {
+    ScpBus ();
+    MUST (EnableBootLogger && LoggerAcknowledged);
+    BootLoggerFrame[(A - MBOX3 - 24U) / 4U] = V;
+    return V;
+  }
   switch (A) {
     case CLK_CFG_0_SET:
       ClkCfg0 |= V;
@@ -259,13 +362,36 @@ UINT32 EFIAPI MmioWrite32 (UINTN A, UINT32 V) {
       if (!AwakeStuck) Locked = V == AWAKE_LOCK;
       return V;
     case AWAKE_CLEAR: MUST (V == AwakeReq); AwakeReq = 0; LockWrites++; return V;
+    case SCP_LOG_DRAM_PTR:
+      ScpBus ();
+      MUST (MappedBootLogger && !LoggerAcknowledged && V == TEST_LOG_DRAM);
+      MUST (BootLoggerData[0] == 0x504C5402U && BootLoggerData[1] == 24U &&
+            BootLoggerData[2] == 0 && BootLoggerData[3] == 24U &&
+            BootLoggerData[4] == 32U && BootLoggerData[5] == 0x100000U);
+      BootLoggerPointer = V;
+      return V;
+    case MBOX3_SET:
+      ScpBus ();
+      MUST (MappedBootLogger && LoggerAcknowledged && V == BIT3);
+      MUST (!BootLoggerFrame[3] && !BootLoggerFrame[4] && !BootLoggerFrame[5]);
+      if (BootLoggerCommands == 0) {
+        MUST (BootLoggerFrame[0] == SCP_LOG_INIT && BootLoggerFrame[1] == TEST_LOG_DRAM &&
+              BootLoggerFrame[2] == 0x180000U);
+      } else {
+        MUST (BootLoggerCommands == 1 && BootLoggerFrame[0] == SCP_LOG_ENABLE_CMD &&
+              BootLoggerFrame[1] == SCP_LOG_DRAM_OFF && !BootLoggerFrame[2] &&
+              BootLoggerData[2] == 0);
+      }
+      ++BootLoggerCommands;
+      return V;
     case SCP_CFG_SPM_CLEAR:
       MUST (SpmCount < 8);
       SpmClearWrites[SpmCount++] = V;
       if (V == 0xFF) { MUST (!(ClkCfg0 & SCP_SEL_PDN)); Note (EvSpmFF); }
       else {
         ScpBus ();
-        MUST (V == 1 && (ReadyCleared || ReadBox == ReadyBox || (Mbox2Pending & SENSOR_IN_BIT)));
+        MUST (V == 1 && (ReadyCleared || ReadBox == ReadyBox || (Mbox2Pending & SENSOR_IN_BIT) ||
+                         (BootLoggerPointer != 0 && !LoggerAcknowledged)));
         SpmClear = TRUE;
       }
       return V;
@@ -279,6 +405,9 @@ UINT32 EFIAPI MmioWrite32 (UINTN A, UINT32 V) {
         MUST (A == ReadBox + 0x10C && !ReadyCleared);
         ReadyCleared = TRUE;
         Note (EvReady);
+      } else if (A == STOCK_READY_BOX + 0x10C && V == (1U << SCP_LOG_SLOT)) {
+        MUST (MappedBootLogger && !LoggerAcknowledged && BootLoggerPointer == TEST_LOG_DRAM);
+        LoggerAcknowledged = TRUE;
       } else {
         MUST (A == OTHER_READY_BOX + 0x10C && V == (1U << 21));
         Mbox1Pending &= ~V;
@@ -348,7 +477,10 @@ BOOLEAN EFIAPI DebugPrintLevelEnabled (CONST UINTN ErrorLevel) { (void)ErrorLeve
 VOID EFIAPI MemoryFence (VOID) {}
 VOID *EFIAPI ZeroMem (VOID *B, UINTN L) { return memset (B, 0, L); }
 VOID *EFIAPI SetMem (VOID *B, UINTN L, UINT8 V) { return memset (B, V, L); }
+INTN EFIAPI CompareMem (CONST VOID *A, CONST VOID *B, UINTN L) { return memcmp (A, B, L); }
 INTN EFIAPI AsciiStrCmp (CONST CHAR8 *A, CONST CHAR8 *B) { return strcmp (A, B); }
+UINTN EFIAPI AsciiStrLen (CONST CHAR8 *String) { return strlen (String); }
+CHAR8 *EFIAPI AsciiStrStr (CONST CHAR8 *String, CONST CHAR8 *Search) { return strstr (String, Search); }
 UINT64 EFIAPI DivU64x32 (UINT64 D, UINT32 S) { return D / S; }
 
 static void DeliverSensorReply (void) {
@@ -419,6 +551,10 @@ VOID EFIAPI ArmCallSmc (ARM_SMC_ARGS *Args) {
 
 // Device tree: big-endian property buffers.
 static UINT8 RegProp[16], TblProp[14 * 12], DumpSize[4], LegacyDump[20], NamedDump[20];
+STATIC UINT8 IoMin[3][4], IoMax[3][4], IoRamp[3][4];
+#define IO_PMIC_NODE       300
+#define IO_REGULATOR_NODE  301
+#define IO_FIRST_RAIL_NODE 310
 static void Put (UINT8 *P, UINT32 V) { P[0] = (UINT8)(V >> 24); P[1] = (UINT8)(V >> 16); P[2] = (UINT8)(V >> 8); P[3] = (UINT8)V; }
 static void BuildTree (void) {
   static CONST UINT32 Sizes[14] = { 0, 0xCA700, 0x100000, 0x180000, 0x200000, 0xA000, 0x100, 0x19000,
@@ -436,6 +572,11 @@ static void BuildTree (void) {
     Put (TblProp + I * 12 + 8, I == 9 ? TableAlign9 : 0);
   }
   Put (DumpSize, 0x200000);
+  for (UINTN I = 0; I < ARRAY_SIZE (IoVoltages); ++I) {
+    Put (IoMin[I], IoVoltages[I]);
+    Put (IoMax[I], IoVoltages[I] + ((IoWrongVoltage & (1U << I)) != 0));
+    Put (IoRamp[I], IoRamps[I]);
+  }
 }
 INT32 EFIAPI FdtCheckHeader (CONST VOID *Fdt) { return Fdt == (CONST VOID *)(UINTN)FDT_ADDR ? 0 : -1; }
 INT32 EFIAPI FdtNodeOffsetByCompatible (CONST VOID *Fdt, INT32 Start, CONST CHAR8 *C) {
@@ -444,12 +585,52 @@ INT32 EFIAPI FdtNodeOffsetByCompatible (CONST VOID *Fdt, INT32 Start, CONST CHAR
   if (!strcmp (C, "mediatek,scp")) return Start < 0 ? 200 : -1;
   return -1;
 }
-INT32 EFIAPI FdtParentOffset (CONST VOID *Fdt, INT32 Node) { (void)Fdt; return Node == 100 ? 50 : -1; }
+INT32 EFIAPI FdtPathOffset (CONST VOID *Fdt, CONST CHAR8 *Path) {
+  MUST (Fdt == (CONST VOID *)(UINTN)FDT_ADDR);
+  return !strcmp (Path, "/soc/pwrap@10026000/mt6366/mt6358regulator") ? IO_REGULATOR_NODE : -1;
+}
+INT32 EFIAPI FdtSubnodeOffset (CONST VOID *Fdt, INT32 Parent, CONST CHAR8 *Name) {
+  int Id = IoRailIndex (Name, IoDtNames);
+  MUST (Fdt == (CONST VOID *)(UINTN)FDT_ADDR && Parent == IO_REGULATOR_NODE);
+  return Id >= 0 ? IO_FIRST_RAIL_NODE + Id : -1;
+}
+INT32 EFIAPI FdtParentOffset (CONST VOID *Fdt, INT32 Node) {
+  (void)Fdt;
+  if (Node == IO_REGULATOR_NODE) return IO_PMIC_NODE;
+  return Node == 100 ? 50 : -1;
+}
 INT32 EFIAPI FdtAddressCells (CONST VOID *Fdt, INT32 Node) { (void)Fdt; return Node == 50 ? 2 : -1; }
 INT32 EFIAPI FdtSizeCells (CONST VOID *Fdt, INT32 Node) { (void)Fdt; return Node == 50 ? 2 : -1; }
 CONST VOID *EFIAPI FdtGetProp (CONST VOID *Fdt, INT32 Node, CONST CHAR8 *Name, INT32 *Length) {
   static CONST char Key[] = "mediatek,reserve-memory-scp_share", Wrong[] = "mediatek,reserve-memory-scp_shar";
   (void)Fdt;
+  if (Node == IO_REGULATOR_NODE && !strcmp (Name, "compatible")) {
+    *Length = sizeof ("mediatek,mt6358-regulator");
+    return "mediatek,mt6358-regulator";
+  }
+  if (Node == IO_PMIC_NODE && !strcmp (Name, "compatible")) {
+    *Length = sizeof ("mediatek,mt6366");
+    return "mediatek,mt6366";
+  }
+  if (Node >= IO_FIRST_RAIL_NODE && Node < IO_FIRST_RAIL_NODE + 3) {
+    unsigned Id = (unsigned)(Node - IO_FIRST_RAIL_NODE);
+    UINT32 Bit = 1U << Id;
+    if (!strcmp (Name, "status") && (IoDisabledMask & Bit)) {
+      *Length = sizeof ("disabled");
+      return "disabled";
+    }
+    if (!strcmp (Name, "compatible")) {
+      *Length = sizeof ("regulator-fixed");
+      return "regulator-fixed";
+    }
+    if (!strcmp (Name, "regulator-always-on") && (IoPolicyMask & Bit)) {
+      *Length = 0;
+      return "";
+    }
+    if (!strcmp (Name, "regulator-min-microvolt")) { *Length = 4; return IoMin[Id]; }
+    if (!strcmp (Name, "regulator-max-microvolt")) { *Length = 4; return IoMax[Id]; }
+    if (!strcmp (Name, "regulator-enable-ramp-delay")) { *Length = 4; return IoRamp[Id]; }
+  }
   if (Node == 100 && !strcmp (Name, "reg")) { *Length = 16; return RegProp; }
   if (Node == 200 && !strcmp (Name, "scp-mem-key")) {
     *Length = BadKey ? (INT32)sizeof (Wrong) : (INT32)sizeof (Key);
@@ -480,21 +661,59 @@ CONST VOID *EFIAPI FdtGetProp (CONST VOID *Fdt, INT32 Node, CONST CHAR8 *Name, I
 static EFI_STATUS EFIAPI FakeDescriptor (EFI_PHYSICAL_ADDRESS B, EFI_GCD_MEMORY_SPACE_DESCRIPTOR *D) {
   memset (D, 0, sizeof (*D)); D->BaseAddress = B; D->Length = SIZE_4KB;
   D->GcdMemoryType = B == SCP_CFG ? EfiGcdMemoryTypeNonExistent : EfiGcdMemoryTypeMemoryMappedIo;
+  if ((B == SCP_OPT_GPIO && FailOptGpio) || (B == SCP_LOG_TCM && FailOptLog)) return EFI_NOT_FOUND;
+  if (B == TEST_LOG_PAGE) {
+    if (EnableBootLogger) {
+      D->GcdMemoryType = EfiGcdMemoryTypeSystemMemory;
+      D->Length = SCP_LOG_MEM_BYTES;
+      D->Capabilities = EFI_MEMORY_UC;
+    }
+    return EFI_SUCCESS;
+  }
+  if (B == SCP_OPT_GPIO || B == SCP_LOG_TCM || B == SCP_OPT_STATE) return EFI_SUCCESS;
   return MapFail && ++MapCalls >= MapFail ? EFI_NOT_FOUND : EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI FakeAdd (EFI_GCD_MEMORY_TYPE T, EFI_PHYSICAL_ADDRESS B, UINT64 L, UINT64 C) {
   MUST (T == EfiGcdMemoryTypeMemoryMappedIo && B == SCP_CFG && L == SIZE_4KB && C == EFI_MEMORY_UC); return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI FakeAttr (EFI_PHYSICAL_ADDRESS B, UINT64 L, UINT64 A) {
+  if (B == TEST_LOG_PAGE) {
+    MUST (EnableBootLogger && A == EFI_MEMORY_UC &&
+          L == ALIGN_VALUE (TEST_LOG_DRAM - TEST_LOG_PAGE + 32U + 0x100000U, SIZE_4KB));
+    MappedBootLogger = TRUE;
+    return EFI_SUCCESS;
+  }
   MUST (L == SIZE_4KB && A == EFI_MEMORY_UC);
   if (B == STOCK_READY_BOX) Mapped3 = TRUE;
   if (B == SENSOR_BOX) Mapped2 = TRUE;
+  if (B == SCP_OPT_GPIO) MappedOptGpio = TRUE;
+  if (B == SCP_LOG_TCM) MappedOptLog = TRUE;
+  if (B == SCP_OPT_STATE) MappedOptState = TRUE;
   return EFI_SUCCESS;
 }
 
 static void Reset (void) {
+  static const UINT32 StockLogger[] = { 0x4C4F4701U, 0xBEC08U, 0xBE008U, 0xBE004U, 0xBE000U, 0xC00U };
   memset (&Diagnostic, 0, sizeof (Diagnostic));
+  memset (&OpticalDiagnostic, 0, sizeof (OpticalDiagnostic));
+  memset (LoggerRing, 0, sizeof (LoggerRing));
+  memcpy (LoggerDescriptor, StockLogger, sizeof (StockLogger));
+  LoggerStart = LoggerEnd = 0;
+  LoggerReads = LoggerEndReads = 0;
+  GpioModeWord = 0x11221111U;
+  LoggerPosted = LoggerLate = LoggerRacing = FALSE;
+  EnableBootLogger = MappedBootLogger = LoggerAcknowledged = FALSE;
+  BootLoggerPointer = BootLoggerCommands = 0;
+  memset (BootLoggerFrame, 0, sizeof (BootLoggerFrame));
+  memset (BootLoggerData, 0, sizeof (BootLoggerData));
+  MappedOptGpio = MappedOptLog = MappedOptState = FailOptGpio = FailOptLog = FALSE;
+  memset (OpticalStatePage, 0, sizeof (OpticalStatePage));
+  EnableLateOptical = OpticalEventClosed = FALSE;
+  OpticalNotify = NULL;
   CoreEnabled = SramEnabled = NoPmic = NoAcpi = AcpiFault = FALSE;
+  IoPolicyMask = IoDisabledMask = IoWrongVoltage = IoActive = IoFailMask = 0;
+  IoSetCount = 0;
+  memset (IoSetOrder, 0, sizeof (IoSetOrder));
   CoreUv = SramUv = 500000; Tune = TuneError = RailOps = FailOp = 0;
   memset (Record, 0xA5, sizeof (Record));
   memset (Order, 0, sizeof (Order)); OrderCount = 0;
@@ -829,8 +1048,194 @@ static void PowerTest (void) {
   Reset (); NoAcpi = TRUE; Run (); CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE);
 }
 
+static void AppendLoggerText (const char *Text) {
+  while (*Text) {
+    LoggerRing[LoggerEnd] = (UINT8)*Text++;
+    LoggerEnd = (LoggerEnd + 1U) % SCP_LOG_BYTES;
+  }
+}
+
+static void OpticalCapture (void) {
+  Reset (); Run ();
+  CHECK (OpticalDiagnostic.Data.Flags == OPT_PIN_MODE && OpticalDiagnostic.Data.PinModes == 0x22);
+  CHECK (!MappedOptLog && LoggerReads == 0);
+
+  Reset ();
+  // One wrapped stock message and two errors in complete lines. Ignore a
+  // similarly named non-optical log and an incomplete trailing record.
+  LoggerPosted = TRUE; LoggerEnd = SCP_LOG_BYTES - 17U;
+  AppendLoggerText ("I.[ALS/PS]  stk3x1x_detect 2051: deviceId: = 0x1a\n");
+  AppendLoggerText ("E.i2c transfer error, ret = -2\n");
+  AppendLoggerText ("E.[ALS/PS]  stk3x1x_detect 2052: i2c transfer error, ret = -121\n");
+  AppendLoggerText ("E.[ALS/PS]  init_stk3x1x 2060: probe fail -19\n");
+  AppendLoggerText ("E.[ALS/PS]  init_stk3x1x 2070: device register fail -5\n");
+  AppendLoggerText ("E.[ALS/PS]  init_stk3x1x 2071: probe fail -1");
+  Run ();
+  CHECK (OpticalDiagnostic.Data.Flags == (OPT_PIN_MODE | OPT_LOG_DESCRIPTOR |
+         OPT_LOG_SNAPSHOT | OPT_DEVICE_ID | OPT_PROBE_STATUS | OPT_I2C_STATUS | OPT_REGISTER_STATUS));
+  CHECK (OpticalDiagnostic.Data.DeviceId == 0x1a && OpticalDiagnostic.Data.ProbeStatus == -19);
+  CHECK (OpticalDiagnostic.Data.I2cStatus == -121 && OpticalDiagnostic.Data.RegisterStatus == -5);
+  CHECK (LoggerReads != 0 && LoggerReads <= 2U * (SCP_LOG_BYTES / 4U + 1U));
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && SleepSends == 1 && LockWrites == 10);
+
+  Reset (); LoggerPosted = LoggerLate = TRUE;
+  AppendLoggerText ("E.[ALS/PS]  init_stk3x1x 2060: probe fail -110\n");
+  AppendLoggerText ("E.[ALS/PS]  init_stk3x1x 2060: probe fail -2147483649\n");
+  AppendLoggerText ("I.[ALS/PS]  stk3x1x_detect 2051: deviceId: = 0x100\n");
+  Run ();
+  CHECK ((OpticalDiagnostic.Data.Flags & (OPT_LOG_SNAPSHOT | OPT_PROBE_STATUS | OPT_DEVICE_ID)) ==
+         (OPT_LOG_SNAPSHOT | OPT_PROBE_STATUS));
+  CHECK (OpticalDiagnostic.Data.ProbeStatus == -110);
+
+  Reset (); LoggerPosted = TRUE; LoggerDescriptor[2] += 4U; Run ();
+  CHECK (OpticalDiagnostic.Data.Flags == (OPT_PIN_MODE | OPT_LOG_DESCRIPTOR));
+  CHECK (!MappedOptLog && LoggerReads == 0);
+
+  Reset (); LoggerPosted = TRUE; LoggerEnd = SCP_LOG_BYTES; Run ();
+  CHECK (OpticalDiagnostic.Data.Flags == (OPT_PIN_MODE | OPT_LOG_DESCRIPTOR));
+  CHECK (MappedOptLog && LoggerReads == 0 && Dropped ());
+
+  Reset (); LoggerPosted = LoggerRacing = TRUE;
+  AppendLoggerText ("E.[ALS/PS]  init_stk3x1x 2060: probe fail -5\n");
+  Run ();
+  CHECK (OpticalDiagnostic.Data.Flags == (OPT_PIN_MODE | OPT_LOG_DESCRIPTOR));
+  CHECK (LoggerReads != 0 && R (0) == MTK_SCP_HANDOFF_SIGNATURE);
+
+  Reset (); LoggerPosted = FailOptGpio = FailOptLog = TRUE; Run ();
+  CHECK (OpticalDiagnostic.Data.Flags == OPT_LOG_DESCRIPTOR && LoggerReads == 0);
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && LockWrites == 10);
+}
+
+static void OpticalControllerErrors (void) {
+  Reset ();
+  LoggerPosted = TRUE;
+  LoggerEnd = SCP_LOG_BYTES - 23U;
+  AppendLoggerText ("[I2C-SCP] 770: i2c2: addr=0x48,ACK error=0x80000002\n");
+  AppendLoggerText ("[I2C-SCP] 788: i2c2: addr=0x48,BUS error=0x120\n");
+  AppendLoggerText ("[I2C-SCP] 770: i2c2: addr=0x2c,ACK error=0x2\n");
+  AppendLoggerText ("[I2C-SCP] 788: i2c1: addr=0x48,BUS error=0x20\n");
+  AppendLoggerText ("[I2C-SCP] 788: i2c2: addr=0x48,BUS error=0x100000020\n");
+  AppendLoggerText ("[I2C-SCP] 770: i2c2: addr=0x48,ACK error=0x0\n");
+  AppendLoggerText ("[I2C-SCP] 770: i2c2: addr=0x48,ACK error=0x4");
+  Run ();
+  CHECK (OpticalDiagnostic.Data.Flags == (OPT_PIN_MODE | OPT_LOG_DESCRIPTOR |
+          OPT_LOG_SNAPSHOT | OPT_CONTROLLER_ACK | OPT_CONTROLLER_BUS));
+  CHECK (OpticalDiagnostic.Data.ControllerAck == 0x80000002U &&
+         OpticalDiagnostic.Data.ControllerBus == 0x120U);
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && SleepSends == 1 && LockWrites == 10);
+
+  Reset ();
+  LoggerPosted = TRUE;
+  AppendLoggerText ("[I2C-SCP] 770: i2c2: addr=0x2c,ACK error=0x2\n");
+  AppendLoggerText ("[I2C-SCP] 788: i2c12: addr=0x48,BUS error=0x120\n");
+  AppendLoggerText ("[I2C-SCP] 761: i2c2: poll wait fail transfer_time:100000\n");
+  AppendLoggerText ("other i2c2: addr=0x48,ACK error=0x2\n");
+  Run ();
+  CHECK (OpticalDiagnostic.Data.Flags == (OPT_PIN_MODE | OPT_LOG_DESCRIPTOR | OPT_LOG_SNAPSHOT));
+}
+
+static void OpticalAtReadyToBoot (void) {
+  Reset (); EnableLateOptical = TRUE; Run ();
+  CHECK (OpticalNotify != NULL && OpticalDiagnostic.Data.Flags == 0 &&
+         R (0) == MTK_SCP_HANDOFF_SIGNATURE);
+  LoggerPosted = TRUE;
+  AppendLoggerText ("I.module init stk3x1x fail on task 1\n");
+  AppendLoggerText ("I.dts name stk3x1x key slave_addr can't find\n");
+  OpticalStatePage[0xCE4 / 4U] = 0x4D7B3U;
+  OpticalStatePage[0xCE8 / 4U] = 1U;
+  OpticalStatePage[0xCEC / 4U] = 0x2019ACU;
+  OpticalStatePage[0x4C8 / 4U] = 0x47DBCU;
+  OpticalStatePage[0x4CC / 4U] = 0x47DF6U;
+  OpticalStatePage[0x4D4 / 4U] = 0x47E30U;
+  OpticalNotify (&OpticalEventToken, NULL);
+  CHECK (OpticalEventClosed && !Locked && LockWrites == 12);
+  CHECK (OpticalDiagnostic.Data.Flags == (OPT_PIN_MODE | OPT_LOG_DESCRIPTOR | OPT_LOG_SNAPSHOT |
+         OPT_STATE_LAYOUT | OPT_INIT_ENTERED | OPT_MODULE_FAILED | OPT_LOOKUP_FAILED | OPT_LATE_SAMPLE));
+
+  Reset (); EnableLateOptical = TRUE; Run ();
+  OpticalStatePage[0xCE4 / 4U] = 0x4D7B3U;
+  OpticalStatePage[0xCE8 / 4U] = 1U;
+  OpticalStatePage[0xCEC / 4U] = 0x2019ACU;
+  OpticalStatePage[0x4C8 / 4U] = 0x47DBCU;
+  OpticalStatePage[0x4CC / 4U] = 0x47DF6U;
+  OpticalStatePage[0x4D4 / 4U] = 0x47E30U;
+  OpticalStatePage[0x570 / 4U] = 0x4802U;
+  OpticalStatePage[0x580 / 4U] = 400000U;
+  OpticalStatePage[0x584 / 4U] = 11U << 16;
+  OpticalStatePage[0x4E8 / 4U] = 0x13U;
+  OpticalStatePage[0x504 / 4U] = 1U;
+  OpticalNotify (&OpticalEventToken, NULL);
+  CHECK (OpticalDiagnostic.Data.Flags == (OPT_PIN_MODE | OPT_STATE_LAYOUT | OPT_INIT_ENTERED |
+          OPT_BUS_READY | OPT_ACCEPTED_ID | OPT_SENSOR_INIT | OPT_BOARD_ROUTE | OPT_LATE_SAMPLE));
+  CHECK (OpticalDiagnostic.Data.DeviceId == 0x13 && !Locked && LoggerReads == 0);
+
+  Reset (); EnableLateOptical = TRUE; Run ();
+  OpticalStatePage[0x4E8 / 4U] = 0x13U;
+  OpticalNotify (&OpticalEventToken, NULL);
+  CHECK (OpticalDiagnostic.Data.Flags == (OPT_PIN_MODE | OPT_LATE_SAMPLE));
+  CHECK (OpticalDiagnostic.Data.DeviceId == 0);
+
+  Reset (); EnableLateOptical = TRUE; Run ();
+  UINT64 Before = TimeUs;
+  AwakeStuck = TRUE;
+  OpticalNotify (&OpticalEventToken, NULL);
+  CHECK (OpticalDiagnostic.Data.Flags == OPT_PIN_MODE && !MappedOptState && !MappedOptLog);
+  CHECK (TimeUs - Before < 5000U && !Locked && AwakeReq == 0);
+}
+
+static void StockBootLogger (void) {
+  STATIC CONST CHAR8 Log[] = "[I2C-SCP] 770: i2c2: addr=0x48,ACK error=0x2\n"
+                             "[I2C-SCP] 770: i2c2: addr=0x2c,ACK error=0x6\n";
+  Reset (); EnableLateOptical = EnableBootLogger = LoggerPosted = TRUE;
+  Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && BootLoggerCommands == 1 &&
+         LoggerAcknowledged && BootLoggerData[2] == 1 && !Locked);
+  memcpy ((UINT8 *)BootLoggerData + 32U, Log, sizeof (Log) - 1U);
+  BootLoggerData[7] = sizeof (Log) - 1U;
+  OpticalNotify (&OpticalEventToken, NULL);
+  CHECK (OpticalEventClosed && BootLoggerCommands == 2 && BootLoggerData[2] == 0 && !Locked);
+  CHECK ((OpticalDiagnostic.Data.Flags & (OPT_BOOT_LOGGER | OPT_DRAM_SNAPSHOT |
+          OPT_CONTROLLER_ACK | OPT_CONTROLLER_BUS)) ==
+         (OPT_BOOT_LOGGER | OPT_DRAM_SNAPSHOT | OPT_CONTROLLER_ACK));
+  CHECK (OpticalDiagnostic.Data.ControllerAck == 2U);
+
+  Reset (); EnableBootLogger = LoggerPosted = TRUE; LoggerDescriptor[1] += 4U; Run ();
+  CHECK (!MappedBootLogger && !LoggerAcknowledged && BootLoggerCommands == 0);
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE);
+
+  Reset (); EnableBootLogger = LoggerPosted = TRUE; AckDrop = 1U; Run ();
+  CHECK (BootLoggerCommands == 1 && BootLoggerData[2] == 0 && Dropped () && !Locked);
+  CHECK (R (0) == 0 && R (0x0C) == MTK_SCP_STEP_SYNC);
+}
+
+static void OpticalStockIoPolicy (void) {
+  Reset (); IoPolicyMask = IoActive = 7U; Run ();
+  UINT64 BaselineTime = TimeUs;
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && IoSetCount == 0);
+  CHECK (OpticalDiagnostic.Data.IoPolicy == 7U && OpticalDiagnostic.Data.IoPowered == 7U &&
+         OpticalDiagnostic.Data.IoStarted == 0);
+
+  Reset (); IoPolicyMask = 7U; IoActive = 2U; Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && TimeUs == BaselineTime + 2700U + 270U);
+  CHECK (IoActive == 7U && IoSetCount == 2 && IoSetOrder[0] == 0 && IoSetOrder[1] == 2);
+  CHECK (OpticalDiagnostic.Data.IoPolicy == 7U && OpticalDiagnostic.Data.IoPowered == 7U &&
+         OpticalDiagnostic.Data.IoStarted == 5U);
+
+  Reset (); IoPolicyMask = 7U; IoFailMask = 1U; Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && IoSetCount == 3);
+  CHECK (OpticalDiagnostic.Data.IoPolicy == 7U && OpticalDiagnostic.Data.IoPowered == 6U &&
+         OpticalDiagnostic.Data.IoStarted == 6U);
+
+  Reset (); IoPolicyMask = 7U; IoDisabledMask = 1U; IoWrongVoltage = 2U; BuildTree (); Run ();
+  CHECK (R (0) == MTK_SCP_HANDOFF_SIGNATURE && IoSetCount == 1 && IoSetOrder[0] == 2);
+  CHECK (OpticalDiagnostic.Data.IoPolicy == 4U && OpticalDiagnostic.Data.IoPowered == 4U &&
+         OpticalDiagnostic.Data.IoStarted == 4U);
+}
+
 int main (void) {
   Boot.LocateProtocol = Locate;
+  Boot.CreateEventEx = CreateOpticalEvent;
+  Boot.CloseEvent = CloseOpticalEvent;
   Dxe.GetMemorySpaceDescriptor = FakeDescriptor;
   Dxe.AddMemorySpace = FakeAdd;
   Dxe.SetMemorySpaceAttributes = FakeAttr;
@@ -841,6 +1246,11 @@ int main (void) {
   PowerTest ();
   Failures ();
   RealTable ();
+  OpticalCapture ();
+  OpticalControllerErrors ();
+  OpticalAtReadyToBoot ();
+  StockBootLogger ();
+  OpticalStockIoPolicy ();
   printf ("ScpBootDxeTest: %u checks passed\n", Checks);
   return 0;
 }

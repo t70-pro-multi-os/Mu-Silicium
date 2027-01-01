@@ -9,6 +9,13 @@
 
 [Sources]
   DeviceBootManager.c
+  ChargerMode.c
+  ChargerMode.h
+  ChargerArtwork.c
+  ChargerArtwork.h
+  ChargerCore.c
+  ChargerCore.h
+  ../T70LkBoot.h
   T70Setup.h
   GpuMemoryPolicy.h
   UsbBootProfile.c
@@ -57,7 +64,11 @@
   gEfiSimpleTextInProtocolGuid
   gEfiSimpleTextOutProtocolGuid
   gEfiGraphicsOutputProtocolGuid
+  gEfiDecompressProtocolGuid ## SOMETIMES_CONSUMES
   gMediaTekGpioProtocolGuid ## CONSUMES
+  gMediaTekPmicProtocolGuid ## SOMETIMES_CONSUMES
+  gMediaTekPmicBatteryAdcProtocolGuid ## SOMETIMES_CONSUMES
+  gStockPowerReadOnlyProtocolGuid ## SOMETIMES_CONSUMES
   gEfiSimpleTextInputExProtocolGuid
   gEfiSimplePointerProtocolGuid
   gEfiAbsolutePointerProtocolGuid

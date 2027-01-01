@@ -52,7 +52,7 @@ def main():
     env=os.environ.copy();host=["--enable-tcg","--enable-fdt=system","--enable-pixman"]
     if MAC:
         brew=subprocess.check_output(["brew","--prefix"],text=True).strip()
-        host+=["--enable-hvf","--enable-png","--enable-vnc",
+        host+=["--enable-hvf","--enable-png","--enable-vnc","--enable-cocoa",
                f"--extra-cflags=-I{brew}/include",f"--extra-ldflags=-L{brew}/lib"]
     else:
         deps.mkdir(exist_ok=True)

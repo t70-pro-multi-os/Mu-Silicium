@@ -13,6 +13,11 @@
   BUILD_TARGETS = DEBUG|RELEASE
   SKUID_IDENTIFIER = DEFAULT
 
+[BuildOptions]
+!ifdef T70_CAMERA_MAIN_ISP
+  *_*_*_ASLPP_FLAGS = -DT70_CAMERA_MAIN_ISP=1
+!endif
+
 [LibraryClasses]
   PcdLib|MdePkg/Library/BasePcdLibNull/BasePcdLibNull.inf
   RegisterFilterLib|MdePkg/Library/RegisterFilterLibNull/RegisterFilterLibNull.inf

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import runpy
 import shutil
 import struct
 import subprocess
@@ -19,8 +20,9 @@ import uuid
 import zlib
 
 sys.dont_write_bytecode = True
+import macos_volume
 from xnu_adt import read_nodes
-from xnu_paths import OUT, RELEASE
+from xnu_paths import OUT, RELEASE, disk_tool
 
 HERE = Path(__file__).resolve().parent
 MU = HERE.parents[3]
@@ -51,7 +53,7 @@ def apfs_size(f, offset, limit):
             0 < count <= limit // block, "APFS container has invalid geometry")
     return block * count
 
-def os_apfs(f, start, size):
+def os_partition(f, start, size):
     require(size % LBA == 0 and size >= LBA * 34, "OS disk image size is invalid")
     block = read_at(f, start + LBA, LBA)
     magic, _, length, crc, _, this, backup, first, last = struct.unpack_from("<8sIIIIQQQQ", block)
@@ -65,11 +67,14 @@ def os_apfs(f, start, size):
     require(zlib.crc32(table) == table_crc, "OS member GPT entries checksum")
     apfs_guid = uuid.UUID(APFS_TYPE).bytes_le
     partitions = [table[i:i+stride] for i in range(0, len(table), stride) if table[i:i+16] == apfs_guid]
-    require(len(partitions) == 1, "Expected one APFS container in the 21H461 OS member")
+    require(len(partitions) == 1, "Expected one APFS container in the OS member")
     begin, end = struct.unpack_from("<QQ", partitions[0], 32)
     require(first <= begin <= end <= last, "APFS partition exceeds the OS member")
-    offset = start + begin * LBA
-    return offset, apfs_size(f, offset, (end - begin + 1) * LBA)
+    return start + begin * LBA, (end - begin + 1) * LBA
+
+def os_apfs(f, start, size):
+    offset, limit = os_partition(f, start, size)
+    return offset, apfs_size(f, offset, limit)
 
 def copy_blocks(blocks, output, at, size):
     output.seek(at)
@@ -106,14 +111,26 @@ def disk_blocks(image, start, size):
             start = 0
     raise RuntimeError("Short restore disk image")
 
-def image_inputs(root_uuid):
+def image_inputs(root_uuid, macos_dmg=None):
     common = MU.parent / "xnu-sources/UniXNU"
-    profile = tomllib.loads((common / "profiles/os/ipados-17.7.11-21H461/profile.toml").read_text())
-    require(root_uuid == uuid.UUID(profile["root"]["os_volume_uuid"]), "Root volume UUID differs from the pinned OS")
     tool_bin = MU.parent / "tools/unixnu-linux/bin"
     os.environ["PATH"] = str(tool_bin) + os.pathsep + os.environ["PATH"]
     sys.path.insert(0, str(common / "scripts"))
     from unixnu.udif import Image
+    if macos_dmg is not None:
+        # 23G93 contains its own 200 MiB ESP before the System partition.
+        # Read GPT and NXSB separately so the ESP need not be held in memory.
+        image = Image(macos_dmg)
+        prefix = io.BytesIO(b"".join(disk_blocks(image, 0, MIB)))
+        offset, limit = os_partition(prefix, 0, image.size)
+        require((offset, limit) == (macos_volume.APFS_OFFSET, macos_volume.APFS_BYTES),
+                "Unexpected 23G93 Apple_APFS partition")
+        superblock = io.BytesIO(b"".join(disk_blocks(image, offset, 4096)))
+        require(apfs_size(superblock, 0, limit) == limit and root_uuid == macos_volume.OS_UUID,
+                "Unexpected 23G93 System container or UUID")
+        return {"OS": image}, {macos_volume.MEMBER: macos_volume.MEMBER_SHA256}, offset, limit, 0
+    profile = tomllib.loads((common / "profiles/os/ipados-17.7.11-21H461/profile.toml").read_text())
+    require(root_uuid == uuid.UUID(profile["root"]["os_volume_uuid"]), "Root volume UUID differs from the pinned OS")
     ipsw = OUT / "tools/xnu-os-ios/ipsw" / profile["ipsw"]["build"]
     images = {}
     hashes = {}
@@ -133,13 +150,24 @@ def image_inputs(root_uuid):
 
 def check_source_partitions(package, images, os_start, os_bytes, system_bytes):
     report = json.loads((package / "boot-media.json").read_text())
-    expected = {p["name"]: (p["bytes"], p["sha256"]) for p in report["partitions"]}
-    for name, start, size in (("OS", os_start, os_bytes), ("SystemOS", 0, system_bytes)):
-        digest = hashlib.sha256()
-        for chunk in disk_blocks(images[name], start, size):
-            digest.update(chunk)
-        require((size, digest.hexdigest()) == expected[name], "USB staging differs from the pinned " + name)
-    print("PASS: both staged external APFS partitions match the original pinned IPSW inputs", flush=True)
+    extents = {"OS": (os_start, os_bytes)}
+    if system_bytes:
+        extents["SystemOS"] = (0, system_bytes)
+    else:
+        macos_volume.verify_media(report)
+    parts = report["partitions"]
+    require([p["name"] for p in parts] == ["EFI", *extents], "Unexpected APFS partition layout")
+    with (package / "t70pro-usb.img").open("rb") as staged:
+        for part in parts[1:]:
+            name = part["name"]
+            start, size = extents[name]
+            digest = hashlib.sha256()
+            for chunk in disk_blocks(images[name], start, size):
+                digest.update(chunk)
+            require(part["bytes"] == size and part["sha256"] == digest.hexdigest() and
+                    hash_range(staged, part["offset"], size) == digest.hexdigest(),
+                    "Staged APFS partition differs from pinned " + name)
+    print("PASS: staged APFS partitions match the original IPSW inputs", flush=True)
 
 def hash_range(source, at, size):
     source.seek(at)
@@ -182,10 +210,10 @@ def stage_device_layout(package, device_bytes):
             sparse.seek(image_bytes - tail_bytes)
             sparse.write(read_at(original, image_bytes - tail_bytes, tail_bytes))
         if device_bytes != image_bytes:
-            subprocess.run(["sfdisk", "--no-reread", "--no-tell-kernel",
-                            "--relocate", "gpt-bak-std", metadata], check=True)
-        subprocess.run(["sfdisk", "--verify", metadata], check=True)
-        table = json.loads(subprocess.check_output(["sfdisk", "--json", metadata]))["partitiontable"]
+            subprocess.run(disk_tool("sfdisk", "--no-reread", "--no-tell-kernel",
+                                     "--relocate", "gpt-bak-std", metadata), check=True)
+        subprocess.run(disk_tool("sfdisk", "--verify", metadata), check=True)
+        table = json.loads(subprocess.check_output(disk_tool("sfdisk", "--json", metadata)))["partitiontable"]
         require(table["label"] == "gpt" and table["sectorsize"] == LBA and
                 len(table["partitions"]) == len(record["partitions"]), "Relocated GPT differs from the image")
         for actual, expected in zip(table["partitions"], record["partitions"], strict=True):
@@ -217,19 +245,22 @@ def align_sector(size):
 def prepare_external_adt(root_uuid, seed=None, whole=False):
     subprocess.run([sys.executable, "-B", HERE / "prepare-adt.py", "--external-stage",
                     "--root-volume-uuid", str(root_uuid), "--locked", *(["--with-data"] if seed else []),
-                    *(["--whole-disks"] if whole else [])], check=True)
+                    *(["--whole-disks"] if whole else []),
+                    *(["--macos-volume"] if root_uuid == macos_volume.OS_UUID else [])], check=True)
 
 def stage_boot_files(boot, kernel, kernel_hash, root_uuid, seed=None, whole=False):
+    suffix = "-" + macos_volume.BUILD if root_uuid == macos_volume.OS_UUID else ""
     paths = {
         "EFI/BOOT/BOOTAA64.EFI": RELEASE / "XnuStage/EFI/Teclast/T70XnuBoot.efi",
         "EFI/Teclast/DarwinBoot.efi": RELEASE / "XnuStage/EFI/Teclast/DarwinBoot.efi",
         "xnu/kernel.macho": kernel,
-        "xnu/kernel.macho.adt": RELEASE / "XnuExternalStage/xnu/kernel.macho.adt",
+        "xnu/kernel.macho.adt": RELEASE / f"XnuExternalStage{suffix}/xnu/kernel.macho.adt",
     }
     loaders = json.loads((OUT / "analysis/xnu-loader-verification.json").read_text())["images"]
-    adt_report = OUT / "analysis/xnu-adt-external-build.json"
+    adt_report = OUT / f"analysis/xnu-adt-external{suffix}-build.json"
     adt = json.loads(adt_report.read_text()) if adt_report.is_file() else {}
-    if (adt.get("data_seed") != seed or adt.get("whole_disks") != whole or
+    if (adt.get("root_volume_uuid") != str(root_uuid) or
+            adt.get("data_seed") != seed or adt.get("whole_disks") != whole or
             adt.get("generator_sha256") != sha(HERE / "prepare-adt.py") or
             adt.get("device_exporter_sha256") != sha(HERE / "t70_devices.py") or
             adt.get("stock_dtb_sha256") != sha(OUT / "stock-fdt/effective.dtb") or
@@ -255,9 +286,20 @@ def stage_boot_files(boot, kernel, kernel_hash, root_uuid, seed=None, whole=Fals
     chosen = nodes["/device-tree/chosen"]
     require(("unixnu-userdata" in chosen) == whole, "Inconsistent SHNGROOT transport")
     memory_map = nodes["/device-tree/chosen/memory-map"]
+    from restore_inputs import IOS_ROOT, system_volume_auth_blob
+    volume_auth = None
+    if str(root_uuid).upper() == IOS_ROOT:
+        volume_auth = system_volume_auth_blob(OUT)
+        secure = nodes.get("/device-tree/chosen/secure-boot-hashes", {})
+        require(chosen.get("system-volume-auth-blob") == volume_auth and
+                secure.get("system-volume-auth-blob") == volume_auth,
+                "External ADT lacks the verified original SystemVolume authentication payload")
     if seed:
         from restore_inputs import original_inputs
         trust, evidence = original_inputs(OUT)
+        evidence["runtime_volume_auth_blob_supplied"] = volume_auth is not None
+        evidence["runtime_volume_auth_blob_sha256"] = hashlib.sha256(volume_auth).hexdigest() if volume_auth else None
+        evidence["root_snapshot_name_supplied"] = "root-snapshot-name" in chosen
         require(memory_map.get("PackedRAMDisk") == memory_map.get("TrustCache") == bytes(16) and
                 chosen.get("data-volume-uuid") == seed["volume_uuid"].encode() + b"\0" and
                 chosen.get("data-seed-sha256") == bytes.fromhex(seed["sha256"]),
@@ -307,6 +349,8 @@ def stage_boot_update(package, media, kernel, kernel_hash, root_uuid, seed=None)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root-volume-uuid", type=uuid.UUID)
+    parser.add_argument("--macos-ipsw", type=Path,
+                        help="Stage only the local 23G93 System volume for an external APFS mount test")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check-inputs", action="store_true", help="Recheck packaged APFS hashes from pinned IPSW inputs")
     modes.add_argument("--layout-bytes", type=int,
@@ -324,6 +368,12 @@ def main():
 
     package = OUT / ("external-restore" if args.whole_disks else "external-usb")
     root_uuid = args.root_volume_uuid
+    if args.macos_ipsw:
+        if args.whole_disks or args.with_data or args.boot_update or root_uuid is not None:
+            parser.error("--macos-ipsw selects its own volume, layout and on-disk EFI")
+        package = OUT / macos_volume.PACKAGE
+        if args.layout_bytes is None:
+            root_uuid = macos_volume.OS_UUID
     if args.layout_bytes is not None:
         if root_uuid:
             parser.error("--layout-bytes only prepares the device GPT")
@@ -363,7 +413,15 @@ def main():
         return
     if not args.check_inputs:
         require(not package.exists() and not package.is_symlink(), "Existing USB image is preserved")
-    images, input_hashes, os_start, os_bytes, system_bytes = image_inputs(root_uuid)
+    if args.macos_ipsw:
+        with tempfile.TemporaryDirectory(prefix="macos-os-", dir=OUT) as temporary:
+            dmg = macos_volume.extract_os(args.macos_ipsw, Path(temporary))
+            stage_image(args, package, root_uuid, kernel, prelink["sha256"], seed, dmg)
+    else:
+        stage_image(args, package, root_uuid, kernel, prelink["sha256"], seed)
+
+def stage_image(args, package, root_uuid, kernel, kernel_hash, seed, macos_dmg=None):
+    images, input_hashes, os_start, os_bytes, system_bytes = image_inputs(root_uuid, macos_dmg)
     if args.check_inputs:
         if args.whole_disks:
             media = json.loads((package / "boot-media.json").read_text())
@@ -385,7 +443,7 @@ def main():
         work = Path(temporary)
         result = work / "ready"
         boot = result / "boot-files"
-        boot_hashes = stage_boot_files(boot, kernel, prelink["sha256"], root_uuid, seed, args.whole_disks)
+        boot_hashes = stage_boot_files(boot, kernel, kernel_hash, root_uuid, seed, args.whole_disks)
 
         fat = work / "efi.fat"
         with fat.open("xb") as f:
@@ -418,6 +476,9 @@ def main():
             slices.append(("userdata", "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
                            os_at, restore["bytes"], 0))
             total = os_at + restore["bytes"] + MIB
+        elif macos_dmg is not None:
+            slices.append(("OS", APFS_TYPE, os_at, os_bytes, os_start))
+            total = align(os_at + os_bytes + MIB)
         else:
             system_at = align(os_at + os_bytes)
             slices.extend([("OS", APFS_TYPE, os_at, os_bytes, os_start),
@@ -477,6 +538,14 @@ def main():
                       root_volume_uuid=str(root_uuid).upper(), partitions=records,
                       ipsw_member_sha256=input_hashes, usb_block_bytes=LBA, data_volume_supplied=bool(seed),
                       data_seed=seed, restore=restore, physical_boot_verified=False)
+        if macos_dmg is not None:
+            disk_info = runpy.run_path(str(HERE / "verify-restore-inputs.py"))["disk_info"]
+            with image.open("rb") as disk:
+                volume = disk_info(disk, records[1], str(root_uuid).upper(), 0)
+            report.update(volume_build=macos_volume.BUILD, volume_version=macos_volume.VERSION,
+                          manifest_sha256=macos_volume.MANIFEST, system_volume=volume,
+                          mount_test_only=True, kernel_abi="ios", userspace_verified=False)
+            macos_volume.verify_media(report)
         (result / "boot-media.json").write_text(json.dumps(report, indent=2) + "\n")
         result.rename(package)
     print(f"Staged: {package / 't70pro-usb.img'} ({total} bytes), SHA-256 {report['image_sha256']}", flush=True)

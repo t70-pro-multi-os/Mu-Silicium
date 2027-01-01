@@ -37,9 +37,15 @@ def build(command):
         loader = (DRIVER / "DarwinBoot.c").read_text()
         loader = replace_one(loader, "UINT64 EFIAPI DarwinCurrentEl (VOID);",
                              "UINT64 EFIAPI DarwinCurrentEl (VOID);\n"
-                             "BOOLEAN EFIAPI T70DarwinHandoffAllowed (VOID);")
+                             "BOOLEAN EFIAPI T70DarwinHandoffAllowed (VOID);\n"
+                             "BOOLEAN EFIAPI T70DarwinPauthAvailable (VOID);")
         loader = replace_one(loader, "(DarwinCurrentEl () != 4)",
                              "(!T70DarwinHandoffAllowed ())")
+        parse_anchor = "Status = ParseKernel (Image, ImageSize, &Kernel);\n  if (EFI_ERROR (Status)) { goto Fail; }"
+        loader = replace_one(loader, parse_anchor,
+                             parse_anchor + "\n  if (((U32 ((CONST UINT8 *)Image + 8) & 0xffffff) == 2) &&"
+                             " !T70DarwinPauthAvailable ()) {\n"
+                             "    Status = EFI_UNSUPPORTED;\n    goto Fail;\n  }")
         # VMA2 filesets have separate collection and com.apple.kernel entry PCs.
         # ParseKernelHeader validates each PC against executable mapped segments.
         loader = replace_one(loader, "if (EFI_ERROR (Status) || (Member.Entry != Kernel->Entry)) { return EFI_LOAD_ERROR; }",

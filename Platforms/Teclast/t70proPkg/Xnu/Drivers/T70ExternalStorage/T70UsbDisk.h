@@ -27,6 +27,8 @@ typedef struct {
   uint32_t Tag;
   uint8_t Address;
   uint8_t Speed;
+  uint8_t AttachStage;
+  uint32_t AttachDetail;
   uint8_t InPipe;
   uint8_t OutPipe;
   uint8_t ControlPacketBytes;
@@ -41,6 +43,11 @@ MUSB_STATUS T70UsbDiskAttach(T70_USB_DISK *Disk, MUSB_HOST *Host, uint8_t HubPor
                             uint8_t Interface, uint8_t *Scratch);
 MUSB_STATUS T70UsbDiskRead(T70_USB_DISK *Disk, uint32_t Lba, uint16_t Blocks,
                           uint8_t *Buffer, uint32_t BufferBytes);
+#if defined(T70_QEMU_USB_WRITES)
+MUSB_STATUS T70UsbDiskWrite(T70_USB_DISK *Disk, uint32_t Lba, uint16_t Blocks,
+                           uint8_t *Buffer, uint32_t BufferBytes);
+MUSB_STATUS T70UsbDiskSync(T70_USB_DISK *Disk);
+#endif
 
 #ifdef __cplusplus
 }

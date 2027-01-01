@@ -32,5 +32,8 @@
   gMediaTekPmicProtocolGuid
   gEfiAcpiTableProtocolGuid
 
+[Guids]
+  gEfiEventReadyToBootGuid
+
 [Depex]
   gMediaTekPmicProtocolGuid AND gEfiAcpiTableProtocolGuid

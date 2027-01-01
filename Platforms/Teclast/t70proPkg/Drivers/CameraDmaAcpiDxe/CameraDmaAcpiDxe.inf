@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION                    = 0x00010019
+  BASE_NAME                      = CameraDmaAcpiDxe
+  FILE_GUID                      = 1B6B2605-4358-44AA-9F0B-15BA6C6C6F70
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = CameraDmaAcpiDxeEntry
+
+[Sources]
+  CameraDmaAcpiDxe.c
+  CameraDmaSsdt.asl
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  HobLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gEfiEndOfDxeEventGroupGuid
+
+[Protocols]
+  gEfiAcpiTableProtocolGuid
+
+[Depex]
+  TRUE

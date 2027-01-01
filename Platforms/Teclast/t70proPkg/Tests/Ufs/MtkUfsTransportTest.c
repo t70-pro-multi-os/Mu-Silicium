@@ -17,6 +17,7 @@ static uint32_t Read(void *C,uint32_t O) { CHECK(C==Reg && O<sizeof(Reg) && !(O&
 static void Write(void *C,uint32_t O,uint32_t V) {
   CHECK(C==Reg && O<sizeof(Reg) && !(O&3)); Writes++;
   if(O==0x20) Reg[O/4]&=~V;
+  else if(O==0x58) Reg[O/4]|=V;
   else if(O==0x34 && !V && !Stuck) { Reg[O/4]=0; Reg[0x58/4]=Reg[0x78/4]=0; }
   else if(O==0x34 && !V && Stuck) { }
   else Reg[O/4]=V;
@@ -35,13 +36,13 @@ static void Reset(MTK_UFS_TRANSPORT *T) {
 static uint32_t L32(const uint8_t *P) { return (uint32_t)P[0]|((uint32_t)P[1]<<8)|((uint32_t)P[2]<<16)|((uint32_t)P[3]<<24); }
 static void Complete(MTK_UFS_TRANSPORT *T, int Nop) {
   uint8_t *P=Memory+MTK_UFS_RESPONSE_OFFSET;
-  memset(P,0,64); P[0]=Nop?0x20:0x21; P[2]=Nop?0:T->ActiveLun; P[3]=T->ActiveTag;
+  memset(P,0,64); P[0]=Nop?0x20:0x21; P[2]=Nop?0:T->Slot[0].Lun; P[3]=T->Slot[0].Tag;
   Memory[8]=0; Reg[0x58/4]=0; Reg[0x20/4]|=1;
 }
 static void CompleteQuery(MTK_UFS_TRANSPORT *T,uint8_t Value) {
   uint8_t *P=Memory+MTK_UFS_RESPONSE_OFFSET;
-  memset(P,0,64); P[0]=0x36; P[3]=T->ActiveTag;
-  P[5]=T->QueryOpcode==5U?1U:0x81U; P[12]=T->QueryOpcode; P[13]=4; P[23]=Value;
+  memset(P,0,64); P[0]=0x36; P[3]=T->Slot[0].Tag;
+  P[5]=T->Slot[0].QueryOpcode==5U?1U:0x81U; P[12]=T->Slot[0].QueryOpcode; P[13]=4; P[23]=Value;
   Memory[8]=0; Reg[0x58/4]=0; Reg[0x20/4]|=1;
 }
 /* Block READ/WRITE straight to the caller's pages: one PRDT entry a segment,
@@ -188,7 +189,7 @@ static void TestPrivatePowerTransport(void) {
     Reset(&T);
     CHECK(MtkUfsTransportAttach(&T,&Io,Memory,sizeof(Memory),0x80000000)==MtkUfsIoSuccess);
     CHECK((Mode?MtkUfsTransportDisableAutoBkops(&T):MtkUfsTransportReadAutoBkops(&T))==MtkUfsIoSuccess);
-    CHECK(T.Active && !T.Nop && T.QueryOpcode==(Mode?7U:5U) && !T.ExpectedBytes && !T.ActiveLun);
+    CHECK(T.Active && !T.Slot[0].Nop && T.Slot[0].QueryOpcode==(Mode?7U:5U) && !T.Slot[0].ExpectedBytes && !T.Slot[0].Lun);
     CHECK(Memory[MTK_UFS_COMMAND_OFFSET]==0x16 && !Memory[MTK_UFS_COMMAND_OFFSET+1] &&
           !Memory[MTK_UFS_COMMAND_OFFSET+2] && Memory[MTK_UFS_COMMAND_OFFSET+5]==(Mode?0x81U:1U) &&
           Memory[MTK_UFS_COMMAND_OFFSET+12]==(Mode?7U:5U) &&
@@ -213,7 +214,7 @@ static void TestPrivatePowerTransport(void) {
     Memory[MTK_UFS_RESPONSE_OFFSET+9]=1; /* permitted device information */
     memset(Memory+MTK_UFS_RESPONSE_OFFSET+32,0xa5,32); /* no data segment */
     CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoSuccess && Out.QueryFlagValid && !Out.QueryFlagValue);
-    CHECK(MtkUfsTransportNop(&T)==MtkUfsIoSuccess && !T.QueryOpcode);
+    CHECK(MtkUfsTransportNop(&T)==MtkUfsIoSuccess && !T.Slot[0].QueryOpcode);
     Complete(&T,1);
     CHECK(MtkUfsTransportPoll(&T,&Out)==MtkUfsIoSuccess &&
           !Out.QueryFlagValid && !Out.QueryFlagValue);
@@ -297,7 +298,7 @@ static void TestPrivatePowerTransport(void) {
     CHECK(MtkUfsTransportScsi(&T,Active,sizeof(Active),0)==MtkUfsIoInvalid &&
           MtkUfsTransportWriteScsi(&T,Active,sizeof(Active),0,NULL)==MtkUfsIoInvalid && Writes==Saved);
     CHECK(MtkUfsTransportPowerActive(&T)==MtkUfsIoSuccess && T.Active &&
-          T.ActiveLun==MTK_UFS_DEVICE_WLUN && !T.QueryOpcode &&
+          T.Slot[0].Lun==MTK_UFS_DEVICE_WLUN && !T.Slot[0].QueryOpcode &&
           Memory[MTK_UFS_COMMAND_OFFSET+2]==MTK_UFS_DEVICE_WLUN &&
           !memcmp(Memory+MTK_UFS_COMMAND_OFFSET+16,Active,sizeof(Active)));
     Complete(&T,0);
@@ -344,7 +345,55 @@ static void TestAllCommandOwnership(void) {
       CHECK(T.Faulted && Writes==BeforeWrites && !memcmp(Memory,BeforeMemory,sizeof(Memory)));
     }
 }
+static void TestQueuedTransfers(void) {
+  static _Alignas(4096) uint8_t QueueDma[MTK_UFS_MAX_TRANSFER_SLOTS*MTK_UFS_DMA_BYTES];
+  static uint8_t Payload[4096];
+  MTK_UFS_TRANSPORT T;
+  MTK_UFS_IO_RESULT Results[MTK_UFS_MAX_TRANSFER_SLOTS];
+  uint32_t Done,Slot;
+  const uint8_t Read10[10]={0x28,0,0,0,0,100,0,0,1,0};
+  const uint8_t Write10[10]={0x2a,0,0,0,0,110,0,0,1,0};
+  Reset(&T);
+  CHECK(MtkUfsTransportSlotCount(0)==1 && MtkUfsTransportSlotCount(1)==2 &&
+        MtkUfsTransportSlotCount(0x0100001f)==4 && MtkUfsTransportSlotCount(UINT32_MAX)==1);
+  CHECK(MtkUfsTransportAttachSlots(&T,&Io,QueueDma,sizeof(QueueDma)-1,0x80000000,4)==MtkUfsIoInvalid);
+  CHECK(!Writes);
+  CHECK(MtkUfsTransportAttachSlots(&T,&Io,QueueDma,sizeof(QueueDma),0x80000000,4)==MtkUfsIoSuccess &&
+        T.SlotCount==4);
+  memset(Payload,0x76,sizeof(Payload));
+  CHECK(MtkUfsTransportBlockScsi(&T,0,Read10,sizeof(Read10),4096,NULL)==MtkUfsIoSuccess);
+  CHECK(MtkUfsTransportBlockScsi(&T,1,Write10,sizeof(Write10),4096,Payload)==MtkUfsIoSuccess);
+  CHECK(T.Active==3 && Reg[0x58/4]==3 && !T.Exclusive);
+  CHECK(MtkUfsTransportBlockScsi(&T,1,Write10,sizeof(Write10),4096,Payload)==MtkUfsIoBusy);
+  CHECK(MtkUfsTransportNop(&T)==MtkUfsIoBusy && MtkUfsTransportDetach(&T)==MtkUfsIoBusy);
+  CHECK(MtkUfsTransportPollBlocks(&T,Results,&Done)==MtkUfsIoPending && !Done);
+  /* Slot one completes first. Submitting slot two leaves its completion
+   * interrupt pending and programs independent UTRD, UPIU and data areas. */
+  Reg[0x58/4]&=~2U; Reg[0x20/4]|=1U;
+  QueueDma[MTK_UFS_UTRD_BYTES+8]=0;
+  QueueDma[MTK_UFS_DMA_BYTES+MTK_UFS_RESPONSE_OFFSET]=0x21;
+  QueueDma[MTK_UFS_DMA_BYTES+MTK_UFS_RESPONSE_OFFSET+2]=MTK_UFS_USER_LUN;
+  QueueDma[MTK_UFS_DMA_BYTES+MTK_UFS_RESPONSE_OFFSET+3]=1;
+  CHECK(MtkUfsTransportBlockScsi(&T,2,Read10,sizeof(Read10),4096,NULL)==MtkUfsIoSuccess);
+  CHECK((Reg[0x20/4]&1U) && Reg[0x58/4]==5 && T.Active==7);
+  for(Slot=0;Slot<3;Slot++) {
+    const uint8_t *Req=QueueDma+Slot*MTK_UFS_UTRD_BYTES;
+    const uint8_t *Area=QueueDma+Slot*MTK_UFS_DMA_BYTES;
+    CHECK(L32(Req+16)==0x80000000U+Slot*MTK_UFS_DMA_BYTES+MTK_UFS_COMMAND_OFFSET);
+    CHECK(L32(Area+MTK_UFS_PRD_OFFSET)==0x80000000U+Slot*MTK_UFS_DMA_BYTES+MTK_UFS_DATA_OFFSET);
+    CHECK(Area[MTK_UFS_COMMAND_OFFSET+3]==Slot);
+  }
+  CHECK(!memcmp(QueueDma+MTK_UFS_DMA_BYTES+MTK_UFS_DATA_OFFSET,Payload,sizeof(Payload)));
+  CHECK(MtkUfsTransportPollBlocks(&T,Results,&Done)==MtkUfsIoSuccess &&
+        Done==2 && Results[1].Transferred==4096 && !Results[1].Reason && T.Active==5);
+  /* An aborted OCS in one slot must leave the other outstanding. */
+  Reg[0x58/4]&=~4U; Reg[0x20/4]|=1U; QueueDma[2*MTK_UFS_UTRD_BYTES+8]=6;
+  CHECK(MtkUfsTransportPollBlocks(&T,Results,&Done)==MtkUfsIoSuccess &&
+        Done==4 && Results[2].Reason==MTK_UFS_FAULT_OCS && Results[2].Requeue && T.Active==1);
+  CHECK(MtkUfsTransportStop(&T)==MtkUfsIoSuccess && !T.Active && !Reg[0x58/4]);
+}
 int main(void) {
+  TestQueuedTransfers();
   MTK_UFS_TRANSPORT T; MTK_UFS_IO_RESULT Out,Before;
   uint8_t Cdb[16]={0x28,0,0,0,0,1,0,0,1,0};
   const uint32_t Gates[]={0x34,0x30,0x58,0x78,0x60,0x80,0x24,0x50,0x54,0x70,0x74,0x18};
@@ -558,7 +607,7 @@ int main(void) {
     CHECK(MtkUfsTransportScsi(&T,PowerDown,sizeof(PowerDown),0)==MtkUfsIoInvalid && Writes==Saved);
     CHECK(MtkUfsTransportWriteScsi(&T,PowerDown,sizeof(PowerDown),0,NULL)==MtkUfsIoInvalid && Writes==Saved);
     CHECK(MtkUfsTransportPowerDown(&T)==MtkUfsIoSuccess && T.Active &&
-          T.ActiveLun==MTK_UFS_DEVICE_WLUN && Memory[MTK_UFS_COMMAND_OFFSET+2]==MTK_UFS_DEVICE_WLUN &&
+          T.Slot[0].Lun==MTK_UFS_DEVICE_WLUN && Memory[MTK_UFS_COMMAND_OFFSET+2]==MTK_UFS_DEVICE_WLUN &&
           Memory[MTK_UFS_COMMAND_OFFSET+16]==0x1b && Memory[MTK_UFS_COMMAND_OFFSET+20]==0x30 &&
           L32(Memory+28)==0x00180000);
     CHECK(MtkUfsTransportPowerDown(&T)==MtkUfsIoBusy);

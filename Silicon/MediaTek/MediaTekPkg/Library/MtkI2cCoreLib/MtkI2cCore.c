@@ -163,6 +163,9 @@ MI_STATUS MiInitialize(MI_CONTROLLER *C,const MI_IO *Io,MI_U32 SourceHz,MI_U32 B
 MI_STATUS MiSetFrequency(MI_CONTROLLER *C,MI_U32 BusHz,MI_U32 *ActualHz) {
   MI_TIMING T; MI_STATUS S;
   if (!C || !C->Ready || C->SequenceHeld || !ActualHz) return MiInvalid;
+  /* Initialization and transfer error recovery program timing after
+   * every reset. While the controller is still ready, reuse its rate. */
+  if (C->DmaSafe && BusHz==C->RequestedHz) { *ActualHz=C->Timing.ActualHz; return MiOk; }
   S=MiCalculateTiming(C->SourceHz,BusHz,&T); if (S!=MiOk) return S;
   C->Timing=T; C->RequestedHz=BusHz; ProgramTiming(C); *ActualHz=T.ActualHz; return MiOk;
 }

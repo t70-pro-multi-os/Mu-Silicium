@@ -3,13 +3,17 @@
 #define MTK_UFS_TRANSPORT_H_
 #include <stddef.h>
 #include <stdint.h>
-/* UFSHCI legacy single-slot transport. The caller serializes all functions.
+/* UFSHCI legacy doorbell transport. The caller serializes all functions.
  * DMA memory must be contiguous, uncached, and owned until Stop succeeds.
  * Data goes through the private data area, except for the block READ/WRITE
  * of MtkUfsTransportScsiDirect, where the controller moves it straight to
  * and from pages the operating system mapped for that request. Uncached
  * memory is device memory on Windows ARM64: the transport only touches it
  * with aligned accesses. */
+#define MTK_UFS_MAX_TRANSFER_SLOTS 4U
+#define MTK_UFS_UTRD_BYTES      32U
+/* One UTRD list at the start, followed by the existing command, response
+ * and data layout in each slot's own stride. */
 #define MTK_UFS_DMA_BYTES       0x21000U
 #define MTK_UFS_DATA_OFFSET     0x1000U
 #define MTK_UFS_DATA_BYTES      0x20000U
@@ -47,15 +51,19 @@ typedef struct {
   void (*StallUs)(void *Context, uint32_t Microseconds);
 } MTK_UFS_TRANSPORT_IO;
 typedef struct {
+  uint32_t ExpectedBytes;
+  uint8_t Tag, Lun, Nop, QueryOpcode;
+} MTK_UFS_SLOT;
+typedef struct {
   MTK_UFS_TRANSPORT_IO Io;
   volatile uint8_t *Dma;
   uint64_t Physical;
   /* First bus address the controller cannot reach (CAP.64AS: 36 bits). */
   uint64_t DmaLimit;
-  uint32_t ExpectedBytes;
-  uint8_t NextTag, ActiveTag, ActiveLun;
-  uint8_t Attached, Active, Nop, Faulted;
-  uint8_t QueryOpcode;
+  MTK_UFS_SLOT Slot[MTK_UFS_MAX_TRANSFER_SLOTS];
+  uint32_t Active; /* bit per outstanding UTRD */
+  uint8_t NextTag, SlotCount, Exclusive;
+  uint8_t Attached, Faulted;
   uint8_t UicPending, Hibernate8CommandDone;
   uint8_t StopInProgress, StopPhase;
   /* The first fault, for the caller's record: MTK_UFS_FAULT_* reason, the
@@ -82,7 +90,7 @@ typedef struct {
   uint8_t ScsiStatus;
   uint8_t SenseLength;
   uint8_t Sense[30];
-  uint8_t QueryFlagValid, QueryFlagValue;
+  uint8_t QueryFlagValid, QueryFlagValue, UnitQueueDepth;
   /* MtkUfsIoCommandError: the masked OCS, the MTK_UFS_FAULT_* reason and
    * whether Linux would requeue (OCS aborted/invalid). */
   uint8_t Ocs, Reason, Requeue;
@@ -95,6 +103,23 @@ typedef struct {
 MTK_UFS_IO_STATUS MtkUfsTransportAttach(MTK_UFS_TRANSPORT *T,
   const MTK_UFS_TRANSPORT_IO *Io, volatile void *Dma, size_t DmaBytes,
   uint64_t Physical);
+/* Legacy CAP.NUTRS is zero based. Clamp it to the driver-supported slots. */
+uint32_t MtkUfsTransportSlotCount(uint32_t Cap);
+MTK_UFS_IO_STATUS MtkUfsTransportAttachSlots(MTK_UFS_TRANSPORT *T,
+  const MTK_UFS_TRANSPORT_IO *Io, volatile void *Dma, size_t DmaBytes,
+  uint64_t Physical, uint32_t Slots);
+/* Buffered block I/O to LU2. A non-null Data buffer identifies a write.
+ * Slots can execute concurrently. The single-slot calls require the queue
+ * to be idle, and all slot buffers remain owned through completion. */
+MTK_UFS_IO_STATUS MtkUfsTransportBlockScsi(MTK_UFS_TRANSPORT *T, uint32_t Slot,
+  const uint8_t *Cdb, size_t CdbLength, uint32_t Bytes, const void *Data);
+/* On success, Completed contains each finished slot's bit. A nonzero
+ * Results[slot].Reason indicates that slot's command error. */
+MTK_UFS_IO_STATUS MtkUfsTransportPollBlocks(MTK_UFS_TRANSPORT *T,
+  MTK_UFS_IO_RESULT Results[MTK_UFS_MAX_TRANSFER_SLOTS], uint32_t *Completed);
+/* Fixed read of the LU2 Unit Descriptor. A successful Poll returns
+ * bLUQueueDepth (zero means the device uses a shared queue). */
+MTK_UFS_IO_STATUS MtkUfsTransportReadUnitQueueDepth(MTK_UFS_TRANSPORT *T);
 MTK_UFS_IO_STATUS MtkUfsTransportNop(MTK_UFS_TRANSPORT *T);
 /* Read-only Windows enumeration policy. Does not broaden the UEFI BlockIo list.
  * Unknown, vendor, security, firmware, power, write and UNMAP commands fail. */

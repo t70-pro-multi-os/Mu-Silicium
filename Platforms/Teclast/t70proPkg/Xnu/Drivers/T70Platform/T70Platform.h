@@ -22,8 +22,13 @@ inline bool isBoard()
   if (!root) return false;
   const char compatible[] = "mediatek,MT6789";
   const char model[] = "Teclast T70 Pro";
-  bool match = property(root, "compatible", compatible, sizeof(compatible)) &&
-               property(root, "model", model, sizeof(model));
+  const char vmTargetType[] = "vma2macosap";
+  /* The macOS userspace boot grafts the shipped 23G93 virtual-platform
+   * identity onto the root so launchd finds its original apticket; the stock
+   * T70 tree keeps its own root identity. Both count as this board. */
+  bool match = property(root, "target-type", vmTargetType, sizeof(vmTargetType)) ||
+               (property(root, "compatible", compatible, sizeof(compatible)) &&
+                property(root, "model", model, sizeof(model)));
   root->release();
   return match;
 }

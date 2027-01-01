@@ -120,7 +120,7 @@ static bool GetPipes(const uint8_t *Data, uint16_t Bytes, uint8_t Iface, bool Hu
       if (Len < 9) {
         return false;
       }
-      Selected = Desc[3] == 0 && (Hub ? (Desc[5] == ClassHub && Desc[7] == 1) :
+      Selected = Desc[3] == 0 && (Hub ? (Desc[5] == ClassHub && Desc[6] == 0 && Desc[7] <= 2) :
         (Desc[2] == Iface && Desc[5] == ClassMassStorage && Desc[6] == SubclassScsi &&
          Desc[7] == ProtocolBot));
       if (Selected && Found) {
@@ -188,41 +188,53 @@ static MUSB_STATUS Configure(USB_TARGET *Target, uint8_t Configs, uint8_t Interf
   return MusbUnsupported;
 }
 
-static MUSB_STATUS EnableHubPort(USB_TARGET *Hub, uint8_t Port, uint8_t *Speed)
+static MUSB_STATUS EnableHubPort(USB_TARGET *Hub, uint8_t Port, uint8_t *Speed,
+                                 uint32_t *Detail)
 {
   // Devices with up to 7 ports have a 9 byte hub descriptor. Read the fixed prefix.
-  uint8_t Data[7];
+  uint8_t Data[7] = {0};
+  if (Detail) *Detail = 0;
   MUSB_STATUS Status = Control(Hub, 0xa0, 6, DescHub << 8, 0, Data, sizeof(Data));
   if (Status != MusbOk) {
+    if (Detail) *Detail = 0x01000000U | (uint32_t)Status;
     return Status;
   }
   if (Data[0] < 9 || Data[1] != DescHub || Port > Data[2]) {
+    if (Detail) *Detail = 0x02000000U | ((uint32_t)Data[0] << 16) |
+                          ((uint32_t)Data[1] << 8) | Data[2];
     return MusbUnsupported;
   }
   const uint32_t PowerDelay = 1000U + 2000U * Data[5];
   Status = Control(Hub, 0x23, 3, PortPower, Port, NULL, 0);
   if (Status != MusbOk) {
+    if (Detail) *Detail = 0x03000000U | (uint32_t)Status;
     return Status;
   }
   Hub->Host->Io.DelayUs(Hub->Host->Io.Context, PowerDelay);
   Status = Control(Hub, 0x23, 3, PortReset, Port, NULL, 0);
   if (Status != MusbOk) {
+    if (Detail) *Detail = 0x04000000U | (uint32_t)Status;
     return Status;
   }
+  uint16_t LastState = 0;
   for (unsigned Attempt = 0; Attempt < 25; Attempt++) {
     Hub->Host->Io.DelayUs(Hub->Host->Io.Context, 20000);
     Status = Control(Hub, 0xa3, 0, 0, Port, Data, 4);
     if (Status != MusbOk) {
+      if (Detail) *Detail = 0x05000000U | (uint32_t)Status;
       return Status;
     }
-    uint16_t State = Le16(Data);
+    uint16_t State = LastState = Le16(Data);
     if ((State & (MUSB_PORT_CONNECTION | MUSB_PORT_ENABLE | MUSB_PORT_RESET)) ==
           (MUSB_PORT_CONNECTION | MUSB_PORT_ENABLE)) {
       *Speed = (State & MUSB_PORT_HIGH_SPEED) != 0 ? MUSB_SPEED_HIGH :
                (State & MUSB_PORT_LOW_SPEED) != 0 ? MUSB_SPEED_LOW : MUSB_SPEED_FULL;
-      return Control(Hub, 0x23, 1, ChangePortReset, Port, NULL, 0);
+      Status = Control(Hub, 0x23, 1, ChangePortReset, Port, NULL, 0);
+      if (Status != MusbOk && Detail) *Detail = 0x06000000U | (uint32_t)Status;
+      return Status;
     }
   }
+  if (Detail) *Detail = 0x07000000U | LastState;
   return MusbTimeout;
 }
 
@@ -233,18 +245,19 @@ static MUSB_STATUS Bulk(T70_USB_DISK *Disk, bool In, uint8_t *Data, uint32_t Byt
     0, Data, Bytes, In ? &Disk->InToggle : &Disk->OutToggle, BulkTimeoutMs, &Disk->Route, Actual);
 }
 
-static MUSB_STATUS ClearInStall(T70_USB_DISK *Disk, uint8_t MaxPacket)
+static MUSB_STATUS ClearBulkStall(T70_USB_DISK *Disk, uint8_t MaxPacket, bool In)
 {
   USB_TARGET Target = {Disk->Host, Disk->Route, Disk->Address, Disk->Speed, MaxPacket};
-  MUSB_STATUS Status = Control(&Target, 0x02, 1, 0, Disk->InPipe, NULL, 0);
+  MUSB_STATUS Status = Control(&Target, 0x02, 1, 0, In ? Disk->InPipe : Disk->OutPipe, NULL, 0);
   if (Status == MusbOk) {
-    Disk->InToggle = 0;
+    *(In ? &Disk->InToggle : &Disk->OutToggle) = 0;
   }
   return Status;
 }
 
-static MUSB_STATUS ScsiIn(T70_USB_DISK *Disk, uint8_t MaxPacket, const uint8_t *Cdb,
-                          uint8_t CdbBytes, uint8_t *Data, uint32_t Bytes, uint32_t *Transferred)
+static MUSB_STATUS ScsiCommand(T70_USB_DISK *Disk, uint8_t MaxPacket, const uint8_t *Cdb,
+                               uint8_t CdbBytes, bool DataIn, uint8_t *Data, uint32_t Bytes,
+                               uint32_t *Transferred)
 {
   uint8_t Cbw[31] = {0};
   uint8_t Csw[13];
@@ -256,7 +269,7 @@ static MUSB_STATUS ScsiIn(T70_USB_DISK *Disk, uint8_t MaxPacket, const uint8_t *
   PutLe32(Cbw, 0x43425355U);
   PutLe32(Cbw + 4, Tag);
   PutLe32(Cbw + 8, Bytes);
-  Cbw[12] = Bytes != 0 ? 0x80 : 0;
+  Cbw[12] = Bytes != 0 && DataIn ? 0x80 : 0;
   Cbw[14] = CdbBytes;
   for (uint8_t Index = 0; Index < CdbBytes; Index++) {
     Cbw[15 + Index] = Cdb[Index];
@@ -266,9 +279,9 @@ static MUSB_STATUS ScsiIn(T70_USB_DISK *Disk, uint8_t MaxPacket, const uint8_t *
     return Status != MusbOk ? Status : MusbProtocolError;
   }
   if (Bytes != 0) {
-    Status = Bulk(Disk, true, Data, Bytes, &DataBytes);
+    Status = Bulk(Disk, DataIn, Data, Bytes, &DataBytes);
     if (Status == MusbStall) {
-      Status = ClearInStall(Disk, MaxPacket);
+      Status = ClearBulkStall(Disk, MaxPacket, DataIn);
     }
     if (Status != MusbOk) {
       return Status;
@@ -276,7 +289,7 @@ static MUSB_STATUS ScsiIn(T70_USB_DISK *Disk, uint8_t MaxPacket, const uint8_t *
   }
   Status = Bulk(Disk, true, Csw, sizeof(Csw), &Actual);
   if (Status == MusbStall) {
-    Status = ClearInStall(Disk, MaxPacket);
+    Status = ClearBulkStall(Disk, MaxPacket, true);
     if (Status == MusbOk) {
       Status = Bulk(Disk, true, Csw, sizeof(Csw), &Actual);
     }
@@ -303,11 +316,11 @@ static MUSB_STATUS ReadCapacity(T70_USB_DISK *Disk, uint8_t MaxPacket)
 
   // A disk can report unit attention after USB reset. Use the ordinary SCSI readiness sequence.
   for (unsigned Attempt = 0; Attempt < 5; Attempt++) {
-    Status = ScsiIn(Disk, MaxPacket, Ready, sizeof(Ready), NULL, 0, &Actual);
+    Status = ScsiCommand(Disk, MaxPacket, Ready, sizeof(Ready), true, NULL, 0, &Actual);
     if (Status != MusbNotReady) {
       break;
     }
-    Status = ScsiIn(Disk, MaxPacket, Sense, sizeof(Sense), Data, sizeof(Data), &Actual);
+    Status = ScsiCommand(Disk, MaxPacket, Sense, sizeof(Sense), true, Data, sizeof(Data), &Actual);
     if (Status != MusbOk) {
       return Status;
     }
@@ -317,7 +330,7 @@ static MUSB_STATUS ReadCapacity(T70_USB_DISK *Disk, uint8_t MaxPacket)
   if (Status != MusbOk) {
     return Status;
   }
-  Status = ScsiIn(Disk, MaxPacket, Capacity, sizeof(Capacity), Data, 8, &Actual);
+  Status = ScsiCommand(Disk, MaxPacket, Capacity, sizeof(Capacity), true, Data, 8, &Actual);
   if (Status != MusbOk) {
     return Status;
   }
@@ -337,17 +350,18 @@ MUSB_STATUS T70UsbDiskAttach(T70_USB_DISK *Disk, MUSB_HOST *Host, uint8_t HubPor
   uint8_t Configs, Address = 1;
   USB_TARGET Target = {0};
   USB_PIPES Pipes = {0};
+  MUSB_STATUS Status;
+  if (Disk) *Disk = (T70_USB_DISK){0};
   if (!Disk || !Host || !Scratch || HubPort > T70_USB_HUB_MAX_PORTS) {
     return MusbInvalid;
   }
 
-  MUSB_STATUS Status = MusbHostSetPortFeature(Host, 0, MUSB_PORT_FEATURE_RESET);
-  if (Status == MusbOk) {
-    Status = MusbHostGetPortStatus(Host, 0, &PortStatus, &PortChanges);
-  }
-  if (Status != MusbOk) {
-    return Status;
-  }
+  Disk->AttachStage = 1;
+  Status = MusbHostSetPortFeature(Host, 0, MUSB_PORT_FEATURE_RESET);
+  if (Status != MusbOk) return Status;
+  Disk->AttachStage = 2;
+  Status = MusbHostGetPortStatus(Host, 0, &PortStatus, &PortChanges);
+  if (Status != MusbOk) return Status;
   if ((PortStatus & (MUSB_PORT_CONNECTION | MUSB_PORT_ENABLE)) !=
       (MUSB_PORT_CONNECTION | MUSB_PORT_ENABLE)) {
     return MusbDisconnected;
@@ -356,20 +370,18 @@ MUSB_STATUS T70UsbDiskAttach(T70_USB_DISK *Disk, MUSB_HOST *Host, uint8_t HubPor
   Target.Speed = (PortStatus & MUSB_PORT_HIGH_SPEED) != 0 ? MUSB_SPEED_HIGH :
                  (PortStatus & MUSB_PORT_LOW_SPEED) != 0 ? MUSB_SPEED_LOW : MUSB_SPEED_FULL;
   if (HubPort != 0) {
-    if (Target.Speed != MUSB_SPEED_HIGH) {
-      return MusbUnsupported;
-    }
+    Disk->AttachStage = 3;
+    if (Target.Speed != MUSB_SPEED_HIGH) return MusbUnsupported;
+    Disk->AttachStage = 4;
     Status = AddressDevice(&Target, Address, &Configs);
-    if (Status == MusbOk) {
-      Status = Configure(&Target, Configs, 0, true, Scratch, &Pipes);
-    }
+    if (Status != MusbOk) return Status;
+    Disk->AttachStage = 5;
+    Status = Configure(&Target, Configs, 0, true, Scratch, &Pipes);
+    if (Status != MusbOk) return Status;
     uint8_t Speed;
-    if (Status == MusbOk) {
-      Status = EnableHubPort(&Target, HubPort, &Speed);
-    }
-    if (Status != MusbOk) {
-      return Status;
-    }
+    Disk->AttachStage = 6;
+    Status = EnableHubPort(&Target, HubPort, &Speed, &Disk->AttachDetail);
+    if (Status != MusbOk) return Status;
     Target.Address = 0;
     Target.Speed = Speed;
     if (Speed == MUSB_SPEED_FULL) {
@@ -378,38 +390,63 @@ MUSB_STATUS T70UsbDiskAttach(T70_USB_DISK *Disk, MUSB_HOST *Host, uint8_t HubPor
     Address++;
   }
 
+  Disk->AttachStage = 7;
   Status = AddressDevice(&Target, Address, &Configs);
-  if (Status == MusbOk) {
-    Status = Configure(&Target, Configs, Interface, false, Scratch, &Pipes);
-  }
-  if (Status != MusbOk) {
-    return Status;
-  }
+  if (Status != MusbOk) return Status;
+  Disk->AttachStage = 8;
+  Status = Configure(&Target, Configs, Interface, false, Scratch, &Pipes);
+  if (Status != MusbOk) return Status;
   *Disk = (T70_USB_DISK){
     .Host = Host, .Address = Address, .Speed = Target.Speed, .Route = Target.Route,
     .InPipe = Pipes.In, .OutPipe = Pipes.Out, .InPacketBytes = Pipes.InPacket,
-    .OutPacketBytes = Pipes.OutPacket, .ControlPacketBytes = Target.MaxPacket
+    .OutPacketBytes = Pipes.OutPacket, .ControlPacketBytes = Target.MaxPacket,
+    .AttachStage = 9, .AttachDetail = 0
   };
-  return ReadCapacity(Disk, Target.MaxPacket);
+  Status = ReadCapacity(Disk, Target.MaxPacket);
+  if (Status != MusbOk) return Status;
+  Disk->AttachStage = 0;
+  return MusbOk;
 }
 
-MUSB_STATUS T70UsbDiskRead(T70_USB_DISK *Disk, uint32_t Lba, uint16_t Blocks,
-                          uint8_t *Buffer, uint32_t BufferBytes)
+static MUSB_STATUS TransferBlocks(T70_USB_DISK *Disk, bool Read, uint32_t Lba,
+                                  uint16_t Blocks, uint8_t *Buffer, uint32_t BufferBytes)
 {
   if (!Disk || !Disk->Host || !Buffer || Disk->BlockBytes == 0 || Blocks == 0 ||
       Lba > Disk->LastLba || (uint32_t)Blocks - 1 > Disk->LastLba - Lba ||
       Blocks > BufferBytes / Disk->BlockBytes) {
     return MusbInvalid;
   }
-  const uint8_t Read[10] = {
-    0x28, 0, (uint8_t)(Lba >> 24), (uint8_t)(Lba >> 16), (uint8_t)(Lba >> 8), (uint8_t)Lba,
-    0, (uint8_t)(Blocks >> 8), (uint8_t)Blocks, 0
+  const uint8_t Cdb[10] = {
+    Read ? 0x28 : 0x2a, 0, (uint8_t)(Lba >> 24), (uint8_t)(Lba >> 16),
+    (uint8_t)(Lba >> 8), (uint8_t)Lba, 0, (uint8_t)(Blocks >> 8), (uint8_t)Blocks, 0
   };
   uint32_t Actual;
   const uint32_t Bytes = Blocks * Disk->BlockBytes;
-  const MUSB_STATUS Status = ScsiIn(Disk, Disk->ControlPacketBytes, Read, sizeof(Read), Buffer, Bytes, &Actual);
+  const MUSB_STATUS Status = ScsiCommand(Disk, Disk->ControlPacketBytes, Cdb, sizeof(Cdb),
+                                         Read, Buffer, Bytes, &Actual);
   return Status == MusbOk && Actual != Bytes ? MusbProtocolError : Status;
 }
+
+MUSB_STATUS T70UsbDiskRead(T70_USB_DISK *Disk, uint32_t Lba, uint16_t Blocks,
+                          uint8_t *Buffer, uint32_t BufferBytes)
+{
+  return TransferBlocks(Disk, true, Lba, Blocks, Buffer, BufferBytes);
+}
+
+#if defined(T70_QEMU_USB_WRITES)
+MUSB_STATUS T70UsbDiskWrite(T70_USB_DISK *Disk, uint32_t Lba, uint16_t Blocks,
+                           uint8_t *Buffer, uint32_t BufferBytes)
+{
+  return TransferBlocks(Disk, false, Lba, Blocks, Buffer, BufferBytes);
+}
+
+MUSB_STATUS T70UsbDiskSync(T70_USB_DISK *Disk)
+{
+  const uint8_t Cdb[10] = {0x35}; // SYNCHRONIZE CACHE(10), entire LUN
+  uint32_t Actual;
+  return ScsiCommand(Disk, Disk->ControlPacketBytes, Cdb, sizeof(Cdb), false, NULL, 0, &Actual);
+}
+#endif
 
 bool T70UsbDecodeFirmwareRecord(const uint32_t Words[T70_USB_HANDOFF_WORDS],
                                 MUSB_HOST_CONFIG *Config, uint16_t *Port, uint16_t *Changes)

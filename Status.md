@@ -883,6 +883,41 @@
 
 </details>
 
+<details>
+<summary><b><strong>MediaTek Dimensity 7200 Devices</strong></b></summary>
+
+<br>
+
+<details>
+<summary><b><strong>NOTHING Devices</strong></b></summary>
+
+## NOTHING Phone (2a)
+
+<img align="right" src="Resources/Pictures/NOTHING-Phone-2a.png" width="400" alt="Preview">
+
+**State:** Inactive <br>
+**Codename:** pacman
+
+**Contributors:** [halal-beef](https://github.com/halal-beef/)
+
+### UEFI Status
+
+| Feature            | Description    | State |
+|:-------------------|:---------------|:-----:|
+| Display            |                | ✅    |
+| Internal Storage   |                | ❌    |
+| Side Buttons       |                | ✅    |
+| USB Host Mode      |                | ❌    |
+| USB Device Mode    |                | ❌    |
+| USB Power Delivery |                | ❌    |
+| SD Card            |                | ❌    |
+| Windows Boot       |                | ❌    |
+| Linux Boot         |                | ❌    |
+
+</details>
+
+</details>
+
 </details>
 
 ---
@@ -966,6 +1001,34 @@
 
 </td></tr>
 </table>
+
+</details>
+
+<details>
+<summary><b><strong>ZTE Devices</strong></b></summary>
+
+## ZTE Nubia Z80 Ultra
+
+<img align="right" src="Resources/Pictures/ZTE-Nubia-Z80-Ultra.png" width="400" alt="Preview">
+
+**State:** Active <br>
+**Codename:** qwbarley
+
+**Contributors:** [idusergod](https://github.com/idusergod/)
+
+### UEFI Status
+
+| Feature            | Description                                                  | State |
+|:-------------------|:-------------------------------------------------------------|:-----:|
+| Display            |                                                              | ✅    |
+| Internal Storage   |                                                              | ✅    |
+| Side Buttons       |                                                              | ✅    |
+| USB Host Mode      | Requires a USB drive connected before entering the boot menu | ✅    |
+| USB Device Mode    | USB roles cannot be switched at runtime                      | ✅    |
+| USB Power Delivery |                                                              | ❌    |
+| Mass Storage       |                                                              | ✅    |
+| Windows Boot       |                                                              | ❌    |
+| Linux Boot         |                                                              | ❌    |
 
 </details>
 
@@ -1596,7 +1659,7 @@
 **State:** Active <br>
 **Codename:** gts9wifi
 
-**Contributors:** [nacht20-de](https://github.com/nacht20-de)
+**Contributors:** [nacht-de](https://github.com/nacht-de)
 
 ### UEFI Status
 
@@ -1609,9 +1672,52 @@
 | USB Device Mode    |                                                      | ✅    |
 | USB Power Delivery |                                                      | ❌    |
 | Mass Storage       |                                                      | ✅    |
-| SD Card            |                                                      | ❔    |
+| SD Card            |                                                      | ✅    |
 | Windows Boot       |                                                      | ❌    |
-| Linux Boot         |                                                      | ❌    |
+| Linux Boot         |                                                      | ✅    |
+
+### OS Status
+
+<table>
+<tr><th>Linux</th></tr>
+<tr><td>
+
+> [!IMPORTANT]
+> Linux Requires: [Mainline Kernel](https://github.com/nacht-de/linux-gts9wifi).
+
+| Feature              | Description           | State |
+|:---------------------|:----------------------|:-----:|
+| Internal Storage     |                       | ✅    |
+| SD Card              |                       | ✅    |
+| Side Buttons         |                       | ✅    |
+| Light Sensor         |                       | ❌    |
+| Accelerometer Sensor |                       | ❌    |
+| Compass Sensor       |                       | ❌    |
+| Gyroscope Sensor     |                       | ❌    |
+| Hall Sensor          |                       | ✅    |
+| Fingerprint Sensor   |                       | ❌    |
+| Temperature Sensor   |                       | ✅    |
+| Battery              |                       | ✅    |
+| USB Host Mode        |                       | ❌    |
+| USB Device Mode      |                       | ✅    |
+| USB Power Delivery   |                       | ❌    |
+| Charging             | Up to 15 W            | ⚠️    |
+| WLAN                 |                       | ✅    |
+| CPU                  |                       | ✅    |
+| Touchscreen          |                       | ✅    |
+| S Pen                | No Tilt               | ⚠️    |
+| Bluetooth            |                       | ✅    |
+| GPS                  |                       | ❌    |
+| Speakers             | No Speaker Protection | ⚠️    |
+| Microphone           |                       | ✅    |
+| GPU                  |                       | ✅    |
+| Camera               | No Autofocus          | ⚠️    |
+| Flashlight           |                       | ✅    |
+| Display              |                       | ✅    |
+| Vibration            |                       | ✅    |
+
+</td></tr>
+</table>
 
 </details>
 
@@ -4390,6 +4496,46 @@
 </table>
 
 </details>
+---
+
+</details>
+
+<details>
+<summary><b><strong>Snapdragon 750G Devices</strong></b></summary>
+
+<br>
+
+</td></tr>
+</table>
+
+<details>
+<summary><b><strong>Motorola Devices</strong></b></summary>
+
+## Motorola Moto G 5G
+
+<img align="right" src="Resources/Pictures/Motorola-Moto-G-5G.png" width="400" alt="Preview">
+
+**State:** Inactive <br>
+**Codename:** kiev
+
+**Contributors:** [kdetechy-mp4](https://github.com/kdetechy-mp4/)
+
+### UEFI Status
+
+| Feature            | Description                         | State |
+|:-------------------|:------------------------------------|:-----:|
+| Display            |                                     | ✅    |
+| Internal Storage   |                                     | ✅    |
+| Side Buttons       |                                     | ✅    |
+| USB Host Mode      |                                     | ❌    |
+| USB Device Mode    |                                     | ✅    |
+| USB Power Delivery |                                     | ❌    |
+| Mass Storage       |                                     | ✅    |
+| SD Card            |                                     | ✅    |
+| Windows Boot       | No ACPI tables yet.                 | ❌    |
+| Linux Boot         |                                     | ❌    |
+
+</details>
 
 ---
 
@@ -5542,23 +5688,23 @@
 
 ### UEFI Status
 
-| Feature            | Description                              | State |
-|:-------------------|:-----------------------------------------|:-----:|
-| Display            |                                          | ✅    |
-| Internal Storage   |                                          | ✅    |
-| Side Buttons       |                                          | ✅    |
-| USB Host Mode      |                                          | ❌    |
-| USB Device Mode    |                                          | ✅    |
-| USB Power Delivery |                                          | ✅    |
-| Mass Storage       |                                          | ✅    |
-| SD Card            | Tries to Init non-existent eMMC instead? | ❌    |
-| Windows Boot       |                                          | ✅    |
-| Linux Boot         |                                          | ❌    |
+| Feature            | Description  | State |
+|:-------------------|:-------------|:-----:|
+| Display            |              | ✅    |
+| Internal Storage   |              | ✅    |
+| Side Buttons       |              | ✅    |
+| USB Host Mode      |              | ❌    |
+| USB Device Mode    |              | ✅    |
+| USB Power Delivery |              | ✅    |
+| Mass Storage       |              | ✅    |
+| SD Card            |              | ✅    |
+| Windows Boot       |              | ✅    |
+| Linux Boot         |              | ✅    |
 
 ### OS Status
 
 <table>
-<tr><th>Windows</th></tr>
+<tr><th>Windows</th><th>Linux</th></tr>
 <tr><td>
 
 | Feature              | Description  | State |
@@ -5592,6 +5738,39 @@
 | Mobile Data          |              | ❌    |
 | Display              |              | ✅    |
 | Vibration            |              | ❌    |
+
+</td><td>
+
+| Feature              | Description                      | State |
+|:---------------------|:---------------------------------|:-----:|
+| Internal Storage     |                                  | ✅    |
+| SD Card              |                                  | ✅    |
+| Side Buttons         |                                  | ✅    |
+| Proximity Sensor     |                                  | ❌    |
+| Light Sensor         |                                  | ❌    |
+| Accelerometer Sensor |                                  | ❌    |
+| Compass Sensor       |                                  | ❌    |
+| Fingerprint Sensor   |                                  | ❌    |
+| NFC Sensor           |                                  | ❌    |
+| Temperature Sensor   |                                  | ✅    |
+| Battery              |                                  | ❌    |
+| USB Host Mode        | needs manual switch              | ⚠️    |
+| USB Device Mode      |                                  | ✅    |
+| USB Power Delivery   | through UsbPwrEnablerDxe         | ✅    |
+| Charging             |                                  | ❌    |
+| WLAN                 |                                  | ❌    |
+| CPU                  |                                  | ✅    |
+| Touchscreen          |                                  | ❌    |
+| Bluetooth            |                                  | ❌    |
+| GPS                  |                                  | ❌    |
+| Speakers             |                                  | ❌    |
+| 3.5mm Audio Jack     |                                  | ❌    |
+| Microphone           |                                  | ❌    |
+| GPU                  | needs a610_zap from stock vendor | ✅    |
+| Camera               |                                  | ❌    |
+| Mobile Data          |                                  | ❌    |
+| Display              | simplefb only                    | ⚠️    |
+| Vibration            |                                  | ❌    |
 
 </td></tr>
 </table>

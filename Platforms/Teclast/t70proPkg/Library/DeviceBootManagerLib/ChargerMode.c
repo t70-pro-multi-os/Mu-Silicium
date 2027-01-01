@@ -22,87 +22,62 @@
 #include <Protocol/MtkPmic.h>
 #include <Protocol/MtkPmicGauge.h>
 #include <Protocol/StockPowerReadOnly.h>
+#include <Protocol/T70UsbTypecDiagnostics.h>
+#include "ChargerArtwork.h"
 #include "ChargerCore.h"
 #include "ChargerMode.h"
-
-// Stock G100 LK: /chosen atag,boot = { size 16, tag 0x41000802, mode, 2 }.
-#define T70_ATAG_BOOT_SIZE          0x10U
-#define T70_ATAG_BOOT_MAGIC         0x41000802U
-#define T70_ATAG_BOOT_TRAILER       2U
-#define T70_LK_NORMAL_BOOT          0U
-#define T70_LK_RECOVERY_BOOT        2U
-#define T70_LK_POWER_OFF_CHARGING   8U
-#define T70_LK_LOW_POWER_OFF_CHARGING 9U
+#include "../T70LkBoot.h"
 
 // Panel backlight enable (stock LK panel driver; MtkPanelCore GPIO 15).
 #define T70_BACKLIGHT_PIN           15U
 #define T70_PINCTRL_BASE            0x10005000U
 #define T70_GPIO_MODE(Pin)          (T70_PINCTRL_BASE + 0x300U + ((Pin) / 8U) * 0x10U)
 #define T70_GPIO_MODE_SHIFT(Pin)    (((Pin) % 8U) * 4U)
+#define T70_GPIO_DOUT(Pin)          (T70_PINCTRL_BASE + 0x100U + ((Pin) / 32U) * 0x10U)
 
-#define T70_CHARGER_POLL_MS         50U
+#define T70_CHARGER_POLL_MS         20U
 #define T70_CHARGER_LEVEL_EVERY_MS  2000U
 #define T70_CHARGER_SUPPLY_EVERY_MS 500U
 #define T70_CHARGER_PANEL_STABLE_MS 250U
 #define T70_CHARGER_MIN_UI_MV       3500U
-// Stock warm battery-0 g-pmic-min-vol is 34500 tenths of a mV.
-// Use the existing 3500 mV recovery point to resume a guarded normal boot.
-#define T70_NORMAL_BOOT_MIN_MV      3450U
-#define T70_NORMAL_BOOT_SAMPLE_MS  500U
-#define T70_NORMAL_BOOT_ADC_READS   3U
-#define T70_BACKLIGHT_RESTORE_TRIES 4U
-#define T70_BACKLIGHT_RESTORE_US    20000U
-
-STATIC BOOLEAN mBootDisplayAdmitted;
+#define T70_CHARGER_MAX_UI_MV       4600U
+#define T70_CHARGER_LK_GRACE_MS     2000U
 #define T70_CHARGER_MAX_DRAW_RETRY_MS 30000U
-
-// SC89890H REG0B CHRG_STAT code 2 is fast charge, followed by charge termination.
-#define T70_SC8989X_FAST_CHARGE 2U
-
 typedef struct {
   EFI_GRAPHICS_OUTPUT_PROTOCOL    *Gop;
   MTK_PMIC_PROTOCOL               *Pmic;
   MTK_PMIC_BATTERY_ADC_PROTOCOL   *Adc;
   STOCK_POWER_READ_ONLY_PROTOCOL  *Supply;
   MTK_GPIO_PROTOCOL               *Gpio;
+  T70_USB_TYPEC_DIAGNOSTICS        *Typec;
+  T70_CHARGER_ARTWORK             Artwork;
   BOOLEAN                         BacklightOwned;
   BOOLEAN                         BacklightOn;
+  BOOLEAN                         BatteryVoltageKnown;
   UINT16                          BatteryMillivolts;
 } T70_CHARGER_IO;
 
+// The GPIO input buffer can be disabled for an LK output pad. The GPIO
+// mode, direction and DOUT latch are the evidence for the driven rails.
 STATIC
 BOOLEAN
-ReadLkBootMode (
-  OUT UINT32 *Mode
+ReadLkOutput (
+  IN  MTK_GPIO_PROTOCOL *Gpio,
+  IN  UINT32            Pin,
+  OUT BOOLEAN           *High
   )
 {
-  VOID         *Fdt;
-  INT32        Node;
-  INT32        Length;
-  CONST UINT8  *Tag;
+  BOOLEAN Output;
 
-  if (EFI_ERROR (EfiGetSystemConfigurationTable (&gFdtTableGuid, &Fdt)) || (Fdt == NULL) ||
-      (FdtCheckHeader (Fdt) != 0)) {
+  if (Gpio == NULL || Gpio->GetDir == NULL ||
+      EFI_ERROR (Gpio->GetDir (Pin, &Output)) || !Output ||
+      ((MmioRead32 (T70_GPIO_MODE (Pin)) >> T70_GPIO_MODE_SHIFT (Pin)) & 0xFU) != 0U) {
     return FALSE;
   }
-  Node = FdtPathOffset (Fdt, "/chosen");
-  if (Node < 0) {
-    return FALSE;
-  }
-  Tag = FdtGetProp (Fdt, Node, "atag,boot", &Length);
-  if ((Tag == NULL) || (Length != T70_ATAG_BOOT_SIZE) ||
-      (ReadUnaligned32 ((CONST UINT32 *)Tag) != T70_ATAG_BOOT_SIZE) ||
-      (ReadUnaligned32 ((CONST UINT32 *)(Tag + 4)) != T70_ATAG_BOOT_MAGIC) ||
-      (ReadUnaligned32 ((CONST UINT32 *)(Tag + 12)) != T70_ATAG_BOOT_TRAILER)) {
-    return FALSE;
-  }
-
-  *Mode = ReadUnaligned32 ((CONST UINT32 *)(Tag + 8));
+  *High = (MmioRead32 (T70_GPIO_DOUT (Pin)) & (1U << (Pin % 32U))) != 0U;
   return TRUE;
 }
 
-// LK's panel suspend turns the backlight off *and* drops the panel rails.
-// Only take over a dark backlight if the inherited panel is still powered.
 STATIC
 BOOLEAN
 LkPanelPowerIsOn (
@@ -116,52 +91,24 @@ LkPanelPowerIsOn (
     MTK_PANEL_GPIO_AVEE,
     MTK_PANEL_GPIO_VDD12
   };
-  BOOLEAN Output;
   BOOLEAN High;
-  UINT32  Mode;
   UINTN   Index;
 
   for (Index = 0; Index < ARRAY_SIZE (Rails); Index++) {
-    Mode = (MmioRead32 (T70_GPIO_MODE (Rails[Index])) >>
-            T70_GPIO_MODE_SHIFT (Rails[Index])) & 7U;
-    if ((Mode != 0) ||
-        EFI_ERROR (Io->Gpio->GetDir (Rails[Index], &Output)) || !Output ||
-        EFI_ERROR (Io->Gpio->GetState (Rails[Index], &High)) || !High) {
-      return FALSE;
-    }
+    if (!ReadLkOutput (Io->Gpio, Rails[Index], &High) || !High) return FALSE;
   }
-  Mode = (MmioRead32 (T70_GPIO_MODE (MTK_PANEL_GPIO_EDP_RESET)) >>
-          T70_GPIO_MODE_SHIFT (MTK_PANEL_GPIO_EDP_RESET)) & 7U;
-  return (Mode == 0) &&
-         !EFI_ERROR (Io->Gpio->GetDir (MTK_PANEL_GPIO_EDP_RESET, &Output)) && Output &&
-         !EFI_ERROR (Io->Gpio->GetState (MTK_PANEL_GPIO_EDP_RESET, &High)) && !High;
+  return ReadLkOutput (Io->Gpio, MTK_PANEL_GPIO_EDP_RESET, &High) && !High;
 }
 
-// Own GPIO15 in either inherited output state. An inherited high can always
-// be turned off; turning a low backlight on has stricter checks in the loop.
+// Sample either inherited output state before the first backlight write.
 STATIC
 VOID
 TakeBacklight (
   IN OUT T70_CHARGER_IO *Io
   )
 {
-  BOOLEAN Output;
-  BOOLEAN High;
-  UINT32  Mode;
-
-  Io->BacklightOwned = FALSE;
-  Io->BacklightOn = TRUE;
-  if (Io->Gpio == NULL) {
-    return;
-  }
-  Mode = (MmioRead32 (T70_GPIO_MODE (T70_BACKLIGHT_PIN)) >> T70_GPIO_MODE_SHIFT (T70_BACKLIGHT_PIN)) & 7U;
-  if ((Mode != 0) ||
-      EFI_ERROR (Io->Gpio->GetDir (T70_BACKLIGHT_PIN, &Output)) || !Output ||
-      EFI_ERROR (Io->Gpio->GetState (T70_BACKLIGHT_PIN, &High))) {
-    return;
-  }
-  Io->BacklightOwned = TRUE;
-  Io->BacklightOn = High;
+  Io->BacklightOwned = Io->Gpio != NULL && Io->Gpio->SetState != NULL &&
+                       ReadLkOutput (Io->Gpio, T70_BACKLIGHT_PIN, &Io->BacklightOn);
 }
 
 STATIC
@@ -171,61 +118,15 @@ SetBacklight (
   IN     BOOLEAN        On
   )
 {
-  // Always retry OFF: a prior ON write may have reached the pin even when a
-  // later status/readback failed. Never infer darkness from cached state.
-  if (!Io->BacklightOwned || (On && Io->BacklightOn)) {
+  // Recheck the output latch and pin mode before a write. An earlier
+  // unsuccessful request may still have reached the latch.
+  if (!Io->BacklightOwned) return;
+  if (!ReadLkOutput (Io->Gpio, T70_BACKLIGHT_PIN, &Io->BacklightOn)) {
+    Io->BacklightOwned = FALSE;
     return;
   }
-  if (!EFI_ERROR (Io->Gpio->SetState (T70_BACKLIGHT_PIN, On))) {
-    Io->BacklightOn = On;
-  }
-}
-
-// Only called after the normal boot gate admits boot. Never drive an
-// unverified panel or pin.
-STATIC
-VOID
-RestoreBootBacklight (
-  IN OUT T70_CHARGER_IO *Io
-  )
-{
-  UINTN   Attempt;
-  BOOLEAN High;
-
-  for (Attempt = 0; Attempt < T70_BACKLIGHT_RESTORE_TRIES; Attempt++) {
-    if (Attempt != 0U) {
-      MicroSecondDelay (T70_BACKLIGHT_RESTORE_US);
-    }
-    TakeBacklight (Io);
-    if (!Io->BacklightOwned || !LkPanelPowerIsOn (Io)) {
-      continue;
-    }
-    if (Io->BacklightOn) {
-      return;
-    }
-    SetBacklight (Io, TRUE);
-    if (!EFI_ERROR (Io->Gpio->GetState (T70_BACKLIGHT_PIN, &High)) && High) {
-      return;
-    }
-  }
-}
-
-// A successful platform-logo Blt is the second point at which we can
-// restore the existing panel, even if LK handed it off with GPIO15 low.
-VOID
-T70BootLogoDrawn (
-  VOID
-  )
-{
-  T70_CHARGER_IO Io;
-
-  if (!mBootDisplayAdmitted) {
-    return;
-  }
-  ZeroMem (&Io, sizeof (Io));
-  if (!EFI_ERROR (gBS->LocateProtocol (&gMediaTekGpioProtocolGuid, NULL, (VOID **)&Io.Gpio)) &&
-      (Io.Gpio != NULL)) {
-    RestoreBootBacklight (&Io);
+  if (Io->BacklightOn != On && !EFI_ERROR (Io->Gpio->SetState (T70_BACKLIGHT_PIN, On))) {
+    (VOID)ReadLkOutput (Io->Gpio, T70_BACKLIGHT_PIN, &Io->BacklightOn);
   }
 }
 
@@ -268,7 +169,7 @@ PaintBlack (
 // Frame T70_CHARGER_FRAMES (level unknown) is the empty outline.
 STATIC
 BOOLEAN
-DrawBattery (
+DrawFallbackBattery (
   IN EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,
   IN UINT8                        Frame
   )
@@ -361,7 +262,7 @@ HasTypecSinkVbus (
   if ((Supply->GetHusb311PowerStatus == NULL) ||
       (Supply->GetHusb311CcStatus == NULL) ||
       EFI_ERROR (Supply->GetHusb311PowerStatus (Supply, &Power)) ||
-      ((Power.PowerStatus & 0x4CU) != 0x0CU) || Power.Reg97Bit1 ||
+      ((Power.PowerStatus & 0x7CU) != 0x0CU) || Power.Reg97Bit1 ||
       EFI_ERROR (Supply->GetHusb311CcStatus (Supply, &Cc)) ||
       ((Cc.CcStatus & 0xF0U) != 0x10U) || !Cc.RoleControlWasRead ||
       (((Cc.CcStatus & 0x03U) != 0U) == ((Cc.CcStatus & 0x0CU) != 0U))) {
@@ -384,43 +285,58 @@ HasTypecSinkVbus (
 STATIC
 T70_CHARGER_SUPPLY
 ReadSupply (
-  IN  T70_CHARGER_IO             *Io,
-  IN  BOOLEAN                    ReadPowerPath,
-  OUT SP_SC8989X_CHARGE_SNAPSHOT *Snapshot
+  IN  T70_CHARGER_IO          *Io,
+  OUT SP_SC8989X_CHARGE_STATE *Charge
   )
 {
   T70_CHARGER_SUPPLY Supply;
   EFI_STATUS         Status;
 
-  // The snapshot is usable only when this returns Online.
-  ZeroMem (Snapshot, sizeof (*Snapshot));
+  ZeroMem (Charge, sizeof (*Charge));
   if (Io->Supply == NULL) {
     return T70ChargerSupplyUnknown;
   }
 
   Supply = T70ChargerSupplyUnknown;
   Status = EFI_UNSUPPORTED;
-  // Classify REG0B without reading the fault latch. Only the unreadable-pack
-  // fallback needs the extra reads of the power-path setting in REG03.
-  if (ReadPowerPath &&
-      (Io->Supply->Revision >= STOCK_POWER_READ_ONLY_CHARGE_SNAPSHOT_REVISION) &&
-      (Io->Supply->GetSc8989xChargeSnapshot != NULL)) {
-    Status = Io->Supply->GetSc8989xChargeSnapshot (Io->Supply, Snapshot);
-  } else if ((Io->Supply->Revision >= STOCK_POWER_READ_ONLY_CHARGE_STATE_REVISION) &&
-             (Io->Supply->GetSc8989xChargeState != NULL)) {
-    Status = Io->Supply->GetSc8989xChargeState (Io->Supply, &Snapshot->Charge);
+  // Classify REG0B without reading the fault latch.
+  if ((Io->Supply->Revision >= STOCK_POWER_READ_ONLY_CHARGE_STATE_REVISION) &&
+      (Io->Supply->GetSc8989xChargeState != NULL)) {
+    Status = Io->Supply->GetSc8989xChargeState (Io->Supply, Charge);
   }
   if (!EFI_ERROR (Status)) {
-    Supply = T70ChargerSupplyFromStatus (Snapshot->Charge.PowerGood != 0, Snapshot->Charge.VbusStateCode);
+    Supply = T70ChargerSupplyFromStatus (Charge->PowerGood != 0, Charge->VbusStateCode);
     if ((Supply == T70ChargerSupplyOnline) ||
-        (Snapshot->Charge.VbusStateCode == T70_CHARGER_SC_VBUS_OTG)) {
+        (Charge->VbusStateCode == T70_CHARGER_SC_VBUS_OTG)) {
       return Supply;
     }
   }
 
   // A settled Type-C sink attachment is enough to keep waiting while the
   // SC89890H qualifies VBUS or its status is temporarily unreadable.
-  return HasTypecSinkVbus (Io->Supply) ? T70ChargerSupplyPending : Supply;
+  if (HasTypecSinkVbus (Io->Supply)) {
+    return Charge->PowerGood ? T70ChargerSupplyOnline : T70ChargerSupplyPending;
+  }
+  return Supply;
+}
+
+STATIC
+BOOLEAN
+ReadFastCharge (
+  IN OUT T70_CHARGER_IO *Io
+  )
+{
+  CONST EFI_GUID TypecGuid = T70_USB_TYPEC_DIAGNOSTICS_GUID;
+  UINT16         Millivolts;
+  UINT16         InputMilliamps;
+
+  if (Io->Typec == NULL) {
+    EFI_GUID Guid = TypecGuid;
+    (VOID)gBS->LocateProtocol (&Guid, NULL, (VOID **)&Io->Typec);
+  }
+  return Io->Typec != NULL && Io->Typec->ReadChargeContract != NULL &&
+         !EFI_ERROR (Io->Typec->ReadChargeContract (&Millivolts, &InputMilliamps)) &&
+         Millivolts == 9000U && InputMilliamps > 100U;
 }
 
 STATIC
@@ -431,13 +347,16 @@ ReadLevel (
 {
   UINT16 Millivolts;
 
-  Io->BatteryMillivolts = 0;
+  Io->BatteryVoltageKnown = FALSE;
   if ((Io->Adc == NULL) || (Io->Adc->Read == NULL) ||
-      EFI_ERROR (Io->Adc->Read (MtkPmicBatteryAdcCalibratedVoltage, &Millivolts)) ||
-      (Millivolts < 2500) || (Millivolts > 4600)) {
+      EFI_ERROR (Io->Adc->Read (MtkPmicBatteryAdcCalibratedVoltage, &Millivolts))) {
     return T70_CHARGER_LEVEL_UNKNOWN;
   }
   Io->BatteryMillivolts = Millivolts;
+  Io->BatteryVoltageKnown = TRUE;
+  if ((Millivolts < 2500) || (Millivolts > T70_CHARGER_MAX_UI_MV)) {
+    return T70_CHARGER_LEVEL_UNKNOWN;
+  }
   return T70ChargerLevelFromMillivolts (Millivolts);
 }
 
@@ -457,162 +376,6 @@ WaitPowerSample (
   gBS->Stall (Milliseconds * 1000U);
 }
 
-STATIC VOID
-ReadBootVoltage (
-  IN OUT T70_CHARGER_IO *Io
-  )
-{
-  if (Io->Adc == NULL) {
-    (VOID)gBS->LocateProtocol (&gMediaTekPmicBatteryAdcProtocolGuid, NULL, (VOID **)&Io->Adc);
-  }
-  (VOID)ReadLevel (Io);
-}
-
-STATIC VOID
-HoldLowBatteryNormalBoot (
-  VOID
-  )
-{
-  SP_SC8989X_CHARGE_SNAPSHOT Snapshot;
-  T70_CHARGER_IO     Io;
-  EFI_EVENT          Tick;
-  BOOLEAN            WasBacklightOn;
-  BOOLEAN            UnknownPowerOffTried;
-  BOOLEAN            PowerOffTried;
-  BOOLEAN            LowVoltageSeen;
-  UINTN              Attempt;
-  INT64              OfflineSince;
-  INT64              ReadySince;
-  INT64              AdapterReadySince;
-  INT64              NoSupplySince;
-  INT64              Now;
-  UINT64             Start;
-  T70_CHARGER_SUPPLY Supply;
-
-  ZeroMem (&Io, sizeof (Io));
-  for (Attempt = 0; Attempt < T70_NORMAL_BOOT_ADC_READS; Attempt++) {
-    if (Attempt != 0U) {
-      WaitPowerSample (NULL, T70_NORMAL_BOOT_SAMPLE_MS);
-    }
-    ReadBootVoltage (&Io);
-    if (Io.BatteryMillivolts != 0U) {
-      break;
-    }
-  }
-  if (Io.BatteryMillivolts >= T70_NORMAL_BOOT_MIN_MV) {
-    mBootDisplayAdmitted = TRUE;
-    return;
-  }
-
-  LowVoltageSeen = Io.BatteryMillivolts != 0U;
-  if (LowVoltageSeen) {
-    DEBUG ((DEBUG_INFO, "T70 normal boot: waiting for battery at %u mV\n", Io.BatteryMillivolts));
-  } else {
-    DEBUG ((DEBUG_WARN, "T70 normal boot: waiting for a battery reading or qualified input\n"));
-  }
-  (VOID)gBS->LocateProtocol (&gMediaTekGpioProtocolGuid, NULL, (VOID **)&Io.Gpio);
-  TakeBacklight (&Io);
-  WasBacklightOn = Io.BacklightOwned && Io.BacklightOn;
-  SetBacklight (&Io, FALSE);
-  Tick = NULL;
-  if (EFI_ERROR (gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Tick))) {
-    Tick = NULL;
-  }
-
-  Start = GetPerformanceCounter ();
-  OfflineSince = T70_CHARGER_NEVER;
-  ReadySince = T70_CHARGER_NEVER;
-  AdapterReadySince = T70_CHARGER_NEVER;
-  NoSupplySince = T70_CHARGER_NEVER;
-  PowerOffTried = FALSE;
-  UnknownPowerOffTried = FALSE;
-  for ( ; ; ) {
-    Now = ElapsedMs (Start);
-    if ((Io.BatteryMillivolts != 0U) && (Io.BatteryMillivolts < T70_NORMAL_BOOT_MIN_MV)) {
-      LowVoltageSeen = TRUE;
-    }
-    if (!LowVoltageSeen && (Io.BatteryMillivolts >= T70_NORMAL_BOOT_MIN_MV)) {
-      break;
-    }
-    if (Io.BatteryMillivolts >= T70_CHARGER_RESTART_MIN_MV) {
-      if (ReadySince == T70_CHARGER_NEVER) {
-        ReadySince = Now;
-      } else if (Now - ReadySince >= T70_NORMAL_BOOT_SAMPLE_MS) {
-        break;
-      }
-    } else {
-      ReadySince = T70_CHARGER_NEVER;
-    }
-
-    if (Io.Supply == NULL) {
-      (VOID)gBS->LocateProtocol (&gStockPowerReadOnlyProtocolGuid, NULL, (VOID **)&Io.Supply);
-    }
-    Supply = ReadSupply (&Io, !LowVoltageSeen, &Snapshot);
-    if (!LowVoltageSeen) {
-      // The VSYS comparator only proves reserve against its live threshold.
-      // Fast charge can start below the minimum safe boot voltage.
-      if ((Supply != T70ChargerSupplyOnline) ||
-          (Snapshot.Charge.ChargeStateCode < T70_SC8989X_FAST_CHARGE) ||
-          ((Snapshot.Charge.StatusB & SP_SC89890H_STATUS_VSYS_MIN) != 0U) ||
-          (Snapshot.PowerPath.SystemMinimumMillivolts < T70_CHARGER_RESTART_MIN_MV) ||
-          ((Snapshot.PowerPath.Control3 & SP_SC89890H_CHARGE_ENABLE) == 0U) ||
-          ((Snapshot.PowerPath.Control3 & SP_SC8989X_BOOST_ENABLE_MASK) != 0U)) {
-        AdapterReadySince = T70_CHARGER_NEVER;
-      } else if (AdapterReadySince == T70_CHARGER_NEVER) {
-        AdapterReadySince = Now;
-      } else if (Now - AdapterReadySince >= T70_NORMAL_BOOT_SAMPLE_MS) {
-        DEBUG ((DEBUG_WARN, "T70 normal boot: battery unreadable, continuing with qualified input\n"));
-        break;
-      }
-      if ((Supply == T70ChargerSupplyOnline) || (Supply == T70ChargerSupplyPending)) {
-        NoSupplySince = T70_CHARGER_NEVER;
-        // A present but unqualified source may still recover under LK's
-        // autonomous charging configuration. Do not restart that recovery.
-      } else {
-        if (NoSupplySince == T70_CHARGER_NEVER) {
-          NoSupplySince = Now;
-        } else if (!UnknownPowerOffTried &&
-                   (Now - NoSupplySince >= T70_CHARGER_UNPLUGGED_OFF_MS)) {
-          UnknownPowerOffTried = TRUE;
-          DEBUG ((DEBUG_ERROR, "T70 normal boot: battery and charger unavailable, switching off\n"));
-          gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
-        }
-      }
-      // A shutdown service returning is not evidence of safe power. Keep
-      // sampling without reissuing it or falling through to BDS.
-    } else {
-      if (Supply == T70ChargerSupplyOnline) {
-        PowerOffTried = FALSE;
-      }
-      if ((Supply != T70ChargerSupplyOffline) || (Io.BatteryMillivolts >= T70_NORMAL_BOOT_MIN_MV)) {
-        OfflineSince = T70_CHARGER_NEVER;
-      } else if (OfflineSince == T70_CHARGER_NEVER) {
-        if (Io.BatteryMillivolts != 0U) {
-          OfflineSince = Now;
-        }
-      } else if (!PowerOffTried && (Now - OfflineSince >= T70_CHARGER_UNPLUGGED_OFF_MS)) {
-        DEBUG ((DEBUG_INFO, "T70 normal boot: low battery with no input, switching off\n"));
-        gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
-        PowerOffTried = TRUE;
-      }
-    }
-    SetBacklight (&Io, FALSE);
-    WaitPowerSample (Tick, T70_NORMAL_BOOT_SAMPLE_MS);
-    ReadBootVoltage (&Io);
-  }
-
-  if (Tick != NULL) {
-    (VOID)gBS->CloseEvent (Tick);
-  }
-  mBootDisplayAdmitted = TRUE;
-  if (WasBacklightOn) {
-    RestoreBootBacklight (&Io);
-  }
-  if (Io.BatteryMillivolts != 0U) {
-    DEBUG ((DEBUG_INFO, "T70 normal boot: battery at %u mV, continuing\n", Io.BatteryMillivolts));
-  }
-}
-
 VOID
 T70ChargerMode (
   VOID
@@ -623,7 +386,7 @@ T70ChargerMode (
   T70_CHARGER_INPUT   Input;
   T70_CHARGER_OUTPUT  Output;
   EFI_EVENT           Tick;
-  UINT32              BootMode;
+  VOID               *Fdt;
   UINT64              Start;
   INT64               LastLevel;
   INT64               LastSupply;
@@ -633,43 +396,22 @@ T70ChargerMode (
   UINT32              DrawRetryMs;
   BOOLEAN             CanLight;
   BOOLEAN             WasCanLight;
+  BOOLEAN             SafeBatteryVoltage;
+  BOOLEAN             AdapterSupportsDisplay;
+  BOOLEAN             PreserveLkImage;
+  BOOLEAN             Displayed;
+  BOOLEAN             FastCharge;
+  BOOLEAN             WasFastCharge;
   BOOLEAN             Pressed;
-  BOOLEAN             RestartDue;
+  BOOLEAN             WasPressed;
   BOOLEAN             PowerOffTried;
 
-  mBootDisplayAdmitted = FALSE;
-  if (!ReadLkBootMode (&BootMode)) {
-    return;
-  }
-  // The slotless selector launches UEFI with LK's recovery mode intact.
-  if ((BootMode == T70_LK_NORMAL_BOOT) || (BootMode == T70_LK_RECOVERY_BOOT)) {
-    HoldLowBatteryNormalBoot ();
-    return;
-  }
-  if ((BootMode != T70_LK_POWER_OFF_CHARGING) && (BootMode != T70_LK_LOW_POWER_OFF_CHARGING)) {
+  if (EFI_ERROR (EfiGetSystemConfigurationTable (&gFdtTableGuid, &Fdt)) || !T70LkChargingBoot (Fdt)) {
     return;
   }
   ZeroMem (&Io, sizeof (Io));
   (VOID)gBS->LocateProtocol (&gMediaTekGpioProtocolGuid, NULL, (VOID **)&Io.Gpio);
   TakeBacklight (&Io);
-  SetBacklight (&Io, FALSE);
-  // Never fall through into an unverified OS when charger-mode input is
-  // missing. The charger IC retains LK's autonomous protection on shutdown.
-  if (EFI_ERROR (gBS->LocateProtocol (&gMediaTekPmicProtocolGuid, NULL, (VOID **)&Io.Pmic)) ||
-      (Io.Pmic == NULL) || (Io.Pmic->PowerButtonPressed == NULL)) {
-    DEBUG ((DEBUG_ERROR, "T70 charger mode: no power key, switching off\n"));
-    gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
-    for ( ; ; ) {
-      if (!Io.BacklightOwned) {
-        if (Io.Gpio == NULL) {
-          (VOID)gBS->LocateProtocol (&gMediaTekGpioProtocolGuid, NULL, (VOID **)&Io.Gpio);
-        }
-        TakeBacklight (&Io);
-      }
-      SetBacklight (&Io, FALSE);
-      gBS->Stall (1000000);
-    }
-  }
   Tick = NULL;
   if (EFI_ERROR (gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Tick))) {
     DEBUG ((DEBUG_WARN, "T70 charger mode: timer unavailable, polling with Stall\n"));
@@ -687,7 +429,6 @@ T70ChargerMode (
   Input.Supply = T70ChargerSupplyUnknown;
   Input.Charging = FALSE;
   Input.Level = T70_CHARGER_LEVEL_UNKNOWN;
-  Input.BatteryMillivolts = 0;
   LastLevel = -(INT64)T70_CHARGER_LEVEL_EVERY_MS;
   LastSupply = -(INT64)T70_CHARGER_SUPPLY_EVERY_MS;
   LastGop = -1000;
@@ -695,15 +436,32 @@ T70ChargerMode (
   PanelReadySince = T70_CHARGER_NEVER;
   DrawRetryMs = 1000;
   WasCanLight = FALSE;
+  Displayed = FALSE;
+  AdapterSupportsDisplay = FALSE;
+  FastCharge = WasFastCharge = FALSE;
+  WasPressed = FALSE;
   PowerOffTried = FALSE;
   for ( ; ; ) {
+    // Handle the key before ADC reads and framebuffer updates.
+    if (Io.Pmic == NULL) {
+      (VOID)gBS->LocateProtocol (&gMediaTekPmicProtocolGuid, NULL, (VOID **)&Io.Pmic);
+    }
+    Pressed = FALSE;
+    if (Io.Pmic != NULL && Io.Pmic->PowerButtonPressed != NULL) {
+      Io.Pmic->PowerButtonPressed (&Pressed);
+    }
+    if (Pressed && !WasPressed) {
+      SetBacklight (&Io, FALSE);
+      gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+      DEBUG ((DEBUG_ERROR, "T70 charger mode: restart returned\n"));
+    }
+    WasPressed = Pressed;
     Input.Now = ElapsedMs (Start);
     if (!Io.BacklightOwned && (Input.Now - LastGpio >= 1000)) {
       if (Io.Gpio == NULL) {
         (VOID)gBS->LocateProtocol (&gMediaTekGpioProtocolGuid, NULL, (VOID **)&Io.Gpio);
       }
       TakeBacklight (&Io);
-      SetBacklight (&Io, FALSE);
       LastGpio = Input.Now;
     }
     if ((Io.Gop == NULL) && (Input.Now - LastGop >= 1000)) {
@@ -716,85 +474,84 @@ T70ChargerMode (
       }
     } else {
       PanelReadySince = T70_CHARGER_NEVER;
-      SetBacklight (&Io, FALSE);
     }
-    Pressed = FALSE;
-    Io.Pmic->PowerButtonPressed (&Pressed);
-    Input.PowerKeyDown = Pressed;
-    // A long press can expire between polls. Revalidate both measurements
-    // before allowing the restart, including when a read fails.
-    RestartDue = T70ChargerRestartDue (&State, &Input);
-    if (RestartDue || (Input.Now - LastLevel >= T70_CHARGER_LEVEL_EVERY_MS)) {
+    if (Input.Now - LastLevel >= T70_CHARGER_LEVEL_EVERY_MS) {
       if (Io.Adc == NULL) {
         (VOID)gBS->LocateProtocol (&gMediaTekPmicBatteryAdcProtocolGuid, NULL, (VOID **)&Io.Adc);
       }
       Input.Level = ReadLevel (&Io);
-      Input.BatteryMillivolts = Io.BatteryMillivolts;
       LastLevel = Input.Now;
     }
-    // Recheck the supply at the deadline even if the next poll is later.
-    if (RestartDue || (Input.Now - LastSupply >= T70_CHARGER_SUPPLY_EVERY_MS) ||
+    // Recheck the supply before switching off at the unplug deadline.
+    if ((Input.Now - LastSupply >= T70_CHARGER_SUPPLY_EVERY_MS) ||
         (!PowerOffTried && (State.NextPowerCheck != T70_CHARGER_NEVER) &&
          (Input.Now >= State.NextPowerCheck))) {
-      SP_SC8989X_CHARGE_SNAPSHOT Snapshot;
+      SP_SC8989X_CHARGE_STATE Charge;
 
       if (Io.Supply == NULL) {
         (VOID)gBS->LocateProtocol (&gStockPowerReadOnlyProtocolGuid, NULL, (VOID **)&Io.Supply);
       }
-      Input.Supply = ReadSupply (&Io, FALSE, &Snapshot);
+      Input.Supply = ReadSupply (&Io, &Charge);
       Input.Charging = (Input.Supply == T70ChargerSupplyOnline) &&
-                       (Snapshot.Charge.ChargeStatus == SpPowerSupplyCharging);
+                       (Charge.ChargeStatus == SpPowerSupplyCharging);
+      AdapterSupportsDisplay = Input.Supply == T70ChargerSupplyOnline &&
+                               (Charge.StatusB & SP_SC89890H_STATUS_VSYS_MIN) == 0U;
+      FastCharge = Input.Supply == T70ChargerSupplyOnline && ReadFastCharge (&Io);
       LastSupply = Input.Now;
     }
-    // A valid charging input and a measured battery are required before
-    // adding display load. This is only a UI gate, not a boot-safety proof.
-    CanLight = (Io.Gop != NULL) && Io.BacklightOwned &&
-               (Input.Supply == T70ChargerSupplyOnline) &&
-               (Io.BatteryMillivolts >= T70_CHARGER_MIN_UI_MV) &&
+    SafeBatteryVoltage = Io.BatteryVoltageKnown &&
+                         Io.BatteryMillivolts >= T70_CHARGER_MIN_UI_MV &&
+                         Io.BatteryMillivolts <= T70_CHARGER_MAX_UI_MV;
+    // Leave LK's visible picture in place during early sampling. A
+    // qualified input with system headroom can show the unknown-level icon
+    // while the PMIC ADC is unavailable. A measured low pack stays dark.
+    PreserveLkImage = !Displayed && Input.Now < T70_CHARGER_LK_GRACE_MS &&
+                      (!Io.BatteryVoltageKnown || SafeBatteryVoltage);
+    CanLight = Io.Gop != NULL && Io.BacklightOwned &&
+               (Input.Supply == T70ChargerSupplyOnline || Input.Supply == T70ChargerSupplyPending) &&
+               (SafeBatteryVoltage || (!Io.BatteryVoltageKnown && AdapterSupportsDisplay)) &&
                (PanelReadySince != T70_CHARGER_NEVER) &&
                (Input.Now - PanelReadySince >= T70_CHARGER_PANEL_STABLE_MS);
-    if (CanLight && !WasCanLight) {
+    if (CanLight && (!WasCanLight || FastCharge != WasFastCharge)) {
       DrawRetryMs = 1000;
       T70ChargerRequestAnimation (&State, Input.Now);
     }
     WasCanLight = CanLight;
+    WasFastCharge = FastCharge;
     T70ChargerStep (&State, &Input, &Output);
 
-    if (!CanLight) {
+    if (!CanLight && !PreserveLkImage) {
       SetBacklight (&Io, FALSE);
     }
     if (Output.Draw && CanLight) {
-      if (DrawBattery (Io.Gop, Output.Frame)) {
+      EFI_STATUS DrawStatus = T70DrawStockCharger (
+                                &Io.Artwork, Io.Gop, Output.Frame, Input.Level,
+                                Input.Charging, FastCharge);
+      if (!EFI_ERROR (DrawStatus) || DrawFallbackBattery (Io.Gop, Output.Frame)) {
+        Displayed = TRUE;
         DrawRetryMs = 1000;
         SetBacklight (&Io, TRUE);
       } else {
-        SetBacklight (&Io, FALSE);
+        if (!PreserveLkImage) SetBacklight (&Io, FALSE);
         // Retry a transient Blt failure without hammering a broken GOP.
         T70ChargerRequestAnimation (&State, Input.Now + DrawRetryMs);
         DrawRetryMs = MIN (DrawRetryMs * 2U, T70_CHARGER_MAX_DRAW_RETRY_MS);
       }
     }
-    if (Output.Blank) {
+    if (Output.Blank && !PreserveLkImage) {
       SetBacklight (&Io, FALSE);
-      (VOID)PaintBlack (Io.Gop);
+      if (Displayed) (VOID)PaintBlack (Io.Gop);
     }
-    if (Output.Action == T70ChargerRestart) {
-      // Like the stock charger: restart, and LK boots normally.
-      DEBUG ((DEBUG_INFO, "T70 charger mode: power held, restarting\n"));
-      SetBacklight (&Io, FALSE);
-      (VOID)PaintBlack (Io.Gop);
-      gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
-    } else if ((Output.Action == T70ChargerPowerOff) && !PowerOffTried) {
+    if ((Output.Action == T70ChargerPowerOff) && !PowerOffTried) {
       DEBUG ((DEBUG_INFO, "T70 charger mode: unplugged, switching off\n"));
       SetBacklight (&Io, FALSE);
       (VOID)PaintBlack (Io.Gop);
       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
-      // Switch-off refused: stay dark; power held still restarts, and a
-      // charger plugged in again resumes charging mode.
+      // A returning shutdown leaves the key and charging loop available.
       DEBUG ((DEBUG_ERROR, "T70 charger mode: switch-off returned\n"));
       PowerOffTried = TRUE;
     }
-    if (Input.Supply == T70ChargerSupplyOnline) {
+    if (Input.Supply == T70ChargerSupplyOnline || Input.Supply == T70ChargerSupplyPending) {
       PowerOffTried = FALSE;
     }
     WaitPowerSample (Tick, T70_CHARGER_POLL_MS);

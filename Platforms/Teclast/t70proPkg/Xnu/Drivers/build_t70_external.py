@@ -21,7 +21,7 @@ DRIVER = HERE / "T70ExternalStorage"
 PLATFORM = HERE / "T70Platform"
 SENSORS = MU / "Windows/MtkSensors"
 CLASS = "NativeT70ExternalBlock"
-SYMBOLS = ["_mt6789_systemos_volume", "_mt6789_data_volume", "_native_ram_block_ready", "_native_ram_block_volume_seed", "_native_ram_block_bytes",
+SYMBOLS = ["_mt6789_macos_profile", "_mt6789_macos_volume", "_mt6789_systemos_volume", "_mt6789_data_volume", "_native_ram_block_ready", "_native_ram_block_volume_seed", "_native_ram_block_bytes",
            "_native_ram_block_seed_sha256", "_native_ram_block_sparse", "_T70SdPioRead", "_T70UsbDiskAttach", "_T70UsbDiskRead",
            "_MusbHostDataTransferRouted", "__ZTV22NativeT70ExternalBlock",
            "__ZTV9T70ScpSys", "__ZTV7T70Gpio", "__ZTV14T70BootDisplay", "__ZTV9T70Keypad",

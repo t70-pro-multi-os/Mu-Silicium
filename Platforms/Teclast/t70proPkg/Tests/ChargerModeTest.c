@@ -3,14 +3,16 @@
 #include "MediaTekTest.h"
 #include <setjmp.h>
 #include "../Library/DeviceBootManagerLib/ChargerCore.c"
+#include "../Library/DeviceBootManagerLib/ChargerArtwork.c"
 #include "../Library/DeviceBootManagerLib/ChargerMode.c"
 
 EFI_GUID gFdtTableGuid, gMediaTekGpioProtocolGuid, gMediaTekPmicProtocolGuid;
 EFI_GUID gMediaTekPmicBatteryAdcProtocolGuid, gStockPowerReadOnlyProtocolGuid;
-EFI_GUID gEfiGraphicsOutputProtocolGuid;
+EFI_GUID gEfiGraphicsOutputProtocolGuid, gEfiDecompressProtocolGuid;
 static EFI_RUNTIME_SERVICES Runtime;
 EFI_RUNTIME_SERVICES *gRT = &Runtime;
-static UINT32 Tag[] = { 16, 0x41000802, 8, 2 };
+static UINT32 Tag[] = {16, 0x41000802, 8, 2};
+static INT32 TagBytes = sizeof(Tag);
 static MTK_PMIC_PROTOCOL Pmic;
 static MTK_PMIC_BATTERY_ADC_PROTOCOL Adc;
 static STOCK_POWER_READ_ONLY_PROTOCOL Supply;
@@ -19,32 +21,23 @@ static EFI_GRAPHICS_OUTPUT_PROTOCOL Gop;
 static EFI_GRAPHICS_OUTPUT_MODE_INFORMATION Info;
 static EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE Mode;
 static jmp_buf End;
-static unsigned InitialMv, FinalMv, Reads, Samples, Bars, Lit, FrameBars, MaxBars;
-static unsigned Waits, Stalls, Closes;
-static UINT64 IntervalNs;
-static BOOLEAN SingleRecoverySample;
-static BOOLEAN NoChargerStatus, ShutdownReturns;
-static UINT64 AdcAvailableAt;
-static unsigned InitialAdcErrors, Shutdowns;
+static UINT16 BatteryMv;
+static UINT64 PressAt, ReleaseAt, PressAgainAt, PmicAvailableAt;
+static UINT64 IntervalNs, DeadlineNs;
+static UINTN Reads, Samples, Bars, Lit, FrameBars, MaxBars, Drawn, BlankWrites, InputReads;
+static UINTN Waits, Stalls, Restarts, Shutdowns;
+static UINTN StockBlits;
+static UINT8 StockBackground;
+static BOOLEAN UseStockGraphics, StockReadFails;
+static struct {
+  STOCK_CHARGER_PACKAGE Header;
+  UINT32                Compressed[STOCK_FRAME_COUNT][3];
+} StockGraphics;
+static BOOLEAN Dark, InheritedLit, RestartReturns, ShutdownReturns;
+static BOOLEAN Disconnected, PendingSupply, BadTcpc, PanelNotReady;
+static BOOLEAN SystemAtMinimum, TcpcSourcing;
 static SP_POWER_SUPPLY_STATUS ChargeStatus = SpPowerSupplyCharging;
-static UINT64 ChargeStartsAt;
-static BOOLEAN TrickleCharge, AtVsysMin;
-static UINT16 SnapshotSysMinMv = 3500U;
-static UINT8 SnapshotControl3 = SP_SC89890H_CHARGE_ENABLE | 0x0AU;
-static unsigned SnapshotSamples;
-static BOOLEAN Dark, Disconnect, MissingKey, FailedSupply, WeakSupply, FailedTcpc;
-static UINT8 TcpcPower, TcpcCc, TcpcRole, TcpcSafe0;
-static UINT64 VbusLostAt, SourceQualifiedAt;
-static BOOLEAN LocalOtgSource;
-static unsigned PowerSamples, CcSamples;
-static unsigned PanelReadFailures, PanelReads, BacklightWriteFailures, BacklightWrites;
-static BOOLEAN InitiallyDark, PanelNotReady;
-static UINT64 LastVoltage, LastSupply;
-enum { Returned = 1, Timeout, Restart, Shutdown };
-
-static BOOLEAN UsesBootHold(void) {
-  return Tag[2] == 0 || Tag[2] == 2;
-}
+enum {Returned = 1, Timeout, Restart, Shutdown};
 
 EFI_STATUS EFIAPI EfiGetSystemConfigurationTable(EFI_GUID *Guid, VOID **Fdt) {
   CHECK(Guid == &gFdtTableGuid); *Fdt = Tag; return EFI_SUCCESS;
@@ -55,7 +48,7 @@ INT32 EFIAPI FdtPathOffset(CONST VOID *Fdt, CONST CHAR8 *Path) {
 }
 CONST VOID *EFIAPI FdtGetProp(CONST VOID *Fdt, INT32 Node, CONST CHAR8 *Key, INT32 *Len) {
   CHECK(Fdt == Tag && Node == 1 && !strcmp(Key,"atag,boot"));
-  *Len = sizeof(Tag); return Tag;
+  *Len = TagBytes; return Tag;
 }
 UINT32 EFIAPI ReadUnaligned32(CONST VOID *Ptr) {
   UINT32 Value; memcpy(&Value,Ptr,sizeof(Value)); return Value;
@@ -63,15 +56,58 @@ UINT32 EFIAPI ReadUnaligned32(CONST VOID *Ptr) {
 UINT64 EFIAPI DivU64x32(UINT64 N, UINT32 D) { return N/D; }
 UINT64 EFIAPI MultU64x32(UINT64 N, UINT32 D) { return N*D; }
 UINT32 EFIAPI MmioRead32(UINTN Address) {
-  CHECK(Address >= T70_PINCTRL_BASE && Address < T70_PINCTRL_BASE + 0x1000); return 0;
+  static const UINT32 Rails[] = {MTK_PANEL_GPIO_AVDD, MTK_PANEL_GPIO_VDD18,
+    MTK_PANEL_GPIO_VDD33, MTK_PANEL_GPIO_AVEE, MTK_PANEL_GPIO_VDD12};
+  UINT32 Value = 0;
+  CHECK(Address >= T70_PINCTRL_BASE && Address < T70_PINCTRL_BASE + 0x1000);
+  for (UINTN Index = 0; Index < ARRAY_SIZE(Rails); ++Index) {
+    UINT32 Pin = Rails[Index];
+    if (Address == T70_GPIO_DOUT(Pin) && (!PanelNotReady || Pin != MTK_PANEL_GPIO_AVDD))
+      Value |= 1U << (Pin % 32U);
+  }
+  if (Address == T70_GPIO_DOUT(T70_BACKLIGHT_PIN) && !Dark)
+    Value |= 1U << (T70_BACKLIGHT_PIN % 32U);
+  return Value;
 }
+VOID *EFIAPI AllocatePool(UINTN Size) { return malloc(Size); }
+
+EFI_STATUS EFIAPI GetSectionFromAnyFv(CONST EFI_GUID *Guid, EFI_SECTION_TYPE Type,
+    UINTN Instance, VOID **Buffer, UINTN *Size) {
+  CHECK(!memcmp(Guid, &mStockChargerGraphicsGuid, sizeof(*Guid)) &&
+        Type == EFI_SECTION_RAW && Instance == 0U);
+  if (StockReadFails) return EFI_DEVICE_ERROR;
+  if (!UseStockGraphics) return EFI_NOT_FOUND;
+  *Size = StockGraphics.Header.Size;
+  *Buffer = AllocatePool(*Size);
+  CHECK(*Buffer);
+  CopyMem(*Buffer, &StockGraphics, *Size);
+  return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI CheckStockCompression(EFI_DECOMPRESS_PROTOCOL *This, VOID *Source,
+    UINT32 Size, UINT32 *OutputBytes, UINT32 *ScratchBytes) {
+  (void)This;
+  CHECK(Size == 12U && ((UINT32 *)Source)[0] == 4U);
+  *OutputBytes = ((UINT32 *)Source)[1];
+  *ScratchBytes = 16U;
+  return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI DecodeStockTest(EFI_DECOMPRESS_PROTOCOL *This, VOID *Source, UINT32 Size,
+    VOID *Destination, UINT32 OutputBytes, VOID *Scratch, UINT32 ScratchBytes) {
+  (void)This;
+  CHECK(Size == 12U && OutputBytes == 4U && Scratch && ScratchBytes == 16U);
+  CopyMem(Destination, (UINT8 *)Source + 8, OutputBytes);
+  return EFI_SUCCESS;
+}
+static EFI_DECOMPRESS_PROTOCOL Decoder = {CheckStockCompression, DecodeStockTest};
+
 static EFI_STATUS EFIAPI Locate(EFI_GUID *Guid, VOID *Registration, VOID **Object) {
   CHECK(!Registration);
   if (Guid == &gMediaTekGpioProtocolGuid) *Object = &Gpio;
-  else if (Guid == &gMediaTekPmicProtocolGuid && !MissingKey) *Object = &Pmic;
-  else if (Guid == &gMediaTekPmicBatteryAdcProtocolGuid && TimeNs >= AdcAvailableAt) *Object = &Adc;
+  else if (Guid == &gMediaTekPmicProtocolGuid && TimeNs >= PmicAvailableAt) *Object = &Pmic;
+  else if (Guid == &gMediaTekPmicBatteryAdcProtocolGuid) *Object = &Adc;
   else if (Guid == &gStockPowerReadOnlyProtocolGuid) *Object = &Supply;
   else if (Guid == &gEfiGraphicsOutputProtocolGuid) *Object = &Gop;
+  else if (Guid == &gEfiDecompressProtocolGuid && UseStockGraphics) *Object = &Decoder;
   else return EFI_NOT_FOUND;
   return EFI_SUCCESS;
 }
@@ -79,346 +115,302 @@ static EFI_STATUS EFIAPI GetDir(UINT32 Pin, BOOLEAN *Output) {
   (void)Pin; *Output = TRUE; return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI GetState(UINT32 Pin, BOOLEAN *High) {
-  if (Pin == MTK_PANEL_GPIO_AVDD) {
-    ++PanelReads;
-    if (PanelReadFailures) {
-      --PanelReadFailures;
-      return EFI_DEVICE_ERROR;
-    }
-    if (PanelNotReady) {
-      *High = FALSE;
-      return EFI_SUCCESS;
-    }
-  }
-  *High = Pin == T70_BACKLIGHT_PIN ? !Dark : Pin != MTK_PANEL_GPIO_EDP_RESET;
+  // LK can disable the input buffer even while DOUT is driving a rail.
+  (void)Pin;
+  ++InputReads;
+  *High = FALSE;
   return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI SetState(UINT32 Pin, BOOLEAN High) {
   CHECK(Pin == T70_BACKLIGHT_PIN);
   if (High) {
-    if (!UsesBootHold()) CHECK(Bars && TimeNs >= 250000000ULL);
-    ++BacklightWrites;
-    if (BacklightWriteFailures) { --BacklightWriteFailures; return EFI_DEVICE_ERROR; }
+    CHECK(Drawn && TimeNs >= 250000000ULL);
     ++Lit;
+  } else {
+    ++BlankWrites;
   }
   Dark = !High; return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI Blt(EFI_GRAPHICS_OUTPUT_PROTOCOL *This, EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Pixel,
     EFI_GRAPHICS_OUTPUT_BLT_OPERATION Op, UINTN Sx, UINTN Sy, UINTN X, UINTN Y, UINTN W, UINTN H, UINTN Delta) {
-  CHECK(This == &Gop && Op == EfiBltVideoFill && !Sx && !Sy && !Delta);
+  CHECK(This == &Gop && !Sx && !Sy && !Delta);
   CHECK(W && H && X+W <= Info.HorizontalResolution && Y+H <= Info.VerticalResolution);
+  if (Op == EfiBltBufferToVideo) {
+    CHECK(UseStockGraphics && W == STOCK_WIDTH && H == STOCK_HEIGHT && !X && !Y);
+    StockBackground = Pixel[STOCK_WIDTH * 20U + 10U].Blue;
+    ++StockBlits;
+    return EFI_SUCCESS;
+  }
+  CHECK(Op == EfiBltVideoFill);
   if (Pixel->Green == 0 && W == Info.HorizontalResolution && H == Info.VerticalResolution)
     FrameBars = 0;
+  if (Pixel->Red == 0xff && Pixel->Green == 0xff && Pixel->Blue == 0xff)
+    ++Drawn;
   if (Pixel->Green == 0xaf) {
     ++Bars;
     if (++FrameBars > MaxBars) MaxBars = FrameBars;
   }
   return EFI_SUCCESS;
 }
-static VOID EFIAPI PowerKey(BOOLEAN *Pressed) { *Pressed = TimeNs >= 350000000ULL && !Disconnect; }
+static VOID EFIAPI PowerKey(BOOLEAN *Pressed) {
+  *Pressed = (TimeNs >= PressAt && TimeNs < ReleaseAt) || TimeNs >= PressAgainAt;
+}
+
 static EFI_STATUS EFIAPI Voltage(MTK_PMIC_BATTERY_ADC_CHANNEL Channel, UINT16 *Mv) {
   CHECK(Channel == MtkPmicBatteryAdcCalibratedVoltage);
-  LastVoltage = TimeNs; ++Reads;
-  if (Reads <= InitialAdcErrors) return EFI_DEVICE_ERROR;
-  *Mv = (UINT16)((TimeNs >= 2350000000ULL && (!SingleRecoverySample || TimeNs < 3000000000ULL))
-                  ? FinalMv : InitialMv);
-  return *Mv ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+  ++Reads;
+  *Mv = BatteryMv;
+  return BatteryMv == 0U ? EFI_DEVICE_ERROR : EFI_SUCCESS;
 }
-static EFI_STATUS EFIAPI StatusRead(STOCK_POWER_READ_ONLY_PROTOCOL *This, SP_SC8989X_CHARGE_STATE *S) {
-  CHECK(This == &Supply); LastSupply = TimeNs; ++Samples;
-  if (NoChargerStatus || (FailedSupply && TimeNs >= 2350000000ULL)) return EFI_DEVICE_ERROR;
-  ZeroMem(S,sizeof(*S));
-  if (LocalOtgSource) {
-    S->VbusStateCode = T70_CHARGER_SC_VBUS_OTG;
-    return EFI_SUCCESS;
-  }
-  if (!Disconnect && (!WeakSupply || (SourceQualifiedAt && TimeNs >= SourceQualifiedAt))) {
-    S->PowerGood = 1; S->VbusStateCode = 3;
-    S->ChargeStatus = TimeNs < ChargeStartsAt ? SpPowerSupplyNotCharging : ChargeStatus;
-    if (S->ChargeStatus == SpPowerSupplyCharging) {
-      S->ChargeStateCode = TrickleCharge ? 1 : 2;
-    } else if (S->ChargeStatus == SpPowerSupplyFull) {
-      S->ChargeStateCode = 3;
-    }
-    S->StatusB = (UINT8)((S->VbusStateCode << 5) | (S->ChargeStateCode << 3) |
-                         (S->PowerGood << 2) | AtVsysMin);
-  }
-  return EFI_SUCCESS;
-}
-static EFI_STATUS EFIAPI SnapshotRead(STOCK_POWER_READ_ONLY_PROTOCOL *This,
-    SP_SC8989X_CHARGE_SNAPSHOT *S) {
-  EFI_STATUS Status;
 
+static EFI_STATUS EFIAPI StatusRead(STOCK_POWER_READ_ONLY_PROTOCOL *This, SP_SC8989X_CHARGE_STATE *S) {
+  CHECK(This == &Supply);
+  ++Samples;
   ZeroMem(S, sizeof(*S));
-  ++SnapshotSamples;
-  Status = StatusRead(This, &S->Charge);
-  if (EFI_ERROR(Status)) return Status;
-  S->PowerPath.SystemMinimumMillivolts = SnapshotSysMinMv;
-  S->PowerPath.Control3 = SnapshotControl3;
+  if (!Disconnected && !PendingSupply) {
+    S->PowerGood = 1;
+    S->VbusStateCode = 3;
+    S->ChargeStatus = ChargeStatus;
+    S->StatusB = (UINT8)((S->VbusStateCode << 5) | (S->PowerGood << 2) |
+                         (SystemAtMinimum ? SP_SC89890H_STATUS_VSYS_MIN : 0U));
+  }
   return EFI_SUCCESS;
 }
-static EFI_STATUS EFIAPI PowerRead(STOCK_POWER_READ_ONLY_PROTOCOL *This,
-    SP_HUSB311_POWER_STATUS *S) {
+
+static EFI_STATUS EFIAPI PowerRead(STOCK_POWER_READ_ONLY_PROTOCOL *This, SP_HUSB311_POWER_STATUS *S) {
   CHECK(This == &Supply);
-  ++PowerSamples;
-  if (FailedTcpc) return EFI_DEVICE_ERROR;
-  ZeroMem(S,sizeof(*S));
-  S->PowerStatus = !WeakSupply || (VbusLostAt && TimeNs >= VbusLostAt) ? 0x08 : TcpcPower;
+  if (BadTcpc) return EFI_DEVICE_ERROR;
+  ZeroMem(S, sizeof(*S));
+  S->PowerStatus = PendingSupply && !Disconnected ? 0x0cU : 0x08U;
+  if (TcpcSourcing) S->PowerStatus |= 0x10U;
   S->VbusPresent = (S->PowerStatus >> 2) & 1U;
-  S->Reg97Bit1 = S->VbusPresent ? TcpcSafe0 : 1U;
+  S->Reg97Bit1 = !S->VbusPresent;
   return EFI_SUCCESS;
 }
-static EFI_STATUS EFIAPI CcRead(STOCK_POWER_READ_ONLY_PROTOCOL *This,
-    SP_HUSB311_CC_STATUS *S) {
+
+static EFI_STATUS EFIAPI CcRead(STOCK_POWER_READ_ONLY_PROTOCOL *This, SP_HUSB311_CC_STATUS *S) {
   CHECK(This == &Supply);
-  ++CcSamples;
-  ZeroMem(S,sizeof(*S));
-  S->CcStatus=TcpcCc; S->RoleControl=TcpcRole;
-  S->RoleControlWasRead=(TcpcCc & 0x20U) == 0;
+  ZeroMem(S, sizeof(*S));
+  S->CcStatus = 0x11U;
+  S->RoleControl = 0x0aU;
+  S->RoleControlWasRead = 1U;
   return EFI_SUCCESS;
 }
+
 static EFI_STATUS EFIAPI Create(UINT32 Type, EFI_TPL Tpl, EFI_EVENT_NOTIFY Notify, VOID *Context, EFI_EVENT *Event) {
   CHECK(Type == EVT_TIMER && Tpl == TPL_CALLBACK && !Notify && !Context && Event);
   if (Tag[2] == 8) return EFI_OUT_OF_RESOURCES;
   *Event = (EFI_EVENT)&TimeNs;
   return EFI_SUCCESS;
 }
+
 static EFI_STATUS EFIAPI Watchdog(UINTN Seconds, UINT64 Code, UINTN Size, CHAR16 *Data) {
-  CHECK(!Seconds && !Code && !Size && !Data); return EFI_SUCCESS;
+  CHECK(!Seconds && !Code && !Size && !Data);
+  return EFI_SUCCESS;
 }
+
 static void Advance(void) {
   TimeNs += IntervalNs;
-  UINT64 Deadline = WeakSupply ? 26000000000ULL :
-                    (Disconnect || UsesBootHold()) ? 12500000000ULL : 3000000000ULL;
-  if (TimeNs >= Deadline)
-    longjmp(End,Timeout);
+  if (TimeNs >= DeadlineNs) longjmp(End, Timeout);
 }
+
 static EFI_STATUS EFIAPI Stall(UINTN Us) {
-  CHECK(Us == (UsesBootHold() ? 500000 : 50000));
-  IntervalNs=Us*1000ULL; ++Stalls;
+  CHECK(Us == 20000U);
+  IntervalNs = Us * 1000ULL;
+  ++Stalls;
   Advance();
   return EFI_SUCCESS;
 }
+
 static EFI_STATUS EFIAPI ArmTimer(EFI_EVENT Event, EFI_TIMER_DELAY Type, UINT64 Trigger) {
-  CHECK(Event == (EFI_EVENT)&TimeNs && Type == TimerRelative &&
-        Trigger == (UsesBootHold() ? 5000000 : 500000));
-  IntervalNs=Trigger*100ULL;
+  CHECK(Event == (EFI_EVENT)&TimeNs && Type == TimerRelative && Trigger == 200000ULL);
+  IntervalNs = Trigger * 100ULL;
   return EFI_SUCCESS;
 }
+
 static EFI_STATUS EFIAPI Wait(UINTN Count, EFI_EVENT *Events, UINTN *Index) {
   CHECK(Count == 1 && *Events == (EFI_EVENT)&TimeNs);
-  if (++Waits == 2) return EFI_DEVICE_ERROR; // one transient failure falls back to Stall
+  if (++Waits == 2) return EFI_DEVICE_ERROR;
   *Index = 0;
   Advance();
   return EFI_SUCCESS;
 }
-static EFI_STATUS EFIAPI Close(EFI_EVENT Event) {
-  CHECK(Event == (EFI_EVENT)&TimeNs && UsesBootHold());
-  ++Closes; return EFI_SUCCESS;
-}
+
 static VOID EFIAPI Reset(EFI_RESET_TYPE Type, EFI_STATUS Status, UINTN Size, VOID *Data) {
   CHECK(Dark && Status == EFI_SUCCESS && !Size && !Data);
   CHECK(Type == EfiResetCold || Type == EfiResetShutdown);
-  if (Type == EfiResetShutdown) {
+  if (Type == EfiResetCold) {
+    ++Restarts;
+    if (!RestartReturns) longjmp(End, Restart);
+  } else {
     ++Shutdowns;
-    if (ShutdownReturns) return;
+    if (!ShutdownReturns) longjmp(End, Shutdown);
   }
-  longjmp(End,Type == EfiResetCold ? Restart : Shutdown);
 }
-static int Run(UINT32 BootMode, unsigned Before, unsigned AtPress) {
-  Tag[2]=BootMode; InitialMv=Before; FinalMv=AtPress;
-  TimeNs=LastVoltage=LastSupply=0; Dark=InitiallyDark; Reads=Samples=Bars=Lit=FrameBars=MaxBars=0;
-  PanelReads=BacklightWrites=0;
-  Waits=Stalls=Closes=PowerSamples=CcSamples=Shutdowns=SnapshotSamples=0; IntervalNs=0;
-  int Outcome=setjmp(End);
+
+static int Run(UINT32 BootMode, UINT16 Millivolts, UINT64 StopNs) {
+  Tag[2] = BootMode;
+  BatteryMv = Millivolts;
+  DeadlineNs = StopNs;
+  TimeNs = IntervalNs = 0;
+  Dark = !InheritedLit;
+  Reads = Samples = Bars = Lit = FrameBars = MaxBars = Drawn = BlankWrites = InputReads = 0;
+  Waits = Stalls = Restarts = Shutdowns = 0;
+  int Outcome = setjmp(End);
   if (Outcome) return Outcome;
   T70ChargerMode();
   return Returned;
 }
+
+static VOID AddMockSprite(UINTN Index, UINT8 Blue) {
+  STOCK_SPRITE *Sprite = &StockGraphics.Header.Sprites[Index];
+  UINT32 *Data = (UINT32 *)((UINT8 *)&StockGraphics + StockGraphics.Header.Size);
+  *Sprite = (STOCK_SPRITE){10U, 20U, 1U, 1U, StockGraphics.Header.Size, 12U};
+  Data[0] = 4U;
+  Data[1] = 4U;
+  Data[2] = Blue;
+  StockGraphics.Header.Size += 12U;
+}
+
+static VOID CheckStockArtwork(VOID) {
+  T70_CHARGER_ARTWORK Art = {0};
+  T70_CHARGER_ARTWORK Broken = {0};
+
+  Info.HorizontalResolution = STOCK_WIDTH;
+  Info.VerticalResolution = STOCK_HEIGHT;
+  UseStockGraphics = TRUE;
+  StockGraphics.Header.Signature = STOCK_SIGNATURE;
+  StockGraphics.Header.Width = STOCK_WIDTH;
+  StockGraphics.Header.Height = STOCK_HEIGHT;
+  StockGraphics.Header.Count = STOCK_FRAME_COUNT;
+  StockGraphics.Header.Revision = 1U;
+  StockGraphics.Header.Size = sizeof(StockGraphics.Header);
+  // The pack places records in original stock index order.
+  AddMockSprite(STOCK_NORMAL_NUMBER + 5U, 5U);
+  AddMockSprite(STOCK_NORMAL_NUMBER + 10U, 10U);
+  AddMockSprite(STOCK_NORMAL_WAVE, 15U);
+  AddMockSprite(STOCK_NORMAL_LOW_FRAME, 25U);
+  AddMockSprite(STOCK_NORMAL_BASE, 35U);
+  AddMockSprite(STOCK_NORMAL_LINE, 36U);
+  AddMockSprite(STOCK_FAST_FRAME, 43U);
+  AddMockSprite(STOCK_FAST_NUMBER + 5U, 54U);
+  AddMockSprite(STOCK_FAST_NUMBER + 10U, 59U);
+  CHECK(T70DrawStockCharger(&Art, &Gop, 0U, 5U, TRUE, FALSE) == EFI_SUCCESS);
+  CHECK(StockBlits == 1U && StockBackground == 25U);
+  CHECK(T70DrawStockCharger(&Art, &Gop, 0U, 55U, TRUE, FALSE) == EFI_SUCCESS);
+  CHECK(StockBlits == 2U && StockBackground == 35U);
+  CHECK(Art.Canvas[800U * STOCK_WIDTH + 968U].Blue == 15U);
+  CHECK(Art.Canvas[1146U * STOCK_WIDTH + 968U].Blue == 36U);
+  CHECK(T70DrawStockCharger(&Art, &Gop, 0U, 5U, TRUE, TRUE) == EFI_SUCCESS);
+  CHECK(StockBlits == 3U && StockBackground == 43U);
+  FreePool((VOID *)Art.Pack);
+  FreePool(Art.Canvas);
+  if (Art.Scaled) FreePool(Art.Scaled);
+
+  // An asset escaping the FFS RAW section must fall back before any Blt.
+  ++StockGraphics.Header.Sprites[STOCK_FAST_FRAME].CompressedBytes;
+  CHECK(T70DrawStockCharger(&Broken, &Gop, 0U, 5U, TRUE, TRUE) == EFI_NOT_FOUND);
+  CHECK(StockBlits == 3U && Broken.Pack == NULL);
+  UseStockGraphics = FALSE;
+}
+
 int main(void) {
-  Services.LocateProtocol=Locate; Services.CreateEvent=Create; Services.Stall=Stall;
-  Services.SetTimer=ArmTimer; Services.WaitForEvent=Wait; Services.CloseEvent=Close;
-  Services.SetWatchdogTimer=Watchdog; Runtime.ResetSystem=Reset;
-  Gpio.GetDir=GetDir; Gpio.GetState=GetState; Gpio.SetState=SetState;
-  Pmic.PowerButtonPressed=PowerKey; Adc.Read=Voltage;
-  Supply.Revision=STOCK_POWER_READ_ONLY_PROTOCOL_REVISION; Supply.GetSc8989xChargeState=StatusRead;
-  Supply.GetSc8989xChargeSnapshot=SnapshotRead;
-  Supply.GetHusb311PowerStatus=PowerRead; Supply.GetHusb311CcStatus=CcRead;
-  Info.HorizontalResolution=1400; Info.VerticalResolution=2240; Mode.Info=&Info; Gop.Mode=&Mode; Gop.Blt=Blt;
-  const unsigned BootModes[] = {0, 2}; // Normal and slotless recovery-to-UEFI.
-  for (unsigned Index=0; Index<ARRAY_SIZE(BootModes); ++Index) {
-    unsigned M=BootModes[Index];
-    CHECK(Run(M,3800,3800)==Returned && Reads==1 && !Samples && !Lit && !Waits);
-    CHECK(Run(M,3450,3450)==Returned && Reads==1 && !Waits && !Stalls);
-    InitiallyDark=TRUE;
-    CHECK(Run(M,3800,3800)==Returned && Dark && !BacklightWrites);
-    T70BootLogoDrawn();
-    CHECK(!Dark && BacklightWrites==1);
-    CHECK(Run(M,3800,3800)==Returned && Dark);
-    PanelNotReady=TRUE;
-    T70BootLogoDrawn();
-    CHECK(Dark && !BacklightWrites);
-    PanelNotReady=FALSE;
-    InitiallyDark=FALSE;
-    TrickleCharge=TRUE;
-    CHECK(Run(M,0,0)==Timeout && Dark && !BacklightWrites);
-    T70BootLogoDrawn();
-    CHECK(Dark && !BacklightWrites);
-    SnapshotSysMinMv=3400U;
-    CHECK(Run(M,0,0)==Timeout && Dark && !BacklightWrites);
-    SnapshotSysMinMv=3500U;
-    TrickleCharge=FALSE;
-    PanelReadFailures=1;
-    CHECK(Run(M,3400,3500)==Returned && !Dark && Lit==1 && PanelReads==2 &&
-          TimeNs==3020000000ULL);
-    PanelNotReady=TRUE;
-    CHECK(Run(M,3400,3500)==Returned && Dark && !BacklightWrites &&
-          PanelReads==4 && TimeNs==3060000000ULL);
-    PanelNotReady=FALSE;
-    InitiallyDark=TRUE;
-    CHECK(Run(M,3400,3500)==Returned && Dark && !BacklightWrites && !PanelReads &&
-          TimeNs==3000000000ULL);
-    InitiallyDark=FALSE;
-    BacklightWriteFailures=1;
-    CHECK(Run(M,3400,3500)==Returned && !Dark && Lit==1 && PanelReads==2 &&
-          BacklightWrites==2 && TimeNs==3020000000ULL);
+  Services.LocateProtocol = Locate; Services.CreateEvent = Create; Services.Stall = Stall;
+  Services.SetTimer = ArmTimer; Services.WaitForEvent = Wait;
+  Services.SetWatchdogTimer = Watchdog; Runtime.ResetSystem = Reset;
+  Gpio.GetDir = GetDir; Gpio.GetState = GetState; Gpio.SetState = SetState;
+  Pmic.PowerButtonPressed = PowerKey; Adc.Read = Voltage;
+  Supply.Revision = STOCK_POWER_READ_ONLY_PROTOCOL_REVISION;
+  Supply.GetSc8989xChargeState = StatusRead;
+  Supply.GetHusb311PowerStatus = PowerRead; Supply.GetHusb311CcStatus = CcRead;
+  Info.HorizontalResolution = 1400; Info.VerticalResolution = 2240;
+  Mode.Info = &Info; Gop.Mode = &Mode; Gop.Blt = Blt;
+  PressAt = ReleaseAt = PressAgainAt = MAX_UINT64;
 
-    CHECK(Run(M,0,0)==Returned && TimeNs==1500000000ULL && Reads>=4 &&
-          Samples==2 && Closes==1 && !Dark && !Shutdowns);
-    ChargeStatus=SpPowerSupplyNotCharging;
-    CHECK(Run(M,0,0)==Timeout && Dark && Samples>20 && !Shutdowns);
-    CHECK(Run(M,0,3650)==Returned && TimeNs==2500000000ULL && Closes==1 && !Shutdowns);
-    ChargeStatus=SpPowerSupplyCharging;
-    ChargeStartsAt=8000000000ULL;
-    CHECK(Run(M,0,0)==Returned && TimeNs==8500000000ULL && Closes==1 && !Shutdowns);
-    ChargeStartsAt=0;
-    TrickleCharge=TRUE;
-    CHECK(Run(M,0,0)==Timeout && Dark && Samples>20 && !Shutdowns);
-    TrickleCharge=FALSE;
-    AtVsysMin=TRUE;
-    CHECK(Run(M,0,0)==Timeout && Dark && Samples>20 && !Shutdowns);
-    AtVsysMin=FALSE;
-    ChargeStatus=SpPowerSupplyFull;
-    CHECK(Run(M,0,0)==Returned && TimeNs==1500000000ULL && Samples==2 && SnapshotSamples==2 && !Shutdowns);
-    ChargeStatus=SpPowerSupplyCharging;
-    SnapshotSysMinMv=3400U;
-    CHECK(Run(M,0,0)==Timeout && Dark && SnapshotSamples>20 && !Shutdowns);
-    SnapshotSysMinMv=0U;
-    CHECK(Run(M,0,0)==Timeout && Dark && SnapshotSamples>20 && !Shutdowns);
-    SnapshotSysMinMv=3500U;
-    SnapshotControl3=0x0AU; // CHG_CONFIG clear
-    CHECK(Run(M,0,0)==Timeout && Dark && SnapshotSamples>20 && !Shutdowns);
-    SnapshotControl3=SP_SC89890H_CHARGE_ENABLE | SP_SC8989X_BOOST_ENABLE_MASK | 0x0AU;
-    CHECK(Run(M,0,0)==Timeout && Dark && SnapshotSamples>20 && !Shutdowns);
-    SnapshotControl3=SP_SC89890H_CHARGE_ENABLE | 0x0EU;
-    SnapshotSysMinMv=3700U;
-    CHECK(Run(M,0,0)==Returned && TimeNs==1500000000ULL && SnapshotSamples==2 && !Shutdowns);
-    Supply.Revision=STOCK_POWER_READ_ONLY_CHARGE_STATE_REVISION;
-    CHECK(Run(M,0,0)==Timeout && Dark && !SnapshotSamples && Samples>20 && !Shutdowns);
-    Supply.Revision=STOCK_POWER_READ_ONLY_PROTOCOL_REVISION;
-    SnapshotSysMinMv=3500U;
-    SnapshotControl3=SP_SC89890H_CHARGE_ENABLE | 0x0AU;
-    AdcAvailableAt=500000000ULL;
-    CHECK(Run(M,3400,3500)==Returned && TimeNs==3000000000ULL && Reads>=5 &&
-          Samples>=4 && Closes==1 && !Shutdowns);
-    AdcAvailableAt=0;
-    InitialAdcErrors=1;
-    CHECK(Run(M,3300,3500)==Returned && TimeNs==3000000000ULL && Samples>=4 && !Shutdowns);
-    InitialAdcErrors=0;
-    NoChargerStatus=TRUE;
-    CHECK(Run(M,0,0)==Shutdown && Dark && Shutdowns==1 && TimeNs==11000000000ULL);
-    ShutdownReturns=TRUE;
-    CHECK(Run(M,0,0)==Timeout && Shutdowns==1 && !Closes && Dark);
-    CHECK(Dark && !BacklightWrites && !PanelReads);
-    AdcAvailableAt=11500000000ULL;
-    CHECK(Run(M,3650,3650)==Returned && Shutdowns==1 && Closes==1 && !Dark);
-    CHECK(TimeNs==11500000000ULL);
-    AdcAvailableAt=0;
-    ShutdownReturns=NoChargerStatus=FALSE;
-    CHECK(Run(M,3300,3300)==Timeout && Dark && !Bars && !Lit && Samples && Waits);
-    CHECK(Run(M,3400,3500)==Returned && TimeNs==3000000000ULL && Closes==1 && !Dark && Lit==1 && !SnapshotSamples);
-    CHECK(Run(M,3400,3499)==Timeout && Dark && !Closes);
-    SingleRecoverySample=TRUE;
-    CHECK(Run(M,3400,3550)==Timeout && Dark && !Closes);
-    SingleRecoverySample=FALSE; FailedSupply=TRUE;
-    CHECK(Run(M,3400,0)==Timeout && Dark && !Closes);
-    FailedSupply=FALSE; Disconnect=TRUE;
-    CHECK(Run(M,3400,3400)==Shutdown && Dark && TimeNs==10000000000ULL);
-    CHECK(Run(M,3400,0)==Shutdown && Dark && TimeNs==10000000000ULL && Shutdowns==1);
-    Disconnect=FALSE;
-  }
-  CHECK(Run(99,3300,3300)==Returned && !Reads && !Samples && !Waits);
-  for (unsigned M=8;M<=9;++M) {
-    CHECK(Run(M,3400,3400)==Timeout && !Lit && !Bars);
-    CHECK(Run(M,3800,3499)==Timeout && Lit && Dark);
-    CHECK(Run(M,3800,0)==Timeout && Lit && Dark);
-    CHECK(Run(M,3800,3500)==Restart && Lit && Bars && !SnapshotSamples);
-    CHECK(LastVoltage==2350000000ULL && LastSupply==LastVoltage);
-    CHECK(M==8 ? (Stalls==47 && Waits==0) : (Waits==47 && Stalls==1));
-    CHECK(MaxBars > 2); // charging at about 35 percent advances the bars
-    ChargeStatus=SpPowerSupplyNotCharging;
-    CHECK(Run(M,3800,3800)==Restart && Lit && MaxBars==2);
-    ChargeStatus=SpPowerSupplyFull;
-    CHECK(Run(M,3800,3800)==Restart && Lit && MaxBars==2);
-    ChargeStatus=SpPowerSupplyCharging;
-    FailedSupply=TRUE;
-    CHECK(Run(M,3800,3800)==Timeout && Dark);
-    FailedSupply=FALSE; Disconnect=TRUE;
-    CHECK(Run(M,3800,3800)==Shutdown && !Lit && TimeNs==10000000000ULL);
-    Disconnect=FALSE; MissingKey=TRUE;
-    CHECK(Run(M,3800,3800)==Shutdown && !Lit);
-    MissingKey=FALSE;
+  CHECK(Run(0, 3300, 1000000000ULL) == Returned && !Reads && !Samples);
+  CHECK(Run(2, 3300, 1000000000ULL) == Returned && !Reads && !Samples);
+  CHECK(Run(99, 3300, 1000000000ULL) == Returned && !Reads && !Samples);
+  TagBytes = 12;
+  CHECK(Run(8, 3800, 1000000000ULL) == Returned && !Reads && !Samples);
+  TagBytes = sizeof(Tag);
+  Tag[3] = 0;
+  CHECK(Run(9, 3800, 1000000000ULL) == Returned && !Reads && !Samples);
+  Tag[3] = 2;
+
+  for (UINT32 ModeNumber = 8U; ModeNumber <= 9U; ++ModeNumber) {
+    CHECK(Run(ModeNumber, 3800, 2500000000ULL) == Timeout && Lit && MaxBars > 2);
+    CHECK(ModeNumber == 8U ? Waits == 0U && Stalls > 0U : Waits > 0U && Stalls == 1U);
+    ChargeStatus = SpPowerSupplyFull;
+    CHECK(Run(ModeNumber, 3800, 2500000000ULL) == Timeout && Lit && MaxBars == 2);
+    ChargeStatus = SpPowerSupplyCharging;
+    CHECK(Run(ModeNumber, 3400, 1000000000ULL) == Timeout && Dark && !Bars);
+
+    // A short press at the next poll sends one normal cold reset, even with
+    // no battery sample or no qualified external input yet.
+    PressAt = 351000000ULL;
+    ReleaseAt = 370000000ULL;
+    CHECK(Run(ModeNumber, 3800, 1000000000ULL) == Restart && Lit && Restarts == 1U);
+    CHECK(TimeNs == 360000000ULL && Reads == 1U && Samples == 1U);
+    Disconnected = TRUE;
+    CHECK(Run(ModeNumber, 0, 1000000000ULL) == Restart && !Lit && Restarts == 1U);
+    CHECK(TimeNs == 360000000ULL && Reads == 1U && Samples == 1U);
+    Disconnected = FALSE;
+
+    // A failed reset is consumed while held. The next press can retry.
+    RestartReturns = TRUE;
+    ReleaseAt = 700000000ULL;
+    CHECK(Run(ModeNumber, 3800, 600000000ULL) == Timeout && Restarts == 1U);
+    PressAgainAt = 800000000ULL;
+    CHECK(Run(ModeNumber, 3800, 900000000ULL) == Timeout && Restarts == 2U);
+    RestartReturns = FALSE;
+    PressAt = ReleaseAt = PressAgainAt = MAX_UINT64;
   }
 
-  // The SC89890H has not qualified VBUS, but TCPC still sees a source.
-  WeakSupply=TRUE; TcpcPower=0x0c; TcpcCc=0x11; TcpcRole=0x4a;
-  CHECK(Run(0,3400,3400)==Timeout && Dark && !Lit && PowerSamples && CcSamples);
-  CHECK(Run(2,3400,3400)==Timeout && Dark && !Lit && PowerSamples && CcSamples);
-  CHECK(Run(8,3800,3800)==Timeout && Dark && !Bars && !Lit && PowerSamples && CcSamples);
-  CHECK(Run(9,3400,3400)==Timeout && Dark && !Bars && !Lit && PowerSamples && CcSamples);
+  PmicAvailableAt = 300000000ULL;
+  PressAt = 321000000ULL;
+  ReleaseAt = 350000000ULL;
+  CHECK(Run(8, 3800, 600000000ULL) == Restart && TimeNs == 340000000ULL);
+  PmicAvailableAt = 0U;
+  PressAt = ReleaseAt = MAX_UINT64;
 
-  for (unsigned Index=0; Index<ARRAY_SIZE(BootModes); ++Index) {
-    unsigned M=BootModes[Index];
-    CHECK(Run(M,0,0)==Timeout && Dark && PowerSamples && CcSamples && !Shutdowns);
-    CHECK(TimeNs==26000000000ULL && !Closes);
-    NoChargerStatus=TRUE;
-    CHECK(Run(M,0,0)==Timeout && Dark && PowerSamples && CcSamples && !Shutdowns);
-    CHECK(TimeNs==26000000000ULL && !Closes);
-    NoChargerStatus=FALSE;
-    SourceQualifiedAt=11000000000ULL;
-    CHECK(Run(M,0,0)==Returned && TimeNs==11500000000ULL && Closes==1 && !Shutdowns);
-    SourceQualifiedAt=0;
-    CHECK(Run(M,0,3650)==Returned && TimeNs==2500000000ULL && Closes==1 && !Shutdowns);
-    VbusLostAt=12000000000ULL;
-    CHECK(Run(M,0,0)==Shutdown && Dark && TimeNs==22000000000ULL && Shutdowns==1);
-    VbusLostAt=0;
-    LocalOtgSource=TRUE;
-    CHECK(Run(M,0,0)==Shutdown && Dark && TimeNs==11000000000ULL && !PowerSamples);
-    LocalOtgSource=FALSE;
-  }
+  PanelNotReady = TRUE;
+  CHECK(Run(9, 3800, 650000000ULL) == Timeout && Dark && !Lit && !Bars);
+  PanelNotReady = FALSE;
 
-  TcpcRole=0x0e; // Fixed Rd on CC1, with CC2 open.
-  CHECK(Run(2,3400,3400)==Timeout && Dark && !Lit && PowerSamples && CcSamples);
-  TcpcRole=0x4a;
+  PendingSupply = TRUE;
+  InheritedLit = TRUE;
+  CHECK(Run(8, 3800, 200000000ULL) == Timeout && !Dark && !BlankWrites && !Drawn);
+  CHECK(Run(8, 3800, 640000000ULL) == Timeout && !Dark && !BlankWrites && Drawn && MaxBars == 2U);
+  CHECK(!InputReads);
+  InheritedLit = FALSE;
+  CHECK(Run(9, 3800, 640000000ULL) == Timeout && !Dark && Lit == 1U && MaxBars == 2U);
+  CHECK(Run(8, 3800, 12000000000ULL) == Timeout && Dark && !Shutdowns);
+  TcpcSourcing = TRUE;
+  CHECK(Run(9, 3800, 640000000ULL) == Timeout && Dark && !Drawn);
+  TcpcSourcing = FALSE;
+  BadTcpc = TRUE;
+  CHECK(Run(9, 3800, 12000000000ULL) == Shutdown && TimeNs == 10000000000ULL);
+  PendingSupply = BadTcpc = FALSE;
 
-  // The unplug timer starts fresh once the external VBUS sample disappears.
-  VbusLostAt=1000000000ULL;
-  CHECK(Run(2,3400,3400)==Shutdown && Dark && TimeNs==11000000000ULL && CcSamples==2);
-  VbusLostAt=0;
+  CHECK(Run(8, 0, 640000000ULL) == Timeout && !Dark && Lit == 1U && Drawn && !Bars);
+  SystemAtMinimum = TRUE;
+  CHECK(Run(8, 0, 640000000ULL) == Timeout && Dark && !Drawn);
+  SystemAtMinimum = FALSE;
+  StockReadFails = TRUE;
+  CHECK(Run(9, 3800, 640000000ULL) == Timeout && !Dark && Lit == 1U && Bars);
+  StockReadFails = FALSE;
 
-  // Uninitialized/disabled TCPC and a local source do not prove sink VBUS.
-  TcpcPower=0x4c;
-  CHECK(Run(2,3400,3400)==Shutdown && TimeNs==10000000000ULL && !CcSamples);
-  TcpcPower=0x04;
-  CHECK(Run(2,3400,3400)==Shutdown && TimeNs==10000000000ULL && !CcSamples);
-  TcpcPower=0x0c; TcpcCc=0x01; TcpcRole=0x05;
-  CHECK(Run(9,3400,3400)==Shutdown && Dark && TimeNs==10000000000ULL && CcSamples);
-  TcpcCc=0x31; TcpcRole=0x4a;
-  CHECK(Run(2,3400,3400)==Shutdown && TimeNs==10000000000ULL && CcSamples);
-  TcpcCc=0x11; TcpcSafe0=1;
-  CHECK(Run(2,3400,3400)==Shutdown && TimeNs==10000000000ULL && !CcSamples);
-  TcpcSafe0=0; FailedTcpc=TRUE;
-  CHECK(Run(2,3400,3400)==Shutdown && TimeNs==10000000000ULL && PowerSamples && !CcSamples);
-  printf("Charger mode: %u checks passed (production loop, simulated boot services and panel)\n",Checks);
+  InheritedLit = TRUE;
+  PanelNotReady = TRUE;
+  CHECK(Run(9, 3800, 600000000ULL) == Timeout && !Dark && !Drawn && !BlankWrites);
+  CHECK(Run(9, 3800, 2300000000ULL) == Timeout && Dark && !Drawn && BlankWrites == 1U);
+  PanelNotReady = InheritedLit = FALSE;
+
+  Disconnected = TRUE;
+  CHECK(Run(8, 3800, 12000000000ULL) == Shutdown && TimeNs == 10000000000ULL);
+  ShutdownReturns = TRUE;
+  CHECK(Run(9, 3800, 12000000000ULL) == Timeout && Shutdowns == 1U);
+  CheckStockArtwork();
+  printf("Charger mode: %u checks passed (LK modes, immediate reset, stock artwork, display and unplug)\n", Checks);
   return 0;
 }

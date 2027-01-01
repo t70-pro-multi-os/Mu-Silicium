@@ -15,7 +15,7 @@ static VOID EFIAPI TrackFreePool(VOID *Ptr)
   free(Ptr);
 }
 // Normal BDS must work with no charger service or battery provider.
-static UINTN DvfsrcCalls;
+static UINTN ChargerModeCalls, DvfsrcCalls;
 #define FreePool TrackFreePool
 #include "../Library/DeviceBootManagerLib/DeviceBootManager.c"
 #undef FreePool
@@ -26,7 +26,12 @@ static UINTN DvfsrcCalls;
 #include "../Library/DeviceBootManagerLib/PlatformBootOptions.c"
 #undef GetPlatformBootOptions
 #undef T70_GPU_MEMORY_MENU
+VOID T70ChargerMode(VOID) {
+  if (ChargerModeCalls == 0U) CHECK(!mBootDevicesReady && !mUsbBootReadyHandle);
+  ++ChargerModeCalls;
+}
 VOID T70PrepareDvfsrc(VOID) {
+  CHECK(ChargerModeCalls == DvfsrcCalls + 1U);
   ++DvfsrcCalls;
 }
 
@@ -442,6 +447,7 @@ static EFI_STATUS EFIAPI PublishUsbAdmission(EFI_HANDLE *Handle,EFI_GUID *Guid,
 }
 static VOID Reset(VOID)
 {
+  ChargerModeCalls = DvfsrcCalls = 0U;
   CHECK(ShellLookupAllocation==NULL);
   ShellLookupStatus=ShellInitStatus=EFI_SUCCESS;
   RecoveryLoadStatus=RecoveryProtocolStatus=EFI_SUCCESS;

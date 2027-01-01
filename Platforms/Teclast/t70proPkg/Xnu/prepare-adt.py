@@ -22,11 +22,25 @@ parser.add_argument("--root-volume-uuid", type=uuid.UUID,
                     help="Select an existing root volume by the UUID that IOKit publishes")
 parser.add_argument("--external-stage", action="store_true",
                     help="Keep removable-root ADT output separate from diagnostic EFI output")
+parser.add_argument("--qemu-arm64e", action="store_true",
+                    help="Keep the arm64e QEMU allocation ADT separate from the native T70 ADT")
 parser.add_argument("--whole-disks", action="store_true")
+parser.add_argument("--macos-volume", action="store_true",
+                    help="Use a separate ADT for the 23G93 filesystem test with the iOS ABI kernel")
 parser.add_argument("--with-data", action="store_true", help="Supply the verified 21H461 RAM Data disk")
 parser.add_argument("--locked", action="store_true", help=argparse.SUPPRESS)
 args = parser.parse_args()
+if args.qemu_arm64e and (args.os != "macos" or args.external_stage or args.macos_volume):
+    parser.error("The arm64e QEMU ADT requires the macOS diagnostic target")
 os_suffix = "-macos" if args.os == "macos" else ""
+if args.qemu_arm64e:
+    os_suffix += "-qemu-arm64e"
+if args.macos_volume:
+    from macos_volume import BUILD, OS_UUID
+    if (args.os != "ios" or not args.external_stage or args.root_volume_uuid != OS_UUID or
+            args.with_data or args.whole_disks):
+        parser.error("The 23G93 mount test needs the external 23G93 root and no 21H461 sidecars")
+    os_suffix = "-" + BUILD
 if not args.locked:
     os.execv(str(mu / "Resources/Scripts/with-build-lock"),
              ["with-build-lock", "T70Pro", "Prepare XNU runtime allocation ADT", "--",
@@ -71,6 +85,8 @@ if args.whole_disks:
         parser.error("SHNGROOT requires the matching Data seed")
     chosen.append(("unixnu-userdata", struct.pack("<I", 1)))
 memory_map = []
+if args.qemu_arm64e:
+    memory_map.append(("TrustCache", bytes(16)))
 data_seed = None
 if args.with_data:
     if not args.external_stage or args.os != "ios" or not args.root_volume_uuid:
@@ -80,9 +96,11 @@ if args.with_data:
     memory_map.extend([("PackedRAMDisk", bytes(16)), ("TrustCache", bytes(16))])
     chosen.extend([("data-volume-uuid", data_seed["volume_uuid"].encode("ascii") + b"\0"),
                    ("data-seed-sha256", bytes.fromhex(data_seed["sha256"]))])
+system_volume_auth = None
 chosen_children = [node("memory-map", memory_map)]
-if args.os == "ios":
-    # Use the same input schema and restrictive platform-code policy as the iPadOS VM.
+if args.os == "ios" or args.qemu_arm64e:
+    # Supply the schema expected by Image4 and restrict execution to platform code.
+    # The container has no manifest claims.
     chosen_children.append(node("manifest-properties"))
     chosen.extend([("crypto-hash-method", b"sha2-384\0"),
                    ("amfi-only-platform-code", struct.pack("<I", 1))])
@@ -92,6 +110,13 @@ if args.root_volume_uuid:
            '<key>IOPropertyMatch</key><dict><key>UUID</key><string>' + root_uuid +
            '</string></dict></dict>\0')
     chosen.append(("root-matching", xml.encode("ascii")))
+    if args.external_stage and args.os == "ios" and not args.macos_volume:
+        from restore_inputs import IOS_ROOT, system_volume_auth_blob
+        if root_uuid == IOS_ROOT:
+            system_volume_auth = system_volume_auth_blob(OUT)
+            chosen.append(("system-volume-auth-blob", system_volume_auth))
+            chosen_children.append(node("secure-boot-hashes", [
+                ("system-volume-auth-blob", system_volume_auth)]))
 psci = next(entry for entry in root.children if entry.name == "psci")
 children = [node("chosen", chosen, chosen_children), node("cpus", children=cpu_nodes),
             node("psci", hardware_properties(psci, handles)),
@@ -118,6 +143,9 @@ report = {"status": "staged", "os_abi": args.os, "path": str(stage), "bytes": le
           "stock_dtb_sha256": facts["input_sha256"]["effective.dtb"],
           "device_exporter_sha256": hashlib.sha256((here / "t70_devices.py").read_bytes()).hexdigest(),
           "root_volume_uuid": str(args.root_volume_uuid) if args.root_volume_uuid else None,
+          "system_volume_auth_blob_bytes": len(system_volume_auth) if system_volume_auth else 0,
+          "system_volume_auth_blob_sha256": (hashlib.sha256(system_volume_auth).hexdigest()
+                                             if system_volume_auth else None),
           "hardware_dtb_sha256": facts["dtb_sha256"], "generator_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
           "device_boot": "not_run", "userspace_supplied": False, "whole_disks": args.whole_disks, "data_seed": data_seed}
 scope = "-external" if args.external_stage else ""

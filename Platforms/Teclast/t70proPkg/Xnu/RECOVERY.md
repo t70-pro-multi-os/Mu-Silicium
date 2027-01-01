@@ -7,13 +7,16 @@
 | 공통 | T70 Pro 순정 DTB와 오버레이를 재합성하고 CPU 8개, GICv3, PSCI SMC, 타이머 13 MHz를 확인했다. | 실기기의 런타임 예약 메모리, GOP, GIC와 타이머를 검증해야 한다. |
 | iPadOS 17 계열과 macOS 14 기본 커널 | ARM64 커널 두 개를 링크했다. QEMU에서 Cortex-A55와 A76을 각각 한 개씩 사용해 4 KiB MMU, POST와 PRNG 준비를 확인했다. | 두 기본 커널은 Image4 공급자가 없어 BSD 진입 전에 멈춘다. |
 | iPadOS 17.7.11 (21H461) 모듈 시험 | 가상 디스크에서 HFS+를 읽기 전용으로 연결했다. PID 1이 /sbin/launchd를 실행하려다 빈 볼륨에서 ENOENT로 중단됐다. | 사용자 프로그램을 실행하지 못했다. 빈 루트에는 /dev 마운트 지점도 없다. |
-| T70 가상 보드와 21H461 외장 이미지 | USB와 SD에서 펌웨어 종료 후 부트 섹터를 대조하고 동일한 APFS 루트를 마운트했다. | 두 경로 모두 루트 인증에서 중단됐다. 새 커널의 실기기 검증이 남아 있다. |
+| T70 가상 보드와 21H461 외장 이미지 | USB에서 MUSB 인계, RAM Data seed, trust cache와 원본 208바이트 SystemVolume payload를 확인했다. | APFS OS superblock은 sealed=false, snapshots=0이다. root-snapshot-name이 없어 APFS가 EAUTH (80)으로 중단하고 launchd에는 도달하지 않는다. |
+| macOS 14.6.1 (23G93) 설치본, arm64e Cocoa QEMU | USB에서 APFS 스냅샷 XID 43의 루트 해시를 검증했다. 원본 trust cache 세 개를 로드했고 PID 1 launchd가 실제 Preboot 볼륨과 그룹 디렉터리를 열었다. | Cryptex 초기화에서 apticket.mediatek,mt6789.im4m을 찾지 못한 뒤 PID 1이 SIGSEGV로 종료한다. Data 마운트와 로그인 화면에 도달하지 않았다. |
+| T70BOOT 실기기 USB | EFI에 여섯 부트 파일과 208바이트 원본 SystemVolume payload를 기록하고 SHA-256을 확인했다. 두 APFS 파티션은 보존했다. | EFI GPT 유형은 Microsoft Basic Data로 남아 UEFI 탐색은 미확인이다. MUSB 단계 진단을 포함한 최신 파일의 실기기 재시험이 남아 있다. 21H461 OS는 unsealed, snapshots=0이다. |
+| macOS 14.6.1 (23G93) 복원 DMG | T70 가상 보드의 iOS ABI 커널이 USB·SD에서 Macintosh HD를 APFS 루트로 마운트했다. | 루트 인증에서 오류 80으로 중단됐다. macOS 사용자 공간과 실기기는 미검증이다. |
 | macOS 27.2.1 (26B131) 참조 | 보관한 원본의 제품 식별자, BuildManifest, 구성 파일 해시와 arm64e 커널 버전을 대조했다. | 일반 arm64의 Darwin 23 커널과 원본의 ABI가 다르다. 해당 macOS를 부팅하지 않았다. |
 
 `verify-offline.py`는 현재 빌드 결과와 같은 해시의 VM 기록을 대조하고 UFS 호스트 검사 다섯 가지를 실행한다.
 `--expect-missing-init`은 빈 루트에 대한 음성 시험이다. 통과하려면 실제 HFS+ 루트와 PID 1을 확인하고
 execve 경로와 결과, 커널 중단 사유와 errno가 모두 일치해야 한다. 사용자 공간 성공과 구분한다.
-모든 실행은 빌더 내부에서 이루어진다. 기기 파티션, Windows 부팅 이미지와 EFI 부팅 순서를 변경하지 않는다.
+컴파일과 정적 검사는 빌더에서 실행하고, T70 외장 보드의 그래픽 시험은 맥에서 실행한다. 기기 파티션, Windows 부팅 이미지와 EFI 부팅 순서를 변경하지 않는다.
 
 ## 참고한 프로젝트와 선택 근거
 
@@ -140,7 +143,7 @@ x="$b/teclast-t70pro/Mu-Silicium/Platforms/Teclast/t70proPkg/Xnu"
 python3 -B "$x/prepare-data-seed.py" --output-root "$b/out/t70pro-xnu"
 ```
 
-다음은 빌더에서만 실행한다. `--fetch`는 고정 복원 원본에서 누락된 작은 파일을 준비한다.
+아래의 준비 명령은 빌더에서 실행한다. 이후의 `qemu-board-check.py` 명령은 맥에서 아래 그래픽 보드 실행 절의 경로 변수를 사용해 실행한다. `--fetch`는 고정 복원 원본에서 누락된 작은 파일을 준비한다.
 이미 있으면 옵션 없이 재검증한다. Erase 및 Update의 BuildManifest와 원본 신뢰 캐시 두 개의
 해시를 확인한다. 복원용 IM4P를 기기 개인화가 끝난 인증 자료로 취급하지 않는다.
 이 명령은 Android 기기에 접근하지 않는다.
@@ -188,6 +191,175 @@ python3 -B "$x/qemu-board-check.py" --medium sd  --boot-bundle --view --touch --
 실행 화면, 드라이버, 두 디스크와 RAM Data 상태, APFS 반환값이 남는다.
 이미지의 바이트 검사가 끝나도 커널 패닉이 발생한 실행은 실패다.
 기기 전송, 내부 파티션 변경, 실기기 부팅은 이 절의 범위에 포함하지 않는다.
+
+### 외장 이미지 자체의 루트 마운트 확인
+
+`external-restore/t70pro-usb.img`에 포함된 EFI를 시험하려면 아래 명령을 사용한다.
+기본 실행은 `boot-update`가 있으면 시험용 ESP에 최신 파일을 덮어쓴다.
+`--image-efi`는 이미지의 ESP에서 파일을 읽어 `boot-media.json`의 SHA-256과 대조하고
+해당 ESP를 그대로 사용한다. 원본 이미지의 EFI와 커널을 검증하므로
+`--boot-bundle`과 함께 쓸 수 없다. T70 보드용 UEFI와 일치하는 커널 심볼이 필요하다.
+
+```sh
+python3 -B "$pkg/Tests/XnuRootMountTest.py"
+python3 -B "$x/qemu-board-check.py" --medium usb --whole-disks --image-efi --view --touch --sensors g3d1
+python3 -B "$x/qemu-board-check.py" --medium sd  --whole-disks --image-efi --view --touch --sensors g3d1
+```
+
+USB와 SD 시험은 각각 실행한다. USB는 이미지의 원래 용량을 사용한다. SD는 임시 qcow2에서
+용량과 양쪽 GPT만 16 GiB에 맞춘다. 실제 USB·SD와 내장 UFS에는 접근하지 않는다.
+결과는 `analysis/t70-native-{usb,sd}-touch-g3d1-restore-image/`의 `state.json`과
+`index.html`에 기록된다. `efi_source`가 `image`이고 `image_sha256`이 검사하려는
+이미지와 같은지 확인한다.
+
+* `storage_match`는 컨트롤러 종류, 펌웨어가 읽은 EFI 섹터, 매체 크기와 블록 크기를 대조한다.
+* `mount_observed`는 인계 이후 OS의 장치 경로, BSD 루트 장치, APFS 볼륨 UUID와
+  같은 볼륨의 마운트 완료를 순서대로 확인한다. `root_device`의 디스크 번호는 실행마다 바뀔 수 있다.
+* 21H461 시험에서 두 경로 모두 OS를 마운트한 뒤 루트 인증이 `EAUTH (80)`을 반환했다.
+  이때 `mount_observed`는 참이고 `status`는 `panic`으로 기록되며 명령은 실패로 종료한다.
+  SystemOS와 Data 마운트, 사용자 공간 실행, 실기기 부팅은 별도로 검증해야 한다.
+
+### macOS 14.6.1 시스템 볼륨을 외장 루트로 시험하기
+
+이 시험은 앞에서 빌드한 T70용 Darwin 23.6.0 커널과 iPadOS 21H461의 APFS 모듈로
+macOS 14.6.1의 원본 시스템 볼륨을 읽는다. 커널은 iOS ABI로 빌드했다.
+macOS용 커널 실행, 사용자 공간 진입과 MacBook Neo 목표 검증은 별도 단계다.
+
+기존 `UniversalMac_14.6.1_23G93_Restore.ipsw` 파일과 빌더의 `lzfse`가 필요하다.
+최초 생성 시 빌더의 `~/out`에 임시 DMG와 최종 이미지를 합해 약 20 GiB의 여유 공간을 둔다.
+`ipsw` 변수에는 빌더에서 보이는 로컬 원본 경로를 지정한다. 첫 생성 때만 첫 명령을 실행한다.
+이미 `external-macos-23G93`이 있으면 기존 결과를 보존하고 `--check-inputs`부터 실행한다.
+
+```sh
+python3 -B "$x/stage-external-boot.py" --macos-ipsw "$ipsw"
+python3 -B "$x/stage-external-boot.py" --macos-ipsw "$ipsw" --check-inputs
+python3 -B "$x/qemu-board-check.py" --medium usb --macos-volume --view --touch --sensors g3d1
+python3 -B "$x/qemu-board-check.py" --medium sd  --macos-volume --view --touch --sensors g3d1
+```
+
+`macos_volume.py`는 고정한 BuildManifest와 `vma2macosap`의 Erase·Update 항목을 대조한다.
+`090-91706-091.dmg`의 SHA-256과 매니페스트의 SHA-384를 검사하고 임시 DMG를 작업 후 지운다.
+GPT에서 찾은 Apple_APFS 영역 10,687,086,592바이트를 원본 그대로 사용한다.
+완성된 `external-macos-23G93/t70pro-usb.img`에는 256 MiB의 T70용 EFI와 OS 파티션이 있다.
+`boot-media.json`에 파티션별 SHA-256, 시스템 볼륨 UUID와 APFS 슈퍼블록 검사 결과를 남긴다.
+매번 달라지는 ADT 난수와 FAT 시각을 포함하는 전체 이미지 해시는 해당 실행의 기록과 대조한다.
+
+`--macos-volume`은 이미지 안의 EFI를 직접 사용한다. 결과는
+`analysis/t70-native-{usb,sd}-touch-g3d1-macos-23G93-image/`에 남는다.
+이 구성에는 SHNGROOT, iPadOS Data와 신뢰 캐시, VM의 사용자 데이터가 없다.
+RAM 디스크에 제공할 Data가 없어 `NativeRamBlock start fail`이 기록될 수 있다.
+USB·SD 모두 `Macintosh HD`의 UUID `63E8D68F-1310-4609-8FD8-CA9501AAFAD4`와
+APFS 루트 마운트 완료를 확인했다. 바로 뒤에 iOS ABI 커널이 루트 인증 실패
+`EAUTH (80)`으로 중단됐다. 패닉 문구의 `iPadOS`는 실행한 커널의 진단 문자열이다.
+마운트한 시스템은 장치 경로, 볼륨 UUID와 이름으로 구분한다. 각 시험 명령은 패닉을 실패로 반환한다.
+
+위의 USB·SD 시험 네 건을 모두 마치면 다음 명령으로 현재 이미지의 마운트 기록을 다시 검사한다.
+두 이미지, T70용 UEFI, QEMU 실행 파일과 EFI 구성의 해시를 대조하고
+저장한 커널 로그에서 USB·SD 인계와 루트 마운트를 다시 검사한다.
+이 명령은 마운트 여부를 검사한다. 전체 부팅 결과는 출력의 `status`, `root authenticated`, `errno`로 확인한다.
+
+```sh
+Resources/Scripts/with-build-lock T70Pro "Check recorded APFS root mounts" -- \
+  python3 -B "$pkg/Tests/XnuRootMountTest.py" --recorded
+```
+
+## 23G93 설치본으로 루트 인증과 PID 1 진입 확인
+
+이 절은 설치가 끝난 macOS 14.6.1 VM을 이용한다. 앞 절의 복원 DMG와 구분한다.
+[Apple의 SSV 설명](https://support.apple.com/guide/security/signed-system-volume-security-secd698747c9/web)에
+따라 설치본의 봉인된 System과 실제 스냅샷을 사용한다. [Elden 포트의 장치 기록](https://unixnu.com/devices/elden-tay0123)은
+원본 `SystemVolume`의 IM4P에서 해시 자료를 꺼내 기기 트리로 인계한 사례다.
+[UniXNU macOS 절차](https://unixnu.com/porting/macos)에서 System·App cryptex 배치와
+`/System/Volumes/Data` 마운트 위치를 참고했다.
+
+### 실험 결과와 범위
+
+| 입력 | 가상 USB와 SD의 공통 결과 |
+| --- | --- |
+| 21H461 또는 23G93 복원본 | APFS 마운트 뒤 `EAUTH (80)`으로 중단됐다. 원본 SystemVolume을 추가해도 해당 OS 볼륨에는 봉인된 루트 스냅샷이 없다. |
+| 설치한 23G93의 System과 일치하는 스냅샷·해시 | XID 43으로 루트를 선택하고 디스크 해시와 APFS 루트 인증을 통과했다. |
+| 같은 스냅샷에 Preboot·SystemOS·App·RAM Data 및 압축 모듈 적용 | 다섯 볼륨을 연결했다. `/sbin/launchd`를 읽은 뒤 실행 파일의 CPU 형식 검사에서 `EBADARCH (86)`으로 중단됐다. |
+
+커널은 T70용 Darwin 23.6.0의 iOS ABI와 4 KiB 페이지를 사용한다. 로그의 CPU 형식은
+`0x100000c`, 서브타입은 `1`(`ARM64_V8`)이다. 검사한 설치본에서 `launchd`의 실행 형식은
+`x86_64`와 `arm64e`, `dyld`의 형식은 `i386`, `x86_64`, `arm64e`다.
+둘 다 일반 arm64 실행 형식이 없다. [arm64e 요구 사항](https://unixnu.com/porting/arm64e)도 확인한다.
+CPU·코드 서명·APFS 루트 검사는 유지했다. 부팅 체인 전체의 Apple 기기 인증이나
+사용자 공간 진입, 실기기 부팅이 입증된 상태는 아니다.
+
+### 빌더에서 준비할 파일
+
+1. 위의 커널·저장장치 ABI·펌웨어 준비를 마친다. XNU `t70pro`의 `3171327` 이상과 이 저장소의
+   외장 드라이버를 함께 사용한다. `build-kernel.py --t70-external`과
+   `prelink-ios.py --kind security-t70-external-apfs`를 다시 실행한다.
+   프리링크에는 고정한 21H461 커널 캐시의 AppleFSCompressionTypeZlib가 필요하다.
+   이 모듈을 불러오기 전에는 압축 형식 8의 해제기가 없어 `launchd` 읽기가 오류 45로 끝났다.
+2. 앞 절의 `external-macos-23G93/t70pro-usb.img`로 EFI와 ADT를 준비한다.
+   macOS 복원 파일에서 SystemOS와 App을 직접 읽으므로 전체 IPSW는 맥의 원래 위치에 둔다.
+3. Mac의 QEMU 실행 파일은 아래 절차로 한 번 준비한다. 실험에는 동일한 T70 전용 보드,
+   13 MHz 타이머, TCG CPU 모형과 4 GiB RAM을 사용한다. 사용자 인터페이스는 Cocoa다.
+
+### 맥에서 그래픽 보드 실행
+
+빌더가 실행 중이고 macOS VM은 꺼져 있어야 한다. VM의 설치 원본과 IPSW가 이 예시의 위치에
+있을 때 맥 터미널에서 실행한다. 기존 VM 디스크의 경로가 다르면 두 입력 변수만 바꾼다.
+
+```sh
+b="$HOME/OrbStack/builder/home/builder"
+mu="$b/teclast-t70pro/Mu-Silicium"
+pkg="$mu/Platforms/Teclast/t70proPkg"
+x="$pkg/Xnu"
+out="$b/out/t70pro-xnu"
+ipsw="$HOME/.tmp/macosvm/UniversalMac_14.6.1_23G93_Restore.ipsw"
+vm="$HOME/.tmp/macosvm/vm23G93/disk.img"
+python3.13 -B "$x/prepare-cocoa.py"
+python3.13 -B "$x/qemu-board-check.py" --medium both --view --touch --sensors g3d1 \
+  --hold-seconds 16 --macos-volume --system-volume --macos-ipsw "$ipsw" \
+  --vm-image "$vm" --cryptexes --macos-data
+```
+
+`--medium usb`나 `--medium sd`를 쓰면 한 번만 실행한다. `--view`는 현재 화면과 로그를
+HTML에도 남긴다. 보드 창은 QEMU의 그래픽 출력에서 직접 나오며, QMP로 표시 방식을 다시 확인한다.
+명령은 패닉 발생 시 실패로 종료한다. `--medium both`에서는 두 매체의 정상적인 시험 종료를
+각각 기다린 뒤 전체 결과를 반환한다. 준비 중 입력 오류가 나면 즉시 멈춘다.
+
+### 저장장치와 검증
+
+* `installed_system.py`는 호스트에서 원본 디스크를 읽기 전용으로 연결한다. System만 마운트해
+  빌드, 봉인, 스냅샷과 실행 형식을 점검하고 즉시 분리한다. Preboot UUID는 동반 볼륨 목록에서 확인한다.
+  64 GiB 디스크의 두 번째 APFS 파티션, 파일 크기와 수정 시각, GPT 및 컨테이너 헤더를 다시 대조한다.
+* `volume_handoff.py`는 고정된 BuildManifest의 각 복원 항목과 OS 입력을 대조한다.
+  실제 스냅샷 이름이 원본 SystemVolume의 값과 일치할 때만 `root-snapshot-name`을 전달한다.
+  원본의 208바이트 자료와 세 신뢰 캐시를 그대로 쓴다. 복원용 IM4P를 개인화된 IM4M으로 간주하지 않는다.
+* `external-macos-23G93/installed/t70pro-23G93.qcow2`는 로컬 차등 디스크다. 원본 VM 파일을
+  이동하거나 변경하면 다시 쓸 수 없다. 원래 APFS 저장소의 블록은 VM에서만 읽고 EFI와 두
+  cryptex는 차등 디스크에 둔다. 구동할 때 상위에 일회용 쓰기 계층을 둔다.
+  이 파일은 VM의 APFS 컨테이너에 연결되므로 공유하거나 실물 매체에 기록하지 않는다.
+  OrbStack 공유 폴더의 파일 잠금 제약 때문에 실행용 파일은 맥 임시 공간에 검증 후 복사하고 종료하면 지운다.
+* Preboot는 같은 원본 저장소에서 읽기 전용으로 마운트한다. macOS용 SystemOS와 App은
+  각각 GPT 3번과 4번에 두고, UUID와 공급 장치, 이름과 크기를 대조한 뒤
+  `/System/Volumes/Preboot/Cryptexes/OS`와 `/System/Volumes/Preboot/Cryptexes/App`에서
+  원래의 APFS 인증을 요청한다. iPadOS는 기존 SHNGROOT와 SystemOS union 경로를 유지한다.
+* 맥의 최초 실행에서 1 GiB의 별도 APFS Data를 만들고 `data/23G93/data.dbr`에 저장한다.
+  디렉터리만 만든 시험 볼륨이다. 사용자 계정, 개인 파일이나 완전한 설치 템플릿은 포함하지 않는다.
+  커널은 RAM에만 쓰고 종료하면 변경분이 사라진다.
+
+### 현재 이미지와 기록 대조
+
+다음은 빌더의 Mu-Silicium 루트에서 실행한다. `ipsw`에는 빌더에서도 보이는 로컬 IPSW 경로를 지정한다.
+
+```sh
+Resources/Scripts/with-build-lock T70Pro "Check graphical APFS runs" -- \
+  python3 -B Platforms/Teclast/t70proPkg/Tests/XnuSystemVolumeTest.py \
+  --macos-ipsw "$ipsw" --current-kernel --local-image
+```
+
+`analysis/t70-native-{usb,sd}-touch-g3d1-macos-23G93-sealed-system-volume-cryptexes-data/`에
+`state.json`, `screen.png`, `index.html`이 있다. `snapshot_verified`는 동일한 BSD 장치의
+스냅샷 선택, 디스크 해시 확인, UUID와 마운트 완료 및 커널 루트 인증을 순서대로 확인한다.
+`launchd_errno`와 `panic`은 별도로 기록한다. 과거의 복원본 대조 시험을 재현하려면
+맥에서 `qemu-board-check.py`에 `--medium both --whole-disks --system-volume --view`를 쓴다.
+이 대조 시험은 실제 스냅샷이 없는 21H461에 임의의 이름을 넣지 않는다.
 
 ## 실기기 USB OTG와 SD
 
@@ -237,12 +409,20 @@ Mac에서는 `diskutil list external physical`과 `diskutil info -plist <볼륨 
 
 Mac에서 `write-external-usb.py --boot-update --disk <장치 번호> --bytes <전체 바이트 수>
 --package <external-usb 경로>`를 실행해 파티션 UUID와 파일 해시를 확인한다. 같은 명령에
-`--write`를 붙이면 FAT EFI의 네 파일을 갱신하고 다시 읽어 확인한다. macOS가 EFI 마운트에
+`--write`를 붙이면 FAT EFI의 네 부트 파일을 갱신하고 다시 읽어 확인한다. Data seed를 포함하면 data.dbr와 trust cache까지 여섯 파일을 기록한다. macOS가 EFI 마운트에
 관리자 권한을 요구할 수 있다. 이 갱신은 기존 GPT와 두 APFS 파티션을 보존한다.
+
+손상된 FAT를 diskutil로 다시 만들며 EFI GPT 유형이 Microsoft Basic Data로 바뀐 경우에만
+--recover-basic-data-efi를 함께 쓴다. 이 복구 경로는 EFI 파티션 GUID·크기와 두 APFS 파티션을
+다시 대조한 뒤 FAT 파일만 바꾼다. GPT 유형은 복원하지 않으므로 UEFI가 부트 파티션으로
+검색하지 못할 수 있다. 실제 T70에서 부팅 항목이 보이는지 확인해야 한다.
 
 화면에 `MT6789 MUSB: matched UEFI sector`가 나타나면 XNU의 USB 블록 읽기가 시작된 것이다.
 그 다음에 지정한 APFS 볼륨 발견, 루트 인증, Data 볼륨 연결, `launchd` 실행을 순서대로 확인한다.
-현재 이미지에는 Data 볼륨이 없다.
+21H461 base image에는 영구 Data 파티션이 없다. boot-update에는 1 GiB RAM Data seed와 원본 trust cache를 넣었다.
+원본 21H461 SystemVolume IM4P의 208바이트 payload는 ADT의 /chosen과 /chosen/secure-boot-hashes에 둔다.
+OS superblock은 sealed=false, snapshots=0이므로 실제 root-snapshot-name이 없다. 이 상태에서는
+APFS가 EAUTH (80)을 반환한다. 임의의 snapshot 이름을 만들어 인증을 우회하지 않는다.
 
 ### MT6789 컨트롤러와 외장 부팅 재현
 
@@ -252,6 +432,8 @@ XNU `f8ebdcf`와 함께 사용한다. `prepare-adt.py`는 순정 오버레이를
 IOPlatformDevice에 연결한다. IORegistry에서 USB 저장장치는 `MT6789 MUSB`,
 SD는 `MT6789 MSDC1`, 시계는 `MT6366 RTC`, 디지타이저는 `Himax HX83132`로 표시한다.
 컨트롤러가 없는 구형 ADT만 기존 IOResources 경로를 쓴다.
+
+실기기 로그의 boot disk enumeration failed (2)는 MusbUnsupported다. 최신 드라이버는 실패 단계, UEFI root port, hub port와 interface를 기록하고 USB 2.0 hub protocol 0, 1, 2를 허용한다. stage 6 detail 상위 바이트는 hub descriptor, power, reset, port status, change clear 또는 timeout 단계를 구분한다. QEMU에서는 USB UEFI sector 2048 인계가 계속 통과한다. MUSB 단계 진단 버전은 T70BOOT에 기록했고, 실기기 재시험을 기다린다.
 
 빌더에서 위의 외장 커널 및 `--boot-update` 준비를 마친 후 실행한다. 테스트에는
 기존 제품 펌웨어, LK 입력, qemu-utils, mtools와 T70 전용 QEMU가 필요하다.
@@ -290,8 +472,8 @@ XNU 드라이버는 GPIO9를 주기적으로 읽고 APDMA로 받은 68바이트 
 
 ### MT6789 센서 허브와 MH248
 
-`Windows/MtkSensors/ScpHub.c`와 `ScpHub.h`는 이 저장소에 고정된 Windows 서브모듈에서
-가져온다. 정수 기반 통신 코드를 공유하고 XNU에서 측정값을 백만분의 일 단위로 변환한다.
+`Windows/MtkSensors/ScpHub.c`와 `ScpHub.h`는 `Windows/`에 받은 별도
+`windows-t70pro` 저장소에서 가져온다. 정수 기반 통신 코드를 공유하고 XNU에서 측정값을 백만분의 일 단위로 변환한다.
 SCP 펌웨어와 메일박스 2는 ScpBootDxe의 시작 완료 기록, 메모리 범위, READY를 확인한
 뒤 사용한다. 새 하드웨어의 칩 이름은 실행 중인 허브가 보내는 목록에서 결정한다.
 `MT6789 SCP Sensor Hub`의 센서별 항목에서 `Model`, `Vendor`, `SensorType`, `Gain`을
@@ -423,6 +605,100 @@ python3 "$x/qemu-check.py" --prelink security-t70-external-apfs --checkpoint roo
 4. macOS 경로에서는 같은 XNU 세대와 호환되는 구성 요소, 사용자 주소 범위와 CPU 기능을 먼저 검증한다.
    원본 ABI가 일치하고 정식 로딩이 가능한 경우에만 동일한 단계로 진행한다.
 
+
+## 가상 보드의 arm64e 실행
+
+T70 Pro의 Cortex-A55·A76은 Armv8.2-A다. 기기용 커널은 기존 arm64 타깃을 사용한다.
+가상 보드의 `pauth=on` 옵션은 Cortex-A710에서 포인터 인증 명령을 실행한다.
+QEMU 서비스는 커널 키와 태스크 키를 분리해서 적용한다.
+[Arm CPU 비교표](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/Cortex-A%20R%20M%20datasheets/Arm%20Cortex-A%20Comparison%20Table_v4.pdf)
+[Apple arm64e 문서](https://developer.apple.com/documentation/security/preparing-your-app-to-work-with-pointer-authentication)
+
+### 빌드와 Cocoa 검사
+
+맥의 Apple Clang은 Darwin 23에서 사용하는 포인터 인증 한정자를 처리한다.
+`--qemu-arm64e`는 별도 커널과 ADT를 `RELEASE_CLANGPDB/XnuStage-macos-qemu-arm64e`에 만든다.
+Cocoa용 QEMU를 최신 보드 소스로 갱신한 뒤 다음 두 검사를 실행한다.
+
+```sh
+mu="$HOME/OrbStack/builder/home/builder/teclast-t70pro/Mu-Silicium"
+x="$mu/Platforms/Teclast/t70proPkg/Xnu"
+python3.13 -B "$x/prepare-cocoa.py"
+python3.13 -B "$x/build-kernel.py" --os macos --qemu-arm64e
+orb -m builder bash -c 'cd ~/teclast-t70pro/Mu-Silicium && bash Platforms/Teclast/t70proPkg/build.sh xnuqemu'
+python3.13 -B "$x/test-qemu-pauth.py"
+python3.13 -B "$x/qemu-arm64e-check.py"
+```
+
+기존 Cocoa 실행 파일의 소스 해시가 달라졌으면 `prepare-cocoa.py --refresh`로 갱신한다.
+PAC 검사는 사용자 모드의 서명된 복귀와 태스크 전환 뒤에도 커널 키가 유지되는지 확인한다.
+커널 검사는 실제 XNU의 CPU 정보를 읽어 `CPU_SUBTYPE_ARM64E (2)`를 확인한다.
+XNU는 초기 부팅에서 독립 실행형 Mach-O의 체인 재배치를 처리하고 원래의 키와 한정자로 포인터를 서명한다.
+
+결과는 `analysis/t70-qemu-arm64e/`의 `pauth.json`, `state.json`, `screen.png`에 저장한다.
+현재 검증 범위는 CPU 형식 판별과 XNU 초기화까지다.
+독립 커널은 일치하는 AppleImage4 모듈이 필요한 지점에서 중단되며, 이 시험에서는 `launchd`까지 실행되지 않았다.
+
+### macOS 14.6.1 (23G93) 커널 컬렉션
+
+`darwin-vm`과 같은 Apple 커널 컬렉션 경로를 사용한다. 이 저장소의 빌드는
+`KernelCollectionBuilder`에 T70 XNU와 Apple 서명을 검사한 KDK 번들을 전달한다.
+`vma2` 복원 커널 컬렉션에서 23G93 의존성 목록을 대조한다.
+[darwin-vm의 개발 커널 빌드](https://github.com/jprx/darwin-vm#4-build-your-new-kc)
+
+Apple의 23G93 KDK 패키지를 받아 `pkgutil --check-signature`으로 서명을 확인한다.
+설치한 KDK 또는 패키지에서 풀어낸 같은 경로를 사용한다.
+[Kernel Debug Kit 14.6.1 (23G93)](https://github.com/dortania/KdkSupportPkg/releases/tag/23G93)
+
+```sh
+kdk=/path/to/KDK_14.6.1_23G93.kdk
+ipsw=/path/to/UniversalMac_14.6.1_23G93_Restore.ipsw
+python3.13 -B "$x/macos_collection.py" --kdk "$kdk" --ipsw "$ipsw"
+python3.13 -B "$x/qemu-arm64e-check.py" --collection
+```
+
+컬렉션은 `tools/xnu-prelink-macos/23G93/kernel.macho`에, 입력과 결과 해시는
+`analysis/xnu-macos-qemu-arm64e-prelink-build.json`에 저장한다.
+Cocoa 화면과 XNU 상태는 `analysis/t70-qemu-arm64e-23G93/`에 저장한다.
+`--collection` 검사는 AppleImage4·AMFI 등록과 FIPS POST를 확인한다.
+23G93의 Sandbox는 부팅 중 같은 컬렉션의 AMFI 등록 함수를 호출한다.
+Cocoa에서 AppleImage4 6.3.0·AMFI·Sandbox 등록과 corecrypto FIPS POST를 확인했다.
+봉인된 로컬 23G93 VM의 System 스냅샷은 별도의 USB·SD 부팅 명령으로 검사한다.
+검사는 VM 디스크를 읽기 전용으로 확인하고 QEMU에서 임시 오버레이를 사용한다.
+
+```sh
+vm=/path/to/vm23G93/disk.img
+python3.13 -B "$x/qemu-board-check.py" --macos-volume --system-volume \
+    --macos-arm64e --macos-ipsw "$ipsw" --vm-image "$vm" --medium both
+```
+
+volume_handoff.py는 arm64e ADT에 16바이트 TrustCache 자리표시자를 넣는다.
+DarwinBoot가 그 자리에 원본 세 캐시를 배치하고 XNU가 세 모듈을 모두 읽는다.
+재현에는 qemu-board-check.py를 --medium usb --macos-volume --system-volume
+--macos-arm64e --macos-ipsw, --vm-image, --cryptexes, --hold-seconds 20과 함께 실행한다.
+
+관찰 기록은 analysis/t70-native-usb-macos-23G93-sealed-arm64e-system-volume-cryptexes/에 저장한다.
+System 스냅샷 선택, root hash 성공, 동일 BSD 장치의 UUID와 mount-complete,
+SecureDT 상태 1 및 208바이트 입력을 snapshot_verified로 대조한다.
+macOS 사용자 공간을 확인하려면 arm64e 컬렉션을 T70 외장 저장장치 모듈과 함께 링크한 뒤
+Cocoa에서 설치본을 부팅한다.
+
+```sh
+python3.13 -B "$x/macos_collection.py" --kdk "$kdk" --ipsw "$ipsw" --t70-external
+python3.13 -B "$x/qemu-board-check.py" --medium usb --macos-volume --system-volume \
+    --macos-arm64e --macos-userspace --macos-ipsw "$ipsw" --vm-image "$vm"
+```
+
+QEMU는 원본 VM을 backing으로 열고, 게스트 쓰기는 실행 후 제거되는 qcow2에 기록한다.
+arm64e 저장장치 드라이버는 확인된 APFS 파티션에만 쓰기를 허용한다. System은 봉인된
+스냅샷에서 마운트하고, Preboot의 그룹 디렉터리에는 해당 설치본의 실제 볼륨 그룹 UUID를
+사용한다. 화면과 상태는
+`analysis/t70-native-usb-macos-23G93-sealed-arm64e-system-volume-userspace/`에 저장한다.
+
+launchd가 Preboot를 마운트하고 `cryptex1/current`를 열었다. 다음으로
+`apticket.mediatek,mt6789.im4m`을 찾았고, 파일이 없는 상태에서 SIGSEGV로 종료했다.
+설치본 Preboot의 티켓은 원래 가상 Mac의 vma2macosap용이다. 패닉 뒤 APFS 동기화에서도
+MUSB 쓰기 I/O 오류가 한 건 관찰됐다.
 
 ## PAC/RETAB QEMU 검사
 

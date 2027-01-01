@@ -7,6 +7,7 @@ import os
 import sys
 import glob
 import gzip
+import lz4.block
 import shutil
 import subprocess
 import coloredlogs
@@ -192,8 +193,8 @@ def compile_boot_shim (boot_shim_config: dict, fd_config: dict) -> bool:
     cmd = [
         "make",
         f"REQUIRES_KERNEL_HEADER={int (requires_kernel_header)}",
-        f"FD_BASE={fd_base}",
-        f"FD_SIZE={fd_size}"
+        f"PAYLOAD_BASE={fd_base}",
+        f"PAYLOAD_SIZE={fd_size}"
     ]
 
     # Compile Boot Shim
@@ -244,6 +245,7 @@ def create_android_boot_img (ctx: BuildContext, image_kernel_config: dict, image
     device_dtb      = RESOURCE_DTBS_PATH / f"{ctx.device}.dtb"
     uefi_fd         = fv_path            / "SILICIUM_UEFI.fd"
     uefi_fd_gz      = fv_path            / "SILICIUM_UEFI.fd.gz"
+    uefi_fd_lz4     = fv_path            / "SILICIUM_UEFI.fd.lz4"
 
     # Check Boot Shim Flag
     if append_boot_shim:
@@ -251,6 +253,7 @@ def create_android_boot_img (ctx: BuildContext, image_kernel_config: dict, image
         boot_shim_payload = BOOT_SHIM_PATH / "BootShim.bin"
         boot_shim_fd      = fv_path        / "SILICIUM_UEFI.fd-bootshim"
         boot_shim_fd_gz   = fv_path        / "SILICIUM_UEFI.fd-bootshim.gz"
+        boot_shim_fd_lz4  = fv_path        / "SILICIUM_UEFI.fd-bootshim.lz4"
 
         try:
             # Read File Content
@@ -266,6 +269,7 @@ def create_android_boot_img (ctx: BuildContext, image_kernel_config: dict, image
         # Update UEFI FD Paths
         uefi_fd    = boot_shim_fd
         uefi_fd_gz = boot_shim_fd_gz
+        uefi_fd_lz4 = boot_shim_fd_lz4
 
     # Get Kernel Compression Type
     kernel_compression = image_kernel_config.get ("kernel_compression")
@@ -285,6 +289,20 @@ def create_android_boot_img (ctx: BuildContext, image_kernel_config: dict, image
                 logger.error ("Failed to Compress UEFI FD File!")
                 logger.error (e)
                 return False
+        case "lz4-legacy":
+            try:
+                data = uefi_fd.read_bytes ()
+
+                with open (uefi_fd_lz4, 'wb') as compressed_fd_file:
+                    compressed_fd_file.write (b'\x02\x21\x4C\x18')
+
+                    for offset in range (0, len (data), 0x800000):
+                        block = lz4.block.compress (data[offset:offset + 0x800000], mode='high_compression', compression=12, store_size=False)
+                        compressed_fd_file.write (len (block).to_bytes (4, 'little') + block)
+            except Exception as e:
+                logger.error ("Failed to Compress UEFI FD File!")
+                logger.error (e)
+                return False
 
         # Use No Compression
         case "none":
@@ -295,7 +313,10 @@ def create_android_boot_img (ctx: BuildContext, image_kernel_config: dict, image
             return False
 
     # Update UEFI FD Path
-    uefi_fd = uefi_fd if kernel_compression == "none" else uefi_fd_gz
+    if kernel_compression == "gzip":
+        uefi_fd = uefi_fd_gz
+    elif kernel_compression == "lz4-legacy":
+        uefi_fd = uefi_fd_lz4
 
     # Check DTB Append Flag
     if image_kernel_config.get ("append_dtb"):
@@ -353,7 +374,7 @@ def create_android_boot_img (ctx: BuildContext, image_kernel_config: dict, image
         value = image_config.get (key)
 
         # Append Argument Value
-        if value:
+        if value is not None:
             cmd.append (option)
             cmd.append (str (value))
 
@@ -485,7 +506,7 @@ def main ():
     cleanup_old_build (ctx.device, ctx.device_model, ctx.cleanup)
 
     # Remove Mu_Basecore Patches
-    for patch_name in ["Auth-Service.patch", "Boot-Manager.patch", "Timer.patch", "Usb-Bus.patch"]:
+    for patch_name in ["Boot-Manager.patch", "Timer.patch", "Usb-Bus.patch"]:
         handle_git_patch (MU_BASECORE_PATH, patch_name, True)
 
     # Update Local Repo
@@ -506,7 +527,7 @@ def main ():
         sys.exit (1)
 
     # Apply Mu_Basecore Patches
-    for patch_name in ["Auth-Service.patch", "Boot-Manager.patch", "Timer.patch", "Usb-Bus.patch"]:
+    for patch_name in ["Boot-Manager.patch", "Timer.patch", "Usb-Bus.patch"]:
         if not handle_git_patch (MU_BASECORE_PATH, patch_name, False):
             logger.error (f"Failed to Apply \"{patch_name}\" Git Patch!")
             sys.exit (1)

@@ -94,12 +94,10 @@ T70ChargerInit (
   State->Level = T70_CHARGER_LEVEL_UNKNOWN;
   // The screen starts blank and the first frame turns it on.
   State->ScreenOn = FALSE;
-  State->RestartRequested = FALSE;
   State->ChargerOnline = TRUE;
   State->Charging = FALSE;
   State->NextTransition = Now - 1;
   State->NextPowerCheck = T70_CHARGER_NEVER;
-  State->KeyDownAt = T70_CHARGER_NEVER;
   State->Run = TRUE;
 }
 
@@ -113,17 +111,6 @@ T70ChargerRequestAnimation (
   State->ScreenOn = FALSE;
   State->NextTransition = Now;
   State->Run = TRUE;
-}
-
-BOOLEAN
-T70ChargerRestartDue (
-  IN CONST T70_CHARGER_STATE *State,
-  IN CONST T70_CHARGER_INPUT *Input
-  )
-{
-  return Input->PowerKeyDown && !State->RestartRequested &&
-         State->KeyDownAt != T70_CHARGER_NEVER &&
-         Input->Now >= State->KeyDownAt + T70_CHARGER_POWER_ON_KEY_MS;
 }
 
 VOID
@@ -146,34 +133,12 @@ T70ChargerStep (
     State->Level = Input->Level;
   }
 
-  // Consume the long press once, even if the firmware reset returns.
-  // A low or unreadable sample requires a fresh press after recovery.
-  if (Input->PowerKeyDown) {
-    if (State->KeyDownAt == T70_CHARGER_NEVER) {
-      State->KeyDownAt = Now;
-    }
-    if (T70ChargerRestartDue (State, Input)) {
-      State->RestartRequested = TRUE;
-      if (Input->Level > 0 && Input->Level <= 100 &&
-          Input->Supply == T70ChargerSupplyOnline &&
-          Input->BatteryMillivolts >= T70_CHARGER_RESTART_MIN_MV &&
-          Input->BatteryMillivolts <= 4600U) {
-        Output->Action = T70ChargerRestart;
-        goto Done;
-      }
-    }
-    State->Run = TRUE;
-  } else if (State->KeyDownAt != T70_CHARGER_NEVER) {
-    State->KeyDownAt = T70_CHARGER_NEVER;
-    State->RestartRequested = FALSE;
-    State->Run = TRUE;
-  }
+  // A proven Type-C attachment can show its level while the charger
+  // qualifies input. Advance charge frames only with a confirmed phase.
+  if (Input->Supply != T70ChargerSupplyUnknown) {
+    BOOLEAN Online = Input->Supply != T70ChargerSupplyOffline;
 
-  // Keep the last known animation state until the charger can classify input.
-  if ((Input->Supply == T70ChargerSupplyOnline) || (Input->Supply == T70ChargerSupplyOffline)) {
-    BOOLEAN Online = Input->Supply == T70ChargerSupplyOnline;
-
-    BOOLEAN Charging = Online && Input->Charging;
+    BOOLEAN Charging = Input->Supply == T70ChargerSupplyOnline && Input->Charging;
     if (Online != State->ChargerOnline || Charging != State->Charging) {
       State->ChargerOnline = Online;
       State->Charging = Charging;
@@ -253,8 +218,5 @@ Done:
   }
   if (State->NextPowerCheck != T70_CHARGER_NEVER) {
     EarliestWake (&Output->NextWake, State->NextPowerCheck);
-  }
-  if (State->KeyDownAt != T70_CHARGER_NEVER) {
-    EarliestWake (&Output->NextWake, State->KeyDownAt + T70_CHARGER_POWER_ON_KEY_MS);
   }
 }

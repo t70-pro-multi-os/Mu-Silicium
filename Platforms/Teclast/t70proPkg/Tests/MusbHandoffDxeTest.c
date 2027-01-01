@@ -7,6 +7,20 @@ STATIC UINTN EFIAPI TracedUsbDelay(UINTN Us);
 #undef MicroSecondDelay
 
 EFI_GUID gFdtTableGuid, gMediaTekClockProtocolGuid, gMediaTekGpioProtocolGuid;
+EFI_GUID gMediaTekPmicBatteryAdcProtocolGuid, gEfiResetNotificationProtocolGuid;
+
+UINT16 EFIAPI ReadUnaligned16(CONST VOID *Ptr) {
+  UINT16 Value;
+  memcpy(&Value, Ptr, sizeof(Value));
+  return Value;
+}
+UINT32 EFIAPI ReadUnaligned32(CONST VOID *Ptr) {
+  UINT32 Value;
+  memcpy(&Value, Ptr, sizeof(Value));
+  return Value;
+}
+UINT64 EFIAPI DivU64x32(UINT64 N, UINT32 D) { return N / D; }
+UINT64 EFIAPI MultU64x32(UINT64 N, UINT32 D) { return N * D; }
 EFI_GUID gMediaTekI2cControllerProtocolGuid, gMtkMusbHostPlatformReadyProtocolGuid;
 EFI_GUID gMediaTekI2cExclusiveProtocolGuid;
 EFI_GUID gStockPowerReadOnlyProtocolGuid = STOCK_POWER_READ_ONLY_PROTOCOL_GUID;
@@ -642,7 +656,8 @@ static VOID PinPhysicalFromOutput(UINT32 Pin) {
   else if(Pin==104U) HubLevels[2]=State;
 }
 static EFI_STATUS EFIAPI GpioSetDirection(UINT32 Pin,BOOLEAN Dir) {
-  CHECK(mHandoff.ColdPinBound&&Pin<ARRAY_SIZE(PinDirections));
+  CHECK((mHandoff.ColdPinBound || (mHandoff.ChargeOwned && Pin == 48U && LeaseToken)) &&
+        Pin < ARRAY_SIZE(PinDirections));
   ++ColdPinWrites;
   if(ColdPinWrites!=ColdPinIgnore) {
     PinDirections[Pin]=Dir?1U:0U;
@@ -652,7 +667,8 @@ static EFI_STATUS EFIAPI GpioSetDirection(UINT32 Pin,BOOLEAN Dir) {
   return ColdPinWrites==ColdPinFailure?EFI_DEVICE_ERROR:EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI GpioSetMode(UINT32 Pin,UINT32 Mode) {
-  CHECK(mHandoff.ColdPinBound&&Pin<ARRAY_SIZE(PinDirections)&&Mode<8U);
+  CHECK((mHandoff.ColdPinBound || (mHandoff.ChargeOwned && Pin == 48U && LeaseToken)) &&
+        Pin < ARRAY_SIZE(PinDirections) && Mode < 8U);
   ++ColdPinWrites;
   if(ColdPinWrites!=ColdPinIgnore) {
     UINT32 O=PIN_MODE_OFFSET(Pin),Shift=PIN_MODE_SHIFT(Pin),M=0xfU<<Shift;
@@ -661,7 +677,8 @@ static EFI_STATUS EFIAPI GpioSetMode(UINT32 Pin,UINT32 Mode) {
   return ColdPinWrites==ColdPinFailure?EFI_DEVICE_ERROR:EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI GpioSet(UINT32 Pin,BOOLEAN State) {
-  CHECK(mHandoff.ColdPinBound && Pin < ARRAY_SIZE(PinDirections));
+  CHECK((mHandoff.ColdPinBound || (mHandoff.ChargeOwned && Pin == 48U && LeaseToken)) &&
+        Pin < ARRAY_SIZE(PinDirections));
   CHECK(!mHandoff.ExitingBootServices);
   UINT32 Offset = 0x100U + (Pin / 32U) * 0x10U;
   UINT32 Mask = 1U << (Pin % 32U);
@@ -691,11 +708,36 @@ static EFI_STATUS EFIAPI GpioSet(UINT32 Pin,BOOLEAN State) {
 static MTK_GPIO_PROTOCOL Gpio={.GetDir=GpioDir,.GetState=GpioState,.SetState=GpioSet,
   .SetDir=GpioSetDirection,.SetMode=GpioSetMode};
 static BOOLEAN BootAdmissionPublished;
+static BOOLEAN ChargeFixture, ChargeAdcFails, DropChargeSource;
+static BOOLEAN ChargePdFixture;
+static EFI_RESET_SYSTEM ChargeResetCallback;
+static UINT8 ChargePdTx[3U + 4U * USB_PD_MAX_OBJECTS];
+static UINTN ChargePdTxLength, ChargePdTransmits;
+static UINT16 ChargeTemperature;
+static UINTN ChargeRegisterWrites, SinkHandoffWrites;
+static BOOLEAN IgnoreSinkHandoffWrite;
+static UINT8 IgnoreChargeWriteReg;
+
+static EFI_STATUS EFIAPI ReadChargeTemperature(MTK_PMIC_BATTERY_ADC_CHANNEL Channel, UINT16 *Sample) {
+  CHECK(Channel == MtkPmicBatteryAdcTemperatureDeciK && LeaseToken && Sample);
+  if (ChargeAdcFails) return EFI_DEVICE_ERROR;
+  *Sample = ChargeTemperature;
+  return EFI_SUCCESS;
+}
+static MTK_PMIC_BATTERY_ADC_PROTOCOL ChargeAdc = {.Read = ReadChargeTemperature};
+static EFI_STATUS EFIAPI RegisterChargeResetTest(EFI_RESET_NOTIFICATION_PROTOCOL *This, EFI_RESET_SYSTEM Notify) {
+  CHECK(This != NULL && Notify != NULL && ChargeResetCallback == NULL);
+  ChargeResetCallback = Notify;
+  return EFI_SUCCESS;
+}
+static EFI_RESET_NOTIFICATION_PROTOCOL ChargeResetProtocol = {.RegisterResetNotify = RegisterChargeResetTest};
 static EFI_STATUS EFIAPI Locate(EFI_GUID *G,VOID *R,VOID **P) {
   STATIC CONST UINT32 BootAdmissionRevision=T70_USB_BOOT_READY_REVISION;
   CHECK(R==NULL);
   if(G==&gMediaTekClockProtocolGuid) { if(LocateFailure==1)return EFI_NOT_FOUND; *P=&Clock; }
   else if(G==&gMediaTekGpioProtocolGuid) { if(LocateFailure==2)return EFI_NOT_FOUND; *P=&Gpio; }
+  else if(G==&gMediaTekPmicBatteryAdcProtocolGuid&&ChargeFixture) *P=&ChargeAdc;
+  else if(G==&gEfiResetNotificationProtocolGuid&&ChargePdFixture) *P=&ChargeResetProtocol;
   else if(G==&gEfiDxeSmmReadyToLockProtocolGuid&&LateReadyToLock) { *P=NULL; }
   else if(G==&gT70UsbBootReadyProtocolGuid&&BootAdmissionPublished) { *P=(VOID *)&BootAdmissionRevision; }
   else return EFI_NOT_FOUND;
@@ -805,7 +847,7 @@ static EFI_STATUS EFIAPI LeaseTransfer(MTK_I2C_EXCLUSIVE_PROTOCOL *This,UINT64 T
   if(P->OperationCount==2U) {
     CHECK(P->Operation[0].LengthInBytes==1U&&P->Operation[1].Flags==I2C_FLAG_READ);
     UINTN Bytes=P->Operation[1].LengthInBytes; UINT8 *Out=P->Operation[1].Buffer;
-    CHECK((Bytes==1U||Bytes==2U)&&Out); ++RawReads;
+    CHECK(((Bytes == 1U || Bytes == 2U) || (ChargePdFixture && Bytes <= 28U)) && Out); ++RawReads;
     if(DeviceIrqDriftAt&&RawReads==DeviceIrqDriftAt) {
       if(DeviceIrqDriftKind==0U)PogoDocked=FALSE;
       if(DeviceIrqDriftKind==1U)BoostOn=TRUE;
@@ -844,6 +886,10 @@ static EFI_STATUS EFIAPI LeaseTransfer(MTK_I2C_EXCLUSIVE_PROTOCOL *This,UINT64 T
         if(FinalBoostMutation==5U) FailVsafeReadOnce=TRUE;
         FinalBoostMutation=0U; FinalBoostMutationObserved=TRUE;
       }
+    } else if (ChargePdFixture && Address == TCPC_ADDRESS &&
+               (Reg == CHARGE_PD_RX_COUNT || Reg == CHARGE_PD_RX_DATA)) {
+      CHECK(mHandoff.ChargePdIoActive && Bytes <= 28U);
+      memcpy(Out, TcpcRegisters + Reg, Bytes);
     } else if(mHandoff.TypecPowerUpWrites&&Address==TCPC_ADDRESS&&
               (Reg==0x10U||Reg==0x11U||Reg==0x19U||Reg==0x1cU||Reg==0x1fU||
                Reg==0x90U||Reg==0x95U||Reg==0x98U||Reg==0x9bU||Reg==0xa1U)) {
@@ -886,11 +932,51 @@ static EFI_STATUS EFIAPI LeaseTransfer(MTK_I2C_EXCLUSIVE_PROTOCOL *This,UINT64 T
           ((PowerOn?0x04U:0U)|(VbusDetectEnabled?0x08U:0U)|
            ((VconnStatusStuck||(VconnSupply&&(TcpcRegisters[0x1c]&1U)))?2U:0U)));
     }
+  } else if (Address == TCPC_ADDRESS && mHandoff.BootServicesLeaving &&
+             Reg == SP_HUSB311_REG_ROLE_CONTROL && !mHandoff.ColdTypecBusy) {
+    CHECK(P->OperationCount == 1U && P->Operation[0].LengthInBytes == 2U);
+    CHECK(P->Operation[0].Buffer[1] == MTK_HUSB311_TYPEC_ROLE_SINK);
+    CHECK(PowerOn && !BoostOn && !mHandoff.OtgBound && !mHandoff.RetainedTypecSource);
+    ++SinkHandoffWrites;
+    if (!IgnoreSinkHandoffWrite) CcRole = MTK_HUSB311_TYPEC_ROLE_SINK;
+  } else if (ChargePdFixture && Address == TCPC_ADDRESS && mHandoff.ChargePdIoActive &&
+             !mHandoff.TypecPowerUpWrites) {
+    CONST UINT8 *Data = P->Operation[0].Buffer + 1;
+    UINTN Length = P->Operation[0].LengthInBytes - 1U;
+    CHECK(P->OperationCount == 1U);
+    switch (Reg) {
+    case CHARGE_PD_ALERT:
+      CHECK(Length == 2U && (U16(Data) & ~MTK_HUSB311_TYPEC_ALERT_PD_MASK) == 0U);
+      Put16(TcpcRegisters + Reg, (UINT16)(U16(TcpcRegisters + Reg) & ~U16(Data)));
+      break;
+    case CHARGE_PD_TX_COUNT:
+      CHECK(Length <= sizeof(ChargePdTx));
+      memcpy(ChargePdTx, Data, Length);
+      ChargePdTxLength = Length;
+      break;
+    case CHARGE_PD_TRANSMIT:
+      CHECK(Length == 1U && ((Data[0] & 7U) == 0U || (Data[0] & 7U) == 5U));
+      ++ChargePdTransmits;
+      Put16(TcpcRegisters + CHARGE_PD_ALERT, U16(TcpcRegisters + CHARGE_PD_ALERT) | 0x40U);
+      break;
+    case SP_HUSB311_REG_ROLE_CONTROL:
+      CHECK(Length == 1U && Data[0] == MTK_HUSB311_TYPEC_ROLE_SINK);
+      CcRole = Data[0];
+      break;
+    case MTK_HUSB311_TYPEC_REG_TCPC_CONTROL:
+    case MTK_HUSB311_TYPEC_REG_RX_DETECT:
+    case MTK_HUSB311_TYPEC_REG_MESSAGE_HEADER:
+      CHECK(Length == 1U);
+      TcpcRegisters[Reg] = Data[0];
+      break;
+    default:
+      CHECK(FALSE);
+    }
   } else if(Address==TCPC_ADDRESS&&mHandoff.TypecPowerUpWrites) {
     // MtkHusb311TypecPowerUp: the stock start-up writes, nothing else.
     CHECK(P->OperationCount==1U&&P->Operation[0].LengthInBytes==2U&&
-          mHandoff.ColdTypecBusy&&!mHandoff.ExitingBootServices&&
-          !mHandoff.ColdTypecBound&&!mHandoff.OtgBound);
+          (mHandoff.ColdTypecBusy || mHandoff.ChargePdIoActive) && !mHandoff.ExitingBootServices &&
+          !mHandoff.ColdTypecBound && !mHandoff.OtgBound);
     UINT8 V=P->Operation[0].Buffer[1];
     if(BoostOn)++PowerUpWritesWithBoost;
     CHECK(PowerUpWrites<ARRAY_SIZE(PowerUpTraceReg));
@@ -985,6 +1071,33 @@ static EFI_STATUS EFIAPI LeaseTransfer(MTK_I2C_EXCLUSIVE_PROTOCOL *This,UINT64 T
     CHECK((V&0x20U)==0U&&(V|0x20U)==(Current|0x20U)&&SourcePin86==0U&&!PowerOn&&
           (VendorStatusReg97&2U)!=0U);
     ScRegisters[3]=V; BoostOn=FALSE; ++ChargerOtgIdles;
+  } else if (Address == SC_ADDRESS && ChargeFixture && !mHandoff.OtgBusy) {
+    UINT8 Value = P->Operation[0].Buffer[1];
+    CHECK(!mHandoff.ExitingBootServices);
+    if (!mHandoff.ChargeOwned) {
+      CHECK(ChargePdFixture && Reg == SP_SC8989X_REG_BOOST_CONTROL && BoostOn &&
+            !SourcePin86 && Value == (ScRegisters[Reg] & ~SP_SC8989X_BOOST_ENABLE_MASK));
+    }
+    if (mHandoff.BootServicesLeaving) CHECK(Reg == SC_INPUT && (Value & SC_IINDPM) == 0U);
+    CHECK(P->OperationCount == 1U && P->Operation[0].LengthInBytes == 2U);
+    CHECK(Reg == SC_INPUT || Reg == SC_ADC_CONTROL || Reg == SP_SC8989X_REG_BOOST_CONTROL ||
+          Reg == SC_ICHG || Reg == SC_VREG || Reg == SC_TIMER ||
+          Reg == SC_IR_COMPENSATION || Reg == SC_VINDPM);
+    ++ChargeRegisterWrites;
+    if (Reg == SP_SC8989X_REG_BOOST_CONTROL) {
+      CHECK((Value & 0x60U) == 0U);
+      CHECK((Value & 0x0fU) == (ScRegisters[Reg] & 0x0fU));
+      if ((Value & SP_SC89890H_CHARGE_ENABLE) != 0U) CHECK(SourcePin48 == 1U);
+    }
+    if (Reg != IgnoreChargeWriteReg) {
+      ScRegisters[Reg] = Value;
+      if (Reg == SP_SC8989X_REG_BOOST_CONTROL) BoostOn = FALSE;
+    }
+    if (Reg == SC_VINDPM && DropChargeSource) {
+      PowerOn = FALSE;
+      VendorStatusReg97 = 2U;
+      CcRaw = ScRegisters[SP_SC8989X_REG_STATUS_B] = ScRegisters[SC_VBUS_ADC] = 0U;
+    }
   } else {
     CHECK(P->OperationCount==1U&&Address==SC_ADDRESS&&P->Operation[0].LengthInBytes==2U);
     CHECK((Reg==0U||Reg==3U||Reg==0x0aU)&&mHandoff.OtgBusy&&!mHandoff.ExitingBootServices);
@@ -1150,6 +1263,13 @@ static VOID Reset(VOID) {
   LeaseAcquires=LeaseReleases=RawReads=SourceWrites=SourceWriteFailure=RawReadFailure=0U;
   memset(ScRegisters,0,sizeof(ScRegisters)); ScRegisters[0]=0x80U; ScRegisters[3]=0x10U;
   ScRegisters[0x14]=0x10U; ScRegisters[0x0a]=0xc3U;
+  ChargeFixture = ChargeAdcFails = DropChargeSource = ChargePdFixture = FALSE;
+  ChargePdTxLength = ChargePdTransmits = 0U;
+  ChargeResetCallback = NULL;
+  ChargeRegisterWrites = SinkHandoffWrites = 0U;
+  IgnoreSinkHandoffWrite = FALSE;
+  ChargeTemperature = 2982U;
+  IgnoreChargeWriteReg = 0xffU;
   memset(SourceTrace,0,sizeof(SourceTrace)); SourcePin48=SourcePin86=1U;
   VendorStatusReg97=0U; VsafeReads=VsafeUnsafeAt=DrainReads=DrainReleaseAt=0U;
   FailVsafeRead=FailVsafeDrainRead=ReassertPinOnDrain=FailVsafeReadOnce=FALSE;
@@ -1257,6 +1377,287 @@ static VOID CheckBootPowerAdmission (VOID) {
   BootAdmissionPublished=TRUE;
   Tick();
   CHECK(mHandoff.UsbBootAdmitted);
+}
+
+static VOID AdvanceChargePolls(UINT64 Nanoseconds) {
+  UINT64 Until = TimeNs + Nanoseconds;
+  while (TimeNs < Until) Tick();
+}
+
+static VOID AttachChargeSupply (VOID) {
+  PowerOn = TRUE;
+  VendorStatusReg97 = 0U;
+  CcRole = 0x0aU;
+  CcRaw = 0x13U; // CC1 is advertising 3 A at 5 V, tablet is Rd.
+  ScRegisters[SP_SC8989X_REG_STATUS_B] = 0xa4U; // Unknown BC1.2 class, power good.
+  ScRegisters[SC_VBUS_ADC] = 0x80U | 24U; // 5,000 mV.
+}
+
+static VOID DetachChargeSupply (VOID) {
+  PowerOn = FALSE;
+  VendorStatusReg97 = 2U;
+  CcRaw = ScRegisters[SP_SC8989X_REG_STATUS_B] = ScRegisters[SC_VBUS_ADC] = 0U;
+}
+
+static VOID ChargeStartFixture (VOID) {
+  ColdBootFixture();
+  BootAdmissionPublished = FALSE;
+  ChargeFixture = TRUE;
+  SetPinInitial(48U, 0U, 1U, 1U);
+  SetPinInitial(86U, 0U, 1U, 0U);
+  PinPhysicalFromOutput(48U);
+  PinPhysicalFromOutput(86U);
+  ScRegisters[SC_INPUT] = SC_EN_HIZ | 0x40U | 32U;
+  ScRegisters[SP_SC8989X_REG_BOOST_CONTROL] = 0x0aU;
+  ScRegisters[SC_ADC_CONTROL] = SC_ICO_ENABLE | SC_HVDCP_ENABLE | SC_AUTO_DPDM_ENABLE;
+  ScRegisters[SC_VREG] = 0xfcU;
+  ScRegisters[SC_TIMER] = SC_WATCHDOG;
+  ScRegisters[SC_IR_COMPENSATION] = 0xfcU;
+  StartRoleTimer();
+}
+
+static VOID CheckPrebootCharge (VOID) {
+  ChargeStartFixture();
+  AdvanceChargePolls(100000000U);
+  CHECK(!ChargeRegisterWrites && !mHandoff.ChargeOwned && SourcePin48 == 1U);
+  CHECK(mHandoff.EndOfDxeSeen && !mHandoff.UsbBootAdmitted);
+
+  AttachChargeSupply();
+  AdvanceChargePolls(50000000U);
+  CHECK(mHandoff.ChargeOwned && SourcePin48 == 1U);
+  CHECK((ScRegisters[SC_INPUT] & (SC_EN_HIZ | SC_IINDPM)) == 0U);
+  CHECK((ScRegisters[SC_ADC_CONTROL] & SC_ADC_PROFILE_MASK) == SC_CONTINUOUS_ADC);
+  CHECK((ScRegisters[SP_SC8989X_REG_BOOST_CONTROL] & SP_SC89890H_CHARGE_ENABLE) == 0U);
+
+  AdvanceChargePolls(CHARGE_ADC_SETTLE_NS);
+  CHECK(mHandoff.ChargeInputMa == 2050U && SourcePin48 == 0U && !BoostOn);
+  CHECK(ScRegisters[SP_SC8989X_REG_BOOST_CONTROL] == 0x1aU);
+  CHECK(ScRegisters[SC_INPUT] == (0x40U | 39U) && ScRegisters[SC_ICHG] == 34U);
+  CHECK(ScRegisters[SC_VREG] == SC_VREG_STOCK_MAX && ScRegisters[SC_IR_COMPENSATION] == 0U);
+  CHECK(ScRegisters[SC_TIMER] == (SC_TERMINATION | SC_SAFETY_TIMER));
+  CHECK(!mHandoff.UsbBootAdmitted && !UsbHostConnects && LeaseAcquires == LeaseReleases);
+  UINTN StableWrites = ChargeRegisterWrites;
+  AdvanceChargePolls(100000000U);
+  CHECK(ChargeRegisterWrites == StableWrites && SourcePin48 == 0U);
+
+  CcRaw = 0x12U;
+  AdvanceChargePolls(40000000U);
+  CHECK(mHandoff.ChargeInputMa == 1500U && (ScRegisters[SC_INPUT] & SC_IINDPM) == 28U);
+  CcRaw = 0x11U;
+  AdvanceChargePolls(40000000U);
+  CHECK(mHandoff.ChargeInputMa == 100U && (ScRegisters[SC_INPUT] & SC_IINDPM) == 0U);
+
+  ChargeTemperature = 3332U;
+  AdvanceChargePolls(CHARGE_TEMPERATURE_NS);
+  CHECK(!mHandoff.ChargeInputMa && SourcePin48 == 1U && ScRegisters[3] == 0x0aU);
+  ChargeTemperature = 2982U;
+  AdvanceChargePolls(CHARGE_TEMPERATURE_NS);
+  CHECK(mHandoff.ChargeInputMa == 100U && SourcePin48 == 0U);
+  ChargeAdcFails = TRUE;
+  AdvanceChargePolls(CHARGE_TEMPERATURE_NS);
+  CHECK(!mHandoff.ChargeInputMa && SourcePin48 == 1U && ScRegisters[3] == 0x0aU);
+  ChargeAdcFails = FALSE;
+  AdvanceChargePolls(CHARGE_TEMPERATURE_NS);
+  ScRegisters[SC_VBUS_ADC] = 0x80U | 80U; // 10.6 V exceeds the stock limit.
+  AdvanceChargePolls(40000000U);
+  CHECK(!mHandoff.ChargeInputMa && SourcePin48 == 1U && ScRegisters[3] == 0x0aU);
+
+  DetachChargeSupply();
+  AdvanceChargePolls(40000000U);
+  CHECK(!mHandoff.ChargeOwned && !mHandoff.ChargeAdcReadyAt &&
+        (ScRegisters[SC_ADC_CONTROL] & SC_CONTINUOUS_ADC) == 0U);
+  AttachChargeSupply();
+  AdvanceChargePolls(CHARGE_ADC_SETTLE_NS + CHARGE_IDLE_POLL_NS + CHARGE_POLL_NS);
+  CHECK(mHandoff.ChargeInputMa == 2050U && SourcePin48 == 0U);
+  StableWrites = ChargeRegisterWrites;
+  CcRole = 0x4aU; // An attached charger on LK's remaining DRP presentation.
+  BeforeExitNotify(mHandoff.BeforeExitEvent, &mHandoff);
+  CHECK(SinkHandoffWrites == 1U && CcRole == MTK_HUSB311_TYPEC_ROLE_SINK && PowerOn);
+  CHECK(ChargeRegisterWrites == StableWrites + 1U && (ScRegisters[SC_INPUT] & SC_IINDPM) == 0U);
+  CHECK((ScRegisters[3] & SP_SC89890H_CHARGE_ENABLE) != 0U && SourcePin48 == 0U);
+  StableWrites = ChargeRegisterWrites;
+  DetachChargeSupply();
+  AdvanceChargePolls(80000000U);
+  CHECK(RetryCancels == 1U && ChargeRegisterWrites == StableWrites && SourcePin48 == 0U);
+}
+
+static VOID CheckChargeSinkHandoff (VOID) {
+  STATIC CONST struct {
+    UINT8 Role, Cc;
+    BOOLEAN External, Boost, Ignore, Write;
+  } Cases[] = {
+    {0x4aU, 0x13U, TRUE,  FALSE, FALSE, TRUE}, // settled DRP, CC1
+    {0x45U, 0x1cU, TRUE,  FALSE, FALSE, TRUE}, // settled DRP, CC2
+    {0x0eU, 0x11U, TRUE,  FALSE, FALSE, TRUE}, // fixed Rd with unused CC2 open
+    {0x0bU, 0x14U, TRUE,  FALSE, FALSE, TRUE}, // fixed Rd with unused CC1 open
+    {0x0aU, 0x13U, TRUE,  FALSE, FALSE, FALSE}, // already ready for Windows
+    {0x4aU, 0x00U, FALSE, FALSE, FALSE, FALSE}, // no charger
+    {0x4aU, 0x33U, TRUE,  FALSE, FALSE, FALSE}, // unfinished DRP toggle
+    {0x05U, 0x02U, TRUE,  TRUE,  FALSE, FALSE}, // a source must stay a source
+    {0x4aU, 0x13U, TRUE,  FALSE, TRUE,  TRUE},  // ignored write
+  };
+
+  for (UINTN Index = 0; Index < ARRAY_SIZE(Cases); ++Index) {
+    ChargeStartFixture();
+    ChargeFixture = FALSE; // The firmware may exit before its first usable ADC read.
+    AttachChargeSupply();
+    if (!Cases[Index].External) DetachChargeSupply();
+    CcRole = Cases[Index].Role;
+    CcRaw = Cases[Index].Cc;
+    BoostOn = Cases[Index].Boost;
+    if (BoostOn) ScRegisters[SP_SC8989X_REG_STATUS_B] = 0xe4U;
+    IgnoreSinkHandoffWrite = Cases[Index].Ignore;
+    Tick();
+    CHECK(mHandoff.BoardReadyInstalled && !mHandoff.ChargeOwned);
+    BeforeExitNotify(mHandoff.BeforeExitEvent, &mHandoff);
+    CHECK(SinkHandoffWrites == (UINTN)Cases[Index].Write);
+    CHECK(CcRole == ((Cases[Index].Write && !Cases[Index].Ignore) ?
+          MTK_HUSB311_TYPEC_ROLE_SINK : Cases[Index].Role));
+    CHECK(BoostOn == Cases[Index].Boost && PowerOn == Cases[Index].External &&
+          !ChargeRegisterWrites && LeaseAcquires == LeaseReleases);
+  }
+}
+
+static VOID CheckInheritedPrebootCharge (VOID) {
+  ChargeStartFixture();
+  AttachChargeSupply();
+  ScRegisters[SC_INPUT] &= (UINT8)~SC_EN_HIZ;
+  ScRegisters[SC_VREG] = 0x5eU;
+  ScRegisters[SC_IR_COMPENSATION] = 0U;
+  ScRegisters[SP_SC8989X_REG_BOOST_CONTROL] |= SP_SC89890H_CHARGE_ENABLE;
+  SetPinInitial(48U, 0U, 1U, 0U);
+  PinPhysicalFromOutput(48U);
+  AdvanceChargePolls(100000000U);
+  CHECK(mHandoff.ChargeAdcReadyAt > TimeNs && SourcePin48 == 0U);
+  CHECK((ScRegisters[SP_SC8989X_REG_BOOST_CONTROL] & SP_SC89890H_CHARGE_ENABLE) != 0U);
+  BeforeExitNotify(mHandoff.BeforeExitEvent, &mHandoff);
+  CHECK(SourcePin48 == 0U && (ScRegisters[3] & SP_SC89890H_CHARGE_ENABLE) != 0U);
+}
+
+static VOID CheckPrebootChargeFailure (VOID) {
+  ChargeStartFixture();
+  AttachChargeSupply();
+  ScRegisters[SP_SC8989X_REG_PART_ID] = 0x38U;
+  AdvanceChargePolls(50000000U);
+  CHECK(!mHandoff.ChargeOwned && !ChargeRegisterWrites);
+
+  ScRegisters[SP_SC8989X_REG_PART_ID] = 0x20U;
+  ScRegisters[SP_SC8989X_REG_STATUS_B] = 0xe4U; // Charger is local VBUS source.
+  BoostOn = TRUE;
+  AdvanceChargePolls(CHARGE_IDLE_POLL_NS);
+  CHECK(!mHandoff.ChargeOwned && !ChargeRegisterWrites && BoostOn);
+
+  AttachChargeSupply(); // Verified external Rp and GPIO86 low, but stale OTG_CONFIG.
+  AdvanceChargePolls(CHARGE_IDLE_POLL_NS);
+  CHECK(mHandoff.ChargeOwned && !BoostOn);
+  IgnoreChargeWriteReg = SP_SC8989X_REG_BOOST_CONTROL;
+  AdvanceChargePolls(CHARGE_ADC_SETTLE_NS);
+  CHECK(!mHandoff.ChargeInputMa && SourcePin48 == 1U && ScRegisters[3] == 0x0aU);
+  CHECK((ScRegisters[SC_INPUT] & SC_IINDPM) == 0U);
+  IgnoreChargeWriteReg = 0xffU;
+  AdvanceChargePolls(50000000U);
+  CHECK(mHandoff.ChargeInputMa == 2050U && SourcePin48 == 0U);
+
+  ChargeStartFixture();
+  AttachChargeSupply();
+  DropChargeSource = TRUE;
+  AdvanceChargePolls(CHARGE_ADC_SETTLE_NS + 80000000U);
+  CHECK(!mHandoff.ChargeInputMa && !mHandoff.ChargeOwned && SourcePin48 == 1U);
+  CHECK((ScRegisters[SC_INPUT] & SC_IINDPM) == 0U);
+}
+
+static VOID QueueChargePd(UINT16 Header, CONST UINT32 *Objects, UINT8 Count) {
+  CHECK((U16(TcpcRegisters + CHARGE_PD_ALERT) & 4U) == 0U);
+  TcpcRegisters[CHARGE_PD_RX_COUNT] = (UINT8)(3U + 4U * Count);
+  TcpcRegisters[CHARGE_PD_RX_COUNT + 1U] = 0U; // SOP
+  Put16(TcpcRegisters + CHARGE_PD_RX_COUNT + 2U, Header);
+  for (UINT8 Index = 0; Index < Count; ++Index)
+    Put32(TcpcRegisters + CHARGE_PD_RX_DATA + 4U * Index, Objects[Index]);
+  Put16(TcpcRegisters + CHARGE_PD_ALERT, U16(TcpcRegisters + CHARGE_PD_ALERT) | 4U);
+}
+
+static VOID CheckChargeOnlyPd(VOID) {
+  INT32 Chosen = FdtPathOffset(Tree, "/chosen");
+  INT32 Length;
+  UINT32 Original[4];
+  CONST VOID *Tag = FdtGetProp(Tree, Chosen, "atag,boot", &Length);
+  BOOLEAN HadTag = Tag != NULL;
+  if (HadTag) {
+    CHECK(Length == sizeof(Original));
+    memcpy(Original, Tag, sizeof(Original));
+  }
+  for (UINT32 ModeNumber = 8U; ModeNumber <= 9U; ++ModeNumber) {
+    UINT32 ChargeTag[4] = {16U, 0x41000802U, ModeNumber, 2U};
+    UINT32 Offered[2] = {0x000190c8U, 0x0002d0c8U};
+    UINT8 OfferCount = ModeNumber == 8U ? 2U : 1U;
+    UINT16 ExpectedMv = ModeNumber == 8U ? 9000U : 5000U;
+
+    CHECK(FdtSetProp(Tree, Chosen, "atag,boot", ChargeTag, sizeof(ChargeTag)) == 0);
+    ChargeStartFixture();
+    ChargePdFixture = TRUE;
+    BootAdmissionPublished = TRUE; // Charge boot still reserves the connector for sink power.
+    AttachChargeSupply();
+    CcRole = 0x4aU; // Switch a settled DRP to fixed Rd before owning the sink.
+    if (ModeNumber == 8U) BoostOn = TRUE; // Stale OTG_CONFIG, GPIO86 remains low.
+    for (UINTN Count = 0; Count < 40U && mHandoff.ChargePd.State != UsbPdSnkWaitCaps; ++Count) Tick();
+    CHECK(mHandoff.ChargePdToken && mHandoff.ChargePd.State == UsbPdSnkWaitCaps && CcRole == 0x0aU);
+    CHECK(TcpcRegisters[MTK_HUSB311_TYPEC_REG_RX_DETECT] == USB_PD_RX_SOP);
+    CHECK(!mHandoff.UsbBootAdmitted && !UsbHostConnects && !BoostOn);
+
+    QueueChargePd((UINT16)(0x01a1U | (OfferCount << 12)), Offered, OfferCount);
+    for (UINTN Count = 0; Count < 8U && !ChargePdTransmits; ++Count) Tick();
+    CHECK(ChargePdTransmits == 1U && ChargePdTxLength == 7U && ChargePdTx[0] == 6U);
+    CHECK((ChargePdTx[1] & 0x1fU) == 2U);
+    UINT32 Request = U32(ChargePdTx + 3);
+    CHECK(((Request >> 28) & 7U) == OfferCount && ((Request >> 10) & 0x3ffU) == 200U);
+    CHECK((ScRegisters[SC_INPUT] & SC_IINDPM) == 0U && !mHandoff.ChargePd.Contract.Valid);
+
+    QueueChargePd(0x03a3U, NULL, 0U); // Accept, MessageID 1.
+    Tick();
+    CHECK(mHandoff.ChargePd.State == UsbPdSnkTransition);
+    QueueChargePd(0x05a6U, NULL, 0U); // PS_RDY, MessageID 2.
+    AdvanceChargePolls(CHARGE_ADC_SETTLE_NS + CHARGE_IDLE_POLL_NS);
+    UINT16 ReportedMv = 0U, ReportedMa = 0U;
+    CHECK(mHandoff.ChargePd.Contract.Valid && mHandoff.ChargePd.Contract.MilliVolts == ExpectedMv);
+    if (ExpectedMv == 9000U) {
+      CHECK(mHandoff.ChargeInputMa == 100U); // PS_RDY alone cannot raise the current.
+      CHECK(mTypecDiagnostics.ReadChargeContract(&ReportedMv, &ReportedMa) == EFI_NOT_READY);
+      ScRegisters[SC_VBUS_ADC] = 0x80U | 64U;
+      AdvanceChargePolls(60000000U);
+    }
+    CHECK(mHandoff.ChargeInputMa == 2000U && (ScRegisters[SC_INPUT] & SC_IINDPM) == 38U);
+    CHECK(mTypecDiagnostics.ReadChargeContract(&ReportedMv, &ReportedMa) == EFI_SUCCESS);
+    CHECK(ReportedMv == ExpectedMv && ReportedMa == 2000U);
+    CHECK(SourcePin48 == 0U && !BoostOn);
+
+    if (ModeNumber == 8U) {
+      CHECK(ChargeResetCallback && mHandoff.ChargeResetNotifyRegistered);
+      ChargeResetCallback(EfiResetCold, EFI_SUCCESS, 0U, NULL);
+      CHECK(ScRegisters[SP_SC8989X_REG_BOOST_CONTROL] & SP_SC89890H_CHARGE_ENABLE);
+      CHECK(TcpcRegisters[MTK_HUSB311_TYPEC_REG_RX_DETECT] == 0U && SourcePin48 == 0U);
+    } else {
+      Put16(TcpcRegisters + CHARGE_PD_ALERT, 8U); // Received Hard Reset.
+      TcpcRegisters[MTK_HUSB311_TYPEC_REG_RX_DETECT] = 0U;
+      AdvanceChargePolls(40000000U);
+    }
+    CHECK(!mHandoff.ChargePd.Contract.Valid && (ScRegisters[SC_INPUT] & SC_IINDPM) == 0U);
+    CHECK(mTypecDiagnostics.ReadChargeContract(&ReportedMv, &ReportedMa) == EFI_NOT_READY);
+
+    DetachChargeSupply();
+    AdvanceChargePolls(300000000U);
+    CHECK(!mHandoff.ChargePdToken && !mHandoff.ChargeOwned && SourcePin48 == 1U);
+    CHECK(!BoostOn && !UsbHostConnects && LeaseAcquires == LeaseReleases);
+  }
+  // A 5 V Type-C source that does not speak PD can still charge at its Rp limit.
+  ChargeStartFixture();
+  ChargePdFixture = TRUE;
+  AttachChargeSupply();
+  AdvanceChargePolls(10000000000ULL);
+  CHECK(!mHandoff.ChargePd.Contract.Valid && mHandoff.ChargeInputMa == 2050U);
+  CHECK(SourcePin48 == 0U && !BoostOn && !UsbHostConnects);
+
+  if (HadTag) CHECK(FdtSetProp(Tree, Chosen, "atag,boot", Original, sizeof(Original)) == 0);
+  else CHECK(FdtDelProp(Tree, Chosen, "atag,boot") == 0);
 }
 
 static VOID TickUntilReady (VOID) {
@@ -2204,6 +2605,11 @@ int main(int argc,char **argv) {
   CHECK(ValidateBoardTree(Tree,TreeBytes-1)!=EFI_SUCCESS);
   CHECK(ValidateBoardTree(NULL,TreeBytes)!=EFI_SUCCESS);
   CheckBootPowerAdmission();
+  CheckPrebootCharge();
+  CheckChargeSinkHandoff();
+  CheckInheritedPrebootCharge();
+  CheckPrebootChargeFailure();
+  CheckChargeOnlyPd();
   CheckLkQmuQuiesce();
   CheckLateColdDispatch();
   CheckDeferredHostStart();

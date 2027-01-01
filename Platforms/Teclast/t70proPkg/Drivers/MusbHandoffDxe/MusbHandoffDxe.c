@@ -16,8 +16,10 @@
 #include <Protocol/MtkGpio.h>
 #include <Protocol/MtkI2cController.h>
 #include <Protocol/MtkI2cExclusive.h>
+#include <Protocol/MtkPmicGauge.h>
 #include <Protocol/MtkMusbHostPlatformReady.h>
 #include <Protocol/T70UsbBootReady.h>
+#include <Protocol/ResetNotification.h>
 #include <Protocol/StockPowerReadOnly.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
@@ -35,6 +37,8 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiDriverEntryPoint.h>
 #include <Library/UefiLib.h>
+#include "../../Library/T70LkBoot.h"
+#include "../../../../../Windows/MtkUsb/UsbPd.h"
 
 #define HANDOFF_MAGIC       0x0000000148303754ULL
 #define HANDOFF_PAGE        0x43F7F000ULL
@@ -149,6 +153,18 @@ typedef struct {
   BOOLEAN OtgBusy;
   BOOLEAN OtgCleaning;
   BOOLEAN OtgBound;
+  BOOLEAN ChargeOwned;
+  BOOLEAN ChargePdIoActive;
+  BOOLEAN ChargePdAwake;
+  BOOLEAN ChargeResetNotifyRegistered;
+  UINT64 ChargePdPollAt;
+  MTK_HUSB311_TOKEN ChargePdToken;
+  USB_PD ChargePd;
+  BOOLEAN ChargeTemperatureOk;
+  UINT16 ChargeInputMa;
+  UINT64 ChargePollAt;
+  UINT64 ChargeAdcReadyAt;
+  UINT64 ChargeTemperatureAt;
   BOOLEAN I2cExitObserverRegistered;
   MTK_SC8989X_OTG_CORE OtgCore;
   MTK_CLOCK_PROTOCOL *Clock;
@@ -1106,10 +1122,13 @@ STATIC EFI_STATUS ReadPowerRegister (UINTN Address,UINT8 Register,UINT8 *Out,UIN
   return EFI_ERROR(S)?BusFailure((UINT16)(0x8000U|(Address<<8)|Register),S):S;
 }
 
-// Only this boot-services producer writes these TCPCI fields. No PD transmit,
-// reset, discharge or VBUS command is exposed by this adapter. During
-// PowerUpColdTypec only, the stock start-up registers are open too (exact
-// values: see PowerUpTcpcWrite).
+// The Type-C core owns these fields. The power-up and charge-only PD
+// paths each enable their own narrowly scoped TCPCI operations.
+STATIC BOOLEAN TypecRegisterAccess (VOID *Context) {
+  return Context == &mHandoff && mHandoff.I2cToken && !mHandoff.ExitingBootServices &&
+         ((mHandoff.ColdTypecBusy && mHandoff.DeviceSettled) || mHandoff.ChargePdIoActive);
+}
+
 STATIC BOOLEAN PowerUpTcpcRegister (UINT8 Register) {
   return mHandoff.TypecPowerUpWrites &&
     (Register == MTK_HUSB311_TYPEC_REG_BMC_CTRL ||
@@ -1126,9 +1145,7 @@ STATIC BOOLEAN PowerUpTcpcRegister (UINT8 Register) {
 }
 STATIC MTK_HUSB311_TYPEC_STATUS ColdTypecRead (
   VOID *Context, UINT8 Register, UINT8 Length, UINT8 *Out) {
-  if (Context != &mHandoff || !mHandoff.ColdTypecBusy || !mHandoff.I2cToken ||
-      !mHandoff.DeviceSettled || mHandoff.ExitingBootServices)
-    return MtkHusb311TypecNotReady;
+  if (!TypecRegisterAccess(Context)) return MtkHusb311TypecNotReady;
   return EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, Register, Out, Length)) ?
     MtkHusb311TypecIoError : MtkHusb311TypecSuccess;
 }
@@ -1136,11 +1153,11 @@ STATIC MTK_HUSB311_TYPEC_STATUS ColdTypecWrite (
   VOID *Context, UINT8 Register, UINT8 Value) {
   OTG_I2C_REQUEST Request;
   UINT8 Pair[2] = {Register, Value};
-  if (Context != &mHandoff || !mHandoff.ColdTypecBusy || !mHandoff.I2cToken ||
-      !mHandoff.DeviceSettled || mHandoff.ExitingBootServices ||
+  if (!TypecRegisterAccess(Context) ||
       !((Register == MTK_HUSB311_TYPEC_REG_VENDOR_ALERT &&
          Value == MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK) ||
         Register == 0x1aU || Register == 0x2eU || Register == 0x2fU ||
+        (mHandoff.ChargePdIoActive && Register == MTK_HUSB311_TYPEC_REG_TCPC_CONTROL) ||
         PowerUpTcpcRegister(Register)))
     return MtkHusb311TypecNotReady;
   Request.OperationCount = 1U;
@@ -1205,15 +1222,15 @@ STATIC MTK_HUSB311_TYPEC_STATUS ColdTypecUpdate (
     return ColdTypecWrite(Context,Register,Value);
   }
   if(!Mask||(Value&~Mask)!=0U||
-     (Register!=0x1aU&&Register!=0x2eU&&Register!=0x2fU))
+     (Register!=0x1aU&&Register!=0x2eU&&Register!=0x2fU&&
+      !(mHandoff.ChargePdIoActive&&Register==MTK_HUSB311_TYPEC_REG_TCPC_CONTROL&&Mask==1U)))
     return MtkHusb311TypecInvalid;
   if(ColdTypecRead(Context,Register,1U,&Old)!=MtkHusb311TypecSuccess)
     return MtkHusb311TypecIoError;
   return ColdTypecWrite(Context,Register,(UINT8)((Old&~Mask)|(Value&Mask)));
 }
 STATIC MTK_HUSB311_TYPEC_STATUS ColdTypecDelay (VOID *Context,UINT32 Ms) {
-  if(Context!=&mHandoff||!mHandoff.ColdTypecBusy||!mHandoff.I2cToken||
-     mHandoff.ExitingBootServices||Ms>5000U) return MtkHusb311TypecNotReady;
+  if (!TypecRegisterAccess(Context) || Ms > 5000U) return MtkHusb311TypecNotReady;
   MicroSecondDelay((UINTN)Ms*1000U); return MtkHusb311TypecSuccess;
 }
 STATIC MTK_HUSB311_TYPEC_STATUS TypecGuardFailure (UINT8 Step,MTK_HUSB311_TYPEC_STATUS Status) {
@@ -1224,9 +1241,7 @@ STATIC MTK_HUSB311_TYPEC_STATUS TypecGuardFailure (UINT8 Step,MTK_HUSB311_TYPEC_
 STATIC MTK_HUSB311_TYPEC_STATUS ColdTypecGuards (
   VOID *Context,MTK_HUSB311_TYPEC_GUARDS *G) {
   UINT8 Sc, Power, Vendor;
-  if (Context != &mHandoff || !G || !mHandoff.ColdTypecBusy || !mHandoff.I2cToken ||
-      !mHandoff.DeviceSettled || mHandoff.ExitingBootServices ||
-      EFI_ERROR(ValidateI2cLive()))
+  if (!G || !TypecRegisterAccess(Context) || EFI_ERROR(ValidateI2cLive()))
     return TypecGuardFailure(1U, MtkHusb311TypecNotReady);
   ZeroMem(G,sizeof(*G));
   if(EFI_ERROR(ReadPowerRegister(SC_ADDRESS,3U,&Sc,1U)))
@@ -1668,9 +1683,509 @@ STATIC BOOLEAN Husb311SinkAttached (UINT8 Cc,UINT8 Role,UINT8 Power) {
   UINT8 Cc1=Cc&3U,Cc2=(Cc>>2)&3U,Pair=Role&0x0fU;
   if((Power&0x4cU)!=0x0cU||(Cc&0xe0U)||(Cc&0x10U)==0U||
      (Role&0x80U)||(Role&0x30U)==0x30U) return FALSE;
-  if((Role&0x40U)?(Pair!=0x05U&&Pair!=0x0aU):(Pair!=0x0aU)) return FALSE;
-  return (Cc1!=0U&&Cc2==0U)||(Cc2!=0U&&Cc1==0U);
+  if ((Cc1 != 0U) == (Cc2 != 0U)) return FALSE;
+  if ((Role & 0x40U) != 0U) return Pair == 0x05U || Pair == 0x0aU;
+  // Some LK sink paths leave the unused pin open.
+  return Pair == 0x0aU || Pair == (Cc1 != 0U ? 0x0eU : 0x0bU);
 }
+// SC89890H register layout and autonomous charging per the Southchip
+// datasheet. Current and temperature ceilings follow the stock board.
+#define SC_INPUT                 0x00U
+#define SC_EN_HIZ                0x80U
+#define SC_IINDPM                0x3fU
+#define SC_ADC_CONTROL           0x02U
+#define SC_CONTINUOUS_ADC        0x40U
+#define SC_ICO_ENABLE            0x10U
+#define SC_HVDCP_ENABLE          0x08U
+#define SC_AUTO_DPDM_ENABLE      0x01U
+#define SC_ADC_PROFILE_MASK      (SC_CONTINUOUS_ADC | SC_ICO_ENABLE | SC_HVDCP_ENABLE | SC_AUTO_DPDM_ENABLE)
+#define SC_ICHG                  0x04U
+#define SC_VREG                  0x06U
+#define SC_VREG_MASK             0xfcU
+#define SC_VREG_STOCK_MAX        (((4400U - 3840U) / 16U) << 2)
+#define SC_TIMER                 0x07U
+#define SC_TERMINATION           0x80U
+#define SC_WATCHDOG              0x30U
+#define SC_SAFETY_TIMER          0x08U
+#define SC_IR_COMPENSATION       0x08U
+#define SC_VINDPM                0x0dU
+#define SC_VINDPM_4600MV         (0x80U | ((4600U - 2600U) / 100U))
+#define SC_VBUS_ADC              0x11U
+#define SC_VBUS_GOOD             0x80U
+#define SC_POWER_GOOD            0x04U
+#define SC_VBUS_TYPE(Status)     ((Status) >> 5)
+#define CHARGE_POLL_NS           20000000ULL
+#define CHARGE_IDLE_POLL_NS      100000000ULL
+#define CHARGE_ADC_SETTLE_NS     1000000000ULL
+#define CHARGE_TEMPERATURE_NS    1000000000ULL
+
+STATIC BOOLEAN IsBoardChargerOnLease (VOID) {
+  UINT8 Part;
+  return !EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SP_SC8989X_REG_PART_ID, &Part, 1U)) &&
+         ((1U << ((Part >> 3) & 7U)) & 0x14U) != 0U; // SC89890H board codes 2 and 4
+}
+
+STATIC EFI_STATUS UpdateChargeRegister (UINT8 Register, UINT8 Mask, UINT8 Value) {
+  OTG_I2C_REQUEST Request;
+  UINT8 Old;
+  UINT8 Pair[2];
+  EFI_STATUS Status;
+
+  Status = ReadPowerRegister(SC_ADDRESS, Register, &Old, 1U);
+  if (EFI_ERROR(Status) || (Old & Mask) == Value) return Status;
+  if (Register == SP_SC8989X_REG_BOOST_CONTROL &&
+      (Old & SP_SC8989X_BOOST_ENABLE_MASK) != 0U && Mask != SP_SC8989X_BOOST_ENABLE_MASK)
+    return EFI_ACCESS_DENIED;
+  Pair[0] = Register;
+  Pair[1] = (UINT8)((Old & ~Mask) | Value);
+  // Do not replay self-clearing conversion, DP/DM or watchdog commands.
+  if (Register == SC_ADC_CONTROL) Pair[1] &= (UINT8)~0x82U;
+  if (Register == SP_SC8989X_REG_BOOST_CONTROL) Pair[1] &= (UINT8)~0x40U;
+  Request.OperationCount = 1U;
+  Request.Operation[0] = (EFI_I2C_OPERATION){0U, sizeof(Pair), Pair};
+  Status = PowerTransfer(SC_ADDRESS, &Request);
+  if (EFI_ERROR(Status)) return Status;
+  Status = ReadPowerRegister(SC_ADDRESS, Register, &Old, 1U);
+  return !EFI_ERROR(Status) && (Old & Mask) == Value ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+}
+
+// /CE is GPIO48, active low. OTG will take its own live pin snapshot.
+STATIC EFI_STATUS SetChargeEnablePin (BOOLEAN Enable) {
+  COLD_USB_PIN Pin = {.Pin = 48U};
+  EFI_STATUS Status;
+
+  if (!mHandoff.Gpio->SetState || !mHandoff.Gpio->SetDir || !mHandoff.Gpio->SetMode ||
+      EFI_ERROR(ReadColdPin(&Pin, &Pin))) return EFI_NOT_READY;
+  Pin.ExpectedMode = Pin.Mode;
+  Pin.ExpectedDirection = Pin.Direction;
+  Pin.ExpectedOutput = Pin.Output;
+  Status = SetColdPinField(&Pin, COLD_PIN_DO, Enable ? 0U : 1U);
+  if (!EFI_ERROR(Status)) Status = SetColdPinField(&Pin, COLD_PIN_DIR, 1U);
+  if (!EFI_ERROR(Status)) Status = SetColdPinField(&Pin, COLD_PIN_MODE, 0U);
+  return Status;
+}
+
+STATIC EFI_STATUS StopPrebootCharge (VOID) {
+  EFI_STATUS Pin = SetChargeEnablePin(FALSE);
+  EFI_STATUS Chip = UpdateChargeRegister(SP_SC8989X_REG_BOOST_CONTROL,
+                                         SP_SC89890H_CHARGE_ENABLE, 0U);
+  mHandoff.ChargeInputMa = 0U;
+  return EFI_ERROR(Pin) ? Pin : Chip;
+}
+
+STATIC UINT8 ReadChargeRp (OUT UINT8 *SinkRole OPTIONAL) {
+  UINT8 Id[2], Role, Cc, Power, Vendor;
+
+  if (EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, SP_HUSB311_REG_POWER_STATUS, &Power, 1U)) ||
+      (Power & 0x7cU) != 0x0cU ||
+      EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, SP_HUSB311_REG_VENDOR_ID, Id, sizeof(Id))) ||
+      Id[0] != 0x99U || Id[1] != 0x2eU ||
+      EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, SP_HUSB311_REG_DEVICE_ID, Id, sizeof(Id))) ||
+      Id[0] != 0x11U || Id[1] != 0x03U ||
+      EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, SP_HUSB311_REG_ROLE_CONTROL, &Role, 1U)) ||
+      EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, SP_HUSB311_REG_CC_STATUS, &Cc, 1U)) ||
+      EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, SP_HUSB311_REG_VENDOR_STATUS, &Vendor, 1U)) ||
+      (Vendor & 2U) != 0U || !Husb311SinkAttached(Cc, Role, Power)) return 0U;
+  if (SinkRole != NULL) *SinkRole = Role;
+  return (Cc & 3U) != 0U ? Cc & 3U : (Cc >> 2) & 3U;
+}
+
+// Caller owns the power bus and has excluded a local VBUS source.
+STATIC EFI_STATUS SetFixedSinkOnLease (UINT8 Role) {
+  UINT8 Pair[2] = {SP_HUSB311_REG_ROLE_CONTROL, MTK_HUSB311_TYPEC_ROLE_SINK};
+  OTG_I2C_REQUEST Request = {1U, {{0U, sizeof(Pair), Pair}}};
+  UINT8 Actual;
+  EFI_STATUS Status;
+
+  if ((Role & ~MTK_HUSB311_TYPEC_ROLE_RP_LEVEL_MASK) == MTK_HUSB311_TYPEC_ROLE_SINK)
+    return EFI_SUCCESS;
+  Status = PowerTransfer(TCPC_ADDRESS, &Request);
+  if (EFI_ERROR(Status)) return Status;
+  Status = ReadPowerRegister(TCPC_ADDRESS, SP_HUSB311_REG_ROLE_CONTROL, &Actual, 1U);
+  if (EFI_ERROR(Status)) return Status;
+  return Actual == MTK_HUSB311_TYPEC_ROLE_SINK ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+}
+
+STATIC BOOLEAN ScQualifiedInput (UINT8 Status) {
+  UINT8 Type = SC_VBUS_TYPE(Status);
+  return (Status & SC_POWER_GOOD) != 0U && Type != 0U && Type != 7U;
+}
+
+// The portable PD policy is also used by the Windows connector. This adapter
+// only exposes SOP and Hard Reset, and only under the owned sink and I2C leases.
+#define CHARGE_PD_ALERT     0x10U
+#define CHARGE_PD_RX_COUNT  0x30U
+#define CHARGE_PD_RX_DATA   0x34U
+#define CHARGE_PD_TRANSMIT  0x50U
+#define CHARGE_PD_TX_COUNT  0x51U
+
+STATIC BOOLEAN ChargePdAccess (VOID *Context) {
+  return TypecRegisterAccess(Context) && mHandoff.ChargePdIoActive &&
+         MtkHusb311TypecTokenActive(&mHandoff.ColdTypecCore, mHandoff.ChargePdToken);
+}
+
+STATIC int ReadChargePd (VOID *Context, UINT8 Register, UINT8 Length, UINT8 *Bytes) {
+  OTG_I2C_REQUEST Request;
+
+  if (!ChargePdAccess(Context) ||
+      !((Register == CHARGE_PD_ALERT && Length == 2U) ||
+        (Register == CHARGE_PD_RX_COUNT && Length == 4U) ||
+        (Register == CHARGE_PD_RX_DATA && Length >= 4U && Length <= 28U && Length % 4U == 0U))) return 1;
+  Request.OperationCount = 2U;
+  Request.Operation[0] = (EFI_I2C_OPERATION){0U, 1U, &Register};
+  Request.Operation[1] = (EFI_I2C_OPERATION){I2C_FLAG_READ, Length, Bytes};
+  return EFI_ERROR(PowerTransfer(TCPC_ADDRESS, &Request));
+}
+
+STATIC int WriteChargePd (VOID *Context, UINT8 Register, UINT8 Length, CONST UINT8 *Bytes) {
+  OTG_I2C_REQUEST Request;
+  UINT8 Packet[4U + 4U * USB_PD_MAX_OBJECTS];
+
+  if (!ChargePdAccess(Context) || Length == 0U || (UINTN)Length >= sizeof(Packet)) return 1;
+  if (Register == CHARGE_PD_ALERT) {
+    if (Length != 2U || (ReadUnaligned16((CONST UINT16 *)Bytes) & ~MTK_HUSB311_TYPEC_ALERT_PD_MASK) != 0U)
+      return 1;
+  } else if (Register == CHARGE_PD_TX_COUNT) {
+    if (Length < 3U || Bytes[0] != Length - 1U || (Length - 3U) % 4U != 0U ||
+        (Bytes[1] & 0x20U) != 0U || (Bytes[2] & 1U) != 0U) return 1;
+    if (Length == 7U && (Bytes[1] & 0x1fU) == 2U) {
+      UINT32 RequestData = ReadUnaligned32((CONST UINT32 *)(Bytes + 3));
+      // Shed load before requesting a voltage change. Reject a source
+      // that offers less than the chip's minimum 100 mA input limit.
+      if (((RequestData >> 10) & 0x3ffU) < 10U ||
+          EFI_ERROR(UpdateChargeRegister(SC_INPUT, SC_IINDPM, 0U))) return 1;
+    }
+  } else if (Register == CHARGE_PD_TRANSMIT) {
+    if (Length != 1U || (Bytes[0] & 0xc8U) != 0U ||
+        ((Bytes[0] & 7U) != 0U && (Bytes[0] & 7U) != 5U)) return 1;
+    if ((Bytes[0] & 7U) == 5U &&
+        EFI_ERROR(UpdateChargeRegister(SC_INPUT, SC_IINDPM, 0U))) return 1;
+  } else {
+    return 1;
+  }
+  Packet[0] = Register;
+  CopyMem(Packet + 1, Bytes, Length);
+  Request.OperationCount = 1U;
+  Request.Operation[0] = (EFI_I2C_OPERATION){0U, (UINT32)Length + 1U, Packet};
+  return EFI_ERROR(PowerTransfer(TCPC_ADDRESS, &Request));
+}
+
+STATIC int ChargePdSetRx (VOID *Context, UINT8 Rx) {
+  return !ChargePdAccess(Context) ||
+         MtkHusb311TypecSetPdRx(&mHandoff.ColdTypecCore, mHandoff.ChargePdToken, Rx) != MtkHusb311TypecSuccess;
+}
+
+STATIC int ChargePdSetRoles (VOID *Context, UINT8 Power, UINT8 Data) {
+  return !ChargePdAccess(Context) || Power != USB_PD_ROLE_SINK || Data != USB_PD_ROLE_UFP ||
+         MtkHusb311TypecSetPdRoles(&mHandoff.ColdTypecCore, mHandoff.ChargePdToken, Power, Data) !=
+         MtkHusb311TypecSuccess;
+}
+
+STATIC int ChargePdVbus (VOID *Context) {
+  UINT8 Power, Vendor;
+  if (!ChargePdAccess(Context) ||
+      EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, SP_HUSB311_REG_POWER_STATUS, &Power, 1U)) ||
+      EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, SP_HUSB311_REG_VENDOR_STATUS, &Vendor, 1U))) {
+    return USB_PD_VBUS_BETWEEN;
+  }
+  if (SpHusb311VbusSafe0V(Power, Vendor)) return USB_PD_VBUS_SAFE0V;
+  return (Power & 0x7cU) == 0x0cU && (Vendor & 2U) == 0U ? USB_PD_VBUS_PRESENT : USB_PD_VBUS_BETWEEN;
+}
+
+STATIC int ChargePdSinkTxOk (VOID *Context) {
+  UINT8 Cc;
+  if (!ChargePdAccess(Context) ||
+      EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, SP_HUSB311_REG_CC_STATUS, &Cc, 1U))) return 0;
+  UINT8 Shift = mHandoff.ColdTypecCore.AttachedCcPin == MTK_HUSB311_TYPEC_CC_PIN_2 ? 2U : 0U;
+  return (Cc & 0xe0U) == 0U && ((Cc >> Shift) & 3U) == 3U;
+}
+
+STATIC VOID ChargePdSinkInput (VOID *Context, UINT32 Millivolts, UINT32 Milliamps) {
+  if (!ChargePdAccess(Context)) return;
+  // During a reset or voltage transition, shed load immediately; a rising
+  // limit is applied by the charger only after PS_RDY and a VBUS ADC check.
+  if (!mHandoff.ChargePd.Contract.Valid ||
+      Millivolts != mHandoff.ChargePd.Contract.MilliVolts ||
+      Milliamps < mHandoff.ChargePd.Contract.MilliAmps) {
+    (VOID)UpdateChargeRegister(SC_INPUT, SC_IINDPM, 0U);
+  }
+  mHandoff.ChargePollAt = 0U;
+}
+
+STATIC VOID RetireChargePd (VOID) {
+  MTK_HUSB311_TYPEC_CORE *Core = &mHandoff.ColdTypecCore;
+
+  if (mHandoff.ChargeOwned) (VOID)UpdateChargeRegister(SC_INPUT, SC_IINDPM, 0U);
+  UsbPdStop(&mHandoff.ChargePd);
+  (VOID)MtkHusb311TypecStepCleanup(Core, mHandoff.ChargePdToken);
+  if (Core->State == MtkHusb311TypecStateIdle) mHandoff.ChargePdToken = 0U;
+}
+
+STATIC VOID PollChargePdOnLease (UINT64 Now) {
+  STATIC CONST USB_PD_SINK_LIMITS Limits = {5000U, 9000U, 2000U, 18000U};
+  MTK_HUSB311_TYPEC_CORE *Core = &mHandoff.ColdTypecCore;
+  COLD_USB_PIN Otg = {.Pin = 86U};
+  UINT8 Control, Power, Role, Rp;
+  UINT32 NowMs = (UINT32)DivU64x32(Now, 1000000U);
+
+  mHandoff.ChargePdPollAt = Now + CHARGE_IDLE_POLL_NS;
+  if (!IsBoardChargerOnLease() ||
+      EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SP_SC8989X_REG_BOOST_CONTROL, &Control, 1U)) ||
+      EFI_ERROR(ReadColdPin(&Otg, &Otg)) ||
+      (Otg.Mode == 0U && Otg.Direction != 0U && Otg.Output != 0U) ||
+      EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, SP_HUSB311_REG_POWER_STATUS, &Power, 1U)) ||
+      (Power & 0x30U) != 0U) {
+    UsbPdStop(&mHandoff.ChargePd);
+    return;
+  }
+
+  if ((Control & SP_SC8989X_BOOST_ENABLE_MASK) != 0U) {
+    UINT8 ScStatus;
+    // A low, driven OTG pin and no reported boost distinguish the LK's
+    // retained configuration from a port that might be supplying VBUS.
+    if (Otg.Mode != 0U || Otg.Direction == 0U ||
+        EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SP_SC8989X_REG_STATUS_B, &ScStatus, 1U)) ||
+        SC_VBUS_TYPE(ScStatus) == 7U ||
+        EFI_ERROR(UpdateChargeRegister(SP_SC8989X_REG_BOOST_CONTROL,
+                                      SP_SC8989X_BOOST_ENABLE_MASK, 0U))) return;
+  }
+
+  mHandoff.ChargePdIoActive = TRUE;
+  if (mHandoff.ChargePdToken != 0U) {
+    if (mHandoff.ChargePd.State == UsbPdOff ||
+        MtkHusb311TypecValidateSink(Core, mHandoff.ChargePdToken, &Rp) != MtkHusb311TypecSuccess ||
+        Rp == 0U) {
+      RetireChargePd();
+    } else if (UsbPdActive(&mHandoff.ChargePd) &&
+               (mHandoff.ChargePd.State != UsbPdSnkDisabled || mHandoff.ChargePd.RxNow != 0U)) {
+      UINT32 DelayMs = UsbPdStep(&mHandoff.ChargePd, NowMs);
+      mHandoff.ChargePdPollAt = Now + MultU64x32(1000000U, DelayMs);
+    }
+    goto Done;
+  }
+
+  if (Core->Signature == 0U) {
+    MTK_HUSB311_TYPEC_IO Io = {&mHandoff, ColdTypecRead, ColdTypecUpdate,
+                              ColdTypecDelay, ColdTypecGuards};
+    if (MtkHusb311TypecInitialize(Core, &Io) != MtkHusb311TypecSuccess ||
+        MtkHusb311TypecSetOptions(Core, MTK_HUSB311_TYPEC_OPTION_PD) != MtkHusb311TypecSuccess) goto Done;
+  }
+  if (Core->State != MtkHusb311TypecStateIdle) {
+    RetireChargePd();
+    goto Done;
+  }
+  if (!mHandoff.ChargePdAwake) {
+    MTK_HUSB311_TYPEC_STATUS Status;
+    mHandoff.TypecPowerUpWrites = TRUE;
+    Status = MtkHusb311TypecPowerUp(Core);
+    mHandoff.TypecPowerUpWrites = FALSE;
+    if (Status != MtkHusb311TypecSuccess) goto Done;
+    mHandoff.ChargePdAwake = TRUE;
+  }
+  // Charge-only owns the receptacle, including while waiting for a charger.
+  if (EFI_ERROR(ReadPowerRegister(TCPC_ADDRESS, SP_HUSB311_REG_ROLE_CONTROL, &Role, 1U)) ||
+      EFI_ERROR(SetFixedSinkOnLease(Role))) goto Done;
+  if (MtkHusb311TypecAcquireSink(Core, &mHandoff.ChargePdToken) == MtkHusb311TypecSuccess) {
+    USB_PD_IO Io = {.Context = &mHandoff, .ReadTcpc = ReadChargePd, .WriteTcpc = WriteChargePd,
+                    .SetRx = ChargePdSetRx, .SetRoles = ChargePdSetRoles, .Vbus = ChargePdVbus,
+                    .SinkTxOk = ChargePdSinkTxOk, .SinkInput = ChargePdSinkInput};
+    UsbPdInitialize(&mHandoff.ChargePd, &Io);
+    UsbPdSetSinkLimits(&mHandoff.ChargePd, &Limits);
+    UsbPdStart(&mHandoff.ChargePd, USB_PD_ROLE_SINK, 0U, 0U, NowMs);
+    (VOID)UsbPdStep(&mHandoff.ChargePd, NowMs);
+    mHandoff.ChargePdPollAt = Now;
+  }
+
+Done:
+  mHandoff.ChargePdIoActive = FALSE;
+}
+
+STATIC UINT16 PrebootInputMa (UINT8 Vbus, UINT8 ScStatus, UINT8 Rp) {
+  UINT16 VbusMv = (UINT16)(2600U + 100U * (Vbus & 0x7fU));
+  UINT8 Type = SC_VBUS_TYPE(ScStatus);
+
+  if ((Vbus & SC_VBUS_GOOD) == 0U || VbusMv < 4400U || VbusMv > 10500U ||
+      Type == 7U || (Rp == 0U && !ScQualifiedInput(ScStatus))) return 0U;
+  if (mHandoff.ChargePdToken != 0U && UsbPdActive(&mHandoff.ChargePd) &&
+      mHandoff.ChargePd.State != UsbPdSnkDisabled) {
+    CONST USB_PD_CONTRACT *Contract = &mHandoff.ChargePd.Contract;
+    if (mHandoff.ChargePd.State == UsbPdSnkReady && Contract->Valid &&
+        (Contract->MilliVolts == 5000U || Contract->MilliVolts == 9000U) &&
+        VbusMv + 500U >= Contract->MilliVolts && VbusMv <= Contract->MilliVolts + 500U) {
+      return Contract->MilliAmps >= 100U ? (UINT16)MIN(Contract->MilliAmps, 2000U) : 0U;
+    }
+    return 100U;
+  }
+  // An inherited high-voltage supply has no contract information here.
+  if (VbusMv > 5500U) return 100U;
+  if (Rp == 3U) return 2050U;
+  if (Rp == 2U || (ScQualifiedInput(ScStatus) && (Type == 2U || Type == 3U))) return 1500U;
+  return 100U; // Unconfigured USB, default Rp, or an unclassified adapter.
+}
+
+STATIC EFI_STATUS ApplyPrebootChargeLimits (UINT16 InputMa) {
+  UINT8 Voltage;
+  UINT8 ChargeCode = (UINT8)(MAX(InputMa, 480U) / 60U);
+
+  if (EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SC_VREG, &Voltage, 1U)) ||
+      ((Voltage & SC_VREG_MASK) > SC_VREG_STOCK_MAX &&
+       EFI_ERROR(UpdateChargeRegister(SC_VREG, SC_VREG_MASK, SC_VREG_STOCK_MAX))) ||
+      EFI_ERROR(UpdateChargeRegister(SC_IR_COMPENSATION, 0xfcU, 0U)) ||
+      EFI_ERROR(UpdateChargeRegister(SC_ICHG, 0x7fU, ChargeCode)) ||
+      EFI_ERROR(UpdateChargeRegister(SC_VINDPM, 0xffU, SC_VINDPM_4600MV)) ||
+      EFI_ERROR(UpdateChargeRegister(SC_TIMER, SC_TERMINATION | SC_WATCHDOG | SC_SAFETY_TIMER,
+                                     SC_TERMINATION | SC_SAFETY_TIMER))) return EFI_DEVICE_ERROR;
+  return EFI_SUCCESS;
+}
+
+// Keep the exclusive board power bus held across qualification and readback.
+STATIC VOID PollPrebootChargeOnLease (MTK_PMIC_BATTERY_ADC_PROTOCOL *Adc, UINT64 Now) {
+  COLD_USB_PIN Otg = {.Pin = 86U};
+  UINT8 ScStatus, Control, Input, AdcControl, Vbus, Rp;
+  UINT16 Temperature, InputMa;
+
+  if (!IsBoardChargerOnLease() ||
+      EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SP_SC8989X_REG_STATUS_B, &ScStatus, 1U)) ||
+      EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SP_SC8989X_REG_BOOST_CONTROL, &Control, 1U))) {
+    if (mHandoff.ChargeOwned) {
+      (VOID)SetChargeEnablePin(FALSE);
+      mHandoff.ChargeInputMa = 0U;
+      mHandoff.ChargeAdcReadyAt = 0U;
+    }
+    return;
+  }
+  if (SC_VBUS_TYPE(ScStatus) == 7U) return;
+  Rp = ReadChargeRp(NULL);
+  if (Rp == 0U && !ScQualifiedInput(ScStatus)) {
+    if (mHandoff.ChargeOwned && (Control & SP_SC8989X_BOOST_ENABLE_MASK) == 0U &&
+        !EFI_ERROR(StopPrebootCharge()) &&
+        !EFI_ERROR(UpdateChargeRegister(SC_INPUT, SC_IINDPM, 0U)) &&
+        !EFI_ERROR(UpdateChargeRegister(SC_ADC_CONTROL, SC_CONTINUOUS_ADC, 0U))) {
+      mHandoff.ChargeOwned = FALSE;
+      mHandoff.ChargeAdcReadyAt = 0U;
+      mHandoff.ChargeTemperatureAt = 0U;
+    }
+    return;
+  }
+
+  if (EFI_ERROR(ReadColdPin(&Otg, &Otg)) ||
+      (Otg.Mode == 0U && Otg.Direction != 0U && Otg.Output != 0U)) return;
+  if ((Control & SP_SC8989X_BOOST_ENABLE_MASK) != 0U) {
+    // A verified sink and a driven-low OTG pin distinguish a stale LK
+    // OTG_CONFIG bit from a converter that may still be sourcing.
+    if (Rp == 0U || Otg.Mode != 0U || Otg.Direction == 0U) return;
+    mHandoff.ChargeOwned = TRUE;
+    if (EFI_ERROR(UpdateChargeRegister(SP_SC8989X_REG_BOOST_CONTROL,
+                                      SP_SC8989X_BOOST_ENABLE_MASK, 0U))) return;
+  }
+
+  mHandoff.ChargeOwned = TRUE;
+  if (Now >= mHandoff.ChargeTemperatureAt) {
+    mHandoff.ChargeTemperatureAt = Now + CHARGE_TEMPERATURE_NS;
+    // The stock /lk-charger node uses the 0 C to 60 C pack window.
+    mHandoff.ChargeTemperatureOk = Adc != NULL && Adc->Read != NULL &&
+      !EFI_ERROR(Adc->Read(MtkPmicBatteryAdcTemperatureDeciK, &Temperature)) &&
+      Temperature >= 2732U && Temperature < 3332U;
+  }
+  if (!mHandoff.ChargeTemperatureOk) goto Stop;
+  if (EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SC_INPUT, &Input, 1U)) ||
+      EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SC_ADC_CONTROL, &AdcControl, 1U))) goto Stop;
+  if ((Input & SC_EN_HIZ) != 0U ||
+      (AdcControl & SC_ADC_PROFILE_MASK) != SC_CONTINUOUS_ADC) {
+    // Keep an inherited, temperature-qualified charge enabled during ADC
+    // startup. If LK left the input isolated, admit only a proven sink and
+    // keep charge disabled until the new input qualifies.
+    if ((Input & SC_EN_HIZ) != 0U && (Rp == 0U || EFI_ERROR(StopPrebootCharge()))) goto Stop;
+    if (EFI_ERROR(UpdateChargeRegister(SC_INPUT, SC_EN_HIZ | SC_IINDPM, 0U)) ||
+        EFI_ERROR(UpdateChargeRegister(SC_TIMER, SC_TERMINATION | SC_WATCHDOG | SC_SAFETY_TIMER,
+                                       SC_TERMINATION | SC_SAFETY_TIMER)) ||
+        EFI_ERROR(UpdateChargeRegister(SC_ADC_CONTROL, SC_ADC_PROFILE_MASK,
+                                       SC_CONTINUOUS_ADC))) goto Stop;
+    mHandoff.ChargeAdcReadyAt = Now + CHARGE_ADC_SETTLE_NS;
+    return;
+  }
+  if (Now < mHandoff.ChargeAdcReadyAt) return;
+
+  if (EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SC_VBUS_ADC, &Vbus, 1U))) goto Stop;
+  InputMa = PrebootInputMa(Vbus, ScStatus, Rp);
+  if (InputMa == 0U) goto Stop;
+  if (InputMa == mHandoff.ChargeInputMa && (Input & SC_IINDPM) == (InputMa - 100U) / 50U &&
+      (Control & SP_SC89890H_CHARGE_ENABLE) != 0U &&
+      !EFI_ERROR(SetChargeEnablePin(TRUE))) return;
+
+  // Reduce input draw before a source change or an unverified configuration.
+  if (EFI_ERROR(UpdateChargeRegister(SC_INPUT, SC_IINDPM, 0U)) ||
+      EFI_ERROR(StopPrebootCharge()) || EFI_ERROR(ApplyPrebootChargeLimits(InputMa))) goto Stop;
+
+  Rp = ReadChargeRp(NULL);
+  if (EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SP_SC8989X_REG_STATUS_B, &ScStatus, 1U)) ||
+      EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SP_SC8989X_REG_BOOST_CONTROL, &Control, 1U)) ||
+      EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SC_VBUS_ADC, &Vbus, 1U))) goto Stop;
+  if ((Control & SP_SC8989X_BOOST_ENABLE_MASK) != 0U || SC_VBUS_TYPE(ScStatus) == 7U) return;
+  if (PrebootInputMa(Vbus, ScStatus, Rp) < InputMa ||
+      EFI_ERROR(UpdateChargeRegister(SC_INPUT, SC_EN_HIZ | SC_IINDPM, (UINT8)((InputMa - 100U) / 50U))) ||
+      EFI_ERROR(UpdateChargeRegister(SP_SC8989X_REG_BOOST_CONTROL,
+                                    SP_SC89890H_CHARGE_ENABLE, SP_SC89890H_CHARGE_ENABLE)) ||
+      EFI_ERROR(SetChargeEnablePin(TRUE))) goto Stop;
+  mHandoff.ChargeInputMa = InputMa;
+  return;
+
+Stop:
+  (VOID)StopPrebootCharge();
+  (VOID)UpdateChargeRegister(SC_INPUT, SC_IINDPM, 0U);
+}
+
+STATIC VOID EFIAPI ChargeResetNotify (
+  EFI_RESET_TYPE Type, EFI_STATUS Status, UINTN DataSize, VOID *Data
+  ) {
+  (VOID)Type;
+  (VOID)Status;
+  (VOID)DataSize;
+  (VOID)Data;
+  if ((!mHandoff.ChargeOwned && mHandoff.ChargePdToken == 0U) ||
+      mHandoff.ExitingBootServices || EFI_ERROR(AcquirePowerBus())) return;
+
+  // PSCI follows immediately. Drop the draw limit and stop receiving PD
+  // messages so the new LK instance owns the port. Keep the battery path on.
+  if (mHandoff.ChargeOwned) (VOID)UpdateChargeRegister(SC_INPUT, SC_IINDPM, 0U);
+  if (mHandoff.ChargePdToken != 0U) {
+    mHandoff.ChargePdIoActive = TRUE;
+    (VOID)ChargePdSetRx(&mHandoff, 0U);
+    UsbPdStop(&mHandoff.ChargePd);
+    mHandoff.ChargePdIoActive = FALSE;
+  }
+  (VOID)ReleasePowerBus();
+}
+
+STATIC VOID RegisterChargeResetNotify (VOID) {
+  EFI_RESET_NOTIFICATION_PROTOCOL *ResetNotify = NULL;
+  if (!mHandoff.ChargeResetNotifyRegistered &&
+      !EFI_ERROR(gBS->LocateProtocol(&gEfiResetNotificationProtocolGuid, NULL, (VOID **)&ResetNotify)) &&
+      ResetNotify != NULL && !EFI_ERROR(ResetNotify->RegisterResetNotify(ResetNotify, ChargeResetNotify))) {
+    mHandoff.ChargeResetNotifyRegistered = TRUE;
+  }
+}
+
+STATIC VOID PollPrebootCharge (CONST VOID *Fdt, UINTN FdtBytes, BOOLEAN ChargeOnly) {
+  MTK_PMIC_BATTERY_ADC_PROTOCOL *Adc = NULL;
+  UINT64 Now = GetTimeInNanoSecond(GetPerformanceCounter());
+  BOOLEAN PdDue = ChargeOnly && Now >= mHandoff.ChargePdPollAt;
+
+  // The same physical controls are used for USB source power.
+  if (mHandoff.OtgBound || mHandoff.TypecVbus || mHandoff.ColdTypecToken ||
+      mHandoff.RetainedTypecSource || (!PdDue && Now < mHandoff.ChargePollAt)) return;
+  (VOID)gBS->LocateProtocol(&gMediaTekPmicBatteryAdcProtocolGuid, NULL, (VOID **)&Adc);
+  if ((Adc == NULL && !mHandoff.ChargeOwned) || EFI_ERROR(ValidateBoardTree(Fdt, FdtBytes)) ||
+      EFI_ERROR(ValidateI2cLive()) || EFI_ERROR(AcquirePowerBus())) return;
+
+  if (PdDue) PollChargePdOnLease(Now);
+  if (Now >= mHandoff.ChargePollAt) {
+    PollPrebootChargeOnLease(Adc, Now);
+    mHandoff.ChargePollAt = Now + (mHandoff.ChargeOwned ? CHARGE_POLL_NS : CHARGE_IDLE_POLL_NS);
+  }
+  (VOID)ReleasePowerBus();
+}
+
 STATIC BOOLEAN Husb311OpenCcPogo (UINT8 Cc,UINT8 Role) {
   // Both CC pins explicitly open, no DRP/toggling, no reserved Rp value.
   // Open CC is not a Type-C sink attachment and does not prove vSafe0V.
@@ -2781,6 +3296,7 @@ STATIC VOID TypecDiagWrite (UINT8 Exit, UINT8 Role, UINT8 Cc, UINT8 Power, BOOLE
 
 STATIC EFI_STATUS SetTypecPower (VOID) {
   UINT8 Control = 0xeeU, Power = 0xeeU, Vendor = 0xeeU, Stage = 0U;
+  if (mHandoff.ChargeOwned) return EFI_NOT_READY;
   EFI_STATUS Status = AcquirePowerBus();
   if (EFI_ERROR(Status)) return Status;
   mDiagPower[3] = mDiagPower[4] = 0xeeU;
@@ -3367,7 +3883,12 @@ STATIC VOID EFIAPI UsbRoleTick (EFI_EVENT Event, VOID *Context) {
       }
     }
   }
-  // Charge-only and low-voltage BDS waits need the I2C status path above.
+  // Sink charging also runs before BDS permits USB host load. The
+  // existing ExitBootServices path stops this timer.
+  BOOLEAN ChargeOnly = T70LkChargingBoot(F);
+  if (ChargeOnly) RegisterChargeResetNotify();
+  if (mHandoff.EndOfDxeSeen) PollPrebootCharge(F, Bytes, ChargeOnly);
+  if (ChargeOnly || mHandoff.ChargePdToken != 0U) return;
   // Once BDS admits boot, allow the hub load and Type-C source negotiation.
   if (!mHandoff.UsbBootAdmitted) {
     CONST UINT32 *Revision = NULL;
@@ -3503,6 +4024,30 @@ STATIC MTK_MUSB_PLATFORM_STATUS AcknowledgeHostIdleInterrupts (VOID) {
   return Status;
 }
 
+STATIC VOID HandoffSinkPower (VOID) {
+  UINT8 Role, ScStatus, Control;
+
+  if (!mHandoff.BoardReadyInstalled || mHandoff.OtgBound || mHandoff.TypecVbus ||
+      mHandoff.RetainedTypecSource || mHandoff.ChargePdToken != 0U ||
+      EFI_ERROR(AcquirePowerBus())) return;
+
+  // Keep the USB default until the OS can track the attached source itself.
+  if (mHandoff.ChargeOwned) (VOID)UpdateChargeRegister(SC_INPUT, SC_IINDPM, 0U);
+
+  // Windows' Type-C sink acquisition requires fixed Rd on both pins. LK
+  // can leave DRP enabled even after it settles as a sink with valid VBUS.
+  // After releasing any USB source probe, hand over only a proven input.
+  if (!mHandoff.ColdTypecBound && !mHandoff.TypecReleasing &&
+      ReadChargeRp(&Role) != 0U && IsBoardChargerOnLease() &&
+      !EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SP_SC8989X_REG_BOOST_CONTROL, &Control, 1U)) &&
+      (Control & SP_SC8989X_BOOST_ENABLE_MASK) == 0U &&
+      !EFI_ERROR(ReadPowerRegister(SC_ADDRESS, SP_SC8989X_REG_STATUS_B, &ScStatus, 1U)) &&
+      SC_VBUS_TYPE(ScStatus) != 7U) {
+    (VOID)SetFixedSinkOnLease(Role);
+  }
+  (VOID)ReleasePowerBus();
+}
+
 STATIC VOID EFIAPI BeforeExitNotify (EFI_EVENT Event, VOID *Context) {
   EFI_STATUS Status;
   EFI_STATUS PowerStatus;
@@ -3525,18 +4070,17 @@ STATIC VOID EFIAPI BeforeExitNotify (EFI_EVENT Event, VOID *Context) {
       Status = FinishTypecCleanupBeforeExit();
       if (EFI_ERROR(Status)) UsbWait(UsbDiagRouteCleanupFailed, Status);
     }
-    return;
+  } else {
+    // Stop an unpublished or partially started host and release source power.
+    mHandoff.RouteRetiring = TRUE;
+    mHandoff.ConnectInProgress = TRUE;
+    Status = StopBoardHost();
+    mHandoff.ConnectInProgress = FALSE;
+    PowerStatus = FinishTypecCleanupBeforeExit();
+    if (!EFI_ERROR(Status)) Status = PowerStatus;
+    if (EFI_ERROR(Status)) UsbWait(UsbDiagRouteCleanupFailed, Status);
   }
-
-  // Nothing was attached to the USB bus driver. Stop an unpublished or
-  // partially started host and return firmware-owned source power.
-  mHandoff.RouteRetiring = TRUE;
-  mHandoff.ConnectInProgress = TRUE;
-  Status = StopBoardHost();
-  mHandoff.ConnectInProgress = FALSE;
-  PowerStatus = FinishTypecCleanupBeforeExit();
-  if (!EFI_ERROR(Status)) Status = PowerStatus;
-  if (EFI_ERROR(Status)) UsbWait(UsbDiagRouteCleanupFailed, Status);
+  HandoffSinkPower();
 }
 
 STATIC BOOLEAN CaptureTcpcBeforeI2cExit (VOID) {
@@ -3762,7 +4306,25 @@ STATIC EFI_STATUS EFIAPI ReadTypecDiagnostics (
   gBS->RestoreTPL (Old);
   return EFI_SUCCESS;
 }
-STATIC T70_USB_TYPEC_DIAGNOSTICS mTypecDiagnostics = {ReadTypecDiagnostics};
+STATIC EFI_STATUS EFIAPI ReadChargeContract (UINT16 *Millivolts, UINT16 *InputMilliamps) {
+  EFI_TPL Old;
+  EFI_STATUS Status = EFI_NOT_READY;
+
+  if (Millivolts == NULL || InputMilliamps == NULL) return EFI_INVALID_PARAMETER;
+  Old = gBS->RaiseTPL(TPL_NOTIFY);
+  // A PD message alone cannot establish that the charger is using the
+  // contract. ChargeInputMa is committed after VBUS ADC and register checks.
+  if (!mHandoff.BootServicesLeaving && mHandoff.ChargePdToken != 0U &&
+      mHandoff.ChargePd.State == UsbPdSnkReady && mHandoff.ChargePd.Contract.Valid &&
+      mHandoff.ChargeInputMa > 100U) {
+    *Millivolts = (UINT16)mHandoff.ChargePd.Contract.MilliVolts;
+    *InputMilliamps = mHandoff.ChargeInputMa;
+    Status = EFI_SUCCESS;
+  }
+  gBS->RestoreTPL(Old);
+  return Status;
+}
+STATIC T70_USB_TYPEC_DIAGNOSTICS mTypecDiagnostics = {ReadTypecDiagnostics, ReadChargeContract};
 STATIC EFI_GUID mTypecDiagnosticsGuid = T70_USB_TYPEC_DIAGNOSTICS_GUID;
 STATIC EFI_GUID mHostDiagnosticsGuid = T70_USB_HOST_DIAGNOSTICS_GUID;
 STATIC EFI_HANDLE mHostDiagnosticsHandle;

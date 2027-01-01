@@ -12,7 +12,7 @@ import struct
 import subprocess
 import sys
 sys.dont_write_bytecode = True
-from xnu_paths import KERNEL, LOGS, OUT, RELEASE
+from xnu_paths import KERNEL, LOGS, MAC, OUT, RELEASE
 import tomllib
 
 here = Path(__file__).resolve().parent
@@ -20,6 +20,8 @@ mu = here.parents[3]
 project = mu.parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--os", choices=("ios", "macos"), default="ios")
+parser.add_argument("--qemu-arm64e", action="store_true",
+                    help="Build the macOS arm64e kernel for the PAuth-enabled T70 QEMU model")
 parser.add_argument("--virtio", action="store_true", help="Build isolated iOS QEMU VirtIO storage")
 parser.add_argument("--t70-ufs", action="store_true", help="Build isolated T70 UFS provider with VirtIO for VM checks")
 parser.add_argument("--t70-external", action="store_true", help="Build T70 USB and SD storage for real hardware")
@@ -36,12 +38,20 @@ if args.virtio and args.os != "ios":
     parser.error("--virtio is an iOS-only QEMU candidate")
 if args.driver_only and not args.virtio:
     parser.error("--driver-only requires --virtio")
+if args.qemu_arm64e and not (MAC and args.os == "macos"):
+    parser.error("Use --os macos --qemu-arm64e on the Mac with Apple Clang")
+if MAC and not args.qemu_arm64e:
+    parser.error("The standard T70 build uses the builder Linux toolchain")
+architecture = "arm64e" if args.qemu_arm64e else "arm64"
+isa = "-march=armv8.5-a" if args.qemu_arm64e else "-march=armv8.2-a -mcpu=cortex-a55"
 os_suffix = "-macos" if args.os == "macos" else ""
+if args.qemu_arm64e:
+    os_suffix += "-qemu-arm64e"
 variant_suffix = ("-t70-external" if args.t70_external else "-t70-ufs" if args.t70_ufs
                   else "-virtio" if args.virtio else os_suffix)
 if not args.locked:
-    os.execv(str(mu / "Resources/Scripts/with-build-lock"),
-             ["with-build-lock", "T70Pro", "Build T70PRO XNU kernel", "--",
+    os.execv(sys.executable,
+             [sys.executable, str(mu / "Resources/Scripts/with-build-lock"), "T70Pro", "Build T70PRO XNU kernel", "--",
               sys.executable, str(Path(__file__).resolve()), *sys.argv[1:], "--locked"])
 sys.dont_write_bytecode = True
 common = project / "xnu-sources/UniXNU"
@@ -51,7 +61,7 @@ tree = OUT / ("tools/xnu-build" + variant_suffix)
 analysis = OUT / "analysis"
 report_path = analysis / ("xnu-kernel" + variant_suffix + "-build.json")
 report = {"started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-          "target": "T70PRO", "architecture": "arm64", "stages": [], "os_abi": args.os,
+          "target": "T70PRO", "architecture": architecture, "stages": [], "os_abi": args.os,
           "compiler_platform": "macOS 14.0" if args.os == "macos" else "iOS 17.0",
           "native_user_va_limit_bytes": 0xfc0000000, "hardware_page_bytes": 4096,
           "device_boot": "not_run", "status": "running"}
@@ -59,7 +69,11 @@ if args.virtio:
     report["candidate_kind"] = "ios-security-" + variant_suffix[1:] + "-native-build"
     report["runtime_qualified"] = False
 
-if args.os == "macos":
+if args.qemu_arm64e:
+    from macos_volume import BUILD, VERSION
+    report.update(qemu_arm64e=True, target_os_version=VERSION, target_os_build=BUILD,
+                  target_os_runtime_qualified=False)
+elif args.os == "macos":
     target_profile = here / "targets/macbook-neo.toml"
     selected_target = tomllib.loads(target_profile.read_text())
     report["product_target"] = selected_target["product"]
@@ -161,10 +175,11 @@ try:
             if args.t70_external:
                 new_guard = new_guard.replace("-DXNU_NATIVE_VIRTIO_BLOCK=1",
                     "-DXNU_NATIVE_VIRTIO_BLOCK=1 -DXNU_T70_EXTERNAL_STORAGE=1 -DXNU_NATIVE_RAM_BLOCK=1")
-                exec_flags = "kern_exec.o_CFLAGS_ADD="
-                if updated.count(exec_flags) != 1:
-                    raise RuntimeError("Missing the per-object init build flags")
-                updated = updated.replace(exec_flags, exec_flags + "-DXNU_MT6789_DATA=1 ", 1)
+                for target in ("bsd_init", "kern_exec"):
+                    flags = target + ".o_CFLAGS_ADD="
+                    if updated.count(flags) != 1:
+                        raise RuntimeError("Missing external build flags for " + target)
+                    updated = updated.replace(flags, flags + "-DXNU_MT6789_DATA=1 ", 1)
                 archive_line = '  KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES ${XNU_EXTRA_LD_ARCHIVES:-}"'
                 if updated.count(archive_line) != 1:
                     raise RuntimeError("Generated storage archive anchor changed")
@@ -181,6 +196,24 @@ try:
             elif script.name == "build-firehose.sh":
                 updated = updated.replace('"$ARCH-apple-ios$IOS_VERSION"', '"$ARCH-apple-macos14.0"')
                 updated = updated.replace('xcrun --sdk iphoneos', 'xcrun --sdk macosx')
+                if args.qemu_arm64e:
+                    start = updated.index("if [ ! -d .cache/libdispatch-work/.git ]; then")
+                    end = updated.index("  # No Xcode:", start)
+                    updated = updated[:start] + "if true; then\n" + updated[end:]
+                    updated = updated.replace("WORK=.cache/libdispatch-work", "WORK=refer/libdispatch")
+                    updated = updated.replace("$WORK/../xnu-work/EXTERNAL_HEADERS", "$ROOT/.cache/xnu-work/EXTERNAL_HEADERS")
+                    updated = updated.replace('-mkernel -nostdinc', '-mkernel')
+                    # Redirect unifdef into a sibling file. Its -o option
+                    # can attempt a cross-filesystem rename on macOS.
+                    header = '"$FAKEROOT/usr/local/include/kernel/os/firehose_buffer_private.h"'
+                    source = '"$WORK/os/firehose_buffer_private.h"'
+                    status = " || [ $? -eq 1 ]"
+                    original_output = "    -o " + header + " " + chr(92) + chr(10) + "    " + source + status
+                    new_output = "    " + source + " > " + header + ".new" + status
+                    new_output += chr(10) + "  mv " + header + ".new " + header
+                    if updated.count(original_output) != 1:
+                        raise RuntimeError("Unexpected firehose private-header recipe")
+                    updated = updated.replace(original_output, new_output)
             elif script.name == "prepare-xnu.py":
                 updated = updated.replace("'arm64-apple-ios17.0'", "'arm64-apple-macos14.0'")
             elif script.name in ("build-corecrypto-14.py", "build-libpthread-kernel.py"):
@@ -189,15 +222,17 @@ try:
                 updated = updated.replace("TRIPLE = f'{ARCH}-apple-ios{IOS_VERSION}'", "TRIPLE = f'{ARCH}-apple-macos14.0'")
                 updated = updated.replace("DEPLOYMENT = (2, int(_major) << 16 | int(_minor) << 8)",
                                           "DEPLOYMENT = (1, 14 << 16)")
+        if args.qemu_arm64e:
+            updated = updated.replace("arm64-apple-macos14.0", "arm64e-apple-macos14.0")
         if script.suffix == ".py":
-            updated = updated.replace("'-target', TRIPLE,", "'-target', TRIPLE, '-march=armv8.2-a', '-mcpu=cortex-a55',")
-            for triple in ("arm64-apple-ios17.0", "arm64-apple-macos14.0"):
-                updated = updated.replace("'-target', '" + triple + "',",
-                    "'-target', '" + triple + "', '-march=armv8.2-a', '-mcpu=cortex-a55',")
+            compile_flags = "".join(repr(flag) + ", " for flag in isa.split())
+            updated = updated.replace("'-target', TRIPLE,", "'-target', TRIPLE, " + compile_flags.rstrip())
+            for triple in ("arm64-apple-ios17.0", architecture + "-apple-macos14.0"):
+                target = "'-target', " + repr(triple) + ","
+                updated = updated.replace(target, target + " " + compile_flags.rstrip())
         elif script.name == "build-firehose.sh":
             for triple in ('"$ARCH-apple-ios$IOS_VERSION"', '"$ARCH-apple-macos14.0"'):
-                updated = updated.replace(triple + ' -std=',
-                    triple + ' -march=armv8.2-a -mcpu=cortex-a55 -std=')
+                updated = updated.replace(triple + ' -std=', triple + ' ' + isa + ' -std=')
         if updated != original:
             script.write_text(updated)
             adaptations[str(script.relative_to(tree))] = {
@@ -267,12 +302,21 @@ try:
         }
     os.environ["UNIXNU_TOOLCHAIN"] = str(prefix)
     from types import SimpleNamespace
-    from unixnu.kernel import linux_env
+    from unixnu.kernel import linux_env, toolchain_path
     env = {key: value for key, value in os.environ.items() if not key.startswith(("XNU_", "UNIXNU_"))}
-    env.update(linux_env(SimpleNamespace(tree=tree)))
+    if MAC:
+        clang = subprocess.check_output(["xcrun", "--sdk", "macosx", "--find", "clang"], text=True).strip()
+        check = ('#include <ptrauth.h>\nstruct guarded { void *'
+                 ' __ptrauth(2,1,17,"authenticates-null-values") pointer; };\n')
+        subprocess.run([clang, "-target", "arm64e-apple-macos14.0", "-x", "c", "-fsyntax-only", "-"],
+                       input=check, text=True, check=True)
+        env.update(PLATFORM="MacOSX", PATH=toolchain_path(env.get("PATH")),
+                   CROSS_CLANG=clang, UNIXNU_SDKROOT=str(tree / ".cache/fakeroot"))
+    else:
+        env.update(linux_env(SimpleNamespace(tree=tree)))
     env.update({
         "UNIXNU_TOOLCHAIN": str(prefix), "PYTHONDONTWRITEBYTECODE": "1",
-        "ZERO_AR_DATE": "1", "MAKEFLAGS": "--output-sync=target", "JOBS": "12", "UNIXNU_XNU_ARCH": "arm64",
+        "ZERO_AR_DATE": "1", "MAKEFLAGS": "--output-sync=target", "JOBS": "12", "UNIXNU_XNU_ARCH": architecture,
         "UNIXNU_IOS_VERSION": "17.0", "UNIXNU_XNU_TARGET": "macosx" if args.os == "macos" else "ios",
         "UNIXNU_XNU_COMMIT": baseline,
         "UNIXNU_PATCH_LIST": "device-managed-t70pro-fork",
@@ -293,8 +337,12 @@ try:
         env["XNU_T70_EXTERNAL_ARCHIVE"] = str(tree / "build/t70-external/libT70External.a")
         env["XNU_EXTRA_LD_ARCHIVES"] = "-Wl,-force_load," + env["XNU_T70_EXTERNAL_ARCHIVE"]
     if args.os == "macos":
-        env["DARWIN_TRIPLE"] = "arm64-apple-macos14.0"
+        env["DARWIN_TRIPLE"] = architecture + "-apple-macos14.0"
         env["XNU_SDKROOT"] = "macosx"
+    if args.qemu_arm64e:
+        env["XNU_T70_QEMU_PAUTH"] = "1"
+        env["MAKEFLAGS"] = ""
+        env["JOBS"] = "6"
     report["selection"] = {key: value for key, value in env.items() if key.startswith(("XNU_", "UNIXNU_"))}
     # XNU does not track the machine-and-OS MASTER file as a make prerequisite.
     config_files = ("config/MASTER", "config/MASTER.arm64", "config/MASTER.arm64.t70pro",
@@ -401,21 +449,25 @@ try:
     image_name = "kernel" if args.os == "macos" else "mach"
     image = tree / f"build/xnu/ios-obj/DEVELOPMENT_ARM64_T70PRO/{image_name}.development.t70pro.unstripped"
     data = image.read_bytes()
+    if args.t70_external and (b"MT6789 APFS: AppleFSCompression start" not in data or
+                              b"/System/Volumes/Preboot/Cryptexes/OS" not in data):
+        raise RuntimeError("Missing external filesystem initialization in bsd_init or kern_exec")
     magic, cpu, subtype, kind = struct.unpack_from("<4I", data)
-    if (magic, cpu, subtype, kind) != (0xfeedfacf, 0x100000c, 0, 2):
-        raise RuntimeError("Final image is not a plain ARM64 MH_EXECUTE kernel")
+    expected_subtype = 2 if args.qemu_arm64e else 0
+    if (magic, cpu, subtype & 0xffffff, kind) != (0xfeedfacf, 0x100000c, expected_subtype, 2):
+        raise RuntimeError(f"Expected an {architecture} MH_EXECUTE kernel")
     stage = (OUT / ("tools/xnu-prelink-ios/" + variant_suffix[1:] + "-native/kernel.macho") if args.virtio else
              RELEASE / f"XnuStage{os_suffix}/xnu/kernel.macho")
     stage.parent.mkdir(parents=True, exist_ok=True)
     stage.write_bytes(data)
     if stage.read_bytes() != data:
         raise RuntimeError("Staged kernel differs from the build output")
-    if args.os == "macos":
+    if args.os == "macos" and not args.qemu_arm64e:
         staged_profile = stage.parent.parent / "os-target.toml"
         shutil.copyfile(target_profile, staged_profile)
         report["target_profile_stage"] = str(staged_profile)
     report["image"] = {"path": str(image), "stage": str(stage), "bytes": len(data),
-                       "sha256": hashlib.sha256(data).hexdigest(), "format": "ARM64 MH_EXECUTE"}
+                       "sha256": hashlib.sha256(data).hexdigest(), "format": architecture + " MH_EXECUTE"}
     names = subprocess.check_output(["xcrun", "nm", "-u", "-j", str(image)], env=env, text=True)
     report["undefined_symbols"] = sorted(set(names.splitlines()))
     if report["undefined_symbols"]:
@@ -471,6 +523,10 @@ try:
                     "osfmk/prng/prng_random.c", "bsd/kern/hvg_sysctl.c", "iokit/KernelConfigTables.cpp", "libkern/c++/OSValueObject.cpp",
                     "iokit/Kernel/IOPlatformExpert.cpp", "iokit/bsddev/IOKitBSDInit.cpp",
                     "SETUP/kextsymboltool/kextsymboltool.c")
+    if args.qemu_arm64e:
+        source_files += ("osfmk/arm64/t70_qemu_pauth.h", "osfmk/arm64/pac_asm.h",
+                         "osfmk/arm64/machine_routines_asm.s", "osfmk/arm/machine_routines_apple.c",
+                         "osfmk/mach/dyld_kernel_fixups.h", "SETUP/kextsymboltool/Makefile")
     report["kernel_source_sha256"] = {name: hashlib.sha256((kernel / name).read_bytes()).hexdigest()
                                        for name in source_files}
     report["builder_script_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -480,7 +536,8 @@ try:
         report["adt"] = json.loads((analysis / "xnu-adt-build.json").read_text())
         report["adt_reused_from_base_ios_build"] = True
     else:
-        run("platform-adt", [sys.executable, here / "prepare-adt.py", "--os", args.os, "--locked"])
+        run("platform-adt", [sys.executable, here / "prepare-adt.py", "--os", args.os, "--locked",
+                             *(("--qemu-arm64e",) if args.qemu_arm64e else ())])
         report["adt"] = json.loads((analysis / f"xnu-adt{os_suffix}-build.json").read_text())
     report["bootable_adt"] = "staged_requires_successful_live_UEFI_window_allocation_and_platform_checks"
     report["compile_os_flags"] = {}
@@ -492,8 +549,11 @@ try:
     for recipe in recipes:
         record = json.loads(recipe.read_text().strip().rstrip(","))
         arguments = record["arguments"] if isinstance(record, dict) else record
-        if "-mcpu=cortex-a55" not in arguments or "-march=armv8.2-a" not in arguments:
-            raise RuntimeError("Native CPU baseline missing from compile recipe: " + str(recipe))
+        if not all(flag in arguments for flag in isa.split()):
+            raise RuntimeError("CPU architecture flags differ from the chosen profile: " + str(recipe))
+        if args.qemu_arm64e and not ("arm64e" in arguments or any(
+                arg.startswith("arm64e-apple-macos") for arg in arguments)):
+            raise RuntimeError("Missing arm64e ABI in compile recipe: " + str(recipe))
         defines = {arg[2:] for arg in arguments if arg.startswith("-D") and len(arg) > 2}
         defines.update(arguments[i+1] for i,arg in enumerate(arguments[:-1]) if arg == "-D")
         if expected[2:] not in defines or other[2:] in defines:

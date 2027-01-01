@@ -16,8 +16,8 @@ import subprocess
 import tempfile
 
 
-def asl_include_files(sources):
-    """Track source-relative ASL fragments in the build snapshot."""
+def local_include_files(sources):
+    """Track source-relative includes in the table build snapshot."""
     tracked = set()
     pending = [source.resolve() for source in sources]
     while pending:
@@ -55,7 +55,7 @@ def main():
                  for name in names if name.endswith(".aslc")]
     assert {"MADT", "GTDT", "FADT", "PPTT", "WDAT"} <= {p.stem for p in c_sources} and all(p.is_file() for p in c_sources), c_sources
     assert len({p.stem for p in c_sources}) == len(c_sources), c_sources
-    inputs = asl_include_files(asl_sources) + c_sources + [manifest, autogen, dtb, Path(__file__).resolve(), package/"verify-acpi.py",
+    inputs = local_include_files(asl_sources + c_sources) + [manifest, autogen, dtb, Path(__file__).resolve(), package/"verify-acpi.py",
               package/"Drivers/DevinfoAcpiDxe/DevinfoSsdt.asl",
               package/"Tests/RtcAcpiTest.asl", package/"Tests/GpioAcpiTest.asl", package/"Tests/HallAcpiTest.asl",
               package/"Tests/SensorsAcpiTest.asl", package/"Tests/ThermalAcpiTest.asl"]
@@ -65,6 +65,9 @@ def main():
                     if os.environ.get(name) == "1"]
     if len(usb_profiles) > 1:
         parser.error("choose one of T70_WINDOWS_URS and T70_WINDOWS_URS_AUTO")
+    camera_main_isp = os.environ.get("T70_CAMERA_MAIN_ISP", "0")
+    if camera_main_isp not in ("0", "1"):
+        parser.error("use T70_CAMERA_MAIN_ISP=0 or 1")
     if usb_profiles:
         inputs.append(repo/"Windows/MtkUsbRole/verify-acpi.py")
     before = hashes()
@@ -85,6 +88,8 @@ def main():
     try:
         asl_log = []
         flags = ["-D", usb_profiles[0]] if usb_profiles else []
+        if camera_main_isp == "1":
+            flags += ["-D", "T70_CAMERA_MAIN_ISP"]
         for source in asl_sources:
             result = run([str(tools/"iasl"), *flags, "-p", str(output/source.stem), str(source)], text=True)
             asl_log.append(result.stdout+result.stderr)
